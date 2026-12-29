@@ -33,10 +33,20 @@ impl Document {
         self.option_under(node, pointer.y).unwrap_or(node)
     }
 
-    /// The fields of a mouse event for `pointer` with `buttons` held; its `detail` is the click
-    /// count (see `person.rs` for the events that have none).
-    fn pointer_init(pointer: &Pointer, buttons: u16) -> Vec<(&'static str, JsValue)> {
-        person::fields(pointer, buttons, pointer.count.max(1))
+    /// The fields of a mouse event for `pointer` translated into `target`'s document viewport.
+    fn pointer_init_for(
+        &self,
+        target: NodeId,
+        pointer: &Pointer,
+        buttons: u16,
+    ) -> Vec<(&'static str, JsValue)> {
+        person::fields_for(
+            &self.state.borrow(),
+            target,
+            pointer,
+            buttons,
+            pointer.count.max(1),
+        )
     }
 
     pub(crate) fn fire(
@@ -111,11 +121,11 @@ impl Document {
             _ => 1,
         };
         let held = held | pointer.buttons;
-        let init = person::fields(pointer, held, 0);
+        let init = person::fields_for(&self.state.borrow(), target, pointer, held, 0);
         let pointer_allowed = self.fire(runtime, target, "PointerEvent", "pointerdown", &init);
         // HTML §6.12.4: light-dismiss `auto` popovers on pointer press outside them.
         bind::element::light_dismiss_pointer(runtime.context(), target);
-        let init = Self::pointer_init(pointer, held);
+        let init = self.pointer_init_for(target, pointer, held);
         let allowed =
             pointer_allowed && self.fire(runtime, target, "MouseEvent", "mousedown", &init);
         {
@@ -126,6 +136,7 @@ impl Document {
         if allowed && pointer.button <= 2 {
             let context = runtime.context();
             let focus = {
+                let target_doc = self.state.borrow().dom.node_document(target);
                 let mut at = Some(target);
                 let mut found = None;
                 while let Some(node) = at {
@@ -133,7 +144,29 @@ impl Document {
                         found = Some(node);
                         break;
                     }
-                    at = self.state.borrow().dom.parent(node);
+                    let delegating_host =
+                        self.state.borrow().dom.shadow_root(node).is_some_and(|r| {
+                            self.state
+                                .borrow()
+                                .dom
+                                .shadow(r)
+                                .is_some_and(|s| s.delegates_focus)
+                        });
+                    if delegating_host {
+                        let delegated = bind::node::read_dom(context, |dom| {
+                            dom.focus_target(node, bind::events::is_focusable)
+                        });
+                        if delegated != node {
+                            found = Some(delegated);
+                            break;
+                        }
+                    }
+                    at = self
+                        .state
+                        .borrow()
+                        .dom
+                        .focus_flat_parent(node)
+                        .filter(|p| self.state.borrow().dom.node_document(*p) == target_doc);
                 }
                 found
             };
@@ -217,7 +250,8 @@ impl Document {
     ) -> bool {
         let connected = self.dom().is_connected(target);
         let allowed = connected && {
-            let init = person::fields(pointer, pointer.buttons, 0);
+            let init =
+                person::fields_for(&self.state.borrow(), target, pointer, pointer.buttons, 0);
             self.fire(runtime, target, "PointerEvent", "contextmenu", &init)
         };
         runtime.run_microtasks();
@@ -234,9 +268,9 @@ impl Document {
         if let Some(dropped) = self.drag_released(runtime, target, pointer) {
             return dropped.then_some(target);
         }
-        let none = person::fields(pointer, pointer.buttons, 0);
+        let none = person::fields_for(&self.state.borrow(), target, pointer, pointer.buttons, 0);
         self.fire(runtime, target, "PointerEvent", "pointerup", &none);
-        let init = Self::pointer_init(pointer, pointer.buttons);
+        let init = self.pointer_init_for(target, pointer, pointer.buttons);
         self.fire(runtime, target, "MouseEvent", "mouseup", &init);
         {
             let mut state = self.state.borrow_mut();
@@ -245,20 +279,27 @@ impl Document {
         self.range_changed(runtime);
         let pending_media_button = self.view.borrow_mut().drag.media_button.take();
         let pressed = self.view.borrow_mut().pressed.take();
-        // The click goes to what both the press and the release were in.
+        // The click goes to what both the press and the release were in within the same document.
         let clicked = match pressed {
             Some(down) => {
                 let dom = &self.state.borrow().dom;
-                let mut at = Some(target);
-                let mut found = None;
-                while let Some(node) = at {
-                    if dom.contains(node, down) {
-                        found = Some(node);
-                        break;
+                let target_doc = dom.node_document(target);
+                if dom.node_document(down) != target_doc {
+                    None
+                } else {
+                    let mut at = Some(target);
+                    let mut found = None;
+                    while let Some(node) = at {
+                        if dom.shadow_including_contains(node, down) {
+                            found = Some(node);
+                            break;
+                        }
+                        at = dom
+                            .flat_parent(node)
+                            .filter(|p| dom.node_document(*p) == target_doc);
                     }
-                    at = dom.parent(node);
+                    found
                 }
-                found
             }
             None => Some(target),
         };

@@ -594,7 +594,12 @@ pub fn fire_with(
         );
     dict.set(js_string!("composed"), composed, false, context)?;
     if class != "Event" && class != "CustomEvent" {
-        let view = context.global_object();
+        let global = context.global_object();
+        let view = global
+            .get(js_string!("window"), context)
+            .ok()
+            .filter(|v| !v.is_null_or_undefined())
+            .unwrap_or_else(|| global.into());
         dict.set(js_string!("view"), view, false, context)?;
     }
     for (key, value) in init {
@@ -619,7 +624,9 @@ pub fn fire_with(
     Ok((outcome?, event))
 }
 
-/// [`fire`] at a node.
+/// [`fire`] at a node, automatically switching into the node's iframe realm when dispatching
+/// into a framed document so `event instanceof MouseEvent` and `event.view` stay in the frame's
+/// own realm without leaking the parent window.
 pub fn fire_at(
     context: &mut Context,
     node: NodeId,
@@ -628,6 +635,32 @@ pub fn fire_at(
     init: &[(&str, JsValue)],
     trusted: bool,
 ) -> JsResult<bool> {
+    let (doc, is_main) = read_dom(context, |dom| {
+        let d = dom.node_document(node);
+        (d, d == dom.document)
+    });
+    if !is_main
+        && let Some(world) = super::frames::world_for(context, doc)?
+        && world != verve::current_world(context)
+    {
+        // Sanitize any cross-document `relatedTarget` before crossing into the child realm.
+        let sanitized: Vec<(&str, JsValue)> = init
+            .iter()
+            .map(|(k, v)| {
+                if *k == "relatedTarget"
+                    && let Some(rel) = node_id(v)
+                    && read_dom(context, |dom| dom.node_document(rel) != doc)
+                {
+                    return (*k, JsValue::null());
+                }
+                (*k, v.clone())
+            })
+            .collect();
+        return verve::in_world(context, world, |cx| {
+            let target = wrap(cx, node);
+            fire_event(cx, &target, class, kind, &sanitized, trusted).map(|(allowed, _)| allowed)
+        });
+    }
     let target = wrap(context, node);
     fire_event(context, &target, class, kind, init, trusted).map(|(allowed, _)| allowed)
 }
@@ -734,10 +767,17 @@ pub fn set_focus_from(context: &mut Context, id: Option<NodeId>, trusted: bool) 
             dom.mark_focus_subjects(node);
         }
     });
-    let related =
-        |other: Option<NodeId>, cx: &mut Context| other.map_or(JsValue::null(), |o| wrap(cx, o));
+    let related_in_doc = |target_node: NodeId, other: Option<NodeId>, cx: &mut Context| {
+        other
+            .filter(|o| {
+                read_dom(cx, |dom| {
+                    dom.node_document(*o) == dom.node_document(target_node)
+                })
+            })
+            .map_or(JsValue::null(), |o| wrap(cx, o))
+    };
     if let Some(before) = before.filter(|b| read_dom(context, |dom| dom.exists(*b))) {
-        let other = related(id, context);
+        let other = related_in_doc(before, id, context);
         fire_at(
             context,
             before,
@@ -756,7 +796,7 @@ pub fn set_focus_from(context: &mut Context, id: Option<NodeId>, trusted: bool) 
         )?;
     }
     if let Some(id) = id {
-        let other = related(before, context);
+        let other = related_in_doc(id, before, context);
         fire_at(
             context,
             id,

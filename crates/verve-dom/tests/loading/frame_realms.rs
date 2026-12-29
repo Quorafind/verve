@@ -144,3 +144,209 @@ fn a_message_for_another_origin_is_dropped_and_a_bad_target_origin_throws() {
     ]);
     assert_eq!(answers, ["SyntaxError", "SyntaxError,b:0,c:0,d:1"]);
 }
+
+#[test]
+fn iframe_input_uses_frame_realm_local_coordinates_and_sanitizes_related_target() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.document.load_html(
+            &mut page.runtime,
+            "https://page.example/",
+            r#"<body><div id="outer">out</div><iframe id="f" name="kid"></iframe></body>"#,
+        );
+        page.settle();
+        page.eval(
+            r#"
+            const f = document.getElementById('f');
+            const w = f.contentWindow, d = f.contentDocument;
+            d.body.innerHTML = '<button id="btn">Go</button><input id="inp">';
+            w.events = [];
+            d.getElementById('btn').addEventListener('mouseover', (e) => {
+                w.events.push([
+                    'over',
+                    e instanceof w.MouseEvent,
+                    e.view === w,
+                    e.clientX,
+                    e.clientY,
+                    e.relatedTarget === null,
+                ].join(':'));
+            });
+            d.getElementById('btn').addEventListener('click', (e) => {
+                w.events.push([
+                    'click',
+                    e instanceof w.MouseEvent,
+                    e.view === w,
+                    e.clientX,
+                    e.clientY,
+                ].join(':'));
+            });
+            "#,
+        );
+        let (html, body, outer, iframe, frame_html, frame_body, btn, inp) = {
+            let dom = page.document.dom();
+            let outer = dom.query(dom.document, "#outer").expect("outer");
+            let iframe = dom.query(dom.document, "#f").expect("iframe");
+            let fdoc = dom.iframe_document(iframe).expect("frame doc");
+            let fhtml = dom.children(fdoc)[0];
+            let fbody = dom.query(fdoc, "body").expect("frame body");
+            let btn = dom.query(fdoc, "#btn").expect("btn");
+            let inp = dom.query(fdoc, "#inp").expect("inp");
+            (dom.html, dom.body, outer, iframe, fhtml, fbody, btn, inp)
+        };
+        let r = verve_dom::Rect::new;
+        page.document.set_layout(
+            &mut page.runtime,
+            [
+                (html, r(0., 0., 800., 600.)),
+                (body, r(0., 0., 800., 600.)),
+                (outer, r(10., 10., 60., 30.)),
+                (iframe, r(100., 50., 320., 180.)),
+                (frame_html, r(100., 50., 320., 180.)),
+                (frame_body, r(100., 50., 320., 180.)),
+                (btn, r(120., 75., 80., 30.)),
+                (inp, r(120., 120., 100., 24.)),
+            ],
+        );
+
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const f = document.getElementById('f');
+                    const w = f.contentWindow, d = f.contentDocument;
+                    const rect = d.getElementById('btn').getBoundingClientRect();
+                    return [
+                        w.innerWidth,
+                        w.innerHeight,
+                        rect.left,
+                        rect.top,
+                        rect.width,
+                        rect.height,
+                        document.elementFromPoint(140, 85)?.id,
+                        d.elementFromPoint(40, 35)?.id,
+                    ].join('|');
+                })()
+                "#
+            ),
+            "320|180|20|25|80|30|f|btn"
+        );
+
+        // Move from parent #outer into framed #btn and click it.
+        let p_outer = verve_dom::Pointer {
+            x: 20.,
+            y: 20.,
+            ..Default::default()
+        };
+        let p_btn = verve_dom::Pointer {
+            x: 140.,
+            y: 85.,
+            ..Default::default()
+        };
+        page.document.pointer_move(&mut page.runtime, &p_outer);
+        page.document.pointer_move(&mut page.runtime, &p_btn);
+        page.document.pointer_down(&mut page.runtime, &p_btn);
+        page.document.pointer_up(&mut page.runtime, &p_btn);
+
+        assert_eq!(
+            page.eval("document.getElementById('f').contentWindow.events.join(' | ')"),
+            "over:true:true:40:35:true | click:true:true:40:35"
+        );
+
+        // Clicking framed input focuses it inside the frame while parent sees activeElement === iframe.
+        let p_inp = verve_dom::Pointer {
+            x: 140.,
+            y: 130.,
+            ..Default::default()
+        };
+        page.document.pointer_down(&mut page.runtime, &p_inp);
+        page.document.pointer_up(&mut page.runtime, &p_inp);
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const f = document.getElementById('f');
+                    return [
+                        document.activeElement === f,
+                        f.contentDocument.activeElement?.id,
+                    ].join('|');
+                })()
+                "#
+            ),
+            "true|inp"
+        );
+    });
+}
+
+#[test]
+fn cross_origin_iframe_secure_context_and_worker_use_frame_origin() {
+    use verve_dom::{LoadRequest, LoadResult, Loader};
+
+    struct CrossOriginLoader;
+    impl Loader for CrossOriginLoader {
+        fn fetch(&self, request: LoadRequest, done: Box<dyn FnOnce(LoadResult)>) {
+            let url = request.url.clone();
+            let (mime, body) = match (url.host_str(), url.path()) {
+                (Some("top.example"), "/index.html") => (
+                    "text/html",
+                    r#"<!doctype html><iframe src="https://child.example/frame.html"></iframe>"#,
+                ),
+                (Some("child.example"), "/frame.html") => (
+                    "text/html",
+                    r#"<!doctype html><script>
+                        const w = new Worker('/w.js');
+                        w.onmessage = (e) => {
+                            parent.postMessage({
+                                secure: self.isSecureContext,
+                                worker: e.data,
+                            }, '*');
+                        };
+                    </script>"#,
+                ),
+                (Some("child.example"), "/w.js") => (
+                    "text/javascript",
+                    "postMessage(self.origin + ':' + self.isSecureContext);",
+                ),
+                _ => ("text/plain", "missing"),
+            };
+            done(LoadResult {
+                status: if body == "missing" { 404 } else { 200 },
+                url,
+                mime: Some(mime.to_owned()),
+                headers: Vec::new(),
+                body: Ok(body.as_bytes().to_vec()),
+            });
+        }
+        fn handles(&self, scheme: &str) -> bool {
+            matches!(scheme, "http" | "https")
+        }
+    }
+
+    for (top_url, expected_secure) in [
+        ("https://top.example/index.html", "true"),
+        ("http://top.example/index.html", "false"),
+    ] {
+        on_page(move || {
+            let mut page = Page::new(Options {
+                loader: Some(Box::new(CrossOriginLoader)),
+                ..Options::default()
+            });
+            page.document.navigate_initial(&mut page.runtime, top_url);
+            page.eval("window.got = ''; addEventListener('message', e => { window.got = e.data.secure + '|' + e.data.worker + '|' + e.origin; });");
+            for _ in 0..80 {
+                page.document.pump_loads(&mut page.runtime);
+                page.runtime.run_workers();
+                page.runtime.run_microtasks();
+                page.settle();
+                if page.eval("window.got.length > 0") == "true" {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(
+                page.eval("window.got"),
+                format!("{expected_secure}|https://child.example:true|https://child.example"),
+                "top_url={top_url}"
+            );
+        });
+    }
+}

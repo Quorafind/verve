@@ -995,17 +995,35 @@ const ELEMENT_METHODS: &[Method] = &[
     }),
     ("getBoundingClientRect", 0, |this, _, cx| {
         let id = node_of(this)?;
-        let rect = painted(cx, id);
+        let mut rect = painted(cx, id);
+        let (ox, oy) = {
+            let state = shared(cx);
+            let state = state.borrow();
+            super::frames::frame_viewport_origin(&state, state.dom.node_document(id))
+        };
+        if rect != Rect::default() {
+            rect.x -= ox;
+            rect.y -= oy;
+        }
         rect_object(cx, rect)
     }),
     ("getClientRects", 0, |this, _, cx| {
         let id = node_of(this)?;
         let lines = crate::layout_provider::fragments_of(cx, id);
         let rects = lines.unwrap_or_else(|| vec![painted(cx, id)]);
+        let (ox, oy) = {
+            let state = shared(cx);
+            let state = state.borrow();
+            super::frames::frame_viewport_origin(&state, state.dom.node_document(id))
+        };
         let items = rects
             .into_iter()
             .filter(|rect| *rect != Rect::default())
-            .map(|rect| rect_object(cx, rect))
+            .map(|mut rect| {
+                rect.x -= ox;
+                rect.y -= oy;
+                rect_object(cx, rect)
+            })
             .collect::<JsResult<_>>()?;
         Ok(native::array(cx, items))
     }),

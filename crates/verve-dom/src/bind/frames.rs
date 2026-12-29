@@ -35,6 +35,92 @@ pub(crate) fn window_base(context: &Context) -> url::Url {
     shared(context).borrow().document_base(doc)
 }
 
+/// The top-left origin of `doc`'s viewport in top-level CSS pixels (accumulated across enclosing
+/// `<iframe>` boxes). `(0.0, 0.0)` for the top-level document.
+pub(crate) fn frame_viewport_origin(state: &State, doc: NodeId) -> (f32, f32) {
+    if doc == state.dom.document {
+        return (0.0, 0.0);
+    }
+    let mut ox = 0.0f32;
+    let mut oy = 0.0f32;
+    let mut cur = doc;
+    let mut depth = 0usize;
+    while let Some(iframe) = state.dom.iframe_host(cur) {
+        let rect = state.rects.get(&iframe).copied().or_else(|| {
+            state.box_query_hook.as_ref().and_then(|hook| {
+                match hook(crate::BoxQuery::Rect(iframe)) {
+                    crate::BoxAnswer::Rect(r) => r,
+                    _ => None,
+                }
+            })
+        });
+        if let Some(rect) = rect {
+            ox += rect.x;
+            oy += rect.y;
+        }
+        let parent_doc = state.dom.node_document(iframe);
+        if parent_doc == cur || depth >= 32 {
+            break;
+        }
+        cur = parent_doc;
+        depth += 1;
+    }
+    (ox, oy)
+}
+
+/// The CSS pixel viewport `(width, height)` of the running world's window: top-level viewport for
+/// the main document, or the hosting `<iframe>`'s box (falling back to HTML attributes / 300x150).
+pub(crate) fn frame_viewport_size(context: &Context) -> (f32, f32) {
+    let doc = window_document(context);
+    let (iframe, fallback) = {
+        let state = shared(context);
+        let state = state.borrow();
+        if doc == state.dom.document {
+            return (state.env.width, state.env.height);
+        }
+        let iframe = state.dom.iframe_host(doc);
+        let attr_num = |name: &str, default: f32| {
+            iframe
+                .and_then(|id| state.dom.get_attr(id, name))
+                .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(default)
+        };
+        (
+            iframe,
+            (attr_num("width", 300.0), attr_num("height", 150.0)),
+        )
+    };
+    if let Some(iframe) = iframe {
+        let rect = super::element::painted_size(context, iframe);
+        if rect.width > 0.0 || rect.height > 0.0 {
+            return (rect.width, rect.height);
+        }
+    }
+    fallback
+}
+
+/// WHATWG Secure Contexts: a document is a secure context only when both its own origin URL and
+/// every ancestor browsing context's origin URL are potentially trustworthy.
+pub(crate) fn is_secure_document(state: &State, mut doc: NodeId) -> bool {
+    let mut depth = 0usize;
+    loop {
+        let origin_doc = state.origin_document(doc);
+        if !state.schemes.is_secure(&state.document_url(origin_doc)) {
+            return false;
+        }
+        let Some(iframe) = state.dom.iframe_host(doc) else {
+            return true;
+        };
+        let parent_doc = state.dom.node_document(iframe);
+        if parent_doc == doc || depth >= 32 {
+            return true;
+        }
+        doc = parent_doc;
+        depth += 1;
+    }
+}
+
 /// Whether code of the running world may reach the document `doc`: whether it has the origin of
 /// the running window's document.
 pub(crate) fn may_reach(context: &Context, doc: NodeId) -> bool {

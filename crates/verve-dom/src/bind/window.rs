@@ -982,15 +982,15 @@ const WINDOW_FUNCTIONS: &[Method] = &[
         super::computed::computed_style(cx, id, super::computed::Target::named(pseudo.as_deref()))
     }),
     ("scrollTo", 2, |_, args, cx| {
-        let root = read_dom(cx, |dom| dom.html);
+        let root = window_scroll_root(cx);
         super::element::scroll_to(root, args, cx, false)
     }),
     ("scroll", 2, |_, args, cx| {
-        let root = read_dom(cx, |dom| dom.html);
+        let root = window_scroll_root(cx);
         super::element::scroll_to(root, args, cx, false)
     }),
     ("scrollBy", 2, |_, args, cx| {
-        let root = read_dom(cx, |dom| dom.html);
+        let root = window_scroll_root(cx);
         super::element::scroll_to(root, args, cx, true)
     }),
     ("getSelection", 0, |_, _, cx| super::range::selection(cx)),
@@ -1064,12 +1064,12 @@ const WINDOW_FUNCTIONS: &[Method] = &[
 const WINDOW_ACCESSORS: &[Accessor] = &[
     (
         "innerWidth",
-        Some(|_, _, cx| Ok(f64::from(shared(cx).borrow().env.width).into())),
+        Some(|_, _, cx| Ok(f64::from(super::frames::frame_viewport_size(cx).0).into())),
         None,
     ),
     (
         "innerHeight",
-        Some(|_, _, cx| Ok(f64::from(shared(cx).borrow().env.height).into())),
+        Some(|_, _, cx| Ok(f64::from(super::frames::frame_viewport_size(cx).1).into())),
         None,
     ),
     (
@@ -1123,8 +1123,13 @@ const WINDOW_ACCESSORS: &[Accessor] = &[
     ),
 ];
 
+fn window_scroll_root(context: &Context) -> crate::dom::NodeId {
+    let doc = super::frames::window_document(context);
+    read_dom(context, |dom| dom.document_element(doc).unwrap_or(dom.html))
+}
+
 fn window_scroll(context: &Context, axis: usize) -> f64 {
-    let html = shared(context).borrow().dom.html;
+    let html = window_scroll_root(context);
     super::geometry::scroll_offset(context, html, axis)
 }
 
@@ -1397,9 +1402,10 @@ fn install_media_query_list(context: &mut Context) -> JsResult<()> {
 /// context, changes.
 fn define_secure_context(context: &mut Context, global: &JsObject) -> JsResult<()> {
     let secure = native::function(context, "get isSecureContext", 0, |_, _, cx| {
+        let doc = super::frames::window_document(cx);
         let state = shared(cx);
         let state = state.borrow();
-        Ok(state.schemes.is_secure(&state.url).into())
+        Ok(super::frames::is_secure_document(&state, doc).into())
     });
     global.define_property_or_throw(
         js_string!("isSecureContext"),

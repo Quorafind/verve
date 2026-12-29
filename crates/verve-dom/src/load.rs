@@ -296,8 +296,10 @@ pub(crate) enum Wait {
     /// A page's own `fetch`, answered by the loader: how to resolve and reject it.
     Fetch(JsFunction, JsFunction),
     /// A worker's script: the runtime's hook hears the text (and final URL), or why there is none.
+    /// Carries the requested URL so same-origin redirect checks compare against the requesting
+    /// frame's origin rather than always the top-level document's URL.
     #[cfg(feature = "web-worker")]
-    Worker(verve::WorkerScriptKind, verve::WorkerScript),
+    Worker(Url, verve::WorkerScriptKind, verve::WorkerScript),
     /// A host-initiated fetch (such as media byte-range loading) answered through a Rust callback.
     Callback(Box<dyn FnOnce(LoadResult)>),
     /// A speculative HTML preload fetch shared with the real `<link>` / `<script>` consumer.
@@ -382,6 +384,7 @@ pub(crate) fn install_worker_source(runtime: &mut verve::Runtime, state: &crate:
 #[cfg(feature = "web-worker")]
 fn worker_script(
     state: &crate::Shared,
+    requested: &Url,
     kind: verve::WorkerScriptKind,
     result: LoadResult,
 ) -> Result<verve::FetchedWorkerScript, String> {
@@ -391,7 +394,7 @@ fn worker_script(
     }
     if kind == verve::WorkerScriptKind::SameOrigin {
         let state = state.borrow();
-        if !state.schemes.same_origin(&result.url, &state.url) {
+        if !state.schemes.same_origin(&result.url, requested) {
             return Err(format!(
                 "the script was redirected to {}, which is of another origin",
                 result.url
@@ -1012,11 +1015,12 @@ impl Document {
             let scripts = std::mem::take(&mut self.state.borrow_mut().load.workers);
             did |= !scripts.is_empty();
             for (url, kind, script) in scripts {
+                let requested = url.clone();
                 net::start(
                     runtime.context(),
                     url,
                     Destination::Script,
-                    Wait::Worker(kind, script),
+                    Wait::Worker(requested, kind, script),
                 );
             }
         }
@@ -1194,7 +1198,9 @@ impl Document {
             },
             Wait::Fetch(resolve, reject) => net::answer(runtime, resolve, reject, result),
             #[cfg(feature = "web-worker")]
-            Wait::Worker(kind, script) => script(worker_script(&self.state, kind, result)),
+            Wait::Worker(requested, kind, script) => {
+                script(worker_script(&self.state, &requested, kind, result))
+            }
             Wait::Callback(done) => done(result),
             Wait::Preload(key) => {
                 preload::arrived(self, runtime, key, net::Received { result, origin })

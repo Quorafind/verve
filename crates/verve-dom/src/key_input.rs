@@ -321,14 +321,23 @@ impl Document {
         }
     }
 
-    /// Tab: the focus to the next focusable element in document order (`tabindex` order
-    /// first), or the previous with Shift.
+    /// Tab: the focus to the next focusable element in flat-tree document order (`tabindex` order
+    /// first, descending into shadow trees and iframes), or the previous with Shift.
     fn tab(&self, runtime: &mut verve::Runtime, from: NodeId, backward: bool) {
         let context = runtime.context();
         let candidates: Vec<NodeId> = {
             let state = self.state.borrow();
             let dom = &state.dom;
-            dom.descendants(dom.document)
+            let mut walked = Vec::new();
+            let mut stack = vec![dom.document];
+            while let Some(id) = stack.pop() {
+                walked.push(id);
+                let children = dom.flat_children(id);
+                for child in children.into_iter().rev() {
+                    stack.push(child);
+                }
+            }
+            walked
                 .into_iter()
                 .filter(|n| {
                     dom.get_attr(*n, "tabindex")

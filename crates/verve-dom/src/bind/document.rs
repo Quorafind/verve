@@ -686,13 +686,33 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
         Some(|this, _, cx| {
             let doc = document_of(this, cx);
             let id = read_dom(cx, |dom| {
-                if doc != dom.document {
-                    return None;
+                if let Some(focused) = dom.focused.filter(|f| dom.is_connected(*f)) {
+                    let mut cur = focused;
+                    let mut depth = 0usize;
+                    loop {
+                        let cur_doc = dom.node_document(cur);
+                        if cur_doc == doc {
+                            return Some(dom.retarget(cur, Some(doc)));
+                        }
+                        let Some(iframe) = dom.iframe_host(cur_doc) else {
+                            break;
+                        };
+                        if iframe == cur || depth >= 32 {
+                            break;
+                        }
+                        cur = iframe;
+                        depth += 1;
+                    }
                 }
-                dom.focused
-                    .filter(|f| dom.is_connected(*f))
-                    .map(|f| dom.retarget(f, Some(doc)))
-                    .or(Some(dom.body))
+                if doc == dom.document {
+                    Some(dom.body)
+                } else {
+                    dom.has_window(doc)
+                        .then(|| {
+                            child_tagged(dom, doc, "body").or_else(|| dom.document_element(doc))
+                        })
+                        .flatten()
+                }
             });
             Ok(wrap_opt(cx, id))
         }),

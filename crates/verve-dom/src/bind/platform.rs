@@ -399,8 +399,29 @@ const SHADOW_ROOT_METHODS: &[Method] = &[
     }),
 ];
 
-/// `DocumentOrShadowRoot.elementFromPoint(x, y)`: retargets hit results against `root` so a
-/// document or outer shadow tree cannot pierce into an inner shadow tree.
+/// Retargets a hit-tested `node` into `root`'s document and tree scope: if `node` lives inside
+/// a nested `<iframe>` under `root_doc`, climbs to the enclosing `<iframe>` element inside
+/// `root_doc` before applying shadow retargeting; returns `None` if `node` belongs to an
+/// unrelated document.
+fn retarget_into_root(dom: &crate::dom::Dom, mut node: NodeId, root: NodeId) -> Option<NodeId> {
+    let root_doc = dom.node_document(root);
+    let mut depth = 0usize;
+    while dom.node_document(node) != root_doc {
+        let node_doc = dom.node_document(node);
+        let host_iframe = dom.iframe_host(node_doc)?;
+        if host_iframe == node || depth >= 32 {
+            return None;
+        }
+        node = host_iframe;
+        depth += 1;
+    }
+    let seen = dom.retarget(node, Some(root));
+    (dom.root_of(seen) == root).then_some(seen)
+}
+
+/// `DocumentOrShadowRoot.elementFromPoint(x, y)`: translates local frame coordinates into layout
+/// space and retargets hit results against `root` so a document or outer shadow tree cannot
+/// pierce into an inner shadow tree or nested iframe.
 pub(super) fn element_from_point(
     root: NodeId,
     args: &[JsValue],
@@ -410,17 +431,18 @@ pub(super) fn element_from_point(
     let y = arg(args, 1).to_number(cx)? as f32;
     let shared = crate::layout_provider::fresh(cx);
     let state = shared.borrow();
-    let hit = crate::hit_test(&state, x, y);
-    let found = hit.first().copied().and_then(|node| {
-        let seen = state.dom.retarget(node, Some(root));
-        (state.dom.root_of(seen) == root).then_some(seen)
-    });
+    let (ox, oy) = super::frames::frame_viewport_origin(&state, state.dom.node_document(root));
+    let hit = crate::hit_test(&state, x + ox, y + oy);
+    let found = hit
+        .first()
+        .copied()
+        .and_then(|node| retarget_into_root(&state.dom, node, root));
     drop(state);
     Ok(wrap_opt(cx, found))
 }
 
-/// `DocumentOrShadowRoot.elementsFromPoint(x, y)`: retargets and deduplicates hit elements in
-/// `root`'s tree scope.
+/// `DocumentOrShadowRoot.elementsFromPoint(x, y)`: translates local frame coordinates, retargets
+/// and deduplicates hit elements in `root`'s tree scope.
 pub(super) fn elements_from_point(
     root: NodeId,
     args: &[JsValue],
@@ -429,17 +451,21 @@ pub(super) fn elements_from_point(
     let x = arg(args, 0).to_number(cx)? as f32;
     let y = arg(args, 1).to_number(cx)? as f32;
     let shared = crate::layout_provider::fresh(cx);
-    let (is_shadow, doc_el, hit, hook) = {
+    let (is_shadow, doc_el, hit, hook, gx, gy) = {
         let state = shared.borrow();
         let is_shadow = state.dom.is_shadow_root(root);
         let doc_el = (!is_shadow)
             .then(|| state.dom.document_element(root))
             .flatten();
+        let (ox, oy) = super::frames::frame_viewport_origin(&state, state.dom.node_document(root));
+        let (gx, gy) = (x + ox, y + oy);
         (
             is_shadow,
             doc_el,
-            crate::hit_test(&state, x, y),
+            crate::hit_test(&state, gx, gy),
             state.box_query_hook.clone(),
+            gx,
+            gy,
         )
     };
     let mut found: Vec<NodeId> = Vec::new();
@@ -457,15 +483,14 @@ pub(super) fn elements_from_point(
             } else {
                 shared.borrow().rects.get(&node).copied()
             };
-            rect.is_some_and(|rect| rect.contains(x, y))
+            rect.is_some_and(|rect| rect.contains(gx, gy))
         };
         if !include {
             continue;
         }
         let seen = {
             let state = shared.borrow();
-            let retargeted = state.dom.retarget(node, Some(root));
-            (state.dom.root_of(retargeted) == root).then_some(retargeted)
+            retarget_into_root(&state.dom, node, root)
         };
         if let Some(seen) = seen
             && !found.contains(&seen)

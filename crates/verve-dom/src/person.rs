@@ -13,8 +13,7 @@ use boa_engine::{Context, JsValue};
 use crate::input::LastInput;
 use crate::{Document, Key, NodeId, Pointer, bind};
 
-/// The fields of a pointer event: where it is, which button, how many are held, the modifiers and
-/// the `detail` the event class has.
+/// The fields of a pointer event in top-level viewport coordinates.
 pub(crate) fn fields(pointer: &Pointer, buttons: u16, detail: u32) -> Vec<(&'static str, JsValue)> {
     vec![
         ("clientX", f64::from(pointer.x).into()),
@@ -33,10 +32,51 @@ pub(crate) fn fields(pointer: &Pointer, buttons: u16, detail: u32) -> Vec<(&'sta
     ]
 }
 
-/// The fields of the events a moving pointer makes: no `detail`, and no button for a pointer
-/// event.
-fn motion(pointer: &Pointer, pointer_event: bool) -> Vec<(&'static str, JsValue)> {
-    let mut init = fields(pointer, pointer.buttons, 0);
+/// The fields of a pointer event translated into `target`'s document viewport coordinates.
+pub(crate) fn fields_for(
+    state: &crate::state::State,
+    target: NodeId,
+    pointer: &Pointer,
+    buttons: u16,
+    detail: u32,
+) -> Vec<(&'static str, JsValue)> {
+    let doc = state.dom.node_document(target);
+    let (ox, oy) = bind::frames::frame_viewport_origin(state, doc);
+    let local_x = f64::from(pointer.x - ox);
+    let local_y = f64::from(pointer.y - oy);
+    let scroll_root = state.dom.document_element(doc).unwrap_or(state.dom.html);
+    let scroll = state
+        .scroll_offsets
+        .get(&scroll_root)
+        .copied()
+        .unwrap_or([0.0, 0.0]);
+    let page_x = local_x + f64::from(scroll[0]);
+    let page_y = local_y + f64::from(scroll[1]);
+    vec![
+        ("clientX", local_x.into()),
+        ("clientY", local_y.into()),
+        ("screenX", f64::from(pointer.x).into()),
+        ("screenY", f64::from(pointer.y).into()),
+        ("pageX", page_x.into()),
+        ("pageY", page_y.into()),
+        ("button", pointer.button.into()),
+        ("buttons", buttons.into()),
+        ("ctrlKey", pointer.modifiers.ctrl.into()),
+        ("shiftKey", pointer.modifiers.shift.into()),
+        ("altKey", pointer.modifiers.alt.into()),
+        ("metaKey", pointer.modifiers.meta.into()),
+        ("detail", detail.into()),
+    ]
+}
+
+/// The fields of the events a moving pointer makes, translated into `target`'s document viewport.
+fn motion_for(
+    state: &crate::state::State,
+    target: NodeId,
+    pointer: &Pointer,
+    pointer_event: bool,
+) -> Vec<(&'static str, JsValue)> {
+    let mut init = fields_for(state, target, pointer, pointer.buttons, 0);
     if pointer_event {
         init.iter_mut()
             .filter(|(name, _)| *name == "button")
@@ -62,9 +102,9 @@ impl Document {
             return;
         }
         self.hover_node(runtime, Some(target), pointer);
-        let init = motion(pointer, true);
+        let init = motion_for(&self.state.borrow(), target, pointer, true);
         self.fire(runtime, target, "PointerEvent", "pointermove", &init);
-        let init = motion(pointer, false);
+        let init = motion_for(&self.state.borrow(), target, pointer, false);
         self.fire(runtime, target, "MouseEvent", "mousemove", &init);
         self.drag_may_start(runtime, pointer);
         runtime.run_microtasks();
@@ -87,8 +127,12 @@ impl Document {
         let path = path_of(&self.state.borrow().dom, node);
         let (left, entered) = self.state.borrow_mut().dom.set_hovered(path);
         let leaving = previous.filter(|p| self.state.borrow().dom.exists(*p));
-        let related = |n: Option<NodeId>, cx: &mut Context| {
-            n.map_or(JsValue::null(), |n| bind::node::wrap(cx, n))
+        let related_for = |target: NodeId, other: Option<NodeId>, cx: &mut Context| {
+            let same_doc = other.filter(|o| {
+                let dom = &self.state.borrow().dom;
+                dom.node_document(*o) == dom.node_document(target)
+            });
+            same_doc.map_or(JsValue::null(), |n| bind::node::wrap(cx, n))
         };
         for (class, out, leave, over, enter) in [
             (
@@ -106,22 +150,29 @@ impl Document {
                 "mouseenter",
             ),
         ] {
-            let mut init = motion(pointer, class == "PointerEvent");
+            let is_pointer = class == "PointerEvent";
             if let Some(previous) = leaving {
-                let to = related(node, runtime.context());
+                let mut init = motion_for(&self.state.borrow(), previous, pointer, is_pointer);
+                let to = related_for(previous, node, runtime.context());
                 init.push(("relatedTarget", to));
                 self.fire(runtime, previous, class, out, &init);
                 for id in &left {
-                    self.fire(runtime, *id, class, leave, &init);
+                    let mut leave_init = motion_for(&self.state.borrow(), *id, pointer, is_pointer);
+                    let to = related_for(*id, node, runtime.context());
+                    leave_init.push(("relatedTarget", to));
+                    self.fire(runtime, *id, class, leave, &leave_init);
                 }
-                init.pop();
             }
             if let Some(node) = node {
-                let from = related(previous, runtime.context());
+                let mut init = motion_for(&self.state.borrow(), node, pointer, is_pointer);
+                let from = related_for(node, previous, runtime.context());
                 init.push(("relatedTarget", from));
                 self.fire(runtime, node, class, over, &init);
                 for id in entered.iter().rev() {
-                    self.fire(runtime, *id, class, enter, &init);
+                    let mut enter_init = motion_for(&self.state.borrow(), *id, pointer, is_pointer);
+                    let from = related_for(*id, previous, runtime.context());
+                    enter_init.push(("relatedTarget", from));
+                    self.fire(runtime, *id, class, enter, &enter_init);
                 }
             }
         }
@@ -135,7 +186,7 @@ impl Document {
         pointer: &Pointer,
         (delta_x, delta_y): (f32, f32),
     ) -> bool {
-        let mut init = fields(pointer, pointer.buttons, 0);
+        let mut init = fields_for(&self.state.borrow(), target, pointer, pointer.buttons, 0);
         init.push(("deltaX", f64::from(delta_x).into()));
         init.push(("deltaY", f64::from(delta_y).into()));
         let allowed = self.fire(runtime, target, "WheelEvent", "wheel", &init);
@@ -227,13 +278,15 @@ impl Document {
     }
 }
 
-/// `node` and the elements it is inside, innermost first: what the pointer is over.
+/// `node` and the elements it is inside along the flat tree, innermost first: what the pointer is over.
 fn path_of(dom: &crate::Dom, node: Option<NodeId>) -> Vec<NodeId> {
     let mut path = Vec::new();
     let mut at = node;
     while let Some(id) = at {
-        path.push(id);
-        at = dom.parent_element(id);
+        if dom.get(id).is_some_and(|n| n.is_element()) {
+            path.push(id);
+        }
+        at = dom.flat_parent(id);
     }
     path
 }
