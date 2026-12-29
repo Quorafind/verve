@@ -28,13 +28,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Hard cap on the stripped release `electron` binary (64 MiB; ~50.9 MiB on win32-x64 and ~58–60 MiB on linux-x64 with GPUI 0.3 + JIT v2 + N-API + renderer-process), in bytes.
+  # Hard cap on the stripped release `electron` binary (64 MiB; ~50.8 MiB on win32-x64, ~53.7 MiB on linux-x64, ~36.7 MiB on darwin-arm64 with GPUI 0.3 + JIT v2 + N-API + renderer-process), in bytes.
   MAX_BYTES: "67108864"
   API_VERSION: "39.2.0"
-  # Tag releases default to per-document renderer processes; workflow_dispatch can opt back into single-process threads as a fallback.
-  USE_RENDERER_PROCESS: ${{ github.event_name == 'push' || inputs.renderer_process }}
-  CARGO_FEATURE_FLAGS: ${{ (github.event_name == 'push' || inputs.renderer_process) && '--features jit' || '--no-default-features --features jit' }}
-  ARTIFACT_SUFFIX: ${{ (github.event_name == 'push' || inputs.renderer_process) && '' || '-single-process' }}
 
 jobs:
   meta:
@@ -45,6 +41,9 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
       is_tag: ${{ steps.resolve.outputs.is_tag }}
+      use_renderer_process: ${{ steps.resolve.outputs.use_renderer_process }}
+      cargo_feature_flags: ${{ steps.resolve.outputs.cargo_feature_flags }}
+      artifact_suffix: ${{ steps.resolve.outputs.artifact_suffix }}
     steps:
       - name: Validate and resolve build number
         id: resolve
@@ -52,6 +51,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_BUILD: ${{ inputs.build }}
+          INPUT_RENDERER_PROCESS: ${{ inputs.renderer_process }}
           API_VERSION: ${{ env.API_VERSION }}
         run: |
           if [ "$EVENT_NAME" = "push" ]; then
@@ -61,19 +61,35 @@ jobs:
               *) echo "::error::tag must match ${prefix}<N>, got $REF_NAME"; exit 1 ;;
             esac
             is_tag="true"
+            use_renderer_process="true"
           else
             build="$INPUT_BUILD"
             is_tag="false"
+            if [ "$INPUT_RENDERER_PROCESS" = "false" ]; then
+              use_renderer_process="false"
+            else
+              use_renderer_process="true"
+            fi
           fi
           case "$build" in
             ''|0*|*[!0-9]*) echo "::error::build must be a positive whole number, got '$build'"; exit 1 ;;
           esac
+          if [ "$use_renderer_process" = "true" ]; then
+            cargo_feature_flags="--features jit"
+            artifact_suffix=""
+          else
+            cargo_feature_flags="--no-default-features --features jit"
+            artifact_suffix="-single-process"
+          fi
           version="${API_VERSION}-verve.${build}"
           tag="electron-v${version}"
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "is_tag=$is_tag" >> "$GITHUB_OUTPUT"
+          echo "use_renderer_process=$use_renderer_process" >> "$GITHUB_OUTPUT"
+          echo "cargo_feature_flags=$cargo_feature_flags" >> "$GITHUB_OUTPUT"
+          echo "artifact_suffix=$artifact_suffix" >> "$GITHUB_OUTPUT"
 
   build:
     name: ${{ matrix.platform }}-${{ matrix.arch }}
@@ -96,6 +112,9 @@ jobs:
       VERSION: ${{ needs.meta.outputs.version }}
       ASSET: electron-v${{ needs.meta.outputs.version }}-${{ matrix.platform }}-${{ matrix.arch }}.zip
       VERVE_BUILD_COMMIT: ${{ github.sha }}
+      USE_RENDERER_PROCESS: ${{ needs.meta.outputs.use_renderer_process }}
+      CARGO_FEATURE_FLAGS: ${{ needs.meta.outputs.cargo_feature_flags }}
+      ARTIFACT_SUFFIX: ${{ needs.meta.outputs.artifact_suffix }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -177,6 +196,7 @@ jobs:
     env:
       BUILD: ${{ needs.meta.outputs.build }}
       VERSION: ${{ needs.meta.outputs.version }}
+      ARTIFACT_SUFFIX: ${{ needs.meta.outputs.artifact_suffix }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -242,7 +262,7 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
-          name: release-assets
+          name: release-assets${{ needs.meta.outputs.artifact_suffix }}
           path: release-assets
       - name: Verify release checksums
         working-directory: release-assets/zips
