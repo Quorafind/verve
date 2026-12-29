@@ -527,13 +527,14 @@ function Get-FeatureSteps {
                         (New-Step -CargoArgs @("-p", "verve-gpui", "--features", "browser-components", "--lib") -TestArgs @("components") -EnvVars @{ VERVE_NO_SYSTEM_DIALOGS = "1" }),
                         (New-Step -CargoArgs @("-p", "verve-electron", "--features", "browser-components", "--test", "app") -TestArgs @("browser_components")),
                         (New-Step -CargoArgs @("-p", "verve-electron", "--test", "app") -TestArgs @("browser_components")),
-                        (New-Step -CargoArgs @("-p", "verve-browser", "--no-default-features", "--features", "rune,web,devtools", "--test", "rune") -TestArgs @("components::"))
+                        (New-Step -CargoArgs @("-p", "verve-browser", "--no-default-features", "--features", "rune,web,devtools,renderer-process", "--test", "rune") -TestArgs @("components::"))
                     )
                 }
                 "window" {
                     return @((New-Step -CargoArgs @(
-                        "-p", "verve-browser", "--no-default-features", "--features", "rune,web,devtools",
-                        "--bin", "verve-browser-rune", "--test", "rune"
+                        "-p", "verve-browser", "--no-default-features", "--features", "rune,web,devtools,renderer-process",
+                        "--bin", "verve-browser-rune", "--test", "rune",
+                        "--test", "renderer_process", "--test", "renderer_failure"
                     )))
                 }
                 "tabs" {
@@ -633,7 +634,10 @@ function Get-ModuleSteps {
             # Keep Rune and the default GPUI suite in separate feature sets.
             return @(
                 Get-FeatureSteps -Module "browser" -Feature "window"
-                New-Step -CargoArgs @("-p", "verve-browser", "--lib", "--test", "browser", "--test", "gpu_smoke")
+                New-Step -CargoArgs @(
+                    "-p", "verve-browser", "--lib", "--test", "browser", "--test", "gpu_smoke",
+                    "--test", "check", "--test", "renderer_process", "--test", "renderer_failure"
+                )
             )
         }
         "dom" {

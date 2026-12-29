@@ -861,7 +861,10 @@ impl FeedbackVector {
             if prev == recv {
                 return;
             }
-            let Some(new_sfi) = cell_function_sfi(recv) else {
+            let Some(new_sfi) = cell_is_function(recv)
+                .then(|| cell_function_sfi(recv))
+                .flatten()
+            else {
                 entry.aux.set(4);
                 entry.strong.set(RawValue::NULL);
                 return;
@@ -882,7 +885,10 @@ impl FeedbackVector {
             mark_dirty_cell(poly_cell);
             return;
         }
-        let Some(new_sfi) = cell_function_sfi(recv) else {
+        let Some(new_sfi) = cell_is_function(recv)
+            .then(|| cell_function_sfi(recv))
+            .flatten()
+        else {
             entry.aux.set(4);
             entry.strong.set(RawValue::NULL);
             return;

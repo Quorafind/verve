@@ -17,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use url::Url;
 
+#[cfg(feature = "renderer-process")]
+use super::process::start::Remote;
 use crate::msg::{Cookie, CookieCause, CookieChange, SameSite};
 
 /// How long a changed jar waits before it is written again.
@@ -33,6 +35,10 @@ pub fn now() -> f64 {
 }
 
 /// Who is writing a cookie: what each may do differs.
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     /// A `Set-Cookie` header.
@@ -42,6 +48,10 @@ pub enum Source {
 }
 
 /// Who is reading, as far as it decides which cookies are seen.
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Access {
     /// `document.cookie`: the `HttpOnly` cookies are not seen.
@@ -423,6 +433,8 @@ struct Written {
 
 /// A session's jar behind a lock, with the file it is kept in.
 pub struct CookieStore {
+    #[cfg(feature = "renderer-process")]
+    remote: Option<std::sync::Arc<Remote>>,
     jar: Mutex<Jar>,
     /// `Cookies.json`; `None` for a session that keeps nothing.
     file: Option<PathBuf>,
@@ -438,6 +450,8 @@ impl CookieStore {
     pub fn open(file: Option<PathBuf>) -> Self {
         let jar = file.as_deref().map(read_file).unwrap_or_default();
         Self {
+            #[cfg(feature = "renderer-process")]
+            remote: None,
             jar: Mutex::new(Jar::with(jar)),
             file,
             written: Mutex::new(Written {
@@ -447,6 +461,15 @@ impl CookieStore {
             watched: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn remote(remote: std::sync::Arc<Remote>) -> Self {
+        let mut store = Self::open(None);
+        store.remote = Some(remote);
+        // 宿主仅在应用订阅后返回变更，沿用页面事件队列的顺序。
+        store.watch();
+        store
     }
 
     fn jar(&self) -> std::sync::MutexGuard<'_, Jar> {
@@ -480,6 +503,10 @@ impl CookieStore {
 
     /// The `Cookie` header for a request to `url`.
     pub fn header(&self, url: &Url, access: Access) -> String {
+        #[cfg(feature = "renderer-process")]
+        if let Some(remote) = &self.remote {
+            return remote.header(url, access);
+        }
         self.jar().header(url, access, now())
     }
 
@@ -491,6 +518,10 @@ impl CookieStore {
         source: Source,
         cross_site: bool,
     ) -> Vec<CookieChange> {
+        #[cfg(feature = "renderer-process")]
+        if let Some(remote) = &self.remote {
+            return remote.store(url, line, source, cross_site);
+        }
         let changes = self.jar().store(url, line, source, cross_site, now());
         self.touched(&changes);
         changes

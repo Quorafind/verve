@@ -83,8 +83,14 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSBu
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSGeometry", "NSObject", "NSString", "objc2-core-foundation", "std"] }
 
 [features]
+default = ["renderer-process"]
 # 仅在应用显式启用时给原有 Electron 页面挂载浏览器控件。
 browser-components = ["dep:verve-browser", "verve-electron/browser-components"]
+# 文档子进程独立度量文字，宿主通过共享的 WebView 显示其画面。
+renderer-process = [
+    "dep:verve-browser", "verve-electron/renderer-process",
+    "verve-webview/renderer-process", "gpui_platform/text-system",
+]
 # The `electron` binary with Boa's JIT in its isolates (`crates/verve-electron`'s `jit`); see
 # `docs/jit.md`. Off by default.
 jit = ["verve-electron/jit"]

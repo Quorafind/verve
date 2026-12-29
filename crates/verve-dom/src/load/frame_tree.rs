@@ -11,6 +11,10 @@ use crate::state::State;
 
 /// What happened to a frame of the page.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum FrameEvent {
     /// The `<iframe>` got a browsing context, numbered `frame`, in the frame `parent` (`None`: the
     /// window's); `name` is its `<iframe>`'s `name`.

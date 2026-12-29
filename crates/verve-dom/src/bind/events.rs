@@ -1160,8 +1160,20 @@ pub fn submit(context: &mut Context, form: NodeId, submitter: Option<NodeId>) ->
     Ok(())
 }
 
+// 编译期固定事件名，省去每个访问器捕获的字符串和闭包对象。
+// 每个原型仍由 extend_prototype 创建各自的 JS getter 和 setter。
+macro_rules! handler_events {
+    ($($kind:literal),+ $(,)?) => {
+        &[$((
+            concat!("on", $kind),
+            Some(|this, _, cx| verve::dom_events::handler_getter(this, $kind, cx)),
+            Some(|this, args, cx| verve::dom_events::handler_setter(this, args, $kind, cx)),
+        )),+]
+    };
+}
+
 /// The events with an `on…` property on elements, the document and the window.
-pub const HANDLER_EVENTS: &[&str] = &[
+const HANDLER_EVENTS: &[super::Accessor] = handler_events![
     "abort",
     "animationcancel",
     "animationend",
@@ -1266,7 +1278,7 @@ pub const HANDLER_EVENTS: &[&str] = &[
 ];
 
 /// What the window has beyond the elements' handlers.
-pub const WINDOW_EVENTS: &[&str] = &[
+const WINDOW_EVENTS: &[super::Accessor] = handler_events![
     "afterprint",
     "beforeprint",
     "beforeunload",
@@ -1289,13 +1301,13 @@ pub const WINDOW_EVENTS: &[&str] = &[
 pub fn install_handlers(context: &mut Context) -> JsResult<()> {
     for owner in ["HTMLElement", "SVGElement", "MathMLElement", "Document"] {
         let prototype = crate::state::class_prototype(context, owner);
-        verve::dom_events::handler_accessors(context, &prototype, HANDLER_EVENTS)?;
+        super::extend_prototype(context, &prototype, &[], HANDLER_EVENTS)?;
     }
     let document = crate::state::class_prototype(context, "Document");
-    verve::dom_events::handler_accessors(context, &document, &["freeze", "resume"])?;
+    super::extend_prototype(context, &document, &[], handler_events!["freeze", "resume"])?;
     let window = crate::state::class_prototype(context, "Window");
-    verve::dom_events::handler_accessors(context, &window, HANDLER_EVENTS)?;
-    verve::dom_events::handler_accessors(context, &window, WINDOW_EVENTS)?;
+    super::extend_prototype(context, &window, &[], HANDLER_EVENTS)?;
+    super::extend_prototype(context, &window, &[], WINDOW_EVENTS)?;
     let _ = MODIFIERS;
     let _ = NodeKind::Fragment;
     Ok(())

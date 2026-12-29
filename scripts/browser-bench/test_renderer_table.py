@@ -135,6 +135,27 @@ class TableTests(unittest.TestCase):
             with self.subTest(checks=checks), self.assertRaises(ValueError):
                 table.verify(384, [SIGNAL] * 2, OUTPUT, checks, URL, profile("baseline"), "baseline")
 
+    def test_isolated_baseline_preserves_version_identity_and_order(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            variants = {key: root / key for key in ("baseline", "isolated")}
+            for path in variants.values():
+                path.write_bytes(path.name.encode())
+            order = []
+
+            def measure(folder, exe, mode, rows, html, record, scenario):
+                order.append(exe.name)
+                record.update(profile("isolated"), screenshot_sha256="0" * 64)
+                record["checksum"] = table.verify(rows, [SIGNAL] * 2, OUTPUT, CHECKS, URL, record, mode)
+
+            dest = root / "table"
+            with patch.object(table, "measure", side_effect=measure), patch("builtins.print"):
+                table.compare(dest, variants, 384, 2, baseline_renderer_process=True)
+            self.assertEqual(order, ["baseline", "isolated", "isolated", "baseline"])
+            summary = json.loads((dest / "summary.json").read_bytes())
+            self.assertIs(summary["baseline_renderer_process"], True)
+            self.assertIn("两版均启用独立渲染进程", (dest / "report.md").read_text(encoding="utf-8"))
+
     def test_alternating_pairs_and_failure_evidence(self):
         for mismatch in (None, "checksum", "screenshot_sha256", "观察窗口"):
             with self.subTest(mismatch=mismatch), TemporaryDirectory() as directory:

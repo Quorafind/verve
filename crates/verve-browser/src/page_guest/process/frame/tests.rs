@@ -117,6 +117,61 @@ fn red_pixels(bytes: &[u8]) -> usize {
 }
 
 #[test]
+fn transparent_canvas_preserves_straight_alpha_after_reset() {
+    use verve_layout::{BoxItem, canvas_key};
+
+    for rgba in [false, true] {
+        let mut encoder = Encoder::transparent();
+        let mut decoder = Decoder::default();
+        if rgba {
+            encoder.use_rgba_tiles();
+            decoder.use_rgba_tiles();
+        }
+        for dark in [false, true] {
+            let mut source = page();
+            source.open_select = None;
+            source.display_list = Some(Arc::new(DisplayList {
+                // 首块同时含半透明和透明像素，第二块是纯色，覆盖两条传输路径。
+                items: vec![PaintItem::Box(Box::new(BoxItem::solid(
+                    0,
+                    Rect::new(128., 0., 384., 256.),
+                    [0.; 4],
+                    [1., 0., 0., 128. / 255.],
+                )))]
+                .into(),
+                ..Default::default()
+            }));
+            let glyphs = dark.then_some(&Glyphs as &dyn GlyphRaster);
+            let frame = encoder.encode(source, glyphs, dark).unwrap();
+            assert!(frame.full);
+            let view = decoder.decode(wire(&frame)).unwrap();
+            let key = canvas_key(0, 0);
+            let bgra = &view.images.get(key).unwrap().frames[0].0;
+            assert_eq!(&bgra[..4], &[0; 4]);
+            assert_eq!(&bgra[128 * 4..129 * 4], &[0, 0, 255, 128]);
+            if rgba {
+                let (_, _, pixels) = view.images.rgba_tile(key).unwrap();
+                assert_eq!(&pixels[128 * 4..129 * 4], &[255, 0, 0, 128]);
+            }
+            let picture = render_with(
+                &view.display_list.unwrap(),
+                &view.images,
+                (520, 270),
+                None,
+                &|_| None,
+            )
+            .unwrap();
+            for x in [160, 320] {
+                assert_eq!(&picture.data()[x * 4..x * 4 + 4], &[128, 0, 0, 128]);
+            }
+            assert_eq!(&picture.data()[516 * 4..517 * 4], &[0; 4]);
+            encoder.reset();
+            decoder.reset();
+        }
+    }
+}
+
+#[test]
 fn rune_keeps_rgba_after_reset_and_screenshot_matches_the_source() {
     let mut encoder = Encoder::default();
     let mut decoder = Decoder::default();

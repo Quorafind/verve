@@ -3,6 +3,9 @@
 
 pub use verve::browser_net::{NetError, ResourceType};
 
+#[cfg(feature = "renderer-process")]
+use crate::hub::process::messages;
+
 /// The most bytes of a body that one message or one write carries.
 pub const BODY_CHUNK: usize = 64 * 1024;
 
@@ -41,21 +44,35 @@ impl ProtoRequest {
 
 /// A page's `fetch` of an address the main process answers.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct ProtoRequest {
     pub url: String,
     pub method: String,
+    #[cfg_attr(
+        feature = "renderer-process",
+        serde(deserialize_with = "messages::headers")
+    )]
     pub headers: Vec<(String, String)>,
     /// The request's referrer: the kernel gives a request none, so this is always `''`, as a
     /// handler of Electron 39.8.10 sees (probe3).
     pub referrer: String,
     /// The request's body, whole.
+    #[cfg_attr(feature = "renderer-process", serde(with = "serde_bytes"))]
     pub body: Option<Vec<u8>>,
+    #[cfg_attr(feature = "renderer-process", serde(with = "messages::WireResource"))]
     pub resource_type: ResourceType,
 }
 
 /// The stages of a request `webRequest` has a listener for, in the order a request goes through
 /// them (`onBeforeRequest` … `onErrorOccurred`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum WebRequestStage {
     BeforeRequest,
     BeforeSendHeaders,
@@ -110,28 +127,46 @@ impl WebRequestStage {
 
 /// A response as a listener is told of it.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct WebResponse {
     pub status: u16,
     /// `HTTP/1.1 200 OK`.
     pub status_line: String,
+    #[cfg_attr(
+        feature = "renderer-process",
+        serde(deserialize_with = "messages::headers")
+    )]
     pub headers: Vec<(String, String)>,
 }
 
 /// What a `webRequest` listener is told of a request: the fields of `details`, which the main
 /// process turns into the object the listener gets.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct WebRequestDetails {
     pub id: u64,
     pub url: String,
     pub method: String,
+    #[cfg_attr(feature = "renderer-process", serde(with = "messages::WireResource"))]
     pub resource_type: ResourceType,
     /// The page the request is made from; empty for the main process's own.
     pub referrer: String,
     /// Milliseconds since the Unix epoch.
     pub timestamp: f64,
     /// The request's body.
+    #[cfg_attr(feature = "renderer-process", serde(with = "serde_bytes"))]
     pub upload: Option<Vec<u8>>,
     /// `requestHeaders`, for the stages that have them.
+    #[cfg_attr(
+        feature = "renderer-process",
+        serde(deserialize_with = "messages::optional_headers")
+    )]
     pub request_headers: Option<Vec<(String, String)>>,
     pub response: Option<WebResponse>,
     /// `ip`, when the address is one the request names.
@@ -144,10 +179,22 @@ pub struct WebRequestDetails {
 
 /// What a listener's callback said: the fields of `callback({ ... })`.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct WebRequestReply {
     pub cancel: bool,
     pub redirect_url: Option<String>,
+    #[cfg_attr(
+        feature = "renderer-process",
+        serde(deserialize_with = "messages::optional_headers")
+    )]
     pub request_headers: Option<Vec<(String, String)>>,
+    #[cfg_attr(
+        feature = "renderer-process",
+        serde(deserialize_with = "messages::optional_headers")
+    )]
     pub response_headers: Option<Vec<(String, String)>>,
     pub status_line: Option<String>,
 }

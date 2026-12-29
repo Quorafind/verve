@@ -6,6 +6,10 @@ use std::path::PathBuf;
 /// isolate anew on a navigation, made with the same ones. The fields from `image_animation_policy`
 /// on are the ones only P13 reads: they are kept, and handed to whoever draws or loads.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct WebPreferences {
     /// `devTools`.
     pub dev_tools: bool,
@@ -96,6 +100,10 @@ pub struct WebPreferences {
 
 /// `defaultFontFamily`: the family each generic name of CSS stands for.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct FontFamilies {
     pub standard: String,
     pub serif: String,

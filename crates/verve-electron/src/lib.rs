@@ -1,6 +1,7 @@
 //! Electron on Verve: the browser process, one isolate per page, and the messages between them.
 //!
-//! An Electron app here is one process and a handful of threads. The OS thread runs the shell
+//! By default an app runs in one process. With the optional `renderer-process` feature the
+//! packaged executable can run a child process for each document. The OS thread runs the shell
 //! (`crates/verve-gpui`) and only draws. [`MainGuest`] runs the app's own script in an isolate of
 //! its own; every page a window shows is a [`RendererGuest`] in another. They never call each
 //! other: the [`Hub`] carries what they say — `docs/electron/packages/P02-skeleton-and-contracts.md`

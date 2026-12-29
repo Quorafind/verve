@@ -110,7 +110,7 @@ def segment(rows, start, end, *, exit_tick=False):
                 gaps.append(0)
         gaps[-1] += marker_delay
         first, last, longest = (round(gap, 3) for gap in (gaps[0], gaps[-1], max(gaps)))
-        # 正常退出的最后一轮只读 CPU。间隔计入末尾盲区，未尝试读内存，不算失败。
+        # 退出时只读 Job 计数。间隔计入末尾盲区，未尝试读进程内存，不算失败。
         skipped = len(ticks) - len(readings) - int(exit_tick)
     cpu, user, kernel = cpu_delta(rows, start, end) if valid else (None, None, None)
     return dict(
@@ -125,7 +125,18 @@ def segment(rows, start, end, *, exit_tick=False):
     )
 
 
-def report(rows, boundaries, status, active, *, job_peaks=None):
+def fault_count(row, counts):
+    # DWORD 可能回绕。即使终点重新超过起点，也不能掩盖中间一次回退。
+    row["job_faults"] = None
+    if len(counts) < 2 or None in counts:
+        return
+    if any(b < a for a, b in zip(counts, counts[1:])):
+        row["job_faults_regressed"] = True
+    else:
+        row["job_faults"] = counts[-1] - counts[0]
+
+
+def report(rows, boundaries, status, active, *, job_peaks=None, job_faults=None):
     # 每行是 (距上轮间隔 ms, Job 累计 (user, kernel) 计数, 同轮内存二元组或 None)。
     order = [number for number, _ in boundaries]
     # 首标记早于首样本时没有首访终点，不能以 Job 创建时的零值替代复访起点。
@@ -137,6 +148,14 @@ def report(rows, boundaries, status, active, *, job_peaks=None):
         visit["job_peak_commit_bytes"] = job_peaks[end - 1] if job_peaks is not None and end else None
     tail = segment(rows, second, len(rows) if status == 0 else None, exit_tick=status == 0)
     tail["active_at_exit"] = active if status == 0 else None
+    counts = [0, *job_faults] if job_faults is not None and len(job_faults) == len(rows) else []
+    for row, start, end in ((visits[0], 0, first), (visits[1], first, second),
+                            (tail, second, len(rows) if status == 0 else None)):
+        fault_count(row, counts[start:end + 1] if end and end < len(counts) else [])
+    if counts and status == 0:
+        tail["job_faults_at_exit"] = counts[-1]
+        if second:
+            tail["job_faults_at_start"] = counts[second]
     return dict(
         interval_ms=INTERVAL_MS, max_interval_ms=max((row[0] for row in rows), default=None),
         skipped_samples=sum(row[2] is None for row in (rows[:-1] if status == 0 else rows)),
@@ -145,8 +164,15 @@ def report(rows, boundaries, status, active, *, job_peaks=None):
 
 
 def finish(trace, stats):
-    """Job 清空后补齐后代 CPU。内存和采样间隔仍只覆盖主进程存续期。"""
+    """Job 清空后补齐后代 CPU 和缺页。内存和采样间隔仍只覆盖主进程存续期。"""
     tail, visits = trace["tail"], trace["visits"]
+    total = stats.get("job_faults")
+    last = tail.get("job_faults_at_exit")
+    if not tail.get("job_faults_regressed"):
+        fault_count(tail, [tail.get("job_faults_at_start"), last, total])
+    if (any(row.get("job_faults_regressed") for row in [*visits, tail])
+            or (last is not None and total is not None and total < last)):
+        stats.update(job_faults=None, job_faults_regressed=True, job_faults_raw=total)
     if not tail["available"] or not all(row["available"] for row in visits):
         tail.update(available=False, cpu_ms=None, user_ms=None, kernel_ms=None)
         return
@@ -169,7 +195,7 @@ def observe(api, job, main, stderr, deadline, *, started=None):
     win = Windows()
     member = bind(ct.WinDLL("kernel32", use_last_error=True), "IsProcessInJob",
                   wt.BOOL, wt.HANDLE, wt.HANDLE, ct.POINTER(wt.BOOL))
-    rows, boundaries, job_peaks = [], [], []
+    rows, boundaries, job_peaks, job_faults = [], [], [], []
     usage, limits = JobAccounting(), JobLimits()
     status = WAIT_TIMEOUT
     with open(stderr.name, "rb") as reader:
@@ -180,11 +206,12 @@ def observe(api, job, main, stderr, deadline, *, started=None):
             check(api.query(job, 1, ct.byref(usage), ct.sizeof(usage), None))
             check(api.query(job, 9, ct.byref(limits), ct.sizeof(limits), None))
             job_peaks.append(limits.peak_job)
+            job_faults.append(usage.faults)
             now = perf_counter()
             interval = round((now - previous) * 1000, 3)
             cpu = (usage.user, usage.kernel)
             if status == 0:
-                # 退出终点只计 CPU，不把已退出的低值当作收尾内存样本。
+                # 退出终点只计 Job 累计值，不把已退出的低值当作收尾内存样本。
                 rows.append((interval, cpu, None))
                 break
             pids = job_pids(api, job)
@@ -197,4 +224,5 @@ def observe(api, job, main, stderr, deadline, *, started=None):
             status = api.wait(main.process, min(INTERVAL_MS, left))
             if status != 0 and (status != WAIT_TIMEOUT or left <= INTERVAL_MS):
                 break
-    return status, report(rows, boundaries, status, usage.active, job_peaks=job_peaks)
+    return status, report(rows, boundaries, status, usage.active, job_peaks=job_peaks,
+                          job_faults=job_faults)

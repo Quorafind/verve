@@ -27,6 +27,10 @@ pub(crate) fn is_file_input(context: &Context, id: NodeId) -> bool {
 /// What a press on a file input asks the embedder for: the input, whether it takes several files
 /// and its `accept` attribute as written.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct FileRequest {
     pub node: NodeId,
     pub multiple: bool,

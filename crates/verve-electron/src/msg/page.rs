@@ -5,6 +5,9 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 
 pub use verve_page::ContextMenuParams;
 
+#[cfg(feature = "renderer-process")]
+use crate::hub::process::messages;
+
 use super::{
     Cloned, ContentsId, CookieChange, NetError, ProtoRequest, SessionId, WebRequestDetails,
     WebRequestReply, WebRequestStage,
@@ -12,6 +15,10 @@ use super::{
 
 /// What the main process asks of a page.
 #[derive(Debug)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum ToRenderer {
     /// `loadURL` / `loadFile` / `reload`.
     Load {
@@ -20,6 +27,7 @@ pub enum ToRenderer {
     },
     Ipc {
         channel: String,
+        #[cfg_attr(feature = "renderer-process", serde(with = "messages::args"))]
         args: Vec<Cloned>,
         /// `0` for the main process.
         sender_id: ContentsId,
@@ -27,10 +35,12 @@ pub enum ToRenderer {
     InvokeReply {
         call: u64,
         /// `Err` is the error the handler threw, cloned.
+        #[cfg_attr(feature = "renderer-process", serde(with = "messages::result"))]
         result: Result<Cloned, Cloned>,
     },
     SendSyncReply {
         call: u64,
+        #[cfg_attr(feature = "renderer-process", serde(with = "messages::cloned"))]
         value: Cloned,
     },
     /// Runs `code` in the page and answers with [`FromRenderer::ExecuteJavaScriptReply`]; `world` is `0`
@@ -48,7 +58,9 @@ pub enum ToRenderer {
     /// `webContents.postMessage`: a message with the ports the page is given, as `MessagePort`s.
     Post {
         channel: String,
+        #[cfg_attr(feature = "renderer-process", serde(with = "messages::cloned"))]
         message: Cloned,
+        #[cfg_attr(feature = "renderer-process", serde(with = "messages::exported_ports"))]
         ports: Vec<verve::messaging::PortEnd>,
     },
     /// The main process's answer to a [`FromRenderer::ProtocolRequest`].
@@ -94,6 +106,10 @@ pub enum ToRenderer {
         call: u64,
         status: u16,
         status_text: String,
+        #[cfg_attr(
+            feature = "renderer-process",
+            serde(deserialize_with = "messages::headers")
+        )]
         headers: Vec<(String, String)>,
     },
     /// A piece (at most 64 KiB) of the body of the answer to [`FromRenderer::Protocol`] `call`,
@@ -101,11 +117,13 @@ pub enum ToRenderer {
     /// longer than 64 KiB is several pieces.
     ProtocolChunk {
         call: u64,
+        #[cfg_attr(feature = "renderer-process", serde(with = "serde_bytes"))]
         bytes: Vec<u8>,
     },
     /// The end of the answer to [`FromRenderer::Protocol`] `call`: complete, or failed with `error`.
     ProtocolEnd {
         call: u64,
+        #[cfg_attr(feature = "renderer-process", serde(with = "messages::net_error"))]
         error: Option<NetError>,
     },
     /// What the listener of a [`FromRenderer::WebRequest`] `call` answered (P16).
@@ -149,6 +167,10 @@ pub enum ToRenderer {
 
 /// What `webContents` does to the text a page has selected or focused.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum EditCommand {
     Undo,
     Redo,
@@ -170,26 +192,46 @@ pub enum EditCommand {
 /// [`SyncReply::send`] consumes it and never waits, and dropping it unanswered wakes the page
 /// with an error, which is what a main process that ended or ignored the message owes it.
 #[derive(Debug)]
-pub struct SyncReply(SyncSender<Cloned>);
+pub struct SyncReply(ReplyTarget);
+
+#[derive(Debug)]
+enum ReplyTarget {
+    Local(SyncSender<Cloned>),
+    #[cfg(feature = "renderer-process")]
+    Remote(crate::hub::process::SyncReturn),
+}
 
 impl SyncReply {
     /// A reply, and the end the page waits on.
     pub fn channel() -> (Self, std::sync::mpsc::Receiver<Cloned>) {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        (Self(sender), receiver)
+        (Self(ReplyTarget::Local(sender)), receiver)
+    }
+
+    #[cfg(feature = "renderer-process")]
+    pub(crate) fn remote(target: crate::hub::process::SyncReturn) -> Self {
+        Self(ReplyTarget::Remote(target))
     }
 
     /// Answers the page. `false` when it is no longer waiting.
     pub fn send(self, value: Cloned) -> bool {
-        !matches!(
-            self.0.try_send(value),
-            Err(TrySendError::Disconnected(_) | TrySendError::Full(_))
-        )
+        match self.0 {
+            ReplyTarget::Local(sender) => !matches!(
+                sender.try_send(value),
+                Err(TrySendError::Disconnected(_) | TrySendError::Full(_))
+            ),
+            #[cfg(feature = "renderer-process")]
+            ReplyTarget::Remote(target) => target.send(value),
+        }
     }
 }
 
 /// What a page's `loadURL` carries besides its address. P20 sends them with the request.
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct LoadOptions {
     /// `httpReferrer`.
     pub http_referrer: Option<String>,
@@ -201,36 +243,39 @@ pub struct LoadOptions {
 
 /// What a page tells the main process.
 #[derive(Debug)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum FromRenderer {
     Ipc {
         channel: String,
+        #[cfg_attr(feature = "renderer-process", serde(with = "messages::args"))]
         args: Vec<Cloned>,
     },
     Invoke {
         call: u64,
         channel: String,
+        #[cfg_attr(feature = "renderer-process", serde(with = "messages::args"))]
         args: Vec<Cloned>,
-    },
-    SendSync {
-        channel: String,
-        args: Vec<Cloned>,
-        /// The answer, sent back once by the main process: one slot, no waiting on this side.
-        reply: SyncReply,
     },
     /// `webContents.sendTo` / `sendToHost`.
     SendTo {
         target: ContentsId,
         channel: String,
+        #[cfg_attr(feature = "renderer-process", serde(with = "messages::args"))]
         args: Vec<Cloned>,
     },
     ExecuteJavaScriptReply {
         call: u64,
+        #[cfg_attr(feature = "renderer-process", serde(with = "messages::result"))]
         result: Result<Cloned, Cloned>,
     },
     Lifecycle(PageEvent),
     /// What the page asked of the window that only the embedder can do — `verve-dom`'s requests.
     Dom(verve_dom::Request),
     Console {
+        #[cfg_attr(feature = "renderer-process", serde(with = "messages::WireLevel"))]
         level: verve::Level,
         message: String,
         line: u32,
@@ -243,7 +288,9 @@ pub enum FromRenderer {
     /// `ipcRenderer.postMessage`: a message with the ports the main process is given.
     Post {
         channel: String,
+        #[cfg_attr(feature = "renderer-process", serde(with = "messages::cloned"))]
         message: Cloned,
+        #[cfg_attr(feature = "renderer-process", serde(with = "messages::exported_ports"))]
         ports: Vec<verve::messaging::PortEnd>,
     },
     /// The page needs something at a custom scheme (`protocol.handle`, P16): the main process
@@ -301,6 +348,10 @@ pub enum FromRenderer {
     /// the session's `cookies`.
     Cookies {
         session: SessionId,
+        #[cfg_attr(
+            feature = "renderer-process",
+            serde(deserialize_with = "verve_dom::bounded_vec::<_, _, 65_536>")
+        )]
         changes: Vec<CookieChange>,
     },
     /// A request of the page that a `webRequest` listener of its session wants to see (P16).
@@ -342,10 +393,22 @@ pub enum FromRenderer {
         matches: u32,
         final_update: bool,
     },
+    // 同步回复使用独立的请求号。跳过的变体必须排在末尾，保持 postcard 的枚举编号一致。
+    #[cfg_attr(feature = "renderer-process", serde(skip))]
+    SendSync {
+        channel: String,
+        args: Vec<Cloned>,
+        /// The answer, sent back once by the main process: one slot, no waiting on this side.
+        reply: SyncReply,
+    },
 }
 
 /// The page's life, in the order `webContents` reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum PageEvent {
     DidStartLoading,
     DomReady,
@@ -362,7 +425,13 @@ pub enum PageEvent {
         url: String,
     },
     TitleUpdated(String),
-    FaviconUpdated(Vec<String>),
+    FaviconUpdated(
+        #[cfg_attr(
+            feature = "renderer-process",
+            serde(deserialize_with = "verve_dom::bounded_vec::<_, _, 4096>")
+        )]
+        Vec<String>,
+    ),
     /// There is something to paint for the first time — one of `ready-to-show`'s conditions, which
     /// P13 settles.
     FirstPaintable,
@@ -382,6 +451,10 @@ pub enum PageEvent {
 
 /// Electron's `render-process-gone` reasons.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum GoneReason {
     CleanExit,
     AbnormalExit,
@@ -394,10 +467,19 @@ pub enum GoneReason {
 
 /// What a page asks of a custom scheme's handler in the main process.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct ProtocolRequest {
     pub url: String,
     pub method: String,
+    #[cfg_attr(
+        feature = "renderer-process",
+        serde(deserialize_with = "messages::headers")
+    )]
     pub headers: Vec<(String, String)>,
+    #[cfg_attr(feature = "renderer-process", serde(with = "serde_bytes"))]
     pub body: Option<Vec<u8>>,
     /// What the page wants it for, by the names of Fetch's `destination`: `document`, `script`
     /// (a module too), `style`, `image` (an icon too) or `font`; empty for a page's own `fetch()`.
@@ -406,9 +488,17 @@ pub struct ProtocolRequest {
 
 /// A handler's answer to a [`ProtocolRequest`].
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct ProtocolResponse {
     pub status: u16,
     pub mime: Option<String>,
+    #[cfg_attr(
+        feature = "renderer-process",
+        serde(deserialize_with = "messages::headers")
+    )]
     pub headers: Vec<(String, String)>,
     /// The body, or a Chromium net error (`-6`, `ERR_FILE_NOT_FOUND`) for a handler that failed.
     pub body: Result<Vec<u8>, (i32, String)>,

@@ -299,7 +299,7 @@ const METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         read(this, cx, |r| ipc::process_id(r.page.contents).into())
     }),
     ("getOSProcessId", 0, |this, _, cx| {
-        read(this, cx, |_| std::process::id().into())
+        read(this, cx, |r| r.page.os_process_id().into())
     }),
     ("getOwnerBrowserWindow", 0, |this, _, cx| {
         let record = record_of(this, cx)?;

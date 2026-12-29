@@ -25,7 +25,7 @@ import renderer_module_fixture as modules
 from github_home import DATA, digest, execute, label
 from renderer_process import Handler
 from renderer_samples import MAX_MEMORY_INTERVAL_MS, MIN_MEMORY_SAMPLES
-from renderer_workload import TARGET, ThreadingHTTPServer, Workload, metric_cells
+from renderer_workload import TARGET, ThreadingHTTPServer, Workload, baseline_option, comparison_note, metric_cells
 
 SETTLE_MS = 3600
 
@@ -268,6 +268,7 @@ def report(result):
     lines = [f"# {heading}", "", description, "",
              f"{checked}所有轮次及两版的复访截图 SHA-256 均为 "
              f"{result['screenshot_sha256']}。", "",
+             comparison_note(result),
              "首轮及后续列按隔离 / 对照排列，后续和全样本取中位数，差值取每对隔离减对照的中位数。"
              "全程 Job 包括已退出进程、截图和退出。分段取完成标记前最近一次采样，"
              "私有提交和私有工作集为同轮成员合计的采样峰，可能漏掉短峰。"
@@ -309,7 +310,7 @@ def report(result):
     return "\n".join(lines) + "\n"
 
 
-def compare(folder, variants, rows, rounds, scenario="table"):
+def compare(folder, variants, rows, rounds, scenario="table", *, baseline_renderer_process=False):
     github = scenario == "github-inline"
     # 同一批次只读取一次，确保两版收到相同原始字节且不会转换换行符。
     html = (github_fixture.read_inline(DATA / "fixtures" / "github-home-v1.html.txt")
@@ -319,7 +320,8 @@ def compare(folder, variants, rows, rounds, scenario="table"):
     def fingerprints():
         return {mode: digest(exe) for mode, exe in variants.items()}
 
-    result = dict(status="incomplete", sha256=fingerprints(), runs=[])
+    result = dict(status="incomplete", sha256=fingerprints(), runs=[],
+                  baseline_renderer_process=baseline_renderer_process)
     if github:
         result.update(scenario=scenario, fixture_sha256=hashlib.sha256(html).hexdigest())
     elif scenario == "modules":
@@ -338,7 +340,9 @@ def compare(folder, variants, rows, rounds, scenario="table"):
                 name = f"{scenario}-{index + 1:02}-{mode}"
                 print(name, flush=True)
                 record = pair[mode] = {}
-                measure(folder / name, variants[mode], mode, rows, html, record, scenario)
+                # 目录与配对键标识版本，进程数按实际构建模式校验。
+                process_mode = "isolated" if baseline_renderer_process else mode
+                measure(folder / name, variants[mode], process_mode, rows, html, record, scenario)
                 for key in ("paint_items" if scenario != "table" else "checksum", "screenshot_sha256"):
                     if result.setdefault(key, record[key]) != record[key]:
                         raise ValueError(f"{name} 与首份结果的 {key} 不一致")
@@ -354,6 +358,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser", required=True, type=Path)
     parser.add_argument("--baseline", required=True, type=Path)
+    baseline_option(parser)
     parser.add_argument("--rounds", type=int, choices=range(1, 11), default=2)
     parser.add_argument("--rows", type=int, default=384)
     parser.add_argument("--scenario", choices=("table", "github-inline", "modules"), default="table")
@@ -364,7 +369,8 @@ def main():
     variants = {"baseline": args.baseline.resolve(strict=True), "isolated": args.browser.resolve(strict=True)}
     folder = TARGET / (args.label or datetime.now(timezone.utc).strftime(args.scenario + "-%Y%m%dT%H%M%S-%fZ"))
     print(folder, flush=True)
-    compare(folder, variants, args.rows, args.rounds, args.scenario)
+    compare(folder, variants, args.rows, args.rounds, args.scenario,
+            baseline_renderer_process=args.baseline_renderer_process)
 
 
 if __name__ == "__main__":

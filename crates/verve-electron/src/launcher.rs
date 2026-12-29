@@ -681,18 +681,29 @@ pub fn boot(start: Start) -> Result<(Arc<Hub>, Program), String> {
 ///
 /// As [`boot`].
 pub fn boot_with(start: Start, fuses: &Fuses) -> Result<(Arc<Hub>, Program), String> {
-    let integrity = fuses.is_enabled(Fuse::EnableEmbeddedAsarIntegrityValidation);
-    let check = integrity.then(|| integrity::header_check(&exe_path()));
-    boot_checked(start, fuses, check)
+    boot_checked(start, fuses, archive_check(fuses))
 }
 
-/// [`boot_with`], with the check of archive headers given: `None` when the fuse is off.
-fn boot_checked(
-    mut start: Start,
+fn archive_check(fuses: &Fuses) -> Option<HeaderCheck> {
+    fuses
+        .is_enabled(Fuse::EnableEmbeddedAsarIntegrityValidation)
+        .then(|| integrity::header_check(&exe_path()))
+}
+
+/// 渲染进程独立检查打包程序的熔丝与 ASAR，不重跑应用入口或主进程日志初始化。
+#[cfg(feature = "renderer-process")]
+pub(crate) fn renderer_hub(target: &Target, dark: bool) -> Result<Arc<Hub>, String> {
+    let fuses = Fuses::embedded();
+    app_hub(target, dark, &fuses, archive_check(&fuses))
+}
+
+fn app_hub(
+    target: &Target,
+    dark: bool,
     fuses: &Fuses,
     header_check: Option<HeaderCheck>,
-) -> Result<(Arc<Hub>, Program), String> {
-    only_asar(&start.target, fuses)?;
+) -> Result<Arc<Hub>, String> {
+    only_asar(target, fuses)?;
     let overlay = Arc::new(AsarOverlay::new(AsarOptions {
         validate_integrity: false,
         header_check,
@@ -703,24 +714,30 @@ fn boot_checked(
         })),
         disabled: false,
     }));
-    open_app_archive(&overlay, &start.target, fuses)?;
-    let packed = matches!(start.target, Target::Packaged { .. });
-    let app_path = match &start.target {
+    open_app_archive(&overlay, target, fuses)?;
+    let app_path = match target {
         Target::App { app_path, .. } | Target::Packaged { app_path } => app_path.clone(),
         _ => PathBuf::from("."),
     };
-    let hub = Hub::new(ElectronOptions {
-        app_path,
-        dark: false,
-    });
-    if let Target::Packaged { app_path } = &start.target
+    let hub = Hub::new(ElectronOptions { app_path, dark });
+    if let Target::Packaged { app_path } = target
         && let Some(hash) = overlay.header_hash(app_path)
     {
         hub.set_code_cache_generation(hash);
     }
     hub.set_overlay(overlay);
+    Ok(hub)
+}
+
+/// [`boot_with`], with the check of archive headers given: `None` when the fuse is off.
+fn boot_checked(
+    mut start: Start,
+    fuses: &Fuses,
+    header_check: Option<HeaderCheck>,
+) -> Result<(Arc<Hub>, Program), String> {
+    let hub = app_hub(&start.target, false, fuses, header_check)?;
     start_logging(&hub, &start.switches, fuses);
-    if packed {
+    if matches!(start.target, Target::Packaged { .. }) {
         crate::log::diag!(
             hub.log(),
             Asar,

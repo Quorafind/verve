@@ -35,7 +35,7 @@ pub fn is_projected_frame(list: &DisplayList) -> bool {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Frame {
+pub struct Frame {
     applied: u64,
     wants_frame: bool,
     #[serde(deserialize_with = "verve_dom::bounded_vec::<_, _, 65_536>")]
@@ -61,7 +61,7 @@ impl Frame {
 }
 
 #[derive(Default)]
-pub(super) struct Encoder {
+pub struct Encoder {
     scale: Option<f32>,
     viewport: Option<(f32, f32)>,
     grid: Option<Grid>,
@@ -69,6 +69,7 @@ pub(super) struct Encoder {
     images: Weak<ImageTable>,
     videos: Weak<VideoFrameTable>,
     dark: bool,
+    transparent: bool,
     stamps: Fingerprints,
     damage: damage::Damage,
     projection: projection::Sender,
@@ -76,11 +77,19 @@ pub(super) struct Encoder {
 }
 
 impl Encoder {
+    /// 让嵌入宿主在合成时提供窗口底色。透明模式在编码器的整个生命周期内固定。
+    pub fn transparent() -> Self {
+        Self {
+            transparent: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn use_rgba_tiles(&mut self) {
         self.stamps.rgba = true;
     }
 
-    pub(super) fn set_scale(&mut self, scale: f32) {
+    pub fn set_scale(&mut self, scale: f32) {
         self.scale = Some(scale);
     }
 
@@ -88,12 +97,13 @@ impl Encoder {
         let rgba = self.stamps.rgba;
         *self = Self {
             scale: self.scale,
+            transparent: self.transparent,
             ..Self::default()
         };
         self.stamps.rgba = rgba;
     }
 
-    pub(super) fn encode(
+    pub fn encode(
         &mut self,
         view: PageView,
         glyphs: Option<&dyn GlyphRaster>,
@@ -176,7 +186,13 @@ impl Encoder {
                     hits = Some(self.hits.clone());
                 }
             }
-            let background = if dark { [0.1, 0.1, 0.1, 1.] } else { [1.; 4] };
+            let background = if self.transparent {
+                [0.; 4]
+            } else if dark {
+                [0.1, 0.1, 0.1, 1.]
+            } else {
+                [1.; 4]
+            };
             let force = full || self.dark != dark || glyphs.is_none();
             let region = if new_images && !force && list.vectors.is_empty() {
                 self.damage.image_update(&plan.commands, grid, &view.images)
@@ -209,7 +225,12 @@ impl Encoder {
                     ),
                 }
                 .ok_or_else(|| invalid("cannot rasterize renderer viewport"))?;
-                tiles = self.stamps.take_region(grid, image.take(), full, region);
+                let mut pixels = image.take();
+                if self.transparent {
+                    // 光栅输出预乘 RGBA，纯色和位图图块均使用非预乘通道。
+                    verve_dom::canvas::unpremultiply(&mut pixels);
+                }
+                tiles = self.stamps.take_region(grid, pixels, full, region);
             }
             self.damage.remember(plan.commands);
             if full || new_images || new_list {
@@ -227,7 +248,7 @@ impl Encoder {
 }
 
 #[derive(Default)]
-pub(super) struct Decoder {
+pub struct Decoder {
     viewport: Option<(f32, f32)>,
     tiles: Tiles,
     projection: projection::Receiver,
@@ -249,7 +270,7 @@ impl Decoder {
         self.tiles.rgba = rgba;
     }
 
-    pub(super) fn decode(&mut self, frame: Frame) -> io::Result<PageView> {
+    pub fn decode(&mut self, frame: Frame) -> io::Result<PageView> {
         let update = frame
             .snapshot
             .map(|projection| self.projection.decode(projection))

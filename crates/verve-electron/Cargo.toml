@@ -20,6 +20,11 @@ verve-layout = { path = "../verve-layout" }
 verve-page = { path = "../verve-page" }
 # 主进程和无头窗口只需要浏览器的布局模型，不链接 GPUI 或浏览器工作区。
 verve-browser-components = { path = "../verve-browser-components", optional = true }
+# 隔离渲染复用浏览器的可见区域投影，无需在 Electron 中初始化浏览器应用。
+verve-browser = { path = "../verve-browser", default-features = false, features = ["renderer-process"], optional = true }
+serde = { version = "1", features = ["derive", "rc"], optional = true }
+serde_bytes = { version = "0.11", optional = true }
+postcard = { version = "1", default-features = false, features = ["alloc"], optional = true }
 boa_engine = { version = "=0.22.0", default-features = false, features = ["annex-b"] }
 # The collector's `Trace`, for the native state IPC keeps in the engine's objects.
 boa_heap = { workspace = true }
@@ -81,6 +86,7 @@ serde_json = "1"
 [features]
 default = ["diagnostics"]
 browser-components = ["dep:verve-browser-components"]
+renderer-process = ["dep:verve-browser", "dep:serde", "dep:serde_bytes", "dep:postcard"]
 # Runtime diagnostics (`VERVE_TRACE_STARTUP`, `VERVE_TRACE_MEMORY`, `VERVE_JS_PROFILE`).
 # Disabled by default in the shipping `electron` binary (`verve-gpui`) to reduce binary size.
 diagnostics = ["verve/diagnostics"]

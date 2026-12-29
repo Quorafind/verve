@@ -18,10 +18,10 @@ use crate::msg::ToRenderer;
 
 use super::web_frame::SCRIPT_FAILED;
 
-/// The promises waiting for a page, by the number of the call.
+/// 按页面和调用号共同定位应答。其他渲染器的同号消息不能取走等待中的 promise。
 #[derive(Default)]
 pub(crate) struct Calls {
-    waiting: RefCell<BTreeMap<u64, (ContentsId, ResolvingFunctions)>>,
+    waiting: RefCell<BTreeMap<(ContentsId, u64), ResolvingFunctions>>,
 }
 
 impl Calls {
@@ -39,7 +39,7 @@ impl Calls {
         }
         let call = state.windows.next_call();
         let (promise, settle) = JsPromise::new_pending(context);
-        self.waiting.borrow_mut().insert(call, (contents, settle));
+        self.waiting.borrow_mut().insert((contents, call), settle);
         state.hub.to_renderer(
             contents,
             ToRenderer::ExecuteJavaScript {
@@ -68,7 +68,7 @@ impl Calls {
         }
         let call = state.windows.next_call();
         let (promise, settle) = JsPromise::new_pending(context);
-        self.waiting.borrow_mut().insert(call, (contents, settle));
+        self.waiting.borrow_mut().insert((contents, call), settle);
         state.hub.to_renderer(
             contents,
             ToRenderer::ExecuteJavaScript {
@@ -83,8 +83,14 @@ impl Calls {
     }
 
     /// The page answered `call`.
-    pub(crate) fn answer(&self, context: &mut Context, call: u64, result: Result<Cloned, Cloned>) {
-        let Some((_, settle)) = self.waiting.borrow_mut().remove(&call) else {
+    pub(crate) fn answer(
+        &self,
+        context: &mut Context,
+        contents: ContentsId,
+        call: u64,
+        result: Result<Cloned, Cloned>,
+    ) {
+        let Some(settle) = self.waiting.borrow_mut().remove(&(contents, call)) else {
             return;
         };
         let outcome = match result {
@@ -99,16 +105,37 @@ impl Calls {
     pub(crate) fn fail(&self, context: &mut Context, contents: ContentsId) {
         let gone: Vec<u64> = {
             let waiting = self.waiting.borrow();
-            let own = waiting.iter().filter(|(_, (page, _))| *page == contents);
-            own.map(|(call, _)| *call).collect()
+            waiting
+                .range((contents, 0)..=(contents, u64::MAX))
+                .map(|(&(_, call), _)| call)
+                .collect()
         };
         for call in gone {
             let failure = ipc::error_value(SCRIPT_FAILED, context).and_then(|error| {
                 Cloned::from_value(&error, context).map_err(|_| ipc::clone_error(context))
             });
             if let Ok(error) = failure {
-                self.answer(context, call, Err(error));
+                self.answer(context, contents, call, Err(error));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boa_engine::builtins::promise::PromiseState;
+
+    #[test]
+    fn only_the_requested_page_can_answer_an_execution() {
+        let context = &mut Context::default();
+        let calls = Calls::default();
+        let (promise, settle) = JsPromise::new_pending(context);
+        calls.waiting.borrow_mut().insert((2, 17), settle);
+        calls.answer(context, 1, 17, Ok(Cloned::undefined()));
+        assert!(matches!(promise.state(), PromiseState::Pending));
+        calls.answer(context, 2, 17, Ok(Cloned::undefined()));
+        assert!(matches!(promise.state(), PromiseState::Fulfilled(_)));
+        assert!(calls.waiting.borrow().is_empty());
     }
 }

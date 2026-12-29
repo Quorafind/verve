@@ -10,7 +10,7 @@
 python -B scripts/browser-bench/github_home.py
 ```
 
-这条命令用锁定依赖构建 Release，开启 JIT，DOM、布局和 WebView 使用三级优化。然后顺序执行以下测试。
+这条命令用锁定依赖构建 Release，默认开启独立渲染进程和 JIT，DOM、布局和 WebView 使用三级优化。然后顺序执行以下测试。
 
 1. **联网首页**启动三个无头 Verve 进程。每个使用全新内存 Profile，按 1280 × 800 CSS 像素、系统文本和网页字体连续访问两次。采样延续到加载结束后 6.5 秒。记录文档提交、首段文字、加载结束、大字出现、微任务、样式、布局，以及 CSS、脚本和节点处理计数。保留每组重复访问的截图。
 2. **离线缩放**使用同一份固定 HTML 和内联样式，分别改变宽度、高度、宽高，并在 740 和 975 CSS 像素间反复跨断点。校验时另跑七个尺寸，对照完整级联和新的布局引擎，检查绘制项、滚动信息与根节点。
@@ -53,7 +53,7 @@ python -B scripts/browser-bench/github_home.py --label after --baseline before
 
 - 打开 `report.md` 查看每个联网样本、分组中位数、离线 P95 和基线差值。正数表示耗时增加。首段文字和可见大字取自绘制列表，不等于物理上屏、FCP 或 LCP。
 - `summary.json` 保存原始指标、测试条件、二进制文件和离线片段的 SHA-256。每个阶段另留标准输出和错误日志。联网检查要求公开首页地址、GitHub 标题、非空绘制和完整的两轮时序。大字未出现会标记为缺失，受影响的中位数不参与比较。
-- 省略 `--baseline` 时，联网复测寻找最近成功且动效偏好相同的完整运行。单独离线复测可使用最近一次成功的离线或完整运行。遇到失败、缺字段或损坏的历史报告会继续向前查找。未完成的测量返回非零状态，已取得的数据仍留在磁盘上。
+- 省略 `--baseline` 时，联网复测寻找最近成功且动效偏好、渲染进程模式都相同的完整运行。显式指定名称可跨模式对照，旧报告未记录的模式会标为未知。单独离线复测可使用最近一次成功的离线或完整运行。遇到失败、缺字段或损坏的历史报告会继续向前查找。未完成的测量返回非零状态，已取得的数据仍留在磁盘上。
 - 平台或架构不同会停用差值。样本指纹改变时停用离线差值，变更目标不同则只停用三项 DOM 变更的差值。资源数量有变化时单独提醒。统计相同也不能证明线上内容没有改变。
 - 比较时尽量使用同一台机器，避开并行编译和其他高负载工作。先看离线结果和工作量，再核对实网的单次分布、截图和阶段耗时。不要把某次网络抖动当成引擎回退。引擎问题需要修复对应底层模块，再用同一入口复测。
 
@@ -71,18 +71,34 @@ python -B scripts/browser-bench/github_home.py --label after --baseline before
 
 ## 独立渲染进程
 
-在 Windows 10 或更高版本上比较相同源码、编译配置和同一份离线样本。为每组换一个新标签，避免覆盖结果。
+在 Windows 10 或更高版本上用同一份离线样本比较两个版本。日常调优两边都使用默认的独立渲染进程，保留两版产物。为每组换一个新标签，避免覆盖结果。
 
 ```powershell
-python -B scripts/browser-bench/github_home.py --process-stats --label local --target-dir target/desktop-local
+python -B scripts/browser-bench/github_home.py --process-samples --label before-sampled --target-dir target/desktop-before
+# 修改源码后再运行以下命令
+python -B scripts/browser-bench/github_home.py --process-samples --label after-sampled --baseline before-sampled --target-dir target/desktop-after
+python -B scripts/browser-bench/renderer_budget.py --github-pair before-sampled after-sampled --all
+python -B scripts/browser-bench/renderer_table.py --baseline-renderer-process --baseline target/desktop-before/release/verve-browser.exe --browser target/desktop-after/release/verve-browser.exe --scenario github-inline --rounds 3 --label inline-pair
+python -B scripts/browser-bench/renderer_budget.py inline-pair --all
+```
+
+`renderer_table.py` 和 Rune 的 `renderer_workload.py` 比较两个独立渲染版本时加 `--baseline-renderer-process`，两版都按独立模式核验。省略该参数时，对照程序必须为单进程。预算报告从测量记录读取模式。
+
+仅在需要测隔离本身的成本时，固定源码和其他编译配置，显式构建单进程对照。
+
+```powershell
+python -B scripts/browser-bench/github_home.py --single-process --process-stats --label local --target-dir target/desktop-local
 python -B scripts/browser-bench/github_home.py --renderer-process --process-stats --label isolated --baseline local --target-dir target/desktop-isolated
 ```
 
-`--renderer-process` 启用编译特性。`--no-build` 复用已有程序时，采集进程统计时会按角色校验整组累计进程数。普通版必须为 1，独立版两访合计必须为 3。`--process-stats` 在创建联网检查程序时将其加入无资源限制的匿名 Windows Job。每次访问的时间点分别显示，CPU 和同时提交峰值覆盖首访、同宿主复访和最终截图的全过程，包含已经退出的渲染进程。两次访问使用同一个浏览器宿主，实验版的文档进程会更换，进程私有的字体缓存也会重新建立。CPU 以用户态加内核态毫秒计，Job 和单进程计数器的计时粒度可能产生微小差值。离线引擎基准不启动窗口，不能推断跨进程成本。
+`--renderer-process` 显式选择默认模式。`--no-build` 复用已有单进程程序时也要指定 `--single-process`。加上 `--process-stats` 或 `--process-samples` 才会核验整组累计进程数。单进程版必须为 1，独立版两访合计必须为 3。
+
+`--process-stats` 在创建联网检查程序时将其加入无资源限制的匿名 Windows Job。每次访问的时间点分别显示，CPU 和同时提交峰值覆盖首访、同宿主复访和最终截图的全过程，包含已经退出的渲染进程。两次访问使用同一个浏览器宿主，独立渲染版的文档进程会更换，进程私有的字体缓存也会重新建立。CPU 以用户态加内核态毫秒计，Job 和单进程计数器的计时粒度可能产生微小差值。离线引擎基准不启动窗口，不能推断跨进程成本。
 
 需要拆分同一轮内的首访、复访和截图阶段时，两条命令都加 `--process-samples`。
 这个选项包含 `--process-stats`，额外约每 40 ms 读取整组累计 CPU 时间和各进程私有内存。
 以 `[check] pass=1`、`pass=2` 输出前最近的样本分段，首段包括启动，复访段含前一页收尾。
+同次 Job 查询也记录 `job_faults`，按首访、复访、截图及退出分段，整程包括全部后代。缺页包含软缺页，不能推断磁盘读取，不参与资源预算判定。旧记录或缺少分界显示缺失，计数回退单列，不补零。
 分段只用于定位高开销阶段。报告保留实际采样间隔，缺失项标为不可估。
 静态报告中的分段内存为同一轮采样之和的峰值，可能漏掉短峰。分段内存采样截至宿主退出。两次访问的分界可用时，收尾 CPU 为整组退出后的总值扣除两次访问，包含后代的退出开销。整次运行仍用操作系统的 Job 峰值。
 
@@ -93,6 +109,10 @@ Windows 的 [Job 累计时间](https://learn.microsoft.com/en-us/windows/win32/a
 ### Rune 进程树与故障复现
 
 只使用 Python 标准库和本地回环测试数据。以下示例保留独立产物，两条构建命令仅切换进程特性。
+
+对比首击和进程创建时，尽量将两个程序放入同深度的独立目录，使用相同文件名。
+保留两版 SHA-256 和路径，交替启动。Windows 上改名留档会给短测带来额外变数，
+必要时以同名副本复核，分别报告创建进程和首击耗时。
 
 ```powershell
 $benchProfile = @(
@@ -112,7 +132,7 @@ python -B scripts/browser-bench/renderer_workload.py --baseline $local --browser
 python -B scripts/browser-bench/renderer_workload.py --baseline $local --browser $isolated --tabs 1 2 4 --rounds 3 --scenario gallery --image-stats --label rune-images
 ```
 
-- **故障复现** 记录单页、双页和关闭第二页后的进程。实验版在临时窗口核对父子关系、程序路径、标签号和代次，结束测试页的渲染进程。普通版用 UI 关页。脚本随后检查第一页仍能响应点击，保留最终整窗和控件树。`--parent-exit` 另启测试窗口，结束该临时宿主并检查两个子进程退出。这组按直接子进程取快照，可能遗漏短命进程，且请求正在等待应答。使用下方负载对照来判断静置和整组消耗。
+- **故障复现** 记录单页、双页和关闭第二页后的进程。独立渲染版在临时窗口核对父子关系、程序路径、标签号和代次，结束测试页的渲染进程。单进程版用 UI 关页。脚本随后检查第一页仍能响应点击，保留最终整窗和控件树。`--parent-exit` 另启测试窗口，结束该临时宿主并检查两个子进程退出。这组按直接子进程取快照，可能遗漏短命进程，且请求正在等待应答。使用下方负载对照来判断静置和整组消耗。
 - **负载对照** 每个标签数独立启动 1200 × 800 Rune CPU 离屏整窗，逐轮交换先后。卡片页含 108 张卡片，图片页含 9 张固定 PNG。最后一个页面完成 120 次动画回调，再通过点击核对最终宽度和截图指定像素。回调次数不等于显示器上实际显示的帧数。操作中包含真实的新标签起始页。若已有后台策略回收了较早的标签，在 `retired_tabs` 中列出，累计 CPU 仍包含该页。用 `threads_start`、`threads_end` 核对静置期间的文档线程与代次，配对时比较 `live_documents`。标签数量包含丢弃页。
 - **计量口径** 负载脚本在 3.5 秒等待期后取 2.25 秒静置段，保留启动至静置末、动画和整次运行的 CPU 时间。内存同时看专用提交、私有工作集和 Job 全程提交峰值。按 PID 保留的总工作集含共享页，不能直接累加当作独占内存。动画区间峰值是离散采样，可能漏掉短峰。Rune 首帧日志是窗口指标，首个脚本点击还包含等待与自动化开销。
 - **结果** 见 `target/renderer-process/<名称>/` 中的 `summary.json`、整窗和日志。负载对照另写 `report.md`。保留二进制及样本指纹。仅在截图、脚本握手、进程数量和退出检查均通过后比较结果。
@@ -189,7 +209,7 @@ Rune 和 GPUI 的 `--long-idle` 都在最后一页首次点击后等待 35 秒�
 - 每轮轮询同时读取 Windows Job 的累计提交峰值，使用分界标记前最后一次读数。它能覆盖取得宿主句柄前的启动期，复访末也包含首访。截图及退出阶段采用整个 Job 排空后的最终值。该列与按进程定时采集的私有提交和私有工作集分开判定。 GPUI 窗口还单列每个页面从打开到首次点击结束时的 Job 累计峰值。
 
 `--check` 以配对差中位数严格大于零为增量，有任一增量返回 1。缺少计数或输入无效返回 2。计时粒度内的一次增加需要复测。
-公开首页用 `--github-pair` 指定两个 `github_home.py --process-samples` 的结果名，先单进程、后隔离。两版都要使用默认动效和相同轮数，至少三轮。核对平台、离线样本摘要、变更目标和 13 项验证，再按联网轮号计算同序差。两组联网请求可能取得不同内容，差额只用于排查。结合各自 `report.md` 的首访、复访、资源计数和固定输入复核，不能只凭联网增量判断退化。
+公开首页用 `--github-pair` 指定两个 `github_home.py --process-samples` 的结果名，先基线、后独立渲染候选。基线可以是单进程或独立渲染版，必须记录模式。两版都要使用默认动效和相同轮数，至少三轮。核对平台、离线样本摘要、变更目标和 13 项验证，再按联网轮号计算同序差。两组联网请求可能取得不同内容，差额只用于排查。结合各自 `report.md` 的首访、复访、资源计数和固定输入复核，不能只凭联网增量判断退化。
 
 ## 继续定位问题
 

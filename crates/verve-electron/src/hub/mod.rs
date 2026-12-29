@@ -27,6 +27,8 @@ pub mod cookies;
 mod diagnostics;
 mod inspector;
 pub(crate) mod lane;
+#[cfg(feature = "renderer-process")]
+pub(crate) mod process;
 mod proxy;
 mod records;
 mod renderers;
@@ -37,6 +39,8 @@ mod text;
 mod windows;
 
 pub use inspector::ConsoleEntry;
+#[cfg(feature = "renderer-process")]
+pub use process::worker_entry;
 pub use proxy::{Config as ProxyConfig, Proxy};
 pub use records::ConsoleLine;
 pub use renderers::RendererHandle;
@@ -95,6 +99,9 @@ pub enum Program {
 /// as an `Arc`.
 pub struct Hub {
     options: ElectronOptions,
+    /// 只有打包入口知道当前程序能否承担渲染子角色。嵌入库不重启调用方。
+    #[cfg(feature = "renderer-process")]
+    process: OnceLock<process::Role>,
     ids: Mutex<Ids>,
     /// The windows open, each with the page it shows.
     windows: Mutex<BTreeMap<WindowId, ContentsId>>,
@@ -166,6 +173,8 @@ impl Hub {
         let theme = Theme::new(options.dark);
         Arc::new(Self {
             options,
+            #[cfg(feature = "renderer-process")]
+            process: OnceLock::new(),
             ids: Mutex::new(Ids::default()),
             windows: Mutex::new(BTreeMap::new()),
             renderers: Mutex::new(BTreeMap::new()),
@@ -426,6 +435,11 @@ impl Hub {
     }
 
     fn wake(&self) {
+        #[cfg(feature = "renderer-process")]
+        if let Some(worker) = self.worker() {
+            worker.wake();
+            return;
+        }
         let shell = lock(&self.shell).clone();
         if let Some(shell) = shell {
             shell.wake();

@@ -2,6 +2,10 @@
 
 /// `sameSite`, by the names `Cookie.sameSite` uses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum SameSite {
     #[default]
     Unspecified,
@@ -35,6 +39,10 @@ impl SameSite {
 
 /// One cookie of a jar.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Cookie {
     pub name: String,
     pub value: String,
@@ -55,6 +63,10 @@ pub struct Cookie {
 
 /// Why a cookie changed, by the names `changed`'s `cause` uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum CookieCause {
     Explicit,
     Overwrite,
@@ -77,6 +89,10 @@ impl CookieCause {
 
 /// A cookie that was added, or taken away, and why: one `changed` event.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct CookieChange {
     pub cookie: Cookie,
     pub cause: CookieCause,

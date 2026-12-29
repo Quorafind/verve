@@ -57,6 +57,23 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(result["tail"]["samples"], 0)
         self.assertEqual(result["skipped_samples"], 0)
 
+    def test_job_faults_include_descendants_and_reject_regression(self):
+        rows = [(40, i, None) for i in range(1, 6)]
+        for values, total, expected in [
+            ([1, 5, 5, 5, 6], 8, [5, 0, 3]),
+            ([1, 5, 2, 7, 8], 9, [5, None, 2]),
+            ([1, 5, 6, 7, 9], 8, [5, 2, None]),
+        ]:
+            trace = samples.report(rows, [(1, 2), (2, 4)], 0, 1, job_faults=values)
+            stats = dict(cpu_ms=6, job_faults=total)
+            samples.finish(trace, stats)
+            self.assertEqual([r["job_faults"] for r in [*trace["visits"], trace["tail"]]], expected)
+            self.assertEqual(stats.get("job_faults_regressed", False), None in expected)
+            self.assertEqual(stats["job_faults"], None if None in expected else total)
+        trace = samples.report(rows, [(1, 2), (2, 2)], 0, 1, job_faults=values)
+        samples.finish(trace, dict(cpu_ms=6, job_faults=12))
+        self.assertIsNone(trace["tail"]["job_faults"])
+
     def test_job_peak_keeps_startup_and_stops_before_the_marker_tick(self):
         rows = [(180, 10, None), (40, 20, (4, 2)), (40, 30, (5, 3)), (8, 35, None)]
         trace = samples.report(rows, [(1, 2), (2, 3)], 0, 0, job_peaks=[50, 60, 70, 80])

@@ -187,9 +187,7 @@ impl Hub {
         self.to_shell(ToShell::SetThemeSource(source));
         let pages: Vec<_> = lock(&self.renderers).keys().copied().collect();
         for contents in pages {
-            self.on_renderer(contents, move |guest| {
-                guest.input(ToRendererInput::ColorScheme { dark });
-            });
+            self.send_input(contents, ToRendererInput::ColorScheme { dark }, false);
         }
         dark
     }

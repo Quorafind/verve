@@ -1,6 +1,6 @@
 //! 可选的每文档渲染进程。浏览器持有会话和权限，每份活动文档独占一对匿名管道。
 //! 文档被替换时整条连接一起废弃，旧进程没有向新标签寻址的入口。
-mod frame;
+pub mod frame;
 mod host;
 mod inspection;
 mod trace;

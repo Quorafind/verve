@@ -449,7 +449,9 @@ fn page_family(context: &mut boa_engine::Context, contents: ContentsId, event: F
         } => api::contents_ipc::preload_error(context, contents, path, name, message),
         FromRenderer::ZoomChanged(factor) => web_contents::zoom_changed(context, contents, factor),
         FromRenderer::ExecuteJavaScriptReply { call, result } => {
-            api::shared(context).calls.answer(context, call, result);
+            api::shared(context)
+                .calls
+                .answer(context, contents, call, result);
         }
         FromRenderer::ContextMenu(params) => input_events::context_menu(context, contents, params),
         FromRenderer::Console {

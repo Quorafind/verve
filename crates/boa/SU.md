@@ -6,6 +6,11 @@ always agree with one another.
 
 ## What it carries
 
+- `boa_core`, `vm/feedback/vector.rs`: guard `cell_function_sfi(recv)` with `cell_is_function(recv)`
+  in `FeedbackVector::record_call_target_with_recv_in` so polymorphic `Function.prototype.call`
+  sites mixing `NativeFunctionObject` receivers never read `FunctionObjectCell` prefix slots on
+  native objects.
+
 - `boa_string`, `vtable/external.rs`, `lib.rs`: a sixth string kind, `JsStringKind::External`,
   backed by externally owned Latin-1 (`JsString::from_external_latin1`) or UTF-16
   (`JsString::from_external_utf16`) buffers with a drop hook fired once the last reference goes

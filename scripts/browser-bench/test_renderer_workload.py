@@ -1,8 +1,12 @@
 """不创建浏览器、不访问网络的 Rune 资源指标回归。"""
 
-import unittest
+import json
+from pathlib import Path
 from queue import Empty
+import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import unittest
 from unittest.mock import Mock, patch
 
 import renderer_workload as bench
@@ -10,6 +14,30 @@ from renderer_process import ProcessTimes
 
 
 class WorkloadTests(unittest.TestCase):
+    def test_isolated_baseline_flag_validates_both_process_trees(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            argv = ["workload", "--label", "pair", "--browser", __file__, "--baseline", __file__,
+                    "--tabs", "1", "--rounds", "1", "--baseline-renderer-process"]
+
+            def run(win, exe, tabs, isolated, folder, row, **options):
+                self.assertIs(isolated, True)
+                folder.mkdir()
+                (folder / "window.png").write_bytes(b"image")
+                row.update(viewport_rect=[0, 0, 1, 1], pixels=[[1, 2, 3]], live_documents=[[1, 1]],
+                           idle=dict(processes=[1, 2]))
+
+            diff = dict(above_three=0, max_channel_delta=0, changed=0, pixels=1)
+            with (patch.object(sys, "argv", argv), patch.object(bench, "TARGET", root),
+                  patch.object(bench, "Windows"), patch.object(bench, "os", SimpleNamespace(name="nt")),
+                  patch.object(bench, "run", side_effect=run) as measure, patch("builtins.print"),
+                  patch.object(bench, "compare_viewport", return_value=diff)):
+                bench.main()
+            self.assertEqual(measure.call_count, 2)
+            summary = json.loads((root / "pair/summary.json").read_bytes())
+            self.assertIs(summary["baseline_renderer_process"], True)
+            self.assertIn("两版均启用独立渲染进程", (root / "pair/report.md").read_text(encoding="utf-8"))
+
     def test_viewport_rect_preserves_fractional_geometry(self):
         rect = [14.5, 29.25, 937.5, 754.75]
         self.assertEqual(bench.viewport_rect(rect), rect)

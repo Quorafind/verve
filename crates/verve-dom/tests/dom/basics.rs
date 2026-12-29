@@ -172,6 +172,54 @@ fn a_script_builds_queries_and_writes_out_the_document() {
 }
 
 #[test]
+fn event_accessors_keep_their_receiver_name_and_function_identity() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let out = page.eval(
+            r#"
+            const owners = [HTMLElement, SVGElement, MathMLElement, Document, Window];
+            const slots = owners.map(C => Object.getOwnPropertyDescriptor(C.prototype, 'onclick'));
+            const valid = slots.every(d => d.enumerable && d.configurable
+                && d.get.name === 'get onclick' && d.get.length === 0
+                && d.set.name === 'set onclick' && d.set.length === 1);
+            const unique = new Set(slots.flatMap(d => [d.get, d.set])).size;
+            const el = document.createElement('span'), log = [];
+            el.addEventListener('click', () => log.push(1));
+            const first = () => log.push(2);
+            slots[3].set.call(el, first);
+            el.addEventListener('click', () => log.push(3));
+            const assigned = slots[0].get.call(el) === first && document.onclick === null;
+            Object.defineProperty(slots[3].set, 'name', {value: 'set onkeyup'});
+            slots[3].set.call(el, () => log.push(4));
+            el.dispatchEvent(new Event('click'));
+            el.onclick = 42;
+            el.dispatchEvent(new Event('click'));
+            let illegal = false;
+            try { slots[0].get.call({}); } catch (e) { illegal = e instanceof TypeError; }
+            [valid, unique, assigned, log.join(''), el.onclick === null, illegal,
+                'onfreeze' in document, 'onmessage' in window].join('|')
+            "#,
+        );
+        assert_eq!(out, "true|10|true|14313|true|true|true|true");
+    });
+}
+
+#[test]
+fn event_accessors_dispatch_in_the_assigning_world() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let world = page.document.create_world(&mut page.runtime).unwrap();
+        let main = page.runtime.enter_world(world);
+        page.eval("document.body.onclick = e => { globalThis.hit = e.target === document.body; }");
+        page.runtime.enter_world(main);
+        assert_eq!(page.eval("document.body.click(); typeof hit"), "undefined");
+        page.runtime.enter_world(world);
+        assert_eq!(page.eval("globalThis.hit"), "true");
+        page.runtime.enter_world(main);
+    });
+}
+
+#[test]
 fn events_are_captured_down_the_tree_and_bubble_back_up() {
     on_page(|| {
         let mut page = Page::new(Options::default());
