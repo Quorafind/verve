@@ -59,6 +59,11 @@ path = "tests/renderer_process.rs"
 required-features = ["renderer-process"]
 
 [[test]]
+name = "renderer_process_interaction"
+path = "tests/renderer_process_interaction.rs"
+required-features = ["renderer-process"]
+
+[[test]]
 name = "renderer_failure"
 path = "tests/renderer_failure.rs"
 required-features = ["renderer-process"]

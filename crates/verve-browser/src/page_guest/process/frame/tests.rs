@@ -370,3 +370,92 @@ fn oversized_lists_and_invalid_caret_do_not_reach_ui() {
     let data = postcard::to_allocvec(&frame).unwrap();
     assert!(postcard::from_bytes::<Frame>(&data).is_err());
 }
+
+#[test]
+fn projected_view_preserves_inline_link_hitboxes_cursor_and_href() {
+    use verve_layout::Cursor;
+
+    const STACK: usize = 16 << 20;
+    let source = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            verve::set_thread_stack(STACK);
+            let mut runtime = verve::Runtime::new();
+            let document = verve_dom::install(
+                &mut runtime,
+                verve_dom::Options {
+                    url: "https://news.example/item?id=1".into(),
+                    viewport: (520., 270.),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            runtime
+                .eval(
+                    r#"
+                document.body.style.margin = '0';
+                document.body.innerHTML =
+                    '<table style="border-collapse:collapse"><tr><td>' +
+                    '<a id="newest" href="/newest" style="font-size:20px">new</a> ' +
+                    '<a id="login" href="login?goto=news" style="font-size:20px"><b>login</b></a> ' +
+                    '<span id="ghost" style="pointer-events:none;font-size:20px">ghost</span>' +
+                    '</td></tr></table>';
+            "#,
+                )
+                .unwrap();
+            let update = document.update();
+            let mut layout = LayoutEngine::new(Arc::new(HeadlessMeasurer));
+            layout.update(&update.snapshot, &update.changes);
+            PageView {
+                applied: 1,
+                wants_frame: false,
+                gliding: vec![],
+                ime_rect: None,
+                drop_effect: None,
+                open_select: None,
+                update: Some(update),
+                display_list: Some(layout.ensure_display_list()),
+                images: Arc::default(),
+                videos: Arc::default(),
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    let mut encoder = Encoder::default();
+    let mut decoder = Decoder::default();
+    let frame = encoder.encode(source, Some(&Glyphs), false).unwrap();
+    let view = decoder.decode(wire(&frame)).unwrap();
+    let list = view.display_list.unwrap();
+    let snapshot = view.update.unwrap().snapshot;
+    let hits = list.resolved_hitboxes(&|_| None);
+
+    let find_link = |expected_href: &str| {
+        hits.iter().find(|hit| {
+            verve_webview::link::of(&snapshot, hit.node).as_deref() == Some(expected_href)
+        })
+    };
+
+    let newest = find_link("https://news.example/newest").expect("inline <a> hitbox projected");
+    assert_eq!(newest.cursor, Cursor::Pointer);
+    let newest_mid = (
+        newest.bounds.x + newest.bounds.width * 0.5,
+        newest.bounds.y + newest.bounds.height * 0.5,
+    );
+    assert_eq!(
+        list.hit_test(newest_mid.0, newest_mid.1, &|_| None),
+        Some(newest.node)
+    );
+
+    let login =
+        find_link("https://news.example/login?goto=news").expect("nested <a><b> hitbox projected");
+    assert_eq!(login.cursor, Cursor::Pointer);
+
+    assert!(
+        !hits
+            .iter()
+            .any(|hit| snapshot.dom.get_attr(hit.node, "id").as_deref() == Some("ghost")),
+        "pointer-events: none text should not project a hitbox"
+    );
+}

@@ -6,9 +6,10 @@ use super::BrowserWindow;
 use crate::page_guest::TabAction;
 use crate::shell::components::{Component, Dock};
 use crate::shell::layout::{FRAME_PAD, TOP_FRAME_HEIGHT};
+use crate::shell::navigation::StatusPill;
 pub(super) use crate::shell::panes::Swipe;
 use crate::shell::panes::{PEEK_CONTENT_RADIUS, PEEK_HEADER, PEEK_INSET, PEEK_RADIUS, PeekLayout};
-use crate::ui::chrome::{DraggedTab, render_hover_pill};
+use crate::ui::chrome::{DraggedTab, render_status_pill};
 use crate::ui::corners::corner_mask;
 use crate::ui::icons::{ChromeIcon, render_icon};
 use crate::ui::palette::modal_shield;
@@ -100,6 +101,10 @@ impl BrowserWindow {
             return None;
         }
         let tab = &self.tabs[self.active];
+        let status = {
+            let session = tab.session.borrow();
+            StatusPill::from_state(&tab.rendered_hover_url, session.url(), session.load_stage())
+        };
         let peek = PeekLayout::new(window_size(window));
         let (w, h) = peek.card;
         let header = self.peek_header(w, theme, cx);
@@ -153,9 +158,7 @@ impl BrowserWindow {
                                 .child(self.pane_surface(self.active, peek.viewport.0, theme, cx))
                                 .child(corner_mask(PEEK_CONTENT_RADIUS, theme.toolbar, None, true)),
                         )
-                        .when(!tab.rendered_hover_url.is_empty(), |d| {
-                            d.child(render_hover_pill(&tab.rendered_hover_url, theme))
-                        }),
+                        .when_some(status, |d, pill| d.child(render_status_pill(&pill, theme))),
                 )
                 .into_any_element(),
         )
@@ -484,11 +487,17 @@ impl BrowserWindow {
             viewport = viewport.child(self.page_drop_targets(pane, id, theme, window, cx));
         }
         if !self.dom_fullscreen
-            && let Some(tab) = self.tabs.get(self.active)
-            && !tab.rendered_hover_url.is_empty()
             && self.peek_parent().is_none()
+            && let Some(tab) = self.tabs.get(self.active)
+            && tab.settings.is_none()
         {
-            viewport = viewport.child(render_hover_pill(&tab.rendered_hover_url, theme));
+            let status = {
+                let session = tab.session.borrow();
+                StatusPill::from_state(&tab.rendered_hover_url, session.url(), session.load_stage())
+            };
+            if let Some(pill) = status {
+                viewport = viewport.child(render_status_pill(&pill, theme));
+            }
         }
         viewport
     }

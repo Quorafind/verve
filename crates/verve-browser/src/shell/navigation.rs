@@ -2,8 +2,8 @@
 //! 宿主据此处理焦点、全屏和旧帧交接。
 
 use crate::address_bar::UrlEditor;
-use crate::page_guest::TabSession;
-use crate::url_bar::{START_URL, SearchEngine};
+use crate::page_guest::{LoadStage, TabSession};
+use crate::url_bar::{InternalPage, START_URL, SearchEngine};
 
 /// 窗口标题与 exe 版本资源（`resources/windows/browser.rc`）共用的应用名。
 /// Windows 任务栏的悬浮标题读版本资源，因此两处必须一致。
@@ -101,6 +101,76 @@ pub fn window_title(title: &str) -> String {
     }
 }
 
+/// Content shown in the bottom-left browser status overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusPillKind {
+    Hover,
+    Loading(LoadStage),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusPill {
+    pub text: String,
+    pub kind: StatusPillKind,
+}
+
+impl StatusPill {
+    /// Computes the bottom-left status overlay from the hovered link URL and current load stage.
+    /// A hovered link destination always takes precedence over the active page's loading message.
+    pub fn from_state(hover_url: &str, active_url: &str, stage: LoadStage) -> Option<Self> {
+        let hovered = hover_url.trim();
+        if !hovered.is_empty() {
+            return Some(Self {
+                text: hovered.to_owned(),
+                kind: StatusPillKind::Hover,
+            });
+        }
+        if stage == LoadStage::Idle
+            || InternalPage::parse(active_url).is_some()
+            || active_url.eq_ignore_ascii_case(START_URL)
+            || active_url.eq_ignore_ascii_case("about:blank")
+        {
+            return None;
+        }
+        let source = source_label(active_url);
+        let text = match (stage, source) {
+            (LoadStage::Connecting, Some(host)) => format!("Waiting for {host}…"),
+            (LoadStage::Connecting, None) => "Connecting…".to_owned(),
+            (LoadStage::Loading, Some(host)) => format!("Loading {host}…"),
+            (LoadStage::Loading, None) => "Loading…".to_owned(),
+            (LoadStage::Finishing, Some(host)) => format!("Finishing {host}…"),
+            (LoadStage::Finishing, None) => "Finishing…".to_owned(),
+            (LoadStage::Idle, _) => return None,
+        };
+        Some(Self {
+            text,
+            kind: StatusPillKind::Loading(stage),
+        })
+    }
+
+    /// Milestone progress fraction (`0.0..=1.0`) for loading states, or `None` when hovering a link.
+    pub fn progress(&self) -> Option<f32> {
+        match self.kind {
+            StatusPillKind::Hover | StatusPillKind::Loading(LoadStage::Idle) => None,
+            StatusPillKind::Loading(LoadStage::Connecting) => Some(0.25),
+            StatusPillKind::Loading(LoadStage::Loading) => Some(0.6),
+            StatusPillKind::Loading(LoadStage::Finishing) => Some(0.85),
+        }
+    }
+}
+
+fn source_label(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?;
+    let host = parsed.host_str()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    Some(match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +249,55 @@ mod tests {
             Some("data:text/plain,ok")
         );
         assert_eq!(copy_url("file:///example"), None);
+    }
+
+    #[test]
+    fn status_pill_prefers_hovered_link_and_reports_loading_milestones() {
+        let connecting = StatusPill::from_state(
+            "",
+            "https://news.ycombinator.com/item?id=1",
+            LoadStage::Connecting,
+        )
+        .expect("connecting status");
+        assert_eq!(connecting.text, "Waiting for news.ycombinator.com…");
+        assert_eq!(connecting.progress(), Some(0.25));
+
+        let loading = StatusPill::from_state("", "http://127.0.0.1:8080/page", LoadStage::Loading)
+            .expect("loading status");
+        assert_eq!(loading.text, "Loading 127.0.0.1:8080…");
+        assert_eq!(loading.progress(), Some(0.6));
+
+        let finishing = StatusPill::from_state("", "https://github.com/", LoadStage::Finishing)
+            .expect("finishing status");
+        assert_eq!(finishing.text, "Finishing github.com…");
+        assert_eq!(finishing.progress(), Some(0.85));
+
+        // 悬浮链接优先级高于当前页面加载状态。
+        let hovered = StatusPill::from_state(
+            "https://news.ycombinator.com/newest",
+            "https://news.ycombinator.com/item?id=1",
+            LoadStage::Loading,
+        )
+        .expect("hover status");
+        assert_eq!(hovered.text, "https://news.ycombinator.com/newest");
+        assert_eq!(hovered.progress(), None);
+
+        // 空闲且未悬停、或内置页不显示状态浮层。
+        assert_eq!(
+            StatusPill::from_state("", "https://github.com/", LoadStage::Idle),
+            None
+        );
+        assert_eq!(
+            StatusPill::from_state("", START_URL, LoadStage::Connecting),
+            None
+        );
+        assert_eq!(
+            StatusPill::from_state("", "about:blank", LoadStage::Loading),
+            None
+        );
+        assert_eq!(
+            StatusPill::from_state("", "verve://settings", LoadStage::Connecting),
+            None
+        );
     }
 }

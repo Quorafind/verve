@@ -534,7 +534,7 @@ function Get-FeatureSteps {
                     return @((New-Step -CargoArgs @(
                         "-p", "verve-browser", "--no-default-features", "--features", "rune,web,devtools,renderer-process",
                         "--bin", "verve-browser-rune", "--test", "rune",
-                        "--test", "renderer_process", "--test", "renderer_failure"
+                        "--test", "renderer_process", "--test", "renderer_process_interaction", "--test", "renderer_failure"
                     )))
                 }
                 "tabs" {
@@ -636,7 +636,7 @@ function Get-ModuleSteps {
                 Get-FeatureSteps -Module "browser" -Feature "window"
                 New-Step -CargoArgs @(
                     "-p", "verve-browser", "--lib", "--test", "browser", "--test", "gpu_smoke",
-                    "--test", "check", "--test", "renderer_process", "--test", "renderer_failure"
+                    "--test", "check", "--test", "renderer_process", "--test", "renderer_process_interaction", "--test", "renderer_failure"
                 )
             )
         }

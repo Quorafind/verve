@@ -134,6 +134,19 @@ impl ViewportTail {
     }
 }
 
+/// Real DOM loading stage reported by a [`TabSession`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoadStage {
+    #[default]
+    Idle,
+    /// Navigation started; waiting for the server response to commit.
+    Connecting,
+    /// Document committed; parsing HTML, stylesheets, and blocking scripts.
+    Loading,
+    /// `DOMContentLoaded` fired; finishing remaining subresources.
+    Finishing,
+}
+
 /// Owns one browser tab's navigation history and live [`Isolate<WebPageGuest>`].
 pub struct TabSession {
     id: u64,
@@ -142,6 +155,7 @@ pub struct TabSession {
     generation: u64,
     history: History,
     pub(crate) committed: bool,
+    dom_ready: bool,
     visit: VisitKind,
     loading: bool,
     viewport: Viewport,
@@ -284,6 +298,7 @@ impl TabSession {
             generation: 0,
             history,
             committed: false,
+            dom_ready: false,
             visit: VisitKind::Open,
             loading: false,
             viewport: init.viewport,
@@ -406,6 +421,18 @@ impl TabSession {
         self.loading
     }
 
+    pub fn load_stage(&self) -> LoadStage {
+        if !self.loading {
+            LoadStage::Idle
+        } else if !self.committed {
+            LoadStage::Connecting
+        } else if !self.dom_ready {
+            LoadStage::Loading
+        } else {
+            LoadStage::Finishing
+        }
+    }
+
     pub fn can_back(&self) -> bool {
         self.history.can_back()
     }
@@ -466,6 +493,7 @@ impl TabSession {
     /// Stops an in-flight load and interrupts any running script.
     pub fn stop(&mut self) {
         self.loading = false;
+        self.dom_ready = false;
         if let Some(renderer) = &self.renderer {
             renderer.send(Job::Stop);
         }
@@ -659,6 +687,7 @@ impl TabSession {
         self.viewport_tail = None;
         self.visit = VisitKind::Restore;
         self.committed = false;
+        self.dom_ready = false;
         self.renderer = None;
         self.live_videos = Arc::new(Mutex::new(None));
         self.last_live_video_rev = 0;
@@ -676,6 +705,7 @@ impl TabSession {
         self.last_live_video_rev = 0;
         self.freeze.reset();
         self.loading = false;
+        self.dom_ready = false;
     }
 
     /// Returns whether the active tab has a direct UI-thread video frame channel.
@@ -960,12 +990,25 @@ impl TabSession {
                 }
                 return false;
             }
-            TabEvent::LoadStarted => self.loading = true,
+            TabEvent::LoadStarted => {
+                self.loading = true;
+                self.dom_ready = false;
+            }
             TabEvent::Committed { url } => self.commit_document(url, actions),
             TabEvent::InPageUrl { url } => self.update_in_page_url(url, actions),
-            TabEvent::LoadFinished => self.loading = false,
+            TabEvent::DomContentLoaded => {
+                if !self.loading || self.dom_ready {
+                    return false;
+                }
+                self.dom_ready = true;
+            }
+            TabEvent::LoadFinished => {
+                self.loading = false;
+                self.dom_ready = false;
+            }
             TabEvent::LoadFailed { url, .. } => {
                 self.committed = false;
+                self.dom_ready = false;
                 self.history.update_url(url);
                 self.loading = false;
             }
@@ -1030,6 +1073,7 @@ impl TabSession {
     fn reset_document(&mut self) {
         self.viewport_tail = None;
         self.committed = false;
+        self.dom_ready = false;
         self.renderer = None;
         self.discarded = false;
         self.freeze = BackgroundFreeze::default();

@@ -344,11 +344,12 @@ fn paint_plan_keeps_scrolled_effects_and_optional_hits_without_cursor_text() {
     for include_hits in [false, true] {
         let paint = paint_plan_within(&list, &offset, window, include_hits);
         assert_eq!(paint.commands, full.commands);
-        assert_eq!(paint.texts.capacity(), 0);
         if include_hits {
             assert_eq!(paint.hitboxes, full.hitboxes);
+            assert_eq!(paint.texts, full.texts);
         } else {
             assert_eq!(paint.hitboxes.capacity(), 0);
+            assert_eq!(paint.texts.capacity(), 0);
         }
     }
 }

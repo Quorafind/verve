@@ -64,6 +64,7 @@ pub(super) struct Tab {
     pub pixels: PagePixels,
     /// 直通通道移交帧后，暂停的视频也要能随页面重绘和保存。
     pub live: Option<Videos>,
+    pub hover_url: String,
     pub paint_needed: bool,
     pub paint_failed: bool,
 }
@@ -83,6 +84,7 @@ impl Tab {
         self.pixels.retire_cpu_images();
         self.pixels = Default::default();
         self.live = None;
+        self.hover_url.clear();
         self.paint_needed = false;
         self.paint_failed = false;
         // 先释放上一份文档的宿主像素，再让新网页的首帧进入窗口。

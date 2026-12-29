@@ -346,8 +346,8 @@ pub fn plan_within(
     lower(items, &masks, offset_of, Interaction::Full)
 }
 
-/// 与 [`plan_within`] 生成相同的绘制命令，省去文字光标区域。
-/// 仅当宿主需要更新命中区域时传入 `include_hits`。
+/// 与 [`plan_within`] 生成相同的绘制命令；仅当宿主需要更新命中与行内文字光标区域时
+/// 传入 `include_hits`。
 pub fn paint_plan_within(
     list: &DisplayList,
     offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
@@ -356,7 +356,7 @@ pub fn paint_plan_within(
 ) -> Plan {
     let (items, masks) = list.placed_for_paint(offset_of, window);
     let interaction = if include_hits {
-        Interaction::Hits
+        Interaction::Full
     } else {
         Interaction::None
     };
@@ -366,7 +366,6 @@ pub fn paint_plan_within(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Interaction {
     Full,
-    Hits,
     None,
 }
 
@@ -907,20 +906,7 @@ fn text_box(placed: &Placed, after: usize) -> Option<TextBox> {
     };
     let end = glyphs.last()?;
     let at = placed.in_window(Rect::new(origin[0], origin[1], 0., 0.));
-    let seen = match orientation {
-        GlyphOrientation::Horizontal => {
-            Rect::new(at.x, at.y - size * 0.95, end.x + size * 0.6, size * 1.25)
-        }
-        GlyphOrientation::VerticalUpright | GlyphOrientation::VerticalSideways => {
-            Rect::new(at.x - size * 0.6, at.y, size * 1.2, end.x + size * 0.6)
-        }
-        GlyphOrientation::SidewaysLr => Rect::new(
-            at.x - size * 0.6,
-            at.y - (end.x + size * 0.6),
-            size * 1.2,
-            end.x + size * 0.6,
-        ),
-    };
+    let seen = verve_layout::glyph_hit_rect([at.x, at.y], *size, end.x, *orientation);
     let seen = placed
         .clip
         .map_or(Some(seen), |clip| clip.intersection(&seen))?;

@@ -2,13 +2,13 @@
 
 use verve_dom::{NodeId, Rect};
 
-use crate::display_list::{Chunk, DisplayList, PaintItem, meet};
+use crate::display_list::{Chunk, DisplayList, PaintItem, glyph_hit_rect, meet};
 use crate::transform::Affine2D;
 
 type SavedTransform = (Option<[f32; 6]>, Option<(f32, f32)>);
 
 /// Direct spatial-culling hit-test state.
-struct HitWalk {
+struct HitWalk<'a> {
     x: f32,
     y: f32,
     clip: Option<Rect>,
@@ -18,11 +18,12 @@ struct HitWalk {
     clips: Vec<Option<Rect>>,
     shifts: Vec<[f32; 2]>,
     transforms: Vec<SavedTransform>,
+    resolve_text: Option<&'a dyn Fn(NodeId) -> Option<NodeId>>,
     top: Option<NodeId>,
 }
 
-impl HitWalk {
-    fn new(x: f32, y: f32) -> Self {
+impl<'a> HitWalk<'a> {
+    fn new(x: f32, y: f32, resolve_text: Option<&'a dyn Fn(NodeId) -> Option<NodeId>>) -> Self {
         Self {
             x,
             y,
@@ -33,6 +34,7 @@ impl HitWalk {
             clips: Vec::new(),
             shifts: Vec::new(),
             transforms: Vec::new(),
+            resolve_text,
             top: None,
         }
     }
@@ -60,6 +62,7 @@ impl HitWalk {
         &mut self,
         list: &DisplayList,
         item: &PaintItem,
+        next_items: &[PaintItem],
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
     ) {
         match item {
@@ -76,6 +79,32 @@ impl HitWalk {
                 let seen = self.clip.map_or(seen, |clip| meet(clip, seen));
                 if seen.width > 0. && seen.height > 0. && seen.contains(px, py) {
                     self.top = Some(*node);
+                }
+            }
+            PaintItem::Glyphs {
+                node,
+                origin,
+                size,
+                glyphs,
+                orientation,
+                ..
+            } => {
+                let Some(resolve_text) = self.resolve_text else {
+                    return;
+                };
+                let (Some((px, py)), Some(end)) = (self.query_pt, glyphs.last()) else {
+                    return;
+                };
+                let at = [origin[0] - self.shift[0], origin[1] - self.shift[1]];
+                let seen = glyph_hit_rect(at, *size, end.x, *orientation);
+                let seen = self.clip.map_or(seen, |clip| meet(clip, seen));
+                if seen.width > 0.
+                    && seen.height > 0.
+                    && seen.contains(px, py)
+                    && !is_shadow_glyph(*node, glyphs, next_items)
+                    && let Some(target) = resolve_text(*node)
+                {
+                    self.top = Some(target);
                 }
             }
             PaintItem::PushClip { bounds, .. } => {
@@ -134,13 +163,27 @@ impl HitWalk {
     }
 }
 
+fn is_shadow_glyph(node: NodeId, glyphs: &crate::Glyphs, next_items: &[PaintItem]) -> bool {
+    let next = next_items
+        .iter()
+        .find(|item| !matches!(item, PaintItem::Decoration { .. }));
+    matches!(
+        next,
+        Some(PaintItem::Glyphs { node: n, glyphs: g, .. })
+            if *n == node
+                && g.len() == glyphs.len()
+                && g.iter().zip(glyphs.iter()).all(|(a, b)| a.byte == b.byte)
+    )
+}
+
 pub(crate) fn hit_test(
     list: &DisplayList,
     x: f32,
     y: f32,
     offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+    resolve_text: Option<&dyn Fn(NodeId) -> Option<NodeId>>,
 ) -> Option<NodeId> {
-    let mut state = HitWalk::new(x, y);
+    let mut state = HitWalk::new(x, y, resolve_text);
     let chunks = list.chunks();
     let segs = list.items.segments();
     if !chunks.is_empty() && chunks.len() == segs.len() {
@@ -148,19 +191,21 @@ pub(crate) fn hit_test(
             if chunk.cullable && !state.chunk_may_hit(chunk) {
                 continue;
             }
-            for item in seg.iter() {
-                state.visit(list, item, offset_of);
+            for (idx, item) in seg.iter().enumerate() {
+                state.visit(list, item, &seg[idx + 1..], offset_of);
             }
         }
     } else if chunks.is_empty() {
         for seg in segs {
-            for item in seg.iter() {
-                state.visit(list, item, offset_of);
+            for (idx, item) in seg.iter().enumerate() {
+                state.visit(list, item, &seg[idx + 1..], offset_of);
             }
         }
     } else {
         let mut chunks_iter = chunks.iter().peekable();
-        let mut at = 0;
+        let mut seg_idx = 0usize;
+        let mut seg_start = 0usize;
+        let mut at = 0usize;
         while at < list.items.len() {
             while chunks_iter.next_if(|c| c.range.start < at).is_some() {}
             if let Some(chunk) = chunks_iter.next_if(|c| c.range.start == at)
@@ -170,8 +215,13 @@ pub(crate) fn hit_test(
                 at = chunk.range.end;
                 continue;
             }
-            if let Some(item) = list.items.get(at) {
-                state.visit(list, item, offset_of);
+            while seg_idx < segs.len() && at >= seg_start + segs[seg_idx].len() {
+                seg_start += segs[seg_idx].len();
+                seg_idx += 1;
+            }
+            if let Some(seg) = segs.get(seg_idx) {
+                let local = at - seg_start;
+                state.visit(list, &seg[local], &seg[local + 1..], offset_of);
             }
             at += 1;
         }
@@ -287,5 +337,99 @@ mod tests {
                 "mismatch at ({x}, {y})"
             );
         }
+    }
+
+    #[test]
+    fn text_hit_test_resolves_inline_elements_and_skips_shadows_and_covered_runs() {
+        use crate::measure::{GlyphBuf, Glyphs, PlacedGlyph};
+        use crate::{FontKey, GlyphOrientation};
+
+        let run: Glyphs = GlyphBuf::from_placed(&[
+            PlacedGlyph {
+                id: 1,
+                x: 0.,
+                byte: 0,
+                is_emoji: false,
+                font: FontKey(0),
+            },
+            PlacedGlyph {
+                id: 2,
+                x: 40.,
+                byte: 1,
+                is_emoji: false,
+                font: FontKey(0),
+            },
+        ])
+        .into();
+        let list = DisplayList {
+            items: PaintItems::from_segments(vec![Arc::from(vec![
+                PaintItem::Hitbox {
+                    node: 10,
+                    bounds: Rect::new(0., 0., 200., 60.),
+                    cursor: Cursor::Default,
+                    app_region: None,
+                },
+                // Text shadow offset by (+10, +10): must not steal hits outside the real run.
+                PaintItem::Glyphs {
+                    node: 21,
+                    origin: [20., 35.],
+                    font: FontKey(0),
+                    size: 16.,
+                    color: [0., 0., 0., 0.5],
+                    glyphs: run.clone(),
+                    orientation: GlyphOrientation::Horizontal,
+                },
+                PaintItem::Glyphs {
+                    node: 21,
+                    origin: [10., 25.],
+                    font: FontKey(0),
+                    size: 16.,
+                    color: [0., 0., 0., 1.],
+                    glyphs: run.clone(),
+                    orientation: GlyphOrientation::Horizontal,
+                },
+                // A later hitbox covering the right half of the text wins over the text run.
+                PaintItem::Hitbox {
+                    node: 30,
+                    bounds: Rect::new(35., 0., 40., 40.),
+                    cursor: Cursor::Pointer,
+                    app_region: None,
+                },
+                // Text whose parent has pointer-events: none falls back to the hitbox underneath.
+                PaintItem::Glyphs {
+                    node: 99,
+                    origin: [100., 25.],
+                    font: FontKey(0),
+                    size: 16.,
+                    color: [0., 0., 0., 1.],
+                    glyphs: run,
+                    orientation: GlyphOrientation::Horizontal,
+                },
+            ])]),
+            ..DisplayList::default()
+        };
+        let resolve = |text: NodeId| match text {
+            21 => Some(20),
+            _ => None,
+        };
+        assert_eq!(
+            list.hit_test_with_text(20., 20., &|_| None, &resolve),
+            Some(20)
+        );
+        // Inside shadow-only overhang below the real glyphs: falls back to background box 10.
+        assert_eq!(
+            list.hit_test_with_text(25., 36., &|_| None, &resolve),
+            Some(10)
+        );
+        // Covered by later hitbox 30.
+        assert_eq!(
+            list.hit_test_with_text(40., 20., &|_| None, &resolve),
+            Some(30)
+        );
+        // Unresolved text (e.g. pointer-events: none) falls back to background box 10.
+        assert_eq!(
+            list.hit_test_with_text(115., 20., &|_| None, &resolve),
+            Some(10)
+        );
     }
 }

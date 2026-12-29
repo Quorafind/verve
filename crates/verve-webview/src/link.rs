@@ -3,7 +3,7 @@
 use verve_dom::{NodeId, Snapshot};
 
 /// The `href` of the link `node` is in (or is), as written: no address is made of it.
-pub(crate) fn href_of(snapshot: &Snapshot, node: NodeId) -> Option<&str> {
+pub fn href_of(snapshot: &Snapshot, node: NodeId) -> Option<&str> {
     let dom = &snapshot.dom;
     let mut at = Some(node);
     while let Some(id) = at {
@@ -20,7 +20,7 @@ pub(crate) fn href_of(snapshot: &Snapshot, node: NodeId) -> Option<&str> {
 
 /// The address of the link `node` is in (or is), resolved against the page's base, as the status
 /// bubble of a browser shows it. `None` outside every `a`/`area` with an `href`.
-pub(crate) fn of(snapshot: &Snapshot, node: NodeId) -> Option<String> {
+pub fn of(snapshot: &Snapshot, node: NodeId) -> Option<String> {
     href_of(snapshot, node).map(|href| resolve(&snapshot.base_url, href))
 }
 

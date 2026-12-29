@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
-use rune::{AppHandle, Color, Cx, El, KeyEvent, Tx, WindowHandle, WindowSpec, col, row};
+use rune::{AppHandle, Color, Cx, El, KeyEvent, Tx, WindowHandle, WindowSpec, col, el, row};
 use verve_browser::cookies::BrowserCookies;
 use verve_browser::locations::{Location, Locations};
 use verve_browser::shell::icons::ChromeIcon as Icon;
@@ -26,7 +26,7 @@ use super::browser::Browser;
 use super::icons::icon;
 use super::input::shell_key;
 use super::titlebar::tab_title;
-use super::view::{button, label, page};
+use super::view::{button, label, page, status_pill};
 
 #[derive(Clone)]
 struct Opener {
@@ -473,6 +473,10 @@ pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
     if s.window_ready() {
         frame = frame.key(format!("little-title:{}", tab_title(&s.current().session)));
     }
+    let mut page_area = el().size(w, h).child(page(s, s.active, t, CONTENT_RADIUS));
+    if let Some(pill) = status_pill(s, t, (w, h)) {
+        page_area = page_area.child(pill);
+    }
     col()
         .key("little-window")
         .w_full()
@@ -480,7 +484,7 @@ pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
         .px(FRAME_PAD)
         .fill(Color::srgb(t.chrome))
         .child(toolbar(s, cx, t))
-        .child(frame.child(page(s, s.active, t, CONTENT_RADIUS)))
+        .child(frame.child(page_area))
 }
 
 #[cfg(test)]

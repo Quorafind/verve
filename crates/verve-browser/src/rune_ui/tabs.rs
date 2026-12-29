@@ -116,6 +116,7 @@ impl Browser {
             hidden_since: (!visible).then(Instant::now),
             pixels: Default::default(),
             live: None,
+            hover_url: String::new(),
             paint_needed: visible,
             paint_failed: false,
         });

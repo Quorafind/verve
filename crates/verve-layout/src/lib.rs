@@ -66,6 +66,7 @@ pub use display_list::{
     ControlItem, Cursor, DecorationKind, DisplayList, Fill, FilterItem, GlyphOrientation, ImageKey,
     ObjectFit, PaintItem, PaintItems, Placed, PlacedMask, RasterSpec, ResolvedHitbox,
     ResolvedScroller, Rgba, ScrollbarStyle, ScrollbarWidth, Shadow, TransformItem, VectorSpec,
+    glyph_hit_rect,
 };
 pub use edit::Edits;
 pub use effects::{BlendMode, BorderImageRepeat, ClipPathShape, FilterOp};

@@ -34,6 +34,28 @@ pub use types::{
 /// A colour as red, green, blue and alpha, each in `0..=1`.
 pub type Rgba = [f32; 4];
 
+/// Approximate pointer hit-test rectangle for a shaped glyph run, shared between layout hit
+/// testing and shell text-cursor/link resolution.
+pub fn glyph_hit_rect(
+    origin: [f32; 2],
+    size: f32,
+    end_x: f32,
+    orientation: GlyphOrientation,
+) -> Rect {
+    let reach = end_x + size * 0.6;
+    match orientation {
+        GlyphOrientation::Horizontal => {
+            Rect::new(origin[0], origin[1] - size * 0.95, reach, size * 1.25)
+        }
+        GlyphOrientation::VerticalUpright | GlyphOrientation::VerticalSideways => {
+            Rect::new(origin[0] - size * 0.6, origin[1], size * 1.2, reach)
+        }
+        GlyphOrientation::SidewaysLr => {
+            Rect::new(origin[0] - size * 0.6, origin[1] - reach, size * 1.2, reach)
+        }
+    }
+}
+
 /// The items to draw, back to front.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DisplayList {
@@ -192,7 +214,20 @@ impl DisplayList {
         y: f32,
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
     ) -> Option<NodeId> {
-        crate::hit_test::hit_test(self, x, y, offset_of)
+        crate::hit_test::hit_test(self, x, y, offset_of, None)
+    }
+
+    /// Topmost node at `(x, y)` across both [`PaintItem::Hitbox`] and inline [`PaintItem::Glyphs`]
+    /// runs (excluding text shadows), resolving each text node to its target element through
+    /// `resolve_text`.
+    pub fn hit_test_with_text(
+        &self,
+        x: f32,
+        y: f32,
+        offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+        resolve_text: &dyn Fn(NodeId) -> Option<NodeId>,
+    ) -> Option<NodeId> {
+        crate::hit_test::hit_test(self, x, y, offset_of, Some(resolve_text))
     }
 
     /// Every hitbox in paint order (later covers earlier), in window coordinates: moved by the

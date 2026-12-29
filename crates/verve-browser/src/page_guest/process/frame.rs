@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
-use verve_dom::{DropEffect, HostSnapshot, NodeId, Rect, Update};
+use verve_dom::{DropEffect, HostSnapshot, NodeId, Rect, Snapshot, Update};
 use verve_layout::{DisplayList, ImageTable, PaintItem, PaintItems};
 use verve_page::{PageView, VideoFrameTable};
 use verve_webview::plan::paint_plan_within;
@@ -73,6 +73,7 @@ pub struct Encoder {
     stamps: Fingerprints,
     damage: damage::Damage,
     projection: projection::Sender,
+    snapshot: Option<Snapshot>,
     hits: Arc<Hits>,
 }
 
@@ -116,6 +117,7 @@ impl Encoder {
         if let Some(update) = &view.update {
             self.viewport = Some(update.snapshot.viewport);
             self.scale.get_or_insert(update.snapshot.device_pixel_ratio);
+            self.snapshot = Some(update.snapshot.clone().without_media_payloads());
         }
         let viewport = self
             .viewport
@@ -130,16 +132,21 @@ impl Encoder {
             .update
             .as_ref()
             .and_then(|update| Select::capture(list, &update.snapshot));
-        let snapshot = view.update.map(|update| {
-            self.projection.capture(HostSnapshot::capture(
-                &update.snapshot,
-                self.hits
-                    .0
-                    .iter()
-                    .map(|hit| hit.node)
-                    .chain(view.open_select),
-            ))
-        });
+        let snapshot = view
+            .update
+            .as_ref()
+            .map(|update| &update.snapshot)
+            .or_else(|| hits.is_some().then_some(self.snapshot.as_ref()).flatten())
+            .map(|snapshot| {
+                self.projection.capture(HostSnapshot::capture(
+                    snapshot,
+                    self.hits
+                        .0
+                        .iter()
+                        .map(|hit| hit.node)
+                        .chain(view.open_select),
+                ))
+            });
         Ok(Frame {
             applied: view.applied,
             wants_frame: view.wants_frame,
@@ -180,7 +187,7 @@ impl Encoder {
             let window = grid.window();
             let plan = paint_plan_within(list, &|_| None, window, full || new_list);
             if full || new_list {
-                let next = Hit::capture(plan.hitboxes, window);
+                let next = Hit::capture(plan.hitboxes, plan.texts, self.snapshot.as_ref(), window);
                 if full || self.hits.0 != next {
                     self.hits = Arc::new(Hits(next));
                     hits = Some(self.hits.clone());

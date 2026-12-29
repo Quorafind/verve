@@ -9,6 +9,7 @@ use verve_layout::{
     ControlItem, ControlKind, ControlLook, Cursor, DisplayList, PaintItem, ResolvedHitbox,
     SelectOption,
 };
+use verve_webview::plan::TextBox;
 
 use super::invalid;
 
@@ -87,23 +88,56 @@ pub(super) fn finite(rect: Rect) -> bool {
 }
 
 impl Hit {
-    pub fn capture(found: Vec<ResolvedHitbox>, window: Rect) -> Vec<Self> {
-        // 极端重叠页面只保留绘制顺序最靠上的提示框，不能改变实际点中的节点。
-        let mut hits: Vec<_> = found
-            .into_iter()
-            .rev()
-            .filter_map(|hit| {
-                let bounds = hit.bounds.intersection(&window)?;
-                (finite(bounds) && bounds.width > 0. && bounds.height > 0.).then_some(Self {
+    /// Captures box hitboxes and inline text runs in paint order so host hover cursors, link
+    /// previews, and element geometry match in-process rendering for inline `<a>`/`<span>` nodes.
+    pub fn capture(
+        found: Vec<ResolvedHitbox>,
+        texts: Vec<TextBox>,
+        snapshot: Option<&Snapshot>,
+        window: Rect,
+    ) -> Vec<Self> {
+        let mut combined = Vec::with_capacity(found.len() + texts.len());
+        let mut texts = texts.into_iter().peekable();
+        let push_text = |text: TextBox, out: &mut Vec<Self>| {
+            let Some(snapshot) = snapshot else { return };
+            let Some((node, cursor)) = verve_webview::cursor::text_hit(snapshot, text.node) else {
+                return;
+            };
+            let Some(bounds) = text.bounds.intersection(&window) else {
+                return;
+            };
+            if finite(bounds) && bounds.width > 0. && bounds.height > 0. {
+                out.push(Self {
+                    node,
+                    bounds,
+                    cursor,
+                });
+            }
+        };
+        for (index, hit) in found.into_iter().enumerate() {
+            while let Some(text) = texts.next_if(|text| text.after <= index) {
+                push_text(text, &mut combined);
+            }
+            if let Some(bounds) = hit.bounds.intersection(&window)
+                && finite(bounds)
+                && bounds.width > 0.
+                && bounds.height > 0.
+            {
+                combined.push(Self {
                     node: hit.node,
                     bounds,
                     cursor: hit.cursor,
-                })
-            })
-            .take(MAX_HITS)
-            .collect();
-        hits.reverse();
-        hits
+                });
+            }
+        }
+        for text in texts {
+            push_text(text, &mut combined);
+        }
+        // 极端重叠页面只保留绘制顺序最靠上的提示框，不能改变实际点中的节点。
+        if combined.len() > MAX_HITS {
+            combined.drain(..combined.len() - MAX_HITS);
+        }
+        combined
     }
 
     pub fn validate(hits: &[Self]) -> io::Result<()> {

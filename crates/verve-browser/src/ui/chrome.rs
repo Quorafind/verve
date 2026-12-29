@@ -4,6 +4,7 @@ use gpui::{ClickEvent, Context, Window, WindowControlArea, div, px, rgb};
 use crate::shell::brand::Logo;
 use crate::shell::components::{Config, Control};
 use crate::shell::layout::{TitlebarStyle as Bar, truncate_title};
+use crate::shell::navigation::{StatusPill, StatusPillKind};
 use crate::ui::corners::{CONTENT_RADIUS, FRAME_RADIUS, corner_mask};
 use crate::ui::icons::{ChromeIcon, render_hover_icon, render_icon};
 use crate::ui::theme::BrowserTheme;
@@ -467,21 +468,64 @@ pub fn nav_button<V: 'static>(
         .into_any_element()
 }
 
-pub fn render_hover_pill(url: &str, theme: BrowserTheme) -> impl IntoElement {
-    div()
+pub fn render_hover_pill(url: &str, theme: BrowserTheme) -> impl IntoElement + use<> {
+    let pill = StatusPill {
+        text: url.to_owned(),
+        kind: StatusPillKind::Hover,
+    };
+    render_status_pill(&pill, theme)
+}
+
+pub fn render_status_pill(pill: &StatusPill, theme: BrowserTheme) -> impl IntoElement + use<> {
+    let progress = pill.progress();
+    let mut inner = div()
+        .px(px(12.))
+        .py(px(5.))
+        .flex()
+        .items_center()
+        .gap(px(6.));
+    if progress.is_some() {
+        inner = inner.child(
+            div()
+                .size(px(6.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgb(theme.accent)),
+        );
+    }
+    inner = inner.child(
+        div()
+            .min_w(px(0.))
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .child(truncate_title(&pill.text, 88)),
+    );
+    let mut shell = div()
+        .debug_selector(|| "status-pill".into())
         .absolute()
         .bottom(px(10.))
         .left(px(10.))
         .max_w(px(560.))
-        .px(px(12.))
-        .py(px(5.))
         .rounded(px(9.))
         .bg(rgb(theme.toolbar))
         .border_1()
         .border_color(rgb(theme.border))
+        .shadow_sm()
         .text_xs()
         .text_color(rgb(theme.text))
-        .whitespace_nowrap()
         .overflow_hidden()
-        .child(truncate_title(url, 88))
+        .flex()
+        .flex_col()
+        .child(inner);
+    if let Some(ratio) = progress {
+        shell = shell.child(
+            div().w_full().h(px(2.)).bg(rgb(theme.border)).child(
+                div()
+                    .h_full()
+                    .w(gpui::relative(ratio))
+                    .bg(rgb(theme.accent)),
+            ),
+        );
+    }
+    shell
 }

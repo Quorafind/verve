@@ -10,8 +10,7 @@ pub mod app_region;
 #[cfg(all(test, feature = "gpui"))]
 mod bench;
 mod controls;
-#[cfg(feature = "gpui")]
-mod cursor;
+pub mod cursor;
 #[cfg(feature = "gpui")]
 mod dom_element;
 #[cfg(feature = "gpui")]
@@ -45,8 +44,7 @@ pub(crate) mod img_diag;
 mod input;
 #[cfg(feature = "gpui")]
 pub mod keymap;
-#[cfg(feature = "gpui")]
-mod link;
+pub mod link;
 mod masked;
 #[cfg(feature = "gpui")]
 mod ot_halt;

@@ -229,6 +229,9 @@ impl WebPageGuest {
                     self.url.clone_from(&url);
                     self.pending_events.push(TabEvent::InPageUrl { url });
                 }
+                LoadEvent::DomContentLoaded => {
+                    self.pending_events.push(TabEvent::DomContentLoaded);
+                }
                 LoadEvent::Loaded => self.pending_events.push(TabEvent::LoadFinished),
                 LoadEvent::Failed {
                     code,
@@ -242,10 +245,7 @@ impl WebPageGuest {
                 LoadEvent::Title(title) => {
                     self.pending_events.push(TabEvent::TitleChanged(title));
                 }
-                LoadEvent::DomContentLoaded
-                | LoadEvent::Icons(_)
-                | LoadEvent::FirstPaintable
-                | LoadEvent::Frame(_) => {}
+                LoadEvent::Icons(_) | LoadEvent::FirstPaintable | LoadEvent::Frame(_) => {}
             }
         }
         if let Some((url, code, description)) = failed {

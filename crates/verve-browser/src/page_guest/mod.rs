@@ -44,7 +44,7 @@ pub(crate) use self::lifecycle::mem_dump_enabled;
 use crate::cookies::BrowserCookies;
 use crate::url_bar::{START_URL, error_page_html, is_allowed_navigation, start_page_html};
 
-pub use self::tab_session::{MenuEdit, TabInit, TabSession};
+pub use self::tab_session::{LoadStage, MenuEdit, TabInit, TabSession};
 
 // 两个窗口各自是独立的可执行程序。在第一个页面线程启动前选择输出，
 // 无头运行、CPU 窗口和未注册直通唤醒器的页面仍使用软件帧。
@@ -96,6 +96,7 @@ pub enum TabEvent {
     InPageUrl {
         url: String,
     },
+    DomContentLoaded,
     LoadFinished,
     LoadFailed {
         url: String,

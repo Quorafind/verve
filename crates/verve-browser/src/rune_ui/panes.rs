@@ -146,6 +146,12 @@ pub(super) fn pages(
     if let Some(indicator) = resize::indicator(s, t, content.0, scale) {
         viewport = viewport.child(indicator);
     }
+    if !s.fullscreen
+        && scope.peek_parent().is_none()
+        && let Some(pill) = view::status_pill(s, t, content)
+    {
+        viewport = viewport.child(pill);
+    }
     viewport
 }
 

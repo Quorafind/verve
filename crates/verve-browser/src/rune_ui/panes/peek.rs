@@ -105,6 +105,11 @@ pub(crate) fn peek(s: &Browser, t: Theme, window: (f32, f32)) -> Option<El> {
                 .px(PEEK_INSET)
                 .child(el().size(w, h).child(page)),
         );
+    let card = if let Some(pill) = view::status_pill(s, t, (width, height)) {
+        card.child(pill)
+    } else {
+        card
+    };
 
     Some(
         el().key("peek-scrim")

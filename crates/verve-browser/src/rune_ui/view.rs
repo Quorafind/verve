@@ -3,13 +3,51 @@
 use rune::{Color, Cx, El, PointerButton, ScrollSpec, TextStyle, col, el, row, text};
 use verve_browser::shell::components::Dock;
 use verve_browser::shell::icons::ChromeIcon as Icon;
-use verve_browser::shell::layout::{FRAME_PAD, FRAME_RADIUS, TitlebarStyle as Bar};
+use verve_browser::shell::layout::{FRAME_PAD, FRAME_RADIUS, TitlebarStyle as Bar, truncate_title};
+use verve_browser::shell::navigation::StatusPill;
 use verve_browser::shell::theme::BrowserTheme as Theme;
 
 use super::{
     boosts, browser::Browser, customize, icons::icon, journal, little, menu, panes, prompt, select,
     settings, sidebar, sidebar_layout, switcher, titlebar,
 };
+
+pub(super) fn status_pill(s: &Browser, t: Theme, container: (f32, f32)) -> Option<El> {
+    let tab = s.tabs.get(s.active)?;
+    let pill = StatusPill::from_state(&tab.hover_url, tab.session.url(), tab.session.load_stage())?;
+    let progress = pill.progress();
+    let height = if progress.is_some() { 28. } else { 26. };
+    let mut line = row().h(26.).px(12.).gap(6.).center_y();
+    if progress.is_some() {
+        line = line.child(el().size(6., 6.).radius(3.).fill(Color::srgb(t.accent)));
+    }
+    line = line.child(
+        label(truncate_title(&pill.text, 88), 12., 450., t.text)
+            .min_w(0.)
+            .shrink(),
+    );
+    let mut card = col()
+        .key("status-pill")
+        .absolute(10., (container.1 - height - 10.).max(0.))
+        .max_w((container.0 - 20.).clamp(1., 560.))
+        .radius(9.)
+        .clip_rounded(9.)
+        .border(1., Color::srgb(t.border))
+        .fill(Color::srgb(t.toolbar))
+        .shadow(2., 8., Color::BLACK.alpha(0.12))
+        .child(line);
+    if let Some(ratio) = progress {
+        card = card.child(
+            row()
+                .w_full()
+                .h(2.)
+                .fill(Color::srgb(t.border))
+                .child(el().h_full().grow(ratio).fill(Color::srgb(t.accent)))
+                .child(el().h_full().grow((1. - ratio).max(0.))),
+        );
+    }
+    Some(card)
+}
 
 pub(super) fn label(value: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
     text(value.into())

@@ -637,10 +637,10 @@ impl LayoutEngine {
     /// point inside the window that nothing else covers.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
         let state = self.state.as_ref()?;
-        let hit = state
-            .list
-            .as_ref()
-            .and_then(|list| list.hit_test(x, y, &|_| None));
+        let snapshot = &state.snapshot;
+        let hit = state.list.as_ref().and_then(|list| {
+            list.hit_test_with_text(x, y, &|_| None, &|text| text_hit_element(snapshot, text))
+        });
         hit.or_else(|| {
             let (width, height) = state.tree.viewport;
             let inside = x >= 0. && y >= 0. && x < width && y < height;
@@ -654,7 +654,33 @@ impl LayoutEngine {
         let _ = self.ensure_display_list();
         self.hit_test(x, y)
     }
+}
 
+/// Resolves a painted text node (or generated pseudo-element text) to its target element for
+/// pointer hit testing, honoring `pointer-events: none` and `visibility`.
+fn text_hit_element(snapshot: &Snapshot, text: NodeId) -> Option<NodeId> {
+    let dom = &snapshot.dom;
+    let element = match dom.get(text) {
+        Some(found) if found.tag().is_none() => dom.parent(text).unwrap_or(text),
+        _ => text,
+    };
+    if snapshot.style(element, "pointer-events").map(str::trim) == Some("none") {
+        return None;
+    }
+    if snapshot
+        .style(element, "visibility")
+        .map(str::trim)
+        .is_some_and(|v| v != "visible")
+    {
+        return None;
+    }
+    let source = snapshot
+        .pseudo_source(element)
+        .map_or(element, |(source, _)| source);
+    dom.get(source)?.is_element().then_some(source)
+}
+
+impl LayoutEngine {
     /// Materializes `svg::drawings` for the current state if they were deferred.
     pub fn ensure_drawings(&mut self) {
         let Some(state) = &mut self.state else { return };

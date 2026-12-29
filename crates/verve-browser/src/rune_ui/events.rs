@@ -437,6 +437,7 @@ impl Browser {
 
     fn cancel_pointer(&mut self) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.hover_url.clear();
             tab.cancel_drag();
         }
     }
@@ -492,7 +493,25 @@ impl Browser {
             return;
         };
         let tab = &mut self.tabs[i];
-        if let Some(input) = tab.mouse.moved(event, tx, |x, y| hit(&tab.surface, x, y)) {
+        let mut hovered = None;
+        if let Some(input) = tab.mouse.moved(event, tx, |x, y| {
+            let node = hit(&tab.surface, x, y);
+            hovered = Some(node);
+            node
+        }) {
+            if let Some(node) = hovered {
+                let next = node
+                    .and_then(|n| {
+                        tab.surface
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| verve_webview::link::of(s, n))
+                    })
+                    .unwrap_or_default();
+                if tab.hover_url != next {
+                    tab.hover_url = next;
+                }
+            }
             tab.session.send_input(input);
         }
     }
@@ -500,6 +519,7 @@ impl Browser {
     pub fn hover(&mut self, id: u64, inside: bool) {
         if !inside && let Some(i) = self.model().tab_index(id) {
             let tab = &mut self.tabs[i];
+            tab.hover_url.clear();
             if let Some(input) = tab.mouse.leave() {
                 tab.session.send_input(input);
             }
