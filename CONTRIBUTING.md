@@ -4,7 +4,7 @@ Thank you for your interest in contributing to Verve!
 
 ## Prerequisites
 
-- **Rust 1.95** (pinned in CI workflows).
+- **Rust 1.99.1** (pinned in CI workflows).
 - **Node.js 22+** (only needed for packaging scripts under `crates/verve-electron-npm/` or running side-by-side comparisons).
 - **Linux system libraries** (for building `verve-gpui`):
   ```sh

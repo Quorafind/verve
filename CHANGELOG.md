@@ -4,18 +4,34 @@ All notable changes to **Verve** (`verve` CLI, Verve `electron` runtime, and `ve
 
 ---
 
-## [browser v0.2.0] — Unreleased
+## [browser v0.2.0 / electron v39.2.0-verve.5] — 2026-12-29
 
-- **Scroll position**: Use the resolved scroll offsets for deferred display-list rebuilds. Animated SVG repaints no longer briefly show the top of the page.
-- **SVG rendering**: Repaint gradient consumers without relayout when dependencies are known. Preserve conservative invalidation for ambiguous references and keep two bounded raster sizes per SVG.
-- **Scrolling performance**: Keep visible, viewport-sized rounded groups intact across scroll boundaries and retain actively reused bakes through short scroll reversals without raising cache byte limits. Skip invisible box layers and offscreen shadow bakes.
-- **DOM attribute updates**: Avoid style invalidation for same-value ARIA and data attribute writes while preserving mutation records and custom element callbacks.
-- **Background tabs**: Freeze hidden tabs and release unused surface and picture caches while retaining the active tab's rendering state.
-- **Windows app name**: Embed `VERSIONINFO` in `verve-browser`, `verve-browser-rune` and `verve-console` so the taskbar hover header, Alt+Tab, Task Manager and file properties show **Verve Browser** instead of the executable names. The version numbers come from `Cargo.toml` through a build-time header, so the three resource scripts no longer spell them out.
+Major architecture, multi-process isolation, frontend, and JIT v2 performance release across **Verve Browser** (GPUI six-platform + Rune Windows x64) and **Verve Electron** (`v39.2.0-verve.5`).
 
-滚动时不再因 SVG 延迟重绘短暂回到页首。渐变按依赖关系重绘，圆角卡片在可复用时不再因子行跨越视口边界而重复栅格化。跳过透明图层、屏外阴影和同值 ARIA/data 属性的无效样式重算，并回收后台标签页的闲置资源。
+### Per-Document Renderer Processes & Native Frontends (`verve-browser`, `verve-electron`, `verve-gpui`, `verve-browser-components`)
+- **Default per-document renderer processes (`renderer-process`)**: Both `verve-browser` (GPUI and Rune) and `electron` (`verve-gpui`) now run each loaded document in its own child process of the same executable by default for crash isolation (not an OS permission sandbox). In-process renderer threads remain available via explicit compile-time flags (`--no-default-features --features ...`) as a fallback.
+- **Verve Browser Rune (Windows x64)**: Published alongside the six-platform GPUI browser (`verve-browser-rune-v0.2.0-win32-x64.zip`) with shared browser chrome, `renderer-process`, JIT v2, and headless `--demo --cpu --snap` verification.
+- **Shared Windows system heap reclamation**: Windows `renderer-process` builds of both `verve-browser` and `electron` reuse `verve_browser::system_heap::init` (system heap + throttled `HeapOptimizeResources`) instead of per-process mimalloc arenas, significantly curbing multi-document private commit on Windows while reducing `electron.exe` to **50.89 MiB**.
+- **Dockable browser chrome & optional Electron components**: Added `verve-browser-components` for dragging browser chrome between left, top, and right docks (`Ctrl+Shift+U`) and opt-in embedding inside Electron windows (`browser-components` feature, `examples/showcase/electron/06-browser-components`).
+- **Windows app identity**: Embedded `VERSIONINFO` in `verve-browser`, `verve-browser-rune`, and `verve-console` from `Cargo.toml` so the taskbar hover header, Alt+Tab, Task Manager, and file properties show **Verve Browser**.
 
-Windows 任务栏、Alt+Tab、任务管理器和文件属性不再显示 `verve-browser.exe`，改为显示 **Verve Browser**。
+### JS Engine, GC, Rendering & Modular Architecture (`crates/boa`, `crates/verve`, `verve-dom`, `verve-layout`, `verve-page`, `verve-webview`)
+- **Boa T2 JIT & GC breakthroughs**: Added T2 compilation for `for...in` (enum-cache loop), top-level strict-mode read-only `arguments` virtualization, `hasOwnProperty` / `Object.hasOwn` fast paths, `Op::TestShapeDynamic`, and `GetLocator`/`SetNameByLocator`; hardened `FeedbackVector::record_native_call_receiver` with `cell_is_function` guards against polymorphic native-call feedback assertions; merged `collect_gc` full-heap scans from 6–7 passes to 3 and added heavy-frame GC sweep deferral; switched Boa common strings to a read-only index and deferred megamorphic table allocation until first write.
+- **DOM, CSS & paint improvements**: Switched common DOM event attributes to static accessors (−3,374 allocations / −108 KiB per empty document init); added compile-time bucketed CSS syntax lookup; implemented VRP9 adjacent-row tile delta compression and transparent window projection for Electron; preserved resolved scroll offsets on deferred SVG repaints; added dependency-tracked SVG gradient repaints; kept eligible viewport-edge rounded cards cached across scroll reversals; skipped style invalidation on same-value ARIA/data writes while preserving observers; froze hidden tabs and trimmed transient caches.
+- **Compile-time Web/Node split & virtual workspace**: Separated `node` host modules from web-only builds (`Runtime::new_web()`), added modular browser Cargo features and a `small` release profile (**18.20 MiB** minimal web kernel / **7.10 MiB** ZIP, or **20.15 MiB** / **7.98 MiB** ZIP with PNG), and relocated the root `verve` crate into `crates/verve/` under a pure virtual workspace.
+
+### Benchmarks (Windows x64, Ryzen 9 7950X, Rust 1.99.0/1.101.0, JIT v2 + `renderer-process`)
+- **Shipping Binary Sizes (win32-x64)**: `verve-browser.exe` **54.74 MiB** (57,398,272 B), `verve-browser-rune.exe` **77.88 MiB** (81,662,976 B), `electron.exe` **50.89 MiB** (53,358,080 B, **6.4× smaller** than Electron 39.8.10's 325.63 MiB).
+- **Public GitHub Homepage (`release-v020-final`, shipping `opt-level="s"` binary, 3 rounds × first/repeat, 1280×800, web fonts, 3 processes/round)**:
+  - First visit median: commit **1,087 ms**, first text **2,637 ms**, load **5,554 ms**, large text **8,505 ms** (paired `opt-level=3` v19 vs v18: load **4,730 ms** vs 5,642 ms, large text **6,710 ms** vs 7,247 ms).
+  - Repeat visit (same process) median: commit **333 ms**, first text **832 ms**, load **1,984 ms**, large text **4,937 ms** (paired `opt-level=3` v19: load **1,718 ms**, large text **4,082 ms**).
+  - Process-tree peak commit median: **518.62 MiB** (in 4-tab GPUI desktop windows, process isolation lowers idle commit by **23–33 MiB** and peak commit by **29–44 MiB**, while cross-process startup/revisit still adds CPU overhead; see `docs/renderer-process-performance.zh-CN.md`).
+- **Fixed Offline GitHub DOM & CSS Suite (13/13 full checks passed, 0 full-tree rebuilds, shipping `opt-level="s"` binary)**: width resize **11.16 ms**, height **2.80 ms**, both **11.02 ms**, cross-breakpoint **20.74 ms**, class toggle **0.23 ms**, paint-only **1.24 ms**, geometry mutation **2.71 ms**.
+- **Offline JS Framework Updates (Boa T2 JIT, paired AB/BA)**: React **−34.5%** (`140.31 → 91.86 ms`, P95 **−27.5%**), Hydrate **−19.7% to −34.8%**, Vue **−7.6% to −9.1%**.
+
+---
+
+**中文摘要**：`browser v0.2.0`（GPUI 六平台 + Rune Windows x64）与 `electron v39.2.0-verve.5` 同步默认启用每文档独立渲染进程（`renderer-process`，进程内单进程线程保留为显式编译回退选项），两端 Windows 独立进程版共用系统堆回收使 `electron.exe` 体积降至 **50.89 MiB** 并大幅压低多窗专用提交内存；新增 `verve-browser-components` 可拖拽停靠布局与 Windows **Verve Browser** 应用名；Boa T2 JIT 打通 `for...in`、只读 `arguments` 与 `hasOwnProperty`（离线 React 更新提速 **34.5%**、Hydrate **19.7%–34.8%**、Vue **7.6%–9.1%**），修复多态原生函数反馈断言回归并合并 GC 扫描；完成 Web/Node 编译期拆分（`small` 最小网页内核 **18.20 MiB** / ZIP **7.10 MiB**）与 `crates/verve/` 纯虚拟工作区迁移。
 
 ---
 

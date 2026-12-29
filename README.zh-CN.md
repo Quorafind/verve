@@ -7,7 +7,7 @@
 [下载浏览器](https://github.com/Quorafind/verve/releases?q=browser-v) · [从源码构建](#从源码构建) · [文档目录](docs/README.md) · [更新日志](CHANGELOG.md) · [English README](README.md)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Browser CI Rust 1.98](https://img.shields.io/badge/browser%20CI-Rust%201.98-orange.svg)](.github/workflows/browser-release.yml)
+[![Browser CI Rust 1.99.1](https://img.shields.io/badge/browser%20CI-Rust%201.99.1-orange.svg)](.github/workflows/browser-release.yml)
 [![Electron API 39.2.0](https://img.shields.io/badge/Electron%20API-39.2.0-47848f.svg)](docs/electron/README.md)
 [![Node API 22](https://img.shields.io/badge/Node%20API-22.x-339933.svg)](docs/verve-cli.md)
 
@@ -26,7 +26,7 @@ verve-browser --check verve://start --web-fonts --screenshot start.png
 
 ## 从源码构建
 
-浏览器的发布流程使用 Rust 1.98 构建 GPUI 版，使用 1.99.1 构建实验性的 Rune 版。Linux 用户需先安装 [CI 使用的系统开发库](.github/workflows/browser-release.yml)。在仓库根目录运行以下命令。
+浏览器（GPUI 与 Rune 前端）和 Electron 发布流程均使用 Rust 1.99.1。Linux 用户需先安装 [CI 使用的系统开发库](.github/workflows/browser-release.yml)。在仓库根目录运行以下命令。
 
 ```sh
 cargo build --locked --release -p verve-browser --bin verve-browser --features jit
@@ -35,9 +35,7 @@ cargo build --locked --release -p verve-browser --bin verve-browser --features j
 
 默认桌面前端为 GPUI。运行 `cargo browser-rune` 可构建 Rune 发布版，运行 `cargo browser-window --demo --cpu --snap target/window.png` 可离线截取 Rune 整窗。两端共用的浏览器控件和窗口测试见[浏览器 GUI 接入指南](docs/browser-gui.zh-CN.md)。
 
-编译时可选用实验性 [`renderer-process`](docs/renderer-process.zh-CN.md)，让每个已加载的网页拥有独立进程。结束页面进程会关闭对应的普通标签。该特性用于崩溃隔离，不提供系统权限沙箱。
-
-开启实验特性 `renderer-process` 可让每个已加载的外部网页使用独立进程，在任务管理器中结束对应 PID 即可关闭该普通标签。详见[编译、隔离边界与资源对照](docs/renderer-process.zh-CN.md)。
+桌面默认构建和 Rune 别名均启用 [`renderer-process`](docs/renderer-process.zh-CN.md)。每个已加载的外部网页拥有独立渲染进程，结束其中一个进程只关闭对应的普通标签。该特性提供崩溃隔离，不提供系统权限沙箱。仍可显式构建单进程版。
 
 按 `Ctrl+Shift+U` 可将面板拖到左栏、顶部或右栏。Verve Electron 可用 `browser-components` 按窗口挂载控件，详见[布局与主进程接入](docs/browser-components.zh-CN.md)和[离线演示](examples/showcase/electron/06-browser-components/README.md)。
 
@@ -80,7 +78,7 @@ verve install
 
 ### 使用 `@verve/electron` 运行桌面应用
 
-`electron` 在不同的 Rust 线程上运行主进程和各个渲染器。每个隔离环境拥有独立堆，通过结构化克隆传递消息。Electron 39 API 的支持情况和已知差异见[兼容性矩阵](docs/electron/compat.md)。
+`electron` 默认已启用 [`renderer-process`](docs/electron/README.md)，每份文档通过同一可执行文件启动独立子进程实现崩溃隔离，并保留原进程内渲染线程作为显式回退选项（`--no-default-features --features jit`）。每个隔离环境拥有独立堆，通过结构化克隆传递消息。Electron 39 API 的支持情况和已知差异见[兼容性矩阵](docs/electron/compat.md)。
 
 单文件轻量可执行程序（含 JIT v2 与 N-API v10），对齐 Electron 39.2.0 API（`app`、`BrowserWindow`、`webContents`、`webFrameMain`、`ipcMain`/`ipcRenderer`、`contextBridge`、`preload`、`protocol`、`session`、`net`、`dialog`、`Menu`、`Tray`、`clipboard`、`shell`、`screen`、`nativeTheme`、`nativeImage`、`safeStorage`、`globalShortcut`、`Notification`、`utilityProcess`、Electron Fuses 与 `.asar` 完整性校验）。
 
@@ -130,8 +128,11 @@ Rust 程序可通过 `verve::Runtime` 直接执行 JavaScript，也可以通过 
 # 构建独立 Node.js / TypeScript CLI（含 JIT v2）
 cargo build --locked --release -p verve --bin verve --features jit
 
-# 构建单文件 Electron 39 替代运行时（含 JIT v2）
+# 构建单文件 Electron 39 替代运行时（默认启用 JIT v2 + 独立文档渲染进程）
 cargo build --locked --release -p verve-gpui --bin electron --features jit
+
+# 回退选项：进程内单进程线程版 Electron
+cargo build --locked --release -p verve-gpui --bin electron --no-default-features --features jit
 
 # 运行测试套件
 cargo test --locked
@@ -161,17 +162,30 @@ examples/showcase/         开箱即用的 Electron（.asar）与 Node.js CLI �
 docs/                      用户指南、兼容矩阵、JIT 与架构文档
 ```
 
-## 桌面应用与命令行工具基准
+## 浏览器、桌面应用与命令行工具基准
 
-前两张表对比 Verve 和 Electron 运行桌面应用的表现，后续测试对比 Verve CLI 和 Node.js。浏览器的测试方法见[浏览器基准指南](scripts/browser-bench/README.md)。
+下方依次列出 **Verve Browser v0.2.0**（默认独立渲染进程 + JIT v2）、**Verve Electron** 桌面应用与 **Verve CLI** 对比 Node.js 的实测数据。完整采样口径、单进程对照与跨进程成本分析见[浏览器基准指南](scripts/browser-bench/README.md)与[独立渲染进程资源实测](docs/renderer-process-performance.zh-CN.md)。
 
-测试环境：Windows 10 x64（Ryzen 9 7950X，Rust 1.95，strip + LTO release 构建，开启 Cranelift JIT），对比官方 **Electron 39.8.10**：
+### Verve Browser v0.2.0 与引擎实测（Windows x64，Ryzen 9 7950X，JIT v2 + `renderer-process`）
 
-### 体积与真实大型应用（Obsidian 1.9.14）实测（v0.1.0 基线）
+| 指标 / 场景 | 实测结果 | 说明 |
+|---|---:|---|
+| 发行版 `verve-browser.exe`（GPUI，win32-x64） | **54.74 MiB** | Rust 1.99.0 标准发布（`opt-level="s"`），JIT v2 + `renderer-process` |
+| 发行版 `verve-browser-rune.exe`（Rune，win32-x64） | **77.88 MiB** | 独立 Rune 前端，JIT v2 + `renderer-process` |
+| 无窗口最小网页内核（`small` 配置，win32-x64） | **18.20 MiB**（ZIP **7.10 MiB**） | HTTP(S) + HTML/CSS + JS + 布局（含 PNG 光栅化 **20.15 MiB** / ZIP **7.98 MiB**） |
+| GitHub 公开首页 — 首次访问（3 轮中位数） | 提交 **1,087 ms** / 首段文字 **2,637 ms** / 加载 **5,554 ms** | 标准 `opt-level="s"` 发行包，1280×800，网页字体，每轮 3 进程（`opt-level=3` 配对测试 load **4,730 ms**） |
+| GitHub 公开首页 — 同进程重复访问（3 轮中位数） | 提交 **333 ms** / 首段文字 **832 ms** / 加载 **1,984 ms** | 整树峰值提交中位数 **518.62 MiB**（`opt-level=3` 配对测试 load **1,718 ms**） |
+| 离线 GitHub DOM/CSS 套件（13/13 全量对照通过） | 改宽 **11.16 ms** / 改高 **2.80 ms** / 跨断点 **20.74 ms** / 切类名 **0.23 ms** | 0 次整树重建；标准 `opt-level="s"` 发行包 |
+| 4 标签 GPUI 桌面窗口（独立进程 vs 单进程） | 静置提交 **−23 至 −33 MiB** / 峰值提交 **−29 至 −44 MiB** | 提供崩溃隔离并降低桌面窗口提交量；跨进程启停与复访仍有额外 CPU 开销 |
+| 离线 JS 框架更新（Boa T2 JIT，AB/BA 配对） | **React −34.5%**（`140.31 → 91.86 ms`）/ **Hydrate −19.7%–−34.8%** / **Vue −7.6%–−9.1%** | T2 打通 `for...in`、严格模式只读 `arguments` 与 `hasOwnProperty` |
+
+### Verve Electron 体积与单进程基线实测（Windows x64 对比 Electron 39.8.10）
+
+> 说明：`electron v39.2.0-verve.5` 默认已启用独立文档渲染进程（Windows x64 单文件 **50.89 MiB**，比 Electron 39.8.10 轻 **6.4 倍**）。下方 Obsidian 1.9.14、多 `.asar` 冷启动及进程内线程 IPC 延迟为早期**单进程线程模式**历史基线（Rust 1.95），与独立进程模式分开记录、不混用。
 
 | 指标 | Verve Electron | Electron 39.8.10 | 优势 |
 |---|---:|---:|---|
-| 纯运行时体积 | **38.37 MiB**（v0.1.0）/ **44.79 MiB**（v2 含 JIT v2 + N-API） | 325.63 MiB（74 个文件） | **轻 7.3×–8.5×** |
+| 纯运行时体积 | **50.89 MiB**（v39.2.0-verve.5 独立进程）/ **44.79 MiB**（v2 线程版） | 325.63 MiB（74 个文件） | **轻 6.4×–7.3×** |
 | Obsidian 1.9.14 整包体积 | **65.80 MiB** | 353.06 MiB | **轻 5.4 倍（−81.4%）** |
 | Obsidian 1.9.14 启动到笔记就绪（5 轮中位数） | **561 ms**（最快 545 ms） | 668 ms | **快 16.0%** |
 | Obsidian 1.9.14 空闲内存 | **249.6 MiB** | 436.9 MiB | **省 43% 内存** |
@@ -227,7 +241,7 @@ docs/                      用户指南、兼容矩阵、JIT 与架构文档
 
 > 说明：当前 JIT v2 机器码后端覆盖 `x86_64`，`aarch64` 自动安全回退至 T0 解释器。
 
-## 已知限制（v0.2.1 / v39.2.0-verve.4 / browser v0.2.0）
+## 已知限制（v0.2.1 / v39.2.0-verve.5 / browser v0.2.0）
 
 - **JIT v2 的 AArch64 后端**：T1/T2 原生代码生成目前覆盖 `x86_64`；`aarch64` 构建会自动安全运行在 T0 解释器模式。
 - **Chromium 专有特性**：WebRTC、`printToPDF`、`desktopCapturer`、Chrome 扩展、`<webview>`、Widevine/DRM 以及 Chrome DevTools 协议不在支持范围内（`WebGL 1/2` 与 `WebGPU` 已在 `verve-browser` 默认启用，亦可通过 `verve-dom` 的 `gpu` feature 按需开启；性能剖析请用 `VERVE_TRACE_STARTUP` 与 `VERVE_JS_PROFILE`，见 [docs/electron/perf.md](docs/electron/perf.md)）。

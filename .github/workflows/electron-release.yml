@@ -6,7 +6,7 @@ name: Electron release
 # `@verve/electron` npm tarballs (dry-run only), and packs the showcase self-test suite.
 #
 # - `workflow_dispatch`: builds and uploads workflow artifacts without writing to GitHub Releases.
-# - Pushing a tag `electron-v39.2.0-verve.N`: also creates a Draft GitHub Release with all assets.
+# - Pushing a tag `electron-v39.2.0-verve.N`: publishes a GitHub Release with all assets.
 
 on:
   push:
@@ -17,16 +17,24 @@ on:
       build:
         description: "N of the version 39.2.0-verve.N (a positive whole number)"
         required: true
-        default: "4"
+        default: "5"
+      renderer_process:
+        description: "Build with per-document renderer processes (default); uncheck for in-process thread fallback"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  # Hard cap on the stripped release `electron` binary (56 MiB; ~52.3 MiB on linux-x64 with GPUI 0.3 + JIT v2 + N-API + WebGPU), in bytes.
-  MAX_BYTES: "58720256"
+  # Hard cap on the stripped release `electron` binary (64 MiB; ~50.9 MiB on win32-x64 and ~58–60 MiB on linux-x64 with GPUI 0.3 + JIT v2 + N-API + renderer-process), in bytes.
+  MAX_BYTES: "67108864"
   API_VERSION: "39.2.0"
+  # Tag releases default to per-document renderer processes; workflow_dispatch can opt back into single-process threads as a fallback.
+  USE_RENDERER_PROCESS: ${{ github.event_name == 'push' || inputs.renderer_process }}
+  CARGO_FEATURE_FLAGS: ${{ (github.event_name == 'push' || inputs.renderer_process) && '--features jit' || '--no-default-features --features jit' }}
+  ARTIFACT_SUFFIX: ${{ (github.event_name == 'push' || inputs.renderer_process) && '' || '-single-process' }}
 
 jobs:
   meta:
@@ -90,7 +98,7 @@ jobs:
       VERVE_BUILD_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
       - uses: actions/setup-node@v4
@@ -106,7 +114,9 @@ jobs:
         run: /usr/sbin/softwareupdate --install-rosetta --agree-to-license || true
       - name: Build
         shell: bash
-        run: cargo build --locked --release -p verve-gpui --bin electron --features jit --target ${{ matrix.target }}
+        run: |
+          echo "Electron renderer_process=$USE_RENDERER_PROCESS flags=$CARGO_FEATURE_FLAGS" >> "$GITHUB_STEP_SUMMARY"
+          cargo build --locked --release -p verve-gpui --bin electron $CARGO_FEATURE_FLAGS --target ${{ matrix.target }}
       - name: Size gate
         shell: bash
         run: |
@@ -137,13 +147,16 @@ jobs:
           done
           codesign --force --options runtime --entitlements ci/macos/allow-jit.entitlements --sign - dist/Electron.app
           codesign --verify --strict --verbose=2 dist/Electron.app
-      - name: Smoke (hello fixture)
+      - name: Smoke (hello & renderer-process fixtures)
         if: matrix.smoke
         shell: bash
         run: |
           if [ "${{ matrix.platform }}" = darwin ]; then exe=dist/Electron.app/Contents/MacOS/Electron; else exe=dist/${{ matrix.exe }}; fi
           "$exe" --version
           "$exe" --headless tests/electron/apps/hello
+          if [ "$USE_RENDERER_PROCESS" = true ]; then
+            "$exe" --headless tests/electron/apps/renderer-process/main.js
+          fi
       - name: Zip (unix)
         if: matrix.platform != 'win32'
         run: cd dist && zip -r -y "../$ASSET" .
@@ -153,7 +166,7 @@ jobs:
         run: Compress-Archive -Path dist/* -DestinationPath "$env:ASSET"
       - uses: actions/upload-artifact@v4
         with:
-          name: zip-${{ matrix.platform }}-${{ matrix.arch }}
+          name: zip-${{ matrix.platform }}-${{ matrix.arch }}${{ env.ARTIFACT_SUFFIX }}
           path: ${{ env.ASSET }}
           if-no-files-found: error
 
@@ -201,40 +214,58 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: release-assets
+          name: release-assets${{ env.ARTIFACT_SUFFIX }}
           path: |
             zips/*.zip
             zips/SHASUMS256.txt
             npm/electron/electron.d.ts
             tarballs/*.tgz
 
-  draft-release:
-    name: Create Draft GitHub Release
+  publish-release:
+    name: Create GitHub Release
     needs: [meta, publish-dry-run]
     if: needs.meta.outputs.is_tag == 'true'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+    concurrency:
+      group: electron-release-${{ needs.meta.outputs.tag }}
+      cancel-in-progress: false
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.meta.outputs.tag }}
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
           name: release-assets
           path: release-assets
-      - name: Create or update Draft Release
+      - name: Verify release checksums
+        working-directory: release-assets/zips
+        run: sha256sum --strict --check SHASUMS256.txt
+      - name: Create or update GitHub Release
+        shell: bash
         run: |
           notes=$(cat <<EOF
           ## Verve Electron v${VERSION}
 
-          Drop-in Electron 39.2.0 replacement powered by Rust, standalone Verve JIT v2 (T0/T1/T2 Cranelift + Immix GC), N-API v10, and GPUI 0.3 — single binary under 56 MiB, zero Chromium.
+          Drop-in Electron 39.2.0 replacement powered by Rust, standalone Verve JIT v2 (T0/T1/T2 Cranelift + Immix GC), N-API v10, GPUI 0.3, and per-document renderer processes — **50.89 MiB** single binary on Windows x64 (6.4× smaller than Electron 39.8.10), zero Chromium.
 
           ### Highlights
-          - **CSS & Layout Compatibility**: 80.3%+ W3C CSS WPT coverage across 17 core suites plus CSS Values 5 \`if()\`, \`safe\` alignment fallback, CSS Grid first/last baseline alignment, Grid vertical writing modes, and CSS Text 4 \`text-spacing-trim\` with OpenType \`halt\`/\`vhal\` support.
-          - **JS Engine, Runtime & Memory**: Major JIT v2 and Node built-in throughput gains (8/14 P60 benchmarks and Classic \`splay\` faster than Node.js v22.21.1), real OS memory telemetry in \`process.memoryUsage()\`, GPUI 0.3 migration, and halved video playback memory usage.
+          - **Per-Document Renderer Processes by Default (\`renderer-process\`)**: Each loaded Electron window document now runs in its own child process of the same executable (crash isolation; not an OS permission sandbox). In-process renderer threads remain available via \`--no-default-features --features jit\` as an explicit compile-time fallback.
+          - **Shared Windows System Heap Reclamation**: On Windows with \`renderer-process\`, \`electron.exe\` now shares Verve Browser's system heap + throttled \`HeapOptimizeResources\` reclamation (\`verve_browser::system_heap::init\`), avoiding redundant per-process allocator page commits across multi-window documents while keeping single-process/macOS/Linux allocators unchanged.
+          - **Optional Native Browser Components**: Embed Verve Browser's customizable sidebar, address bar, and horizontal tab controls inside Electron windows via \`browser-components\` (\`examples/showcase/electron/06-browser-components\`).
+          - **JS Engine, GC & Framework Performance**: Boa T2 JIT now compiles \`for...in\`, strict-mode read-only \`arguments\`, and \`hasOwnProperty\` / \`Object.hasOwn\` with hardened polymorphic native-call feedback (paired offline framework updates: React **−34.5%**, Hydrate **−19.7% to −34.8%**, Vue **−7.6% to −9.1%**); merged \`collect_gc\` heap scans and added heavy-frame GC deferral.
+          - **Shared Rendering & Workspace Cleanup**: Static DOM event accessors (−108 KiB init allocations per empty document), VRP9 tile delta compression, transparent window projection, and virtual workspace migration of root \`verve\` to \`crates/verve/\`.
+
+          ### Benchmarks & Verification (Windows x64, Rust 1.99.0, JIT v2 + \`renderer-process\`)
+          - **Binary Size (win32-x64)**: \`electron.exe\` **50.89 MiB** (53,358,080 B) vs Electron 39.8.10's 325.63 MiB (74 files) — **6.4× smaller**.
+          - **Process Isolation Verification**: Verified \`tests/electron/apps/renderer-process/main.js\` (distinct host/renderer PID matching \`webContents.getOSProcessId()\`), dual-window crash recovery, preload + IPC, \`MessagePort\` transfer, protocol/permission hooks, and cross-navigation IndexedDB persistence.
+          - **Memory Note**: Per-document processes trade separate process heaps for crash isolation rather than claiming parity with single-process threads on every multi-window workload; prior single-process thread IPC and Obsidian baseline numbers in \`README.md\` are kept separate from per-document process measurements.
 
           ### Included Assets
           - Six-platform Electron archives (\`electron-v${VERSION}-<platform>-<arch>.zip\`) compatible with \`ELECTRON_MIRROR\` / \`@electron/get\`
@@ -248,9 +279,17 @@ jobs:
           \`\`\`
           EOF
           )
+          tag_ref="refs/tags/$TAG"
+          refs=$(git ls-remote --exit-code origin "$tag_ref" "$tag_ref^{}")
+          direct=$(awk -v ref="$tag_ref" '$2 == ref { print $1 }' <<< "$refs")
+          peeled=$(awk -v ref="$tag_ref^{}" '$2 == ref { print $1 }' <<< "$refs")
+          if [ "${peeled:-$direct}" != "$(git rev-parse HEAD)" ]; then
+            echo "::error::tag $TAG no longer points at the built commit"
+            exit 1
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" --clobber release-assets/zips/*.zip release-assets/zips/SHASUMS256.txt release-assets/npm/electron/electron.d.ts
           else
-            gh release create "$TAG" --draft --title "Verve Electron v${VERSION}" --notes "$notes" \
+            gh release create "$TAG" --verify-tag --title "Verve Electron v${VERSION}" --notes "$notes" \
               release-assets/zips/*.zip release-assets/zips/SHASUMS256.txt release-assets/npm/electron/electron.d.ts
           fi

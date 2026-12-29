@@ -2,6 +2,39 @@
 
 如需在应用中使用原生侧栏、地址栏和横向标签，请参阅[可选浏览器组件](../browser-components.zh-CN.md)。默认构建不启用该扩展。
 
+## 打包时选择渲染模式
+
+默认的 Electron 包已启用 `renderer-process`，图形窗口和 `--headless` 都通过同一个可执行文件启动独立文档子进程，无需另行分发浏览器程序。进程分离提供崩溃隔离，不提供操作系统权限沙箱。此选项与 `browser-components` 可以分别启用。需要回退到原单进程线程模式时，显式关闭默认特性即可。
+
+以下命令从仓库根目录执行，以 Windows x64 为例。请为 `--out` 指定新的发行目录，已有的发行目录会被重新创建。
+
+```powershell
+# 默认：独立文档渲染进程版
+cargo build --locked --release -p verve-gpui --bin electron --features jit
+node crates/verve-electron-npm/scripts/assemble-dist.mjs --platform win32-x64 --binary target/release/electron.exe --out target/electron-renderer/dist
+target/electron-renderer/dist/electron.exe --headless tests/electron/apps/renderer-process/main.js
+
+# 回退选项：进程内单进程线程版
+cargo build --locked --release -p verve-gpui --bin electron --no-default-features --features jit
+```
+
+最后一条验证命令确认页面通过 IPC 发回的 PID 与宿主不同，并与 `webContents.getOSProcessId()` 一致。`assemble-dist.mjs` 直接复制选定的可执行文件，将该 `dist` 交给应用打包工具即可。只更换 `app.asar` 或修改应用运行参数无法切换编译特性。
+
+使用 [Electron release](../../.github/workflows/electron-release.yml) 时，版本标签触发和默认手动运行均启用 `renderer-process`（独立文档子进程）并直接发布。若需构建进程内单进程线程回退包，可在手动运行中取消勾选 `renderer_process`，汇总产物名为 `release-assets-single-process`。内部 ZIP 文件名和 npm 包名保持兼容，请用独立的构建号区分两种产物。
+
+### 接入与排错
+
+- 应用主脚本只在宿主运行。创建新文档时会切换渲染进程，即使沿用同一个
+  `webContents`，也应在导航完成后重新读取 PID。应用级的 IPC 路由继续使用
+  `webContents.id`。会话、网络请求钩子和权限回调仍由宿主管理。
+- 正常导航会等待旧文档关闭存储后再打开新文档。应用若要模拟崩溃，
+  用 `forcefullyCrashRenderer()` 并监听 `render-process-gone`。
+  强制结束进程时不能保证未写盘的数据得到保存。
+- 通过私有管道传递控制消息、可转移的消息端口和图块。单条序列化消息上限为
+  80 MiB。不要依赖跨进程共享原生视频纹理句柄。
+- 在源代码目录运行 `cargo test --locked -p verve-gpui --features renderer-process --test renderer_process`，
+  可验证双窗口故障隔离、预加载与 IPC、端口转移、协议和权限、IndexedDB 换页读回。
+
 > 本目录是 **Verve 替换 Electron** 的总体方案和分包任务书。每个 `packages/Pxx-*.md` 是一个可独立交付的工作包，
 > 写给实现者（DeepSeek）看：目标、要改的文件、接口契约、步骤、验收、不做什么。
 > 动手前先读完本文和 [`conventions.md`](conventions.md)。
@@ -47,17 +80,17 @@ electron-builder / electron-forge 打包出来的应用照常运行。
    `getBoundingClientRect`/`offsetHeight` 就是对的（CodeMirror 这类应用的硬性需求）。
    不用"每个 DOM 节点变一个 GPUI `Div`"的做法：GPUI 的样式缺 inline、fixed/sticky、z-index、多色边框、
    复杂 grid 轨道等，而且尺寸会晚一帧。
-3. **一个进程，多线程**。Electron 的主进程、每个渲染进程，在这里各是一个 `verve::isolate`
+3. **默认使用一个进程和多个线程**。Electron 的主进程、每个渲染进程，在这里各是一个 `verve::isolate`
    （独立线程、独立 Boa 堆、互不阻塞、panic 只结束自己）。GPUI 占用操作系统主线程。
 4. **对外表现与 Electron 39 一致**：`process.versions.electron === '39.2.0'`、事件顺序、错误信息、
    默认值都以 Electron 文档和真实 Electron 的行为为准；做不到的显式抛错（`ERR_NOT_SUPPORTED`
    风格），不静默吞掉。
 5. **体积是功能**。每个包新增依赖都要在 PR 里写明 release 体积增量（`P01` 提供脚本）。
 
-## 3. 总体架构
+## 3. 默认构建的总体架构
 
 ```
-electron.exe（crates/verve-electron 的 bin）
+electron.exe（crates/verve-gpui 的 bin）
 │
 ├─ OS 主线程：GPUI Application ── crates/verve-gpui
 │     Shell：每个 BrowserWindow 一个 GPUI Window，里面一个 DomView

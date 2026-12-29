@@ -7,7 +7,7 @@ Verve loads pages, runs JavaScript, lays out text and images, and composites the
 [Download the browser](https://github.com/Quorafind/verve/releases?q=browser-v) · [Build from source](#building-from-source) · [Documentation](docs/README.md) · [Changelog](CHANGELOG.md) · [中文文档](README.zh-CN.md)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Browser CI Rust 1.98](https://img.shields.io/badge/browser%20CI-Rust%201.98-orange.svg)](.github/workflows/browser-release.yml)
+[![Browser CI Rust 1.99.1](https://img.shields.io/badge/browser%20CI-Rust%201.99.1-orange.svg)](.github/workflows/browser-release.yml)
 [![Electron API 39.2.0](https://img.shields.io/badge/Electron%20API-39.2.0-47848f.svg)](docs/electron/README.md)
 [![Node API 22](https://img.shields.io/badge/Node%20API-22.x-339933.svg)](docs/verve-cli.md)
 
@@ -26,7 +26,7 @@ To try the engine without installing anything, [edit HTML, CSS, and JavaScript i
 
 ## Building from source
 
-Browser release builds use Rust 1.98 for GPUI and 1.99.1 for the experimental Rune frontend. On Linux, install the [system packages used by CI](.github/workflows/browser-release.yml). Run these commands from the repository root.
+Browser and Electron release builds use Rust 1.99.1 for GPUI and Rune frontends. On Linux, install the [system packages used by CI](.github/workflows/browser-release.yml). Run these commands from the repository root.
 
 ```sh
 cargo build --locked --release -p verve-browser --bin verve-browser --features jit
@@ -35,7 +35,7 @@ cargo build --locked --release -p verve-browser --bin verve-browser --features j
 
 GPUI is the default frontend. To try Rune, run `cargo browser-rune` for a release build or `cargo browser-window --demo --cpu --snap target/window.png` for an offline window capture. See the [GUI guide](docs/browser-gui.zh-CN.md) for the shared browser controls and window tests.
 
-Enable the experimental [`renderer-process` feature](docs/renderer-process.zh-CN.md) to run each loaded web page in a separate process. Ending a page process closes its ordinary tab. This feature isolates page crashes and provides no OS permission sandbox.
+The default desktop build and Rune aliases use [`renderer-process`](docs/renderer-process.zh-CN.md). Each loaded external document runs in a separate process. Ending a page process closes its ordinary tab. The feature isolates crashes and provides no OS permission sandbox. You can still build the in-process version explicitly.
 
 ## How Verve renders a page
 
@@ -76,7 +76,7 @@ See the full flag and API reference in [docs/verve-cli.md](docs/verve-cli.md).
 
 ### Desktop apps with `@verve/electron`
 
-The `electron` executable runs the main process and each renderer on separate Rust threads. Each isolate has its own heap and exchanges messages via structured-clone IPC. See the [compatibility matrix](docs/electron/compat.md) for supported Electron 39 APIs and known gaps.
+The `electron` executable runs each document in its own child process of the same binary by default ([`renderer-process`](docs/electron/README.md)), isolating document crashes while keeping the in-process thread model available via `--no-default-features --features jit` as an explicit fallback. Each isolate has its own heap and exchanges messages via structured-clone IPC. See the [compatibility matrix](docs/electron/compat.md) for supported Electron 39 APIs and known gaps.
 
 A single lightweight executable (including JIT v2 and N-API v10) implementing Electron 39.2.0's APIs (`app`, `BrowserWindow`, `webContents`, `webFrameMain`, `ipcMain`/`ipcRenderer`, `contextBridge`, `preload`, `protocol`, `session`, `net`, `dialog`, `Menu`, `Tray`, `clipboard`, `shell`, `screen`, `nativeTheme`, `nativeImage`, `safeStorage`, `globalShortcut`, `Notification`, `utilityProcess`, Electron fuses, and `.asar` integrity validation).
 
@@ -139,8 +139,11 @@ boa_string = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
 # Build the standalone Node.js/TypeScript CLI (with JIT v2)
 cargo build --locked --release -p verve --bin verve --features jit
 
-# Build the drop-in Electron 39 binary (with JIT v2)
+# Build the drop-in Electron 39 binary (JIT v2 + per-document renderer processes by default)
 cargo build --locked --release -p verve-gpui --bin electron --features jit
+
+# Fallback Electron build with in-process renderer threads
+cargo build --locked --release -p verve-gpui --bin electron --no-default-features --features jit
 
 # Run tests
 cargo test --locked
@@ -170,17 +173,30 @@ examples/showcase/         Ready-to-run Electron (.asar) & Node.js CLI self-test
 docs/                      User guides, compatibility matrix, JIT & architecture docs
 ```
 
-## Desktop app and CLI benchmarks
+## Browser, desktop app, and CLI benchmarks
 
-The first two tables measure desktop apps under Verve and Electron. The remaining tests compare the Verve CLI with Node.js. For browser measurements, see the [browser benchmark guide](scripts/browser-bench/README.md).
+The tables below report **Verve Browser v0.2.0** (per-document `renderer-process` + JIT v2), **Verve Electron** desktop apps, and the **Verve CLI** vs Node.js. See the [browser benchmark guide](scripts/browser-bench/README.md) and [renderer-process measurements](docs/renderer-process-performance.zh-CN.md) for methodology, single-process comparisons, and trade-offs.
 
-Measured on Windows 10 x64 (Ryzen 9 7950X, Rust 1.95, stripped release build with Cranelift JIT) against **Electron 39.8.10**:
+### Verve Browser v0.2.0 & Engine Benchmarks (Windows x64, Ryzen 9 7950X, JIT v2 + `renderer-process`)
 
-### Footprint & Obsidian 1.9.14 Real-App Comparison (v0.1.0 Baseline)
+| Metric / Workload | Result | Notes |
+|---|---:|---|
+| Shipping `verve-browser.exe` (GPUI, win32-x64) | **54.74 MiB** | Rust 1.99.0 release (`opt-level="s"`), JIT v2 + `renderer-process` |
+| Shipping `verve-browser-rune.exe` (Rune, win32-x64) | **77.88 MiB** | Standalone Rune frontend, JIT v2 + `renderer-process` |
+| Minimal headless web kernel (`small` profile, win32-x64) | **18.20 MiB** (**7.10 MiB** ZIP) | HTTP(S) + HTML/CSS + JS + layout (`20.15 MiB` / `7.98 MiB` ZIP with PNG) |
+| Public GitHub homepage — first visit (median, 3 rounds) | **1,087 ms** commit / **2,637 ms** first text / **5,554 ms** load | Shipping `opt-level="s"` binary, 1280×800, web fonts, 3 processes/round (`4,730 ms` load in paired `opt-level=3` runs) |
+| Public GitHub homepage — repeat visit (same process) | **333 ms** commit / **832 ms** first text / **1,984 ms** load | Same-process revisit, peak commit median **518.62 MiB** (`1,718 ms` load in paired `opt-level=3` runs) |
+| Offline GitHub DOM/CSS suite (13/13 full-parity checks) | **11.16 ms** width / **2.80 ms** height / **20.74 ms** cross-breakpoint / **0.23 ms** class toggle | 0 full-tree rebuilds; shipping `opt-level="s"` binary |
+| 4-tab GPUI desktop windows (`renderer-process` vs single-process) | **−23 to −33 MiB** idle commit / **−29 to −44 MiB** peak commit | Crash isolation with lower desktop commit; cross-process startup/revisit still adds CPU overhead |
+| Offline JS framework updates (Boa T2 JIT, paired AB/BA) | **React −34.5%** (`140.31 → 91.86 ms`) / **Hydrate −19.7%–−34.8%** / **Vue −7.6%–−9.1%** | T2 `for...in`, strict read-only `arguments`, `hasOwnProperty` |
+
+### Verve Electron Footprint & Single-Process Baseline (Windows x64 vs Electron 39.8.10)
+
+> Note: `electron v39.2.0-verve.5` enables per-document `renderer-process` by default (**50.89 MiB** single binary on Windows x64, **6.4× smaller** than Electron 39.8.10). The Obsidian 1.9.14, multi-`.asar` startup, and in-process IPC latency tables below are historical **in-process thread baseline** measurements (Rust 1.95) kept separate from per-document process metrics.
 
 | Metric | Verve Electron | Electron 39.8.10 | Difference |
 |---|---:|---:|---|
-| Runtime binary footprint | **38.37 MiB** (v0.1.0) / **44.79 MiB** (v2 + JIT v2 & N-API) | 325.63 MiB (74 files) | **7.3×–8.5× smaller** |
+| Runtime binary footprint | **50.89 MiB** (v39.2.0-verve.5, `renderer-process`) / **44.79 MiB** (v2 thread) | 325.63 MiB (74 files) | **6.4×–7.3× smaller** |
 | Obsidian 1.9.14 total app footprint | **65.80 MiB** | 353.06 MiB | **5.4× smaller (−81.4%)** |
 | Obsidian 1.9.14 startup to note ready (median of 5) | **561 ms** (best 545 ms) | 668 ms | **16.0% faster** |
 | Obsidian 1.9.14 idle memory | **249.6 MiB** | 436.9 MiB | **43% less RAM** |
@@ -236,7 +252,7 @@ Measured on Windows 10 x64 (Ryzen 9 7950X, Rust 1.95, median of 5 runs; full met
 
 > Note: Native JIT v2 codegen currently targets `x86_64` and falls back cleanly to the T0 interpreter on `aarch64`.
 
-## Known Limitations (v0.2.1 / v39.2.0-verve.4 / browser v0.2.0)
+## Known Limitations (v0.2.1 / v39.2.0-verve.5 / browser v0.2.0)
 
 - **JIT v2 AArch64 codegen**: T1/T2 native code generation currently targets `x86_64`; `aarch64` builds run safely on the T0 interpreter until AArch64 codegen lands.
 - **Chromium-only features**: WebRTC, `printToPDF`, `desktopCapturer`, Chrome extensions, `<webview>`, Widevine/DRM, and Chrome DevTools Protocol remain out of scope (`WebGL 1/2` and `WebGPU` are enabled in `verve-browser` and opt-in via `verve-dom`'s `gpu` feature; use `VERVE_TRACE_STARTUP` and `VERVE_JS_PROFILE` for profiling, see [docs/electron/perf.md](docs/electron/perf.md)).

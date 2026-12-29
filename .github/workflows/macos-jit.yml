@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: dtolnay/rust-toolchain@1.99.1
       - name: Boa JIT compiler crates (boa_masm, boa_mir, boa_regex)
         working-directory: crates/boa
         run: |
@@ -84,7 +84,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: dtolnay/rust-toolchain@1.99.1
       - name: DOM, React and security regressions
         run: cargo test --locked -p verve-dom --no-fail-fast
 
@@ -97,7 +97,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: dtolnay/rust-toolchain@1.99.1
       - name: Cache permissions and worker inheritance
         run: cargo test --locked -p verve --lib code_cache::tests -- --test-threads=1
 
@@ -110,7 +110,7 @@ jobs:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
       - name: Install Rosetta
@@ -129,7 +129,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: dtolnay/rust-toolchain@1.99.1
       - name: POSIX directory descriptors and atomic storage writes
         run: cargo test --release -p verve --test fs
       - name: Boa JIT compiler & backend tests on aarch64 (non-zero guard)

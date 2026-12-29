@@ -18,7 +18,7 @@ on:
       rune:
         description: "Also build and verify the standalone Rune Windows x64 artifact"
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -91,7 +91,7 @@ jobs:
             echo "::error::browser manifest version '$manifest_version' does not match release version '$VERSION'"
             exit 1
           fi
-      - uses: dtolnay/rust-toolchain@1.98
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
       - name: Linux system libraries
@@ -156,7 +156,7 @@ jobs:
   rune:
     name: Rune (win32-x64)
     needs: meta
-    if: github.event_name == 'workflow_dispatch' && inputs.rune
+    if: github.event_name == 'push' || inputs.rune
     runs-on: windows-latest
     env:
       VERSION: ${{ needs.meta.outputs.version }}
@@ -219,16 +219,23 @@ jobs:
 
   package:
     name: Build checksums
-    needs: [meta, build]
+    needs: [meta, build, rune]
+    if: always() && needs.build.result == 'success' && (needs.rune.result == 'success' || needs.rune.result == 'skipped')
     runs-on: ubuntu-22.04
     env:
       VERSION: ${{ needs.meta.outputs.version }}
+      INCLUDE_RUNE: ${{ needs.rune.result == 'success' }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           pattern: browser-*
           path: assets
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        if: needs.rune.result == 'success'
+        with:
+          name: rune-win32-x64
+          path: rune-assets
       - name: Verify platform archives and generate checksums
         run: |
           cd assets
@@ -238,6 +245,11 @@ jobs:
             "$prefix-darwin-x64.tar.gz" "$prefix-darwin-arm64.tar.gz"
             "$prefix-linux-x64.tar.gz" "$prefix-linux-arm64.tar.gz"
           )
+          if [ "$INCLUDE_RUNE" = true ]; then
+            rune_archive="verve-browser-rune-v${VERSION}-win32-x64.zip"
+            cp "../rune-assets/$rune_archive" "$rune_archive"
+            archives+=("$rune_archive")
+          fi
           for archive in "${archives[@]}"; do
             if [ ! -s "$archive" ]; then
               echo "::error::missing or empty platform archive: $archive"
@@ -251,6 +263,7 @@ jobs:
           name: browser-release-assets
           path: |
             assets/verve-browser-v*
+            assets/verve-browser-rune-v*
             assets/SHASUMS256.txt
           if-no-files-found: error
 
@@ -286,17 +299,27 @@ jobs:
           notes=$(cat <<EOF
           ## Verve Browser v${VERSION}
 
-          Standalone pure-Rust multi-tab web browser built directly on \`verve\` (JIT v2), \`verve-dom\`, \`verve-layout\`, \`verve-page\`, \`verve-gpu\` (WebGL 1/2 & WebGPU), and GPUI — zero Chromium, zero Electron dependencies.
+          Standalone pure-Rust GPU-accelerated multi-tab web browser built directly on \`verve\` (JIT v2 + Immix GC), \`verve-dom\`, \`verve-layout\`, \`verve-page\`, and \`verve-gpu\` (WebGL 1/2 & WebGPU) — zero Chromium, zero Electron dependencies. Ships both the six-platform GPUI desktop browser and the Windows x64 Rune frontend.
 
           ### Highlights
-          - **SVG gradients**: Incremental repaint and dependency tracking for gradient transform changes, with conservative fallbacks.
-          - **White-flash correction**: Corrected a page rendering issue that could cause white flashes during scrolling.
-          - **Hidden-tab memory**: Freeze hidden tabs and trim transient caches to reduce retained resources.
-          - **Rounded-group scrolling**: Reuse eligible clipped rounded-group content while scrolling within supported bounds.
-          - **Attribute updates**: Writing the same ARIA or data attribute value still notifies observers without invalidating style.
+          - **Per-Document Renderer Processes by Default (\`renderer-process\`)**: Both GPUI and Rune release builds isolate each loaded external document in its own child process of the same executable (provides crash isolation, not an OS permission sandbox; in-process thread builds remain available as an explicit compile-time fallback).
+          - **Verve Browser Rune (Windows x64)**: Now published alongside GPUI as \`verve-browser-rune-v${VERSION}-win32-x64.zip\` with shared browser controls and headless \`--demo --cpu --snap\` capture.
+          - **Customizable Chrome & Native Identity**: Dockable left/top/right panels (\`Ctrl+Shift+U\`) via \`verve-browser-components\`, plus embedded Windows \`VERSIONINFO\` displaying **Verve Browser** in the taskbar, Alt+Tab, and Task Manager.
+          - **JS Engine, GC & Rendering**: Boa T2 JIT now compiles \`for...in\`, strict-mode read-only \`arguments\`, and \`hasOwnProperty\` / \`Object.hasOwn\` with hardened polymorphic native-call feedback; merged \`collect_gc\` heap scans with heavy-frame deferral; VRP9 tile delta compression; scroll-offset preservation on deferred SVG repaints; dependency-tracked SVG gradient repaints; viewport-edge rounded-card reuse; same-value ARIA/data fast path; hidden-tab freezing and cache trimming.
+          - **Compile-Time Web/Node Split**: Browser builds no longer pull in Node host modules implicitly; the minimal headless web kernel (\`small\` profile, win32-x64) is **18.20 MiB** (**7.10 MiB** ZIP), or **20.15 MiB** (**7.98 MiB** ZIP) with PNG output.
+
+          ### Benchmarks (Windows x64, JIT v2 + \`renderer-process\`)
+          - **Shipping Binary Sizes (win32-x64)**: \`verve-browser.exe\` **54.74 MiB**; \`verve-browser-rune.exe\` **77.88 MiB**.
+          - **Public GitHub Homepage (shipping \`opt-level="s"\` release binary, 1280×800, web fonts, 3 rounds × first/repeat, 3 processes/round)**:
+            - First visit median: commit **1,087 ms**, first text **2,637 ms**, load **5,554 ms**, large text **8,505 ms** (paired \`opt-level=3\` v19 runs: load **4,730 ms**, large text **6,710 ms**).
+            - Repeat visit (same process) median: commit **333 ms**, first text **832 ms**, load **1,984 ms**, large text **4,937 ms** (paired \`opt-level=3\` v19 runs: load **1,718 ms**, large text **4,082 ms**).
+            - Process-tree peak commit median: **518.62 MiB**. In 4-tab GPUI desktop window comparisons (\`docs/renderer-process-performance.zh-CN.md\`), process isolation lowers idle commit by **23–33 MiB** and peak commit by **29–44 MiB**, while per-document process startup and revisits still carry extra cross-process CPU overhead.
+          - **Offline GitHub DOM & CSS Suite (13/13 full-parity checks passed, 0 full-tree rebuilds, shipping \`opt-level="s"\` binary)**: width resize **11.16 ms**, height **2.80 ms**, both **11.02 ms**, cross-breakpoint **20.74 ms**, class toggle **0.23 ms**, paint-only **1.24 ms**, geometry mutation **2.71 ms**.
+          - **Offline JS Framework Updates (Boa T2 JIT, paired AB/BA)**: React **−34.5%** (\`140.31 → 91.86 ms\`, P95 **−27.5%**), Hydrate **−19.7% to −34.8%**, Vue **−7.6% to −9.1%**.
 
           ### Included Assets
-          - Six-platform \`verve-browser\` archives (\`verve-browser-v${VERSION}-<platform>-<arch>.zip|.tar.gz\`)
+          - Six-platform GPUI \`verve-browser\` archives (\`verve-browser-v${VERSION}-<platform>-<arch>.zip|.tar.gz\`)
+          - Windows x64 Rune archive (\`verve-browser-rune-v${VERSION}-win32-x64.zip\`)
           - \`SHASUMS256.txt\`
           EOF
           )
