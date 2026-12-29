@@ -147,10 +147,57 @@ jobs:
         if: matrix.platform == 'win32'
         shell: pwsh
         run: Compress-Archive -Path stage/* -DestinationPath "$env:ARCHIVE"
+      - name: Build Windows Setup installers (online + offline)
+        if: matrix.platform == 'win32'
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p verve-setup --target ${{ matrix.target }}
+          $stub = "target/${{ matrix.target }}/release/verve-setup.exe"
+          $online = "VerveBrowserSetup-v$env:VERSION-win32-${{ matrix.arch }}.exe"
+          $offline = "VerveBrowserSetup-v$env:VERSION-win32-${{ matrix.arch }}-offline.exe"
+          Copy-Item -LiteralPath $stub -Destination $online
+          & scripts/pack-offline-setup.ps1 -Stub $stub -Zip $env:ARCHIVE -Version $env:VERSION -Edition gpui -Out $offline
+          $onlineSize = (Get-Item -LiteralPath $online).Length
+          $offlineSize = (Get-Item -LiteralPath $offline).Length
+          "$online : $onlineSize bytes" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "$offline : $offlineSize bytes" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+      - name: Smoke test Windows Setup installer
+        if: matrix.platform == 'win32' && matrix.smoke
+        shell: pwsh
+        run: |
+          cargo test --locked -p verve-setup
+          $online = "VerveBrowserSetup-v$env:VERSION-win32-${{ matrix.arch }}.exe"
+          $offline = "VerveBrowserSetup-v$env:VERSION-win32-${{ matrix.arch }}-offline.exe"
+          $smokeDir = Join-Path ([System.IO.Path]::GetTempPath()) "verve-setup-ci-smoke"
+          if (Test-Path -LiteralPath $smokeDir) { Remove-Item -LiteralPath $smokeDir -Recurse -Force }
+          & "./$offline" --silent --dir $smokeDir --no-launch --no-system-integration | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "Offline installer smoke install failed with exit code $LASTEXITCODE" }
+          $installedExe = Join-Path $smokeDir "verve-browser.exe"
+          $actual = (& $installedExe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -cne "verve-browser $env:VERSION") {
+            throw "Unexpected installed browser version: $actual"
+          }
+          $uninstaller = Join-Path $smokeDir "VerveSetup.exe"
+          if (-not (Test-Path -LiteralPath $uninstaller)) { throw "Missing installed VerveSetup.exe" }
+          $stubLen = (Get-Item -LiteralPath $online).Length
+          $uninstLen = (Get-Item -LiteralPath $uninstaller).Length
+          if ($uninstLen -ne $stubLen) { throw "Uninstaller copy was not stripped of offline trailer ($uninstLen != $stubLen)" }
+          & "./$online" --silent --uninstall --dir $smokeDir --no-system-integration | Out-Host
+          if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $smokeDir)) {
+            throw "Offline installer smoke uninstall failed"
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: browser-${{ matrix.platform }}-${{ matrix.arch }}
           path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'win32'
+        with:
+          name: browser-setup-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            VerveBrowserSetup-v${{ needs.meta.outputs.version }}-win32-${{ matrix.arch }}.exe
+            VerveBrowserSetup-v${{ needs.meta.outputs.version }}-win32-${{ matrix.arch }}-offline.exe
           if-no-files-found: error
 
   rune:
@@ -242,6 +289,10 @@ jobs:
           prefix="verve-browser-v${VERSION}"
           archives=(
             "$prefix-win32-x64.zip" "$prefix-win32-arm64.zip"
+            "VerveBrowserSetup-v${VERSION}-win32-x64.exe"
+            "VerveBrowserSetup-v${VERSION}-win32-x64-offline.exe"
+            "VerveBrowserSetup-v${VERSION}-win32-arm64.exe"
+            "VerveBrowserSetup-v${VERSION}-win32-arm64-offline.exe"
             "$prefix-darwin-x64.tar.gz" "$prefix-darwin-arm64.tar.gz"
             "$prefix-linux-x64.tar.gz" "$prefix-linux-arm64.tar.gz"
           )
@@ -264,6 +315,7 @@ jobs:
           path: |
             assets/verve-browser-v*
             assets/verve-browser-rune-v*
+            assets/VerveBrowserSetup-v*
             assets/SHASUMS256.txt
           if-no-files-found: error
 
@@ -324,6 +376,7 @@ jobs:
           - **Offline JS Framework Updates (Boa T2 JIT, paired AB/BA)**: React **−34.5%** (\`140.31 → 91.86 ms\`, P95 **−27.5%**), Hydrate **−19.7% to −34.8%**, Vue **−7.6% to −9.1%**.
 
           ### Included Assets
+          - Windows native installers with Verve brand animations & Default Browser registration (\`VerveBrowserSetup-v${VERSION}-win32-{x64,arm64}.exe\` online & \`-offline.exe\` self-contained)
           - Six-platform GPUI \`verve-browser\` archives (\`verve-browser-v${VERSION}-<platform>-<arch>.zip|.tar.gz\`)
           - Windows x64 Rune archive (\`verve-browser-rune-v${VERSION}-win32-x64.zip\`)
           - \`SHASUMS256.txt\`

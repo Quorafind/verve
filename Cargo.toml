@@ -21,6 +21,7 @@ members = [
     "crates/verve-webview",
     "crates/verve-browser-components",
     "crates/verve-browser",
+    "crates/verve-setup",
     "crates/verve-electron",
     "crates/verve-gpui",
     "crates/verve-layout",

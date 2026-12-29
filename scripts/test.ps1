@@ -177,10 +177,11 @@ $ModuleCatalog = [ordered]@{
     }
     browser = [ordered]@{
         summary  = "Standalone multi-tab zero-trust browser shell (verve-browser)"
-        sources  = "crates/verve-browser/, crates/verve-browser-components/"
+        sources  = "crates/verve-browser/, crates/verve-browser-components/, crates/verve-setup/"
         features = [ordered]@{
             window      = "Rune headless window scripts, screenshots, and frontend unit tests"
             components  = "Browser layout, GPUI, Electron feature on/off, and headless Rune"
+            setup       = "Verve Browser native installer unit & E2E tests (verve-setup)"
             tabs        = "Multi-tab lifecycle, switching/closing, background discard policy, and history"
             policy      = "Address bar URL normalization, disallowed scheme blocking, cookies, proxy, sandbox"
             guest       = "WebPageGuest isolate lifecycle, media integration, FOUC, and code cache"
@@ -551,6 +552,7 @@ function Get-FeatureSteps {
                 }
                 "guest"     { return @((New-Step -CargoArgs @("-p", "verve-browser", "--lib", "page_guest::"))) }
                 "gpu-smoke" { return @((New-Step -CargoArgs @("-p", "verve-browser", "--test", "gpu_smoke"))) }
+                "setup"     { return @((New-Step -CargoArgs @("-p", "verve-setup"))) }
                 # Backwards-compatible aliases for pre-T4 sub-feature invocations.
                 "gpu"     { return @((New-Step -CargoArgs @("-p", "verve-gpu", "--lib", "--test", "gpu"))) }
                 "page"    { return @((New-Step -CargoArgs @("-p", "verve-page", "--lib", "--test", "page"))) }
@@ -741,6 +743,7 @@ function Map-PathToTargets {
         '^crates/verve-page/'                        { return @("page:") }
         '^crates/verve-webview/'                     { return @("webview:") }
         '^crates/verve-browser/(src/rune_ui/|tests/rune/|tests/rune\.rs$|tests/fixtures/rune[.-])' { return @("browser:window") }
+        '^crates/verve-setup/'                       { return @("browser:setup") }
         '^crates/verve-browser/'                     { return @("browser:") }
         '^crates/boa/core/heap/'                     { return @("boa:heap") }
         '^crates/boa/core/mir/'                      { return @("boa:mir") }

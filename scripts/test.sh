@@ -158,9 +158,10 @@ webview     GPUI webview component: DomView, AppRegion, keymap, frame_stats, scr
             - plan         DisplayList viewport planning, text measurer, font names, and bench helpers
 
 browser     Standalone multi-tab zero-trust browser shell (verve-browser)
-            sources: crates/verve-browser/, crates/verve-browser-components/
+            sources: crates/verve-browser/, crates/verve-browser-components/, crates/verve-setup/
             - window       Rune headless window scripts, screenshots, and frontend unit tests
             - components   Browser layout, GPUI, Electron feature on/off, and headless Rune
+            - setup        Verve Browser native installer unit & E2E tests (verve-setup)
             - tabs         Multi-tab lifecycle, switching/closing, background discard policy, and history
             - policy       Address bar URL normalization, disallowed scheme blocking, cookies, proxy, sandbox
             - guest        WebPageGuest isolate lifecycle, media integration, FOUC, and code cache
@@ -472,6 +473,9 @@ queue_feature() {
         browser:gpu-smoke)
             add_step "-p verve-browser --test gpu_smoke"
             ;;
+        browser:setup)
+            add_step "-p verve-setup"
+            ;;
         browser:gpu)
             add_step "-p verve-gpu --lib --test gpu"
             ;;
@@ -660,6 +664,7 @@ map_path_to_targets() {
         crates/verve-webview/*)                  mapped=("webview:") ;;
         crates/verve-browser/src/rune_ui/*|crates/verve-browser/tests/rune/*|crates/verve-browser/tests/rune.rs|crates/verve-browser/tests/fixtures/rune[.-]*)
             mapped=("browser:window") ;;
+        crates/verve-setup/*)                    mapped=("browser:setup") ;;
         crates/verve-browser/*)                  mapped=("browser:") ;;
         crates/boa/core/heap/*)                  mapped=("boa:heap") ;;
         crates/boa/core/mir/*)                   mapped=("boa:mir") ;;
