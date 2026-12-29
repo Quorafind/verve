@@ -42,6 +42,7 @@ windows = { version = "0.62", features = [
 find-msvc-tools = "0.1.11"
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging"] }
 gpui = { git = "https://github.com/Quorafind/gpui", rev = "156ab9d44f90f732703f4a99cee0c07a3ac12875", default-features = false, features = ["test-support"] }
 
 [package.metadata.docs.rs]

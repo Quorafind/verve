@@ -11,7 +11,7 @@ default = ["gpui", "png", "svg-filters", "verve-page/image-codecs", "verve-dom/w
 png = ["image/png"]
 svg = ["verve-layout/svg"]
 svg-filters = ["svg", "image/png", "verve-layout/svg-images"]
-gpui = ["dep:gpui", "svg"]
+gpui = ["dep:gpui", "svg", "dep:gpui_renderer_d3d11", "dep:raw-window-handle"]
 renderer-process = ["verve-layout/renderer-process", "gpui_renderer_d3d11?/compact-image-atlas"]
 gpu-video = ["dep:gpui_renderer_d3d11", "verve-page/media"]
 
@@ -27,6 +27,7 @@ image = { workspace = true }
 web-time = "1.1"
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = { version = "0.6", optional = true }
 gpui_renderer_d3d11 = { git = "https://github.com/Quorafind/gpui", rev = "156ab9d44f90f732703f4a99cee0c07a3ac12875", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader"] }
 windows-core = "0.62.2"

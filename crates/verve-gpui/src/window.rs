@@ -65,16 +65,47 @@ pub(crate) struct Window {
     asked: Rc<Cell<Option<Instant>>>,
     /// The regions the last display list had, to see when they change.
     listed: RefCell<Vec<AppRegion>>,
-    /// The token of the frame asked for the page and not sent yet; 0 for none.
-    frame_asked: Rc<Cell<u64>>,
-    /// The last token given.
-    frame_token: Cell<u64>,
+    frames: Rc<FrameRequests>,
     /// When the page first asked for a frame while the window was not drawn: Electron runs such a
     /// page at 60 Hz until its first paint, then once a second.
     undrawn_since: Cell<Option<Instant>>,
     /// When the next frame of an undrawn window is due: frames keep the display's pace by
     /// deadlines, not by a sleep after each, so the page's own time does not stretch the period.
     frame_due: Rc<Cell<Instant>>,
+}
+
+/// 隐藏时定时器可以连续送帧。GPUI 只需保留一个等待实际显示的回调，
+/// 恢复时由它接手当前请求，不能让过期回调清掉更新的请求。
+#[derive(Default)]
+struct FrameRequests {
+    latest: Cell<u64>,
+    pending: Cell<Option<u64>>,
+    queued: Cell<bool>,
+}
+
+impl FrameRequests {
+    fn request(&self) -> Option<(u64, bool)> {
+        if self.pending.get().is_some() {
+            return None;
+        }
+        let token = self.latest.get().wrapping_add(1);
+        self.latest.set(token);
+        self.pending.set(Some(token));
+        Some((token, !self.queued.replace(true)))
+    }
+
+    fn presented(&self) -> bool {
+        self.queued.set(false);
+        self.pending.take().is_some()
+    }
+
+    fn timed(&self, token: u64) -> bool {
+        if self.pending.get() != Some(token) {
+            return false;
+        }
+        self.pending.set(None);
+        true
+    }
 }
 
 /// What a window needs to be made.
@@ -245,8 +276,7 @@ pub(crate) async fn open(
         reporter,
         asked,
         listed: RefCell::default(),
-        frame_asked: Rc::default(),
-        frame_token: Cell::new(0),
+        frames: Rc::default(),
         undrawn_since: Cell::new(None),
         frame_due: Rc::new(Cell::new(Instant::now())),
     };
@@ -332,7 +362,9 @@ impl Window {
         // is borrowed or quitting) and when GPUI shuts down: the main process hears of it, and
         // the shell forgets the window.
         let (gone, inbox) = (Rc::clone(&self.reporter), inbox_for_gone.clone());
+        let frames = Rc::clone(&self.frames);
         self.native.on_destroy(Rc::new(move || {
+            frames.pending.set(None);
             gone.close();
             inbox.push_item(Item::Gone(id));
         }));
@@ -507,37 +539,38 @@ impl Window {
     /// 60 Hz for its first `FIRST_PAINT` and once a second after; a page that does not throttle
     /// runs at 60 Hz. A window that is drawn takes over at once through `on_next_frame`.
     pub fn ask_frame(&self, throttled: bool, cx: &mut AsyncApp) {
-        if self.frame_asked.get() != 0 {
+        let Some((token, queue)) = self.frames.request() else {
             return;
-        }
-        let token = self.frame_token.get() + 1;
-        self.frame_token.set(token);
-        self.frame_asked.set(token);
-        let (asked, reporter) = (Rc::clone(&self.frame_asked), Rc::clone(&self.reporter));
-        let send = move || {
-            if asked.replace(0) == token {
-                // The page reads its own clock: the one `performance.now()` is on.
-                reporter.input(ToRendererInput::Frame { now: 0. });
-            }
         };
-        let (still, native) = (Rc::clone(&self.frame_asked), Rc::clone(&self.native));
+        let (frames, native) = (Rc::clone(&self.frames), Rc::clone(&self.native));
+        let reporter = Rc::clone(&self.reporter);
+        let send = move || {
+            reporter.input(ToRendererInput::Frame { now: 0. });
+        };
         let since = self.undrawn_since.get().unwrap_or_else(|| {
             let now = Instant::now();
             self.undrawn_since.set(Some(now));
             now
         });
-        let on_frame = send.clone();
-        let done = self.handle.update(cx, move |_, window, _| {
-            window.on_next_frame(move |_, _| on_frame());
-        });
-        if done.is_err() {
-            self.frame_asked.set(0);
-            return;
+        if queue {
+            let on_frame = send.clone();
+            let asked = Rc::clone(&frames);
+            let done = self.handle.update(cx, move |_, window, _| {
+                window.on_next_frame(move |_, _| {
+                    if asked.presented() {
+                        on_frame();
+                    }
+                });
+            });
+            if done.is_err() {
+                frames.presented();
+                return;
+            }
         }
         let due = Rc::clone(&self.frame_due);
         let mut deadline = due.get().max(Instant::now());
         cx.spawn(async move |cx| {
-            while still.get() == token {
+            while frames.pending.get() == Some(token) {
                 let look = native.observe();
                 let undrawn = !look.visible || look.minimized;
                 let slow = throttled && since.elapsed() > FIRST_PAINT;
@@ -547,8 +580,11 @@ impl Window {
                     deadline.saturating_duration_since(Instant::now())
                 };
                 crate::frame_timer::sleep(wait, cx).await;
+                if frames.pending.get() != Some(token) {
+                    return;
+                }
                 let look = native.observe();
-                if still.get() == token && (!look.visible || look.minimized) {
+                if (!look.visible || look.minimized) && frames.timed(token) {
                     // The next is a period after this one was due, or after now when this one
                     // is late: missed periods are skipped, not caught up in a burst.
                     let (now, next) = (Instant::now(), deadline + FRAME_PERIOD);
@@ -682,6 +718,7 @@ impl Window {
 
     /// The window goes without asking, and the main process is told once.
     pub fn destroy(self, cx: &mut AsyncApp) {
+        self.frames.pending.set(None);
         self.native.release();
         // An error is a window GPUI already dropped: it is gone, as was asked.
         let _ = self
@@ -745,4 +782,38 @@ pub(crate) fn primary(cx: &AsyncApp) -> Option<Display> {
         .position(|display| display.primary)
         .unwrap_or(0);
     displays.into_iter().nth(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameRequests;
+
+    #[test]
+    fn hidden_ticks_share_one_callback_until_the_window_returns() {
+        let frames = FrameRequests::default();
+        for i in 0..600 {
+            let (token, queue) = frames.request().unwrap();
+            assert_eq!(queue, i == 0);
+            assert_eq!(frames.request(), None);
+            assert!(frames.timed(token));
+        }
+        let (current, queue) = frames.request().unwrap();
+        assert!(!queue);
+        assert!(!frames.timed(current - 1));
+        assert!(frames.presented());
+        assert!(!frames.timed(current));
+        assert!(frames.request().unwrap().1);
+    }
+
+    #[test]
+    fn a_late_frame_after_a_hidden_tick_does_not_send_twice() {
+        let frames = FrameRequests::default();
+        let (first, _) = frames.request().unwrap();
+        assert!(frames.timed(first));
+        assert!(!frames.presented());
+        let (next, queue) = frames.request().unwrap();
+        assert!(queue);
+        assert!(!frames.timed(first));
+        assert!(frames.timed(next));
+    }
 }

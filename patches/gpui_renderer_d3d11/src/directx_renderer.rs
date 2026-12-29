@@ -324,7 +324,6 @@ impl D3D11Renderer {
     }
 
     /// Submits recorded commands to the GPU without waiting for them.
-    #[cfg(any(test, feature = "headless-renderer"))]
     pub(crate) fn flush(&self) {
         if let Some(devices) = &self.devices {
             unsafe { devices.device_context.Flush() };
@@ -703,22 +702,26 @@ impl D3D11Renderer {
     }
 
     /// Resizes the render target, requesting device recovery if the resize fails.
-    pub fn resize(&mut self, new_size: Size<DevicePixels>) {
-        if let Err(error) = self.try_resize(new_size) {
+    pub(crate) fn resize_window(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
+        self.try_resize(new_size).inspect_err(|error| {
             log::error!("Failed to resize renderer, invalidating devices: {error}");
             // The vsync thread must recreate the devices because the window lost its render target.
             self.invalidate_devices.store(true, Ordering::Release);
-        }
+        })
     }
 
     pub(crate) fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         let width = new_size.width.0.max(1) as u32;
         let height = new_size.height.0.max(1) as u32;
-        if self.width == width && self.height == height {
+        if self.width == width
+            && self.height == height
+            && self
+                .resources
+                .as_ref()
+                .is_some_and(|r| r.render_target.is_some())
+        {
             return Ok(());
         }
-        self.width = width;
-        self.height = height;
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -746,6 +749,8 @@ impl D3D11Renderer {
         }
 
         resources.recreate_resources(devices, width, height)?;
+        self.width = width;
+        self.height = height;
 
         unsafe {
             devices.device_context.OMSetRenderTargets(

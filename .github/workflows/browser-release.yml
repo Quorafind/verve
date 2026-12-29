@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Browser release version without leading 'browser-v' (e.g. 0.2.0)"
+        description: "Browser release version without leading 'browser-v' (e.g. 0.2.1)"
         required: true
-        default: "0.2.0"
+        default: "0.2.1"
       rune:
         description: "Also build and verify the standalone Rune Windows x64 artifact"
         type: boolean
@@ -300,6 +300,12 @@ jobs:
           ## Verve Browser v${VERSION}
 
           Standalone pure-Rust GPU-accelerated multi-tab web browser built directly on \`verve\` (JIT v2 + Immix GC), \`verve-dom\`, \`verve-layout\`, \`verve-page\`, and \`verve-gpu\` (WebGL 1/2 & WebGPU) — zero Chromium, zero Electron dependencies. Ships both the six-platform GPUI desktop browser and the Windows x64 Rune frontend.
+
+          ### What's New in v${VERSION}
+          - **Fixed Inline Link & Element Interaction Under \`renderer-process\`**: Layout hit testing (\`verve-layout\`) now resolves shaped glyph runs back to their owning inline elements (\`<a>\`, \`<span>\`, nested \`<a><b>\`, pseudo-elements) while respecting \`pointer-events: none\`, stacking order, and text-shadow exclusion; cross-process frame projection now forwards inline text hitboxes, cursors, and \`HostSnapshot\` link metadata to both GPUI and Rune hosts.
+          - **Bottom-Left Loading Status & Hover Link Overlay (GPUI + Rune)**: Displays hovered link destinations with top priority and honest DOM load-milestone progress (\`Waiting for <host>…\` → \`Loading <host>…\` → \`Finishing <host>…\`) during external page loads across main viewports, Peek cards, and Little windows without intercepting clicks.
+          - **Hidden-Window Commit Memory Reclamation (Round 21)**: Shared GPUI \`DomView\` visibility reclamation drops derived paint plans, hitboxes, and rebuildable textures while hidden/minimized; Windows D3D11 native windows shrink swap-chain/depth targets to 1×1 while hidden and rebuild seamlessly on show/readback.
+          - **Renderer-Process Interaction E2E Guard**: Added offline multi-process E2E test suite (\`renderer_process_interaction\`) verifying inline navigation bars, \`onclick\` / \`addEventListener\`, \`pointer-events: none\` overlays, form typing, post-scroll inline navigation, and bottom-left status transitions.
 
           ### Highlights
           - **Per-Document Renderer Processes by Default (\`renderer-process\`)**: Both GPUI and Rune release builds isolate each loaded external document in its own child process of the same executable (provides crash isolation, not an OS permission sandbox; in-process thread builds remain available as an explicit compile-time fallback).

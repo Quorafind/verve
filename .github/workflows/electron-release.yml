@@ -17,7 +17,7 @@ on:
       build:
         description: "N of the version 39.2.0-verve.N (a positive whole number)"
         required: true
-        default: "5"
+        default: "6"
       renderer_process:
         description: "Build with per-document renderer processes (default); uncheck for in-process thread fallback"
         type: boolean
@@ -274,6 +274,10 @@ jobs:
           ## Verve Electron v${VERSION}
 
           Drop-in Electron 39.2.0 replacement powered by Rust, standalone Verve JIT v2 (T0/T1/T2 Cranelift + Immix GC), N-API v10, GPUI 0.3, and per-document renderer processes — **50.89 MiB** single binary on Windows x64 (6.4× smaller than Electron 39.8.10), zero Chromium.
+
+          ### What's New in v${VERSION}
+          - **Hidden-Window Commit Memory Optimization (Round 21)**: Shared GPUI \`DomView\` visibility reclamation + Windows D3D11 native 1×1 hidden-target shrinking + hidden-window frame-callback deduplication. In paired 6-window Windows x64 JIT + \`renderer-process\` measurements (\`docs/renderer-process-performance.zh-CN.md\`), 6-window process-tree private commit drops **143.25 → 114.63 MiB (−28.59 MiB)**, host commit drops **109.80 → 81.16 MiB (−28.64 MiB)**, per-added-window host commit drops **4.31 → 0.25 MiB**, and Job peak commit drops **144.49 → 115.86 MiB (−28.62 MiB)** while preserving seamless show/restore and \`capturePage\` readback.
+          - **Fixed Inline Link & Element Interaction Under \`renderer-process\`**: Restored inline text hit testing (\`<a>\`, \`<span>\`, \`document.elementFromPoint\`) and cross-process host hitbox/cursor/link projection shared between Verve Browser and Verve Electron renderer processes.
 
           ### Highlights
           - **Per-Document Renderer Processes by Default (\`renderer-process\`)**: Each loaded Electron window document now runs in its own child process of the same executable (crash isolation; not an OS permission sandbox). In-process renderer threads remain available via \`--no-default-features --features jit\` as an explicit compile-time fallback.

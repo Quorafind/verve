@@ -8971,7 +8971,7 @@ dependencies = [
 
 [[package]]
 name = "verve-browser"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "arc-swap",
  "async-channel",
@@ -9174,6 +9174,7 @@ dependencies = [
  "gpui_platform",
  "gpui_renderer_d3d11",
  "image",
+ "raw-window-handle",
  "skrifa 0.36.0",
  "tiny-skia 0.11.4",
  "url",

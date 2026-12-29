@@ -382,6 +382,8 @@ pub enum Shown {
 /// What a window draws: the page as it was last published.
 pub struct DomView {
     state: Rc<RefCell<DomState>>,
+    /// 跟随当前宿主窗口。视图转移或销毁时一并取消旧窗口的监听。
+    presentation: Option<(gpui::WindowId, gpui::Subscription)>,
     /// What shows where the page has no background of its own: `None` is a transparent window.
     background: Option<Rgba>,
     regions: Vec<AppRegion>,
@@ -416,6 +418,7 @@ impl DomView {
         };
         let mut view = Self {
             state: Rc::new(RefCell::new(state)),
+            presentation: None,
             background: None,
             regions: Vec::new(),
             drawn: None,
@@ -603,6 +606,40 @@ impl DomView {
     /// pixmap cache once a foreground page has settled idle, without altering the visible frame.
     pub fn trim_idle_caches(&mut self, window: &mut Window) {
         self.state.borrow_mut().pictures.trim_idle_now(window);
+    }
+
+    fn sync_presentation(&mut self, window: &mut Window) -> bool {
+        let mut state = self.state.borrow_mut();
+        let visible = window.is_visible();
+        if !visible {
+            state.plan = None;
+        }
+        state.pictures.set_visibility(visible, window)
+    }
+
+    fn observe_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = window.window_handle().window_id();
+        if self
+            .presentation
+            .as_ref()
+            .is_some_and(|(seen, _)| *seen == id)
+        {
+            return;
+        }
+        // 初始隐藏的窗口不一定收到可见性变更事件。仍保留预布局和宿主首绘回调。
+        crate::observe_window_buffers(window);
+        self.sync_presentation(window);
+        let subscription = cx.observe_window_visibility(window, |view, visibility, window, cx| {
+            let had_images = view.sync_presentation(window);
+            if visibility.is_visible() {
+                // 静态页面可能没有下一次发布。使用最新的清单、图片和视频重建首帧。
+                window.refresh();
+                cx.notify();
+            } else if had_images {
+                HiddenWindows::schedule(window, cx);
+            }
+        });
+        self.presentation = Some((id, subscription));
     }
 
     /// Releases all GPU atlas textures and cached paint/snapshot trees held by this view (e.g.
@@ -816,8 +853,38 @@ pub fn white() -> Rgba {
     rgb(0x00ff_ffff)
 }
 
+/// 分屏中多个视图共享一个窗口，合并同轮隐藏通知。关闭窗口时也要移除待办。
+#[derive(Default)]
+struct HiddenWindows(std::collections::HashSet<gpui::WindowId>);
+
+impl gpui::Global for HiddenWindows {}
+
+impl HiddenWindows {
+    fn schedule(window: &Window, cx: &mut gpui::App) {
+        let handle = window.window_handle();
+        let id = handle.window_id();
+        let pending = &mut cx.default_global::<Self>().0;
+        if !pending.insert(id) {
+            return;
+        }
+        cx.defer(move |cx| {
+            cx.global_mut::<Self>().0.remove(&id);
+            let _ = handle.update(cx, |_, window, cx| {
+                if window.is_visible() {
+                    return;
+                }
+                // GPUI 延迟释放当前场景引用的纹理。退出视图借用后只更新场景，不呈现，
+                // 避免已隐藏的窗口一直等到再次显示才释放上一帧。
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        });
+    }
+}
+
 impl Render for DomView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.observe_presentation(window, cx);
         let hole = {
             let state = self.state.borrow();
             (state.popup.as_ref().map(|popup| popup.rect)).or(state.pick.as_ref().map(|p| p.rect))
@@ -887,6 +954,105 @@ mod tests {
             revision,
             ..DisplayList::default()
         })
+    }
+
+    #[cfg(feature = "renderer-process")]
+    #[gpui::test]
+    fn hidden_webview_releases_atlas_and_rebuilds_from_the_latest_tile(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::WindowVisibility::{Hidden, Visible};
+        use verve_layout::{ObjectFit, PaintItem, canvas_key};
+
+        let key = canvas_key(1, 0);
+        let tile =
+            |red| Arc::new(crate::WindowTile::new(2, 2, [0, 0, red, 255].repeat(4)).unwrap());
+        let table = |tile: &Arc<crate::WindowTile>| {
+            Arc::new(ImageTable::from_bgra_tiles([(key, Arc::clone(tile))]))
+        };
+        let first = tile(39);
+        let next = tile(211);
+        let rect = Rect::new(0., 0., 16., 16.);
+        let list = Arc::new(DisplayList {
+            revision: 7,
+            items: vec![PaintItem::Image {
+                node: 1,
+                bounds: rect,
+                clip: rect,
+                image: key,
+                fit: ObjectFit::Fill,
+                frame: 0,
+            }]
+            .into(),
+            ..Default::default()
+        });
+        let (view, cx) = cx.add_window_view(|_, _| DomView::new(None));
+        view.update(cx, |view, cx| {
+            view.show_images(table(&first));
+            view.show(Arc::clone(&list));
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.has_image_atlas_entry(&first.image));
+        });
+        cx.simulate_visibility_change(Hidden);
+        cx.update(|window, _| assert!(!window.has_image_atlas_entry(&first.image)));
+        view.update(cx, |view, cx| {
+            assert!(view.state.borrow().plan.is_none());
+            assert!(view.memory().contains(&("pages", 0)));
+            assert!(view.show_images(table(&next)));
+            assert!(Arc::ptr_eq(&view.list().unwrap(), &list));
+            let shot =
+                crate::screenshot::render_with(&list, &view.images(), (16, 16), None, &|_| None)
+                    .expect("hidden page is still available for capture");
+            assert_eq!(shot.pixel(8, 8).unwrap().red(), 211);
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(!window.has_image_atlas_entry(&next.image));
+        });
+        // 不再发布新清单或图片，恢复后的首帧也必须使用隐藏期间更新的图块。
+        for _ in 0..2 {
+            cx.simulate_visibility_change(Visible);
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(window.has_image_atlas_entry(&next.image));
+                assert!(!window.has_image_atlas_entry(&first.image));
+            });
+            cx.simulate_visibility_change(Hidden);
+            cx.update(|window, _| assert!(!window.has_image_atlas_entry(&next.image)));
+        }
+    }
+
+    #[gpui::test]
+    fn hidden_video_keeps_only_its_current_direct_frame(cx: &mut gpui::TestAppContext) {
+        use gpui::WindowVisibility::{Hidden, Visible};
+        let (view, cx) = cx.add_window_view(|_, _| DomView::new(None));
+        let frame = |seq| {
+            VideoFrameTable::new(HashMap::from([(
+                1,
+                Arc::new(verve_page::VideoFrame {
+                    seq,
+                    width: 1,
+                    height: 1,
+                    pixels: Arc::new(vec![seq as u8, 0, 0, 255]),
+                }),
+            )]))
+        };
+        view.update(cx, |v, _| assert!(v.show_live_videos(frame(1), &[])));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_visibility_change(Hidden);
+        view.update(cx, |v, _| {
+            assert_eq!(v.videos().get(1).unwrap().seq, 1);
+            for seq in 2..10 {
+                assert!(v.show_live_videos(frame(seq), &[]));
+            }
+            assert!(v.memory().contains(&("retired_bytes", 0)));
+        });
+        cx.simulate_visibility_change(Visible);
+        view.update(cx, |v, _| assert_eq!(v.videos().get(1).unwrap().seq, 9));
     }
 
     #[test]
