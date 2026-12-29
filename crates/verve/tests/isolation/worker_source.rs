@@ -435,3 +435,40 @@ fn import_scripts_supports_cross_origin_blob_and_redirected_worker_url() {
     beat(&mut mod_rt, "heard.length == 1");
     assert_eq!(js(&mut mod_rt, "heard[0]"), "TypeError");
 }
+
+#[test]
+fn blob_module_worker_imports_same_origin_hosted_module_and_reports_secure_origin() {
+    let (mut rt, pending) = realm_at("https://a.test/app/index.html");
+    js(
+        &mut rt,
+        r#"
+        const src = `
+            import { val } from 'https://a.test/app/dep.mjs';
+            postMessage([val, self.origin, self.isSecureContext].join('|'));
+        `;
+        const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+        globalThis.w = new Worker(url, { type: 'module' });
+        w.onmessage = (e) => heard.push(e.data);
+        "#,
+    );
+    let mut served = false;
+    for _ in 0..80 {
+        rt.run_workers();
+        if !served && !pending.borrow().is_empty() {
+            let (url, kind, done) = pending.borrow_mut().remove(0);
+            assert_eq!(url.as_str(), "https://a.test/app/dep.mjs");
+            assert_eq!(kind, WorkerScriptKind::SameOrigin);
+            done(Ok("export const val = 77;".to_owned().into()));
+            served = true;
+        }
+        if js(&mut rt, "heard.length") == "1" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        served,
+        "blob module worker should request dep.mjs via WorkerHost"
+    );
+    assert_eq!(js(&mut rt, "heard[0]"), "77|https://a.test|true");
+}

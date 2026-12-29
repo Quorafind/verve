@@ -307,3 +307,143 @@ fn worker_post_message_rejects_shared_array_buffer_synchronously() {
     }
     assert_eq!(js(&mut rt, "got"), "DataCloneError:12.5,-3.25");
 }
+
+#[test]
+fn worker_transfers_array_buffer_and_message_port_bidirectionally() {
+    let mut rt = Runtime::new();
+    js(
+        &mut rt,
+        r#"
+        const code = `
+            self.onmessage = (e) => {
+                const port = e.ports[0];
+                const sameRef = e.data.port === port;
+                const trusted = e.isTrusted;
+                const bytes = Array.from(new Uint8Array(e.data.buf));
+                port.onmessage = (pe) => {
+                    const out = new Uint8Array([pe.data + 1, pe.data + 2]).buffer;
+                    port.postMessage({ echoed: pe.data, sameRef, trusted, bytes });
+                    postMessage({ out }, { transfer: [out] });
+                    postMessage({ detachedInWorker: out.byteLength });
+                };
+            };
+        `;
+        const url = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+        globalThis.worker = new Worker(url);
+        globalThis.log = [];
+        const ch = new MessageChannel();
+        const buf = new Uint8Array([7, 8, 9]).buffer;
+        let badTransfer = '';
+        try { worker.postMessage(1, [{}]); } catch (e) { badTransfer = e.name; }
+        let dupTransfer = '';
+        try { worker.postMessage(1, [buf, buf]); } catch (e) { dupTransfer = e.name; }
+        log.push(badTransfer + ':' + dupTransfer);
+        worker.postMessage({ buf, port: ch.port2 }, [buf, ch.port2]);
+        log.push('mainDetached:' + buf.byteLength);
+        ch.port1.onmessage = (e) => {
+            log.push('port:' + e.data.echoed + ':' + e.data.sameRef + ':' + e.data.trusted + ':' + e.data.bytes.join(','));
+        };
+        worker.addEventListener('message', (e) => {
+            if (e.data.out) {
+                log.push('workerOut:' + Array.from(new Uint8Array(e.data.out)).join(',') + ':' + e.isTrusted);
+            } else if ('detachedInWorker' in e.data) {
+                log.push('workerDetached:' + e.data.detachedInWorker);
+            }
+        });
+        ch.port1.postMessage(41);
+        'started'
+    "#,
+    );
+    for _ in 0..80 {
+        rt.wait_for_workers(std::time::Duration::from_millis(50));
+        rt.run_workers();
+        if js(&mut rt, "log.length >= 5") == "true" {
+            break;
+        }
+    }
+    let mut items: Vec<String> = js(&mut rt, "log.join('|')")
+        .split('|')
+        .map(str::to_owned)
+        .collect();
+    items.sort();
+    assert_eq!(
+        items,
+        vec![
+            "DataCloneError:DataCloneError",
+            "mainDetached:0",
+            "port:41:true:true:7,8,9",
+            "workerDetached:0",
+            "workerOut:42,43:true",
+        ]
+    );
+    js(&mut rt, "worker.terminate()");
+}
+
+#[test]
+fn worker_global_scope_exposes_origin_is_secure_context_and_event_target() {
+    let mut rt = Runtime::new();
+    js(
+        &mut rt,
+        r#"
+        const code = `
+            let customHits = 0;
+            self.addEventListener('ping', (e) => { customHits += e.detail; }, { once: true });
+            self.dispatchEvent(new CustomEvent('ping', { detail: 5 }));
+            self.dispatchEvent(new CustomEvent('ping', { detail: 9 }));
+            postMessage([
+                self instanceof EventTarget,
+                typeof self.origin,
+                self.origin,
+                typeof self.isSecureContext,
+                customHits,
+            ].join(':'));
+        `;
+        const url = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+        globalThis.worker = new Worker(url);
+        globalThis.got = '';
+        let workerCustom = 0;
+        worker.addEventListener('custom', () => workerCustom++, { once: true });
+        worker.dispatchEvent(new Event('custom'));
+        worker.dispatchEvent(new Event('custom'));
+        globalThis.meta = (worker instanceof EventTarget) + ':' + workerCustom;
+        worker.addEventListener('message', (e) => { got = e.data; }, { once: true });
+        'started'
+    "#,
+    );
+    for _ in 0..50 {
+        rt.wait_for_workers(std::time::Duration::from_millis(50));
+        rt.run_workers();
+        if js(&mut rt, "got.length > 0") == "true" {
+            break;
+        }
+    }
+    assert_eq!(js(&mut rt, "meta"), "true:1");
+    assert_eq!(js(&mut rt, "got"), "true:string:null:boolean:5");
+    js(&mut rt, "worker.terminate()");
+}
+
+#[test]
+fn worker_runtime_exception_dispatches_trusted_error_event() {
+    let mut rt = Runtime::new();
+    js(
+        &mut rt,
+        r#"
+        const url = URL.createObjectURL(new Blob(['throw new Error("boom-from-worker");']));
+        globalThis.worker = new Worker(url);
+        globalThis.errInfo = '';
+        worker.onerror = (e) => {
+            errInfo = [e instanceof ErrorEvent, e.isTrusted, e.message.includes('boom-from-worker')].join(':');
+        };
+        'started'
+    "#,
+    );
+    for _ in 0..50 {
+        rt.wait_for_workers(std::time::Duration::from_millis(50));
+        rt.run_workers();
+        if js(&mut rt, "errInfo.length > 0") == "true" {
+            break;
+        }
+    }
+    assert_eq!(js(&mut rt, "errInfo"), "true:true:true");
+    js(&mut rt, "worker.terminate()");
+}

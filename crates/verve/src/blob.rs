@@ -36,10 +36,31 @@ impl BlobStore {
         }
     }
 
-    pub(crate) fn remove(&self, url: &str) {
+    /// Removes `url` only when `caller` matches the creator's origin (or when either side has no
+    /// recorded origin, preserving standalone/host calls).
+    pub(crate) fn remove_for_origin(&self, url: &str, caller: Option<&OriginValue>) {
         if let Ok(mut map) = self.inner.lock() {
-            map.remove(Self::key(url));
+            let key = Self::key(url);
+            let allowed = map
+                .get(key)
+                .is_some_and(|(_, _, stored)| origin_matches(stored.as_ref(), caller));
+            if allowed {
+                map.remove(key);
+            }
         }
+    }
+
+    pub(crate) fn bytes_for_origin(
+        &self,
+        url: &str,
+        caller: Option<&OriginValue>,
+    ) -> Option<Vec<u8>> {
+        self.inner
+            .lock()
+            .ok()?
+            .get(Self::key(url))
+            .filter(|(_, _, stored)| origin_matches(stored.as_ref(), caller))
+            .map(|(bytes, _, _)| bytes.clone())
     }
 
     pub(crate) fn get(&self, url: &str) -> Option<(Vec<u8>, String)> {
@@ -65,6 +86,16 @@ impl BlobStore {
             .ok()?
             .get(Self::key(url))
             .and_then(|(_, _, origin)| origin.clone())
+    }
+}
+
+/// Same-origin check for `blob:` URL store access: when both creator and caller have concrete
+/// origins, they must match; standalone realms without an origin remain permitted.
+fn origin_matches(stored: Option<&OriginValue>, caller: Option<&OriginValue>) -> bool {
+    match (stored, caller) {
+        (Some(OriginValue::Opaque(0)), _) | (_, Some(OriginValue::Opaque(0))) => true,
+        (Some(a), Some(b)) => a.is_same_origin(b),
+        _ => true,
     }
 }
 

@@ -45,6 +45,16 @@ impl Cloned {
         copy::out_shared(value, context).map(Self)
     }
 
+    /// Like [`Cloned::from_value`], replacing transferred `MessagePort` objects in `ports` with
+    /// index placeholders restored on the receiving side by [`Cloned::to_value_with_ports`].
+    pub(crate) fn from_value_with_ports(
+        value: &JsValue,
+        ports: &[boa_engine::JsObject],
+        context: &mut Context,
+    ) -> JsResult<Self> {
+        copy::out_with_ports(value, ports, context).map(Self)
+    }
+
     /// The clone, made again in `context`'s realm.
     ///
     /// # Errors
@@ -53,6 +63,16 @@ impl Cloned {
     /// own constructors throw on.
     pub fn to_value(&self, context: &mut Context) -> JsResult<JsValue> {
         copy::into(&self.0, context)
+    }
+
+    /// Like [`Cloned::to_value`], substituting transferred `MessagePort` placeholders with the
+    /// adopted ports in `ports`.
+    pub(crate) fn to_value_with_ports(
+        &self,
+        ports: &[boa_engine::JsObject],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        copy::into_with_ports(&self.0, ports, context)
     }
 
     /// How many elements the clone has, when it is an array; a diagnostic counts what an IPC call

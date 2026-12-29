@@ -275,6 +275,17 @@ impl Runtime {
         *shared(&self.context).worker_host.borrow_mut() = host;
     }
 
+    /// Registers a per-world document URL resolver for `new Worker(...)` so multi-frame hosts
+    /// (such as `verve-dom`) resolve relative URLs and same-origin checks against the calling
+    /// iframe's own document rather than the top-level document.
+    #[cfg(feature = "web-worker")]
+    pub fn set_worker_world_document(
+        &mut self,
+        resolver: Option<Rc<dyn Fn(crate::WorldId) -> Option<url::Url>>>,
+    ) {
+        *shared(&self.context).worker_world_document.borrow_mut() = resolver;
+    }
+
     /// Sets what hears an error nobody caught before the console does: a document's window fires
     /// its `error` event, and a listener that cancels it keeps the error from the console. An
     /// error the reporter's listeners throw goes to the console only. `None` takes it away.

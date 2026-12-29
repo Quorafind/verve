@@ -338,11 +338,23 @@ pub(crate) fn install_worker_source(runtime: &mut verve::Runtime, state: &crate:
     if !state.borrow().load.active {
         return;
     }
-    let (document, origin, fetch) = (
+    let (document, world_doc, origin, fetch) = (
+        Rc::downgrade(state),
         Rc::downgrade(state),
         Rc::downgrade(state),
         Rc::downgrade(state),
     );
+    runtime.set_worker_world_document(Some(Rc::new(move |world| {
+        world_doc.upgrade().map(|state| {
+            let state = state.borrow();
+            let doc = state
+                .load
+                .frames
+                .document_of_world(world)
+                .unwrap_or(state.dom.document);
+            state.document_base(doc)
+        })
+    })));
     runtime.set_worker_host(Some(verve::WorkerHost {
         document: Rc::new(move || document.upgrade().map(|state| state.borrow().url.clone())),
         origin: Rc::new(move |url| {

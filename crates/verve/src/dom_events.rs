@@ -34,13 +34,9 @@ use boa_heap::Trace;
 mod abort;
 mod hooks;
 mod host;
-mod host_event;
 mod invoke;
 mod window;
 mod worlds;
-
-#[cfg(feature = "web-worker")]
-pub(crate) use host_event::{address_event, finish_event};
 
 #[cfg(feature = "intl")]
 pub(crate) use abort::iterate;

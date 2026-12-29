@@ -362,6 +362,10 @@ struct Shared {
     /// What the host says of the document and its origin, and how it fetches a worker's script.
     #[cfg(feature = "web-worker")]
     worker_host: RefCell<Option<WorkerHost>>,
+    /// Optional per-world document URL resolver so iframes resolve `new Worker()` against their
+    /// own document URL and origin instead of the top-level document's.
+    #[cfg(feature = "web-worker")]
+    worker_world_document: RefCell<Option<Rc<dyn Fn(WorldId) -> Option<::url::Url>>>>,
     /// What hears an uncaught error before the console: see [`Runtime::set_error_reporter`].
     error_reporter: Cell<Option<ErrorReporter>>,
     /// HTML's "in error reporting mode": an error the reporter's own listeners throw goes to the
@@ -722,6 +726,8 @@ impl Runtime {
             jobs: microtasks,
             #[cfg(feature = "web-worker")]
             worker_host: RefCell::new(None),
+            #[cfg(feature = "web-worker")]
+            worker_world_document: RefCell::new(None),
             error_reporter: Cell::new(None),
             reporting: Cell::new(false),
             #[cfg(feature = "web-worker")]

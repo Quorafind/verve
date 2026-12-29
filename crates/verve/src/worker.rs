@@ -15,6 +15,9 @@
 //! host fetches (`app://`, `https://`).
 
 pub(crate) mod scope;
+mod transfer;
+
+pub(crate) use transfer::worker_document as worker_document_url;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -28,11 +31,12 @@ use web_time::Instant;
 use boa_engine::{
     Context, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string,
     native_function::NativeFunctionPointer,
-    object::{FunctionObjectBuilder, builtins::JsArray},
+    object::FunctionObjectBuilder,
     property::{Attribute, PropertyDescriptor},
 };
 
-use crate::clone::{Cloned, entries};
+use crate::clone::Cloned;
+use crate::messaging::PortEnd;
 use crate::native::{arg, function, get, invoke, js_text, type_error};
 use crate::network::fetch::{InternalFetch, fetch_internal};
 use crate::streams::when;
@@ -41,6 +45,7 @@ use crate::{Level, Runtime, shared};
 /// A worker, as its page holds it: the way to its thread, and what came back from it.
 pub(crate) struct WorkerSlot {
     pub id: u32,
+    pub world: crate::WorldId,
     pub object: JsObject,
     to: Arc<std::sync::Mutex<Sender<ToWorker>>>,
     from: Receiver<FromWorker>,
@@ -53,7 +58,7 @@ pub(crate) struct WorkerSlot {
 /// A worker's side of its messages, kept in its own runtime: what it sent, and whether it closed.
 #[derive(Default)]
 pub(crate) struct Port {
-    pub outbox: Vec<Cloned>,
+    pub outbox: Vec<(Cloned, Vec<PortEnd>)>,
     pub closed: bool,
     pub scope: scope::Scope,
 }
@@ -94,33 +99,15 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
         .borrow_mut()
         .inherit(grant.code_cache_protection);
     *shared(context).port.borrow_mut() = Some(Port::default());
+    crate::dom_events::install_window_target(context)?;
     let global = context.global_object();
     global.set(js_string!("self"), global.clone(), false, context)?;
     global.set(js_string!("name"), JsString::from(name), false, context)?;
-    // There to be assigned, as a worker's global scope has them — `onmessage = …` in a strict
-    // script needs the property to be there first.
-    for handler in ["onmessage", "onerror", "onmessageerror"] {
-        context.register_global_property(
-            JsString::from(handler),
-            JsValue::null(),
-            Attribute::all(),
-        )?;
-    }
-    let listeners = JsArray::new(context)?;
-    global.define_property_or_throw(
-        js_string!("__listeners"),
-        PropertyDescriptor::builder()
-            .value(listeners)
-            .writable(true)
-            .enumerable(false)
-            .configurable(true),
-        context,
-    )?;
-    let functions: [(&str, usize, NativeFunctionPointer); 5] = [
+    let functions: [(&str, usize, NativeFunctionPointer); 3] = [
         ("postMessage", 2, |_, args, cx| {
-            let cloned = Cloned::from_value(&arg(args, 0), cx)?;
+            let msg = transfer::serialize_message(&arg(args, 0), &arg(args, 1), cx)?;
             if let Some(port) = shared(cx).port.borrow_mut().as_mut() {
-                port.outbox.push(cloned);
+                port.outbox.push(msg);
             }
             Ok(JsValue::undefined())
         }),
@@ -129,12 +116,6 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
                 port.closed = true;
             }
             Ok(JsValue::undefined())
-        }),
-        ("addEventListener", 2, |_, args, cx| {
-            add_listener(&cx.global_object(), args, cx)
-        }),
-        ("removeEventListener", 2, |_, args, cx| {
-            remove_listener(&cx.global_object(), args, cx)
         }),
         ("importScripts", 0, |_, args, cx| {
             scope::import_scripts(args, cx)
@@ -159,127 +140,18 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
     Ok(runtime)
 }
 
-fn listener_key(kind: &JsValue, context: &mut Context) -> JsResult<Option<JsString>> {
-    Ok(
-        match kind.to_string(context)?.to_std_string_escaped().as_str() {
-            "message" => Some(js_string!("__listeners")),
-            "error" => Some(js_string!("__error_listeners")),
-            _ => None,
-        },
-    )
-}
-
-fn add_listener(target: &JsObject, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let Some(key) = listener_key(&arg(args, 0), context)? else {
-        return Ok(JsValue::undefined());
-    };
-    let listener = arg(args, 1);
-    if listener.is_callable()
-        && let Some(list) = target.get(key, context)?.as_object()
-    {
-        JsArray::from_object(list)?.push(listener, context)?;
-    }
-    Ok(JsValue::undefined())
-}
-
-fn remove_listener(
-    target: &JsObject,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let Some(key) = listener_key(&arg(args, 0), context)? else {
-        return Ok(JsValue::undefined());
-    };
-    let listener = arg(args, 1);
-    let Some(list) = target.get(key.clone(), context)?.as_object() else {
-        return Ok(JsValue::undefined());
-    };
-    let kept: Vec<JsValue> = entries(&list.into(), context)?
-        .into_iter()
-        .filter(|l| *l != listener)
-        .collect();
-    target.set(key, JsArray::from_iter(kept, context), false, context)?;
-    Ok(JsValue::undefined())
-}
-
-fn deliver_event(
-    target: &JsObject,
-    event: &JsObject,
-    prop: JsString,
-    list_key: JsString,
-    context: &mut Context,
-) {
-    crate::dom_events::address_event(event, &target.clone().into());
-    let mut handlers = Vec::new();
-    if let Ok(handler) = target.get(prop, context)
-        && handler.is_callable()
-    {
-        handlers.push(handler);
-    }
-    if let Ok(list) = target.get(list_key, context)
-        && let Ok(list) = entries(&list, context)
-    {
-        handlers.extend(list);
-    }
-    for handler in handlers {
-        if let Err(error) = crate::call(
-            context,
-            &handler,
-            &target.clone().into(),
-            &[event.clone().into()],
-        ) {
-            crate::report(context, &error);
-        }
-    }
-    crate::dom_events::finish_event(event);
-}
-
-/// A `message` event carrying `data`, heard by `target`'s `onmessage` and its listeners.
-fn dispatch_message(target: &JsObject, data: JsValue, context: &mut Context) {
-    let Ok(dom) = crate::dom_events::dom(context) else {
-        return;
-    };
-    let class = dom.message_event.to_js_object();
-    let Ok(event) = crate::dom_events::new_event_of(context, &class, "message", &[]) else {
-        return;
-    };
-    crate::dom_events::set_event_field(&event, "data", data);
-    deliver_event(
-        target,
-        &event,
-        js_string!("onmessage"),
-        js_string!("__listeners"),
-        context,
-    );
-}
-
-/// A plain `Event` of type `error` on the `Worker` `target`, heard by its `onerror` and its
-/// `error` listeners (what Chromium fires when the script did not load; Electron 39.8.10).
-fn dispatch_error(target: &JsObject, context: &mut Context) {
-    let Ok(event) = crate::dom_events::new_event(context, "error") else {
-        return;
-    };
-    deliver_event(
-        target,
-        &event,
-        js_string!("onerror"),
-        js_string!("__error_listeners"),
-        context,
-    );
-}
-
 // ─── The worker's thread ────────────────────────────────────────────────────────────────────
 
 /// What a page says to its worker.
 enum ToWorker {
-    Message(Cloned),
+    Message(Cloned, Vec<PortEnd>),
     Wake,
     Terminate,
 }
 
 /// What a worker says to its page.
 pub(crate) enum FromWorker {
-    Message(Cloned),
+    Message(Cloned, Vec<PortEnd>),
     Console(Level, String),
     /// A hosted worker needs a script fetched through the page's [`crate::WorkerHost`]: a
     /// module's dependency (`SameOrigin`), or what `importScripts()` asks for (`Classic`).
@@ -290,6 +162,11 @@ pub(crate) enum FromWorker {
     ),
     /// The script never came (a failed fetch): the page's `Worker` hears an `error` event.
     Failed(String),
+    /// An uncaught runtime exception inside the worker: dispatched as a trusted `ErrorEvent`.
+    RuntimeError {
+        message: String,
+        filename: String,
+    },
     Closed,
 }
 
@@ -763,6 +640,12 @@ fn worker_thread(
             Level::Error,
             format!("[worker] Uncaught {e}"),
         ));
+        if !module {
+            let _ = out.send(FromWorker::RuntimeError {
+                message: e.clone(),
+                filename: url.clone(),
+            });
+        }
     }
     if !flush(&mut runtime, &out, &progress) {
         return;
@@ -795,13 +678,12 @@ fn worker_thread(
             match message {
                 ToWorker::Terminate => return,
                 ToWorker::Wake => {}
-                ToWorker::Message(cloned) => {
-                    match cloned.to_value(runtime.context()) {
-                        Ok(data) => dispatch_message(
-                            &runtime.context().global_object(),
-                            data,
-                            runtime.context(),
-                        ),
+                ToWorker::Message(cloned, ends) => {
+                    match transfer::deserialize_message(&cloned, ends, runtime.context()) {
+                        Ok((data, ports)) => {
+                            let target = runtime.context().global_object();
+                            transfer::dispatch_message(&target, data, ports, runtime.context());
+                        }
                         Err(error) => crate::report(runtime.context(), &error),
                     }
                     runtime.run_microtasks();
@@ -853,8 +735,8 @@ fn flush(runtime: &mut Runtime, out: &Outbox, progress: &Progress) -> bool {
         .as_mut()
         .map(|p| (std::mem::take(&mut p.outbox), p.closed))
         .unwrap_or_default();
-    for cloned in outbox {
-        let _ = out.send(FromWorker::Message(cloned));
+    for (cloned, ends) in outbox {
+        let _ = out.send(FromWorker::Message(cloned, ends));
     }
     let busy = is_working(runtime.context(), Duration::from_secs(3600))
         || crate::network::active(runtime.context())
@@ -877,8 +759,13 @@ fn flush(runtime: &mut Runtime, out: &Outbox, progress: &Progress) -> bool {
 
 /// The script a worker was made from: what a `blob:` address stands for, or a `data:` one.
 /// A `file:` script goes through [`local_script`].
-fn script_of(url: &str, context: &Context) -> Option<String> {
-    if let Some(bytes) = shared(context).blobs.borrow().bytes(url) {
+fn script_of(url: &str, context: &mut Context) -> Option<String> {
+    let caller = crate::origin::current_origin(context);
+    if let Some(bytes) = shared(context)
+        .blobs
+        .borrow()
+        .bytes_for_origin(url, caller.as_ref())
+    {
         return Some(String::from_utf8_lossy(&bytes).into_owned());
     }
     let parsed = url::Url::parse(url).ok()?;
@@ -1025,7 +912,7 @@ fn cross_origin(script: &str, origin: &str, context: &mut Context) -> JsError {
 /// (`verve run`), takes only what is in hand: `blob:`, `data:` and `file:` addresses.
 fn resolve_script(url: &str, context: &mut Context) -> JsResult<(Script, Option<url::Url>)> {
     let host = shared(context).worker_host.borrow().clone();
-    let document = host.as_ref().and_then(|host| (host.document)());
+    let document = transfer::worker_document(context);
     let parsed = match &document {
         Some(base) => base.join(url).map_err(|_| {
             crate::dom_events::dom_exception_error(
@@ -1137,28 +1024,23 @@ fn grant_of(context: &Context) -> Grant {
     }
 }
 
-/// The `Worker` object the page holds: listener lists, `onmessage`, `onerror` and its id.
+/// The `Worker` object the page holds: a real `EventTarget` carrying its worker id.
 fn worker_object(this: &JsValue, id: u32, context: &mut Context) -> JsResult<JsObject> {
-    let proto = context.intrinsics().constructors().object().prototype();
-    let object = JsObject::with_object_proto_in(proto, context.heap_mut());
-    if let Some(constructor) = this.as_object() {
-        let prototype = constructor.get(js_string!("prototype"), context)?;
-        object.set_prototype_in(prototype.as_object(), context.heap_mut());
-    }
-    let hidden = |value: JsValue, writable: bool| {
+    let proto = this
+        .as_object()
+        .and_then(|ctor| ctor.get(js_string!("prototype"), context).ok())
+        .and_then(|v| v.as_object())
+        .unwrap_or_else(|| context.intrinsics().constructors().object().prototype());
+    let object = crate::dom_events::host_target_in(proto, 0, context.heap_mut());
+    object.define_property_or_throw(
+        js_string!("__worker"),
         PropertyDescriptor::builder()
-            .value(value)
-            .writable(writable)
+            .value(id)
+            .writable(false)
             .enumerable(false)
-            .configurable(writable)
-    };
-    for key in [js_string!("__listeners"), js_string!("__error_listeners")] {
-        let list = JsArray::new(context)?;
-        object.define_property_or_throw(key, hidden(list.into(), true), context)?;
-    }
-    object.set(js_string!("onmessage"), JsValue::null(), false, context)?;
-    object.set(js_string!("onerror"), JsValue::null(), false, context)?;
-    object.define_property_or_throw(js_string!("__worker"), hidden(id.into(), false), context)?;
+            .configurable(false),
+        context,
+    )?;
     Ok(object)
 }
 
@@ -1192,14 +1074,31 @@ fn construct_worker(this: &JsValue, args: &[JsValue], context: &mut Context) -> 
         Some(found) => found.to_string(),
         None => url.clone(),
     };
+    let host = shared(context).worker_host.borrow().clone();
+    let hosted = host.is_some();
+    let doc_url = transfer::worker_document(context);
+    let page_origin = host
+        .as_ref()
+        .and_then(|h| doc_url.as_ref().map(|doc| (h.origin)(doc)));
     let module_fetch = match &script {
         Script::Hosted(..) => ModuleFetch::Hosted,
         Script::Remote(addr) => ModuleFetch::Remote(addr.origin().ascii_serialization()),
+        Script::Text(_) if absolute.as_ref().is_some_and(|u| u.scheme() == "blob") => {
+            if hosted {
+                ModuleFetch::Hosted
+            } else if let Some(origin) = absolute.as_ref().and_then(|u| match u.origin() {
+                url::Origin::Tuple(scheme, _, _) if matches!(scheme.as_str(), "http" | "https") => {
+                    Some(u.origin().ascii_serialization())
+                }
+                _ => None,
+            }) {
+                ModuleFetch::Remote(origin)
+            } else {
+                ModuleFetch::None
+            }
+        }
         _ => ModuleFetch::None,
     };
-    let host = shared(context).worker_host.borrow().clone();
-    let hosted = host.is_some();
-    let page_origin = host.and_then(|h| (h.document)().map(|doc| (h.origin)(&doc)));
     let start = Start {
         launch: Launch {
             name,
@@ -1231,12 +1130,14 @@ fn construct_worker(this: &JsValue, args: &[JsValue], context: &mut Context) -> 
         Script::Remote(address) => start.run_remote(address),
         Script::Refused(reason) => start.fail(&reason),
     }
+    let world = crate::world::current_world(context);
     let state = shared(context);
     let id = state.next_timer.get();
     state.next_timer.set(id + 1);
     let object = worker_object(this, id, context)?;
     state.workers.borrow_mut().push(WorkerSlot {
         id,
+        world,
         object: object.clone(),
         to,
         from,
@@ -1261,7 +1162,7 @@ const WORKER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         let Some(id) = worker_id(this, cx)? else {
             return Ok(JsValue::undefined());
         };
-        let cloned = Cloned::from_value(&arg(args, 0), cx)?;
+        let (cloned, ends) = transfer::serialize_message(&arg(args, 0), &arg(args, 1), cx)?;
         let state = shared(cx);
         let workers = state.workers.borrow();
         if let Some(slot) = workers.iter().find(|w| w.id == id && !w.closed) {
@@ -1269,7 +1170,7 @@ const WORKER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             let sent = slot
                 .to
                 .lock()
-                .is_ok_and(|tx| tx.send(ToWorker::Message(cloned)).is_ok());
+                .is_ok_and(|tx| tx.send(ToWorker::Message(cloned, ends)).is_ok());
             if !sent {
                 slot.progress.pending.fetch_sub(1, Ordering::SeqCst);
             }
@@ -1289,14 +1190,6 @@ const WORKER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             workers.retain(|w| w.id != id);
         }
         Ok(JsValue::undefined())
-    }),
-    ("addEventListener", 2, |this, args, cx| {
-        this.as_object()
-            .map_or(Ok(JsValue::undefined()), |o| add_listener(&o, args, cx))
-    }),
-    ("removeEventListener", 2, |this, args, cx| {
-        this.as_object()
-            .map_or(Ok(JsValue::undefined()), |o| remove_listener(&o, args, cx))
     }),
 ];
 
@@ -1324,29 +1217,35 @@ pub(crate) fn run_workers(page: &mut Context, deadline: Option<Instant>) -> bool
         let next = {
             let state = shared(page);
             let mut workers = state.workers.borrow_mut();
-            let hit = workers
-                .iter_mut()
-                .enumerate()
-                .find_map(|(i, s)| s.heard.pop_front().map(|e| (i, s.id, s.object.clone(), e)));
-            hit.map(|(i, id, object, event)| {
+            let hit = workers.iter_mut().enumerate().find_map(|(i, s)| {
+                s.heard
+                    .pop_front()
+                    .map(|e| (i, s.id, s.world, s.object.clone(), e))
+            });
+            hit.map(|(i, id, world, object, event)| {
                 let slot = workers.remove(i);
                 workers.push(slot);
-                (id, object, event)
+                (id, world, object, event)
             })
         };
-        let Some((id, object, event)) = next else {
+        let Some((id, world, object, event)) = next else {
             break;
         };
         busy = true;
         match event {
-            FromWorker::Message(cloned) => match cloned.to_value(page) {
-                Ok(data) => dispatch_message(&object, data, page),
-                Err(error) => crate::report(page, &error),
-            },
+            FromWorker::Message(cloned, ends) => {
+                crate::world::in_world(page, world, |cx| {
+                    match transfer::deserialize_message(&cloned, ends, cx) {
+                        Ok((data, ports)) => transfer::dispatch_message(&object, data, ports, cx),
+                        Err(error) => crate::report(cx, &error),
+                    }
+                });
+            }
             FromWorker::Console(level, text) => crate::console_line(page, level, text),
             FromWorker::FetchScript(dep_url, kind, reply_tx) => {
                 let host = shared(page).worker_host.borrow().clone();
-                let document = host.as_ref().and_then(|h| (h.document)());
+                let document =
+                    crate::world::in_world(page, world, |cx| transfer::worker_document(cx));
                 match (host, document) {
                     (Some(host), Some(doc)) => {
                         let page_origin = (host.origin)(&doc);
@@ -1378,7 +1277,14 @@ pub(crate) fn run_workers(page: &mut Context, deadline: Option<Instant>) -> bool
                     Level::Error,
                     format!("Failed to load worker script: {reason}"),
                 );
-                dispatch_error(&object, page);
+                crate::world::in_world(page, world, |cx| {
+                    transfer::dispatch_error(&object, cx);
+                });
+            }
+            FromWorker::RuntimeError { message, filename } => {
+                crate::world::in_world(page, world, |cx| {
+                    transfer::dispatch_runtime_error(&object, &message, &filename, cx);
+                });
             }
             FromWorker::Closed => {
                 shared(page).workers.borrow_mut().retain(|w| w.id != id);
@@ -1473,12 +1379,18 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             .constructor(true)
             .build_in(context.heap_mut())
             .into();
-    let proto = context.intrinsics().constructors().object().prototype();
-    let prototype = JsObject::with_object_proto_in(proto, context.heap_mut());
+    let parent_proto = transfer::event_target_prototype(context)
+        .unwrap_or_else(|| context.intrinsics().constructors().object().prototype());
+    let prototype = JsObject::with_object_proto_in(parent_proto, context.heap_mut());
     for (name, length, f) in WORKER_METHODS {
         let method = function(context, name, *length, *f);
         prototype.set(JsString::from(*name), method, false, context)?;
     }
+    crate::dom_events::handler_accessors(
+        context,
+        &prototype,
+        &["message", "error", "messageerror"],
+    )?;
     prototype.set(js_string!("constructor"), class.clone(), false, context)?;
     class.define_property_or_throw(
         js_string!("prototype"),

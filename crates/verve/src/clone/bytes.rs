@@ -25,6 +25,7 @@ const TAG_MAP: u8 = 15;
 const TAG_SET: u8 = 16;
 const TAG_SEEN: u8 = 17;
 const TAG_STRING_LATIN1: u8 = 18;
+const TAG_TRANSFERRED_PORT: u8 = 19;
 
 /// How deep a clone is read: far past anything a script builds on purpose, and well inside the
 /// stack a thread has.
@@ -163,6 +164,10 @@ impl Tree {
                     value.write_to(out)?;
                 }
             }
+            Self::TransferredPort(index) => {
+                out.push(TAG_TRANSFERRED_PORT);
+                write_count(out, *index)?;
+            }
             Self::Seen(at) => {
                 out.push(TAG_SEEN);
                 write_count(out, *at)?;
@@ -213,6 +218,7 @@ impl Tree {
             TAG_NUMBER => Self::Number(read_number(bytes, at)?),
             TAG_STRING => Self::String(CloneText::Utf16(read_units(bytes, at)?)),
             TAG_STRING_LATIN1 => Self::String(CloneText::Latin1(read_bytes(bytes, at)?)),
+            TAG_TRANSFERRED_PORT => Self::TransferredPort(read_count(bytes, at)?),
             TAG_BIGINT => Self::BigInt(read_text(bytes, at)?),
             TAG_DATE => Self::Date(read_number(bytes, at)?),
             TAG_REGEXP => Self::RegExp {

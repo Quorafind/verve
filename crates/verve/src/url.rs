@@ -755,31 +755,41 @@ const URL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
     }),
     ("revokeObjectURL", 1, |_, args, cx| {
         let url = FastText::from_arg(args, 0, cx)?;
-        crate::shared(cx).blobs.borrow().remove(url.as_str());
+        let caller = crate::origin::current_origin(cx);
+        crate::shared(cx)
+            .blobs
+            .borrow()
+            .remove_for_origin(url.as_str(), caller.as_ref());
         Ok(JsValue::undefined())
     }),
 ];
 
 fn blob_origin(cx: &mut Context) -> String {
     let global = cx.global_object();
-    let Ok(location) = global.get(js_string!("location"), cx) else {
-        return "null".to_owned();
-    };
-    let Some(obj) = location.as_object() else {
-        return "null".to_owned();
-    };
-    let Ok(origin) = obj.get(js_string!("origin"), cx) else {
-        return "null".to_owned();
-    };
-    let Some(text) = origin.as_string() else {
-        return "null".to_owned();
-    };
-    let value = text.to_std_string_escaped();
-    if value.is_empty() || value == "null" {
-        "null".to_owned()
-    } else {
-        value
+    if let Ok(location) = global.get(js_string!("location"), cx)
+        && let Some(obj) = location.as_object()
+        && let Ok(origin) = obj.get(js_string!("origin"), cx)
+        && let Some(text) = origin.as_string()
+    {
+        let value = text.to_std_string_escaped();
+        if !value.is_empty() && value != "null" {
+            return value;
+        }
     }
+    #[cfg(feature = "web-worker")]
+    {
+        let state = crate::shared(cx);
+        let host = state.worker_host.borrow().clone();
+        if let Some(host) = host
+            && let Some(doc) = crate::worker::worker_document_url(cx)
+        {
+            let origin = (host.origin)(&doc);
+            if !origin.is_empty() && origin != "null" {
+                return origin;
+            }
+        }
+    }
+    "null".to_owned()
 }
 
 fn blob_uuid() -> String {

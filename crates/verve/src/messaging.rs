@@ -165,7 +165,7 @@ pub(crate) fn make_classes(
 
 // ─── MessagePort ────────────────────────────────────────────────────────────────────────────
 
-fn frozen_ports(ports: Vec<JsObject>, context: &mut Context) -> JsValue {
+pub(crate) fn frozen_ports(ports: Vec<JsObject>, context: &mut Context) -> JsValue {
     let arr = crate::native::array(context, ports.into_iter().map(JsValue::from).collect());
     if let Some(obj) = arr.as_object() {
         let _ = obj.set_integrity_level(boa_engine::object::IntegrityLevel::Frozen, context);

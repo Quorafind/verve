@@ -29,13 +29,22 @@ fn clone_error(context: &mut Context, value: &JsValue) -> JsError {
 
 /// `value`, out of `context`'s realm, as `structuredClone` copies it.
 pub(super) fn out(value: &JsValue, context: &mut Context) -> JsResult<Tree> {
-    copy(value, context, &mut Seen::new(), false)
+    copy(value, context, &mut Seen::new(), false, &[])
 }
 
 /// Like [`out`], also sharing `SharedArrayBuffer`s and views over them across threads in the same
 /// process (as `node:worker_threads` does).
 pub(super) fn out_shared(value: &JsValue, context: &mut Context) -> JsResult<Tree> {
-    copy(value, context, &mut Seen::new(), true)
+    copy(value, context, &mut Seen::new(), true, &[])
+}
+
+/// Like [`out`], replacing any `MessagePort` in `ports` with [`Tree::TransferredPort`].
+pub(super) fn out_with_ports(
+    value: &JsValue,
+    ports: &[JsObject],
+    context: &mut Context,
+) -> JsResult<Tree> {
+    copy(value, context, &mut Seen::new(), false, ports)
 }
 
 fn copy(
@@ -43,6 +52,7 @@ fn copy(
     from: &mut Context,
     seen: &mut Seen,
     allow_shared: bool,
+    ports: &[JsObject],
 ) -> JsResult<Tree> {
     let Some(source) = value.as_object() else {
         return primitive(value, from);
@@ -56,13 +66,19 @@ fn copy(
     // Numbered before what is inside it, so what refers back to it finds it.
     let number = seen.len();
     seen.insert(source.clone(), number);
+    if crate::dom_events::is_port(&source) {
+        let Some(index) = ports.iter().position(|p| JsObject::equals(p, &source)) else {
+            return Err(clone_error(from, value));
+        };
+        return Ok(Tree::TransferredPort(index));
+    }
     if let Some(leaf) = leaf(value, &source, from, allow_shared)? {
         return Ok(leaf);
     }
-    if let Some(collection) = collection(&source, from, seen, allow_shared)? {
+    if let Some(collection) = collection(&source, from, seen, allow_shared, ports)? {
         return Ok(collection);
     }
-    fields(value, &source, from, seen, allow_shared)
+    fields(value, &source, from, seen, allow_shared, ports)
 }
 
 /// Whether `source` stands for something alive — a promise, a generator, a proxy, a weak
@@ -159,7 +175,8 @@ fn leaf(
         return copy_blob(value, source, from).map(Some);
     }
     if let Ok(buffer) = JsArrayBuffer::from_object(source.clone()) {
-        return Ok(Some(Tree::ArrayBuffer(buffer.to_vec().unwrap_or_default())));
+        let bytes = buffer.to_vec().ok_or_else(|| clone_error(from, value))?;
+        return Ok(Some(Tree::ArrayBuffer(bytes)));
     }
     if allow_shared && let Ok(shared) = JsSharedArrayBuffer::from_object(source.clone()) {
         return Ok(Some(Tree::SharedArrayBuffer(shared.inner())));
@@ -253,6 +270,7 @@ fn collection(
     from: &mut Context,
     seen: &mut Seen,
     allow_shared: bool,
+    ports: &[JsObject],
 ) -> JsResult<Option<Tree>> {
     if let Ok(map) = JsMap::from_object(source.clone()) {
         let mut raw_pairs = Vec::new();
@@ -262,8 +280,8 @@ fn collection(
         })?;
         let mut pairs = Vec::with_capacity(raw_pairs.len());
         for (k, v) in raw_pairs {
-            let key = copy(&k, from, seen, allow_shared)?;
-            let item = copy(&v, from, seen, allow_shared)?;
+            let key = copy(&k, from, seen, allow_shared, ports)?;
+            let item = copy(&v, from, seen, allow_shared, ports)?;
             pairs.push((key, item));
         }
         return Ok(Some(Tree::Map(pairs)));
@@ -276,7 +294,7 @@ fn collection(
         })?;
         let mut items = Vec::with_capacity(raw_items.len());
         for item in raw_items {
-            items.push(copy(&item, from, seen, allow_shared)?);
+            items.push(copy(&item, from, seen, allow_shared, ports)?);
         }
         return Ok(Some(Tree::Set(items)));
     }
@@ -284,7 +302,7 @@ fn collection(
         if let Some(raw_items) = source.try_dense_array_elements() {
             let mut items = Vec::with_capacity(raw_items.len());
             for item in raw_items {
-                items.push(copy(&item, from, seen, allow_shared)?);
+                items.push(copy(&item, from, seen, allow_shared, ports)?);
             }
             return Ok(Some(Tree::Array(items)));
         }
@@ -292,7 +310,13 @@ fn collection(
         let length = array.length(from)?;
         let mut items = Vec::with_capacity(length as usize);
         for at in 0..length {
-            items.push(copy(&array.get(at, from)?, from, seen, allow_shared)?);
+            items.push(copy(
+                &array.get(at, from)?,
+                from,
+                seen,
+                allow_shared,
+                ports,
+            )?);
         }
         return Ok(Some(Tree::Array(items)));
     }
@@ -306,16 +330,17 @@ fn fields(
     from: &mut Context,
     seen: &mut Seen,
     allow_shared: bool,
+    ports: &[JsObject],
 ) -> JsResult<Tree> {
     if source.is::<boa_engine::builtins::error::Error>() {
-        return copy_error(source, from, seen, allow_shared);
+        return copy_error(source, from, seen, allow_shared, ports);
     }
     if let Some(entries) = source.try_ordinary_enumerable_data_entries() {
         let mut fields = Vec::with_capacity(entries.len());
         for (name, item) in entries {
             fields.push((
                 CloneText::from_js(&name),
-                copy(&item, from, seen, allow_shared)?,
+                copy(&item, from, seen, allow_shared, ports)?,
             ));
         }
         return Ok(Tree::Object(fields));
@@ -339,7 +364,7 @@ fn fields(
         let item = source.get(name.clone(), from)?;
         fields.push((
             CloneText::from_js(&name),
-            copy(&item, from, seen, allow_shared)?,
+            copy(&item, from, seen, allow_shared, ports)?,
         ));
     }
     Ok(Tree::Object(fields))
@@ -364,6 +389,7 @@ fn copy_error(
     from: &mut Context,
     seen: &mut Seen,
     allow_shared: bool,
+    ports: &[JsObject],
 ) -> JsResult<Tree> {
     let name = source.get(js_string!("name"), from)?.to_string(from)?;
     let name = name.to_std_string_escaped();
@@ -389,7 +415,7 @@ fn copy_error(
             let item = source.get(JsString::from(key), from)?;
             fields.push((
                 CloneText::from_str(key),
-                copy(&item, from, seen, allow_shared)?,
+                copy(&item, from, seen, allow_shared, ports)?,
             ));
         }
     }
@@ -421,13 +447,22 @@ pub(crate) fn entries(value: &JsValue, context: &mut Context) -> JsResult<Vec<Js
 
 /// `tree`, made again in `context`'s realm.
 pub(super) fn into(tree: &Tree, context: &mut Context) -> JsResult<JsValue> {
-    make(tree, context, &mut Vec::new())
+    make(tree, context, &mut Vec::new(), &[])
+}
+
+/// Like [`into`], resolving [`Tree::TransferredPort`] entries from `ports`.
+pub(super) fn into_with_ports(
+    tree: &Tree,
+    ports: &[JsObject],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    make(tree, context, &mut Vec::new(), ports)
 }
 
 /// What has been made so far, in the order it was met, for [`Tree::Seen`] to point back at.
 type Made = Vec<JsObject>;
 
-fn make(tree: &Tree, to: &mut Context, made: &mut Made) -> JsResult<JsValue> {
+fn make(tree: &Tree, to: &mut Context, made: &mut Made, ports: &[JsObject]) -> JsResult<JsValue> {
     Ok(match tree {
         Tree::Undefined => JsValue::undefined(),
         Tree::Null => JsValue::null(),
@@ -437,6 +472,10 @@ fn make(tree: &Tree, to: &mut Context, made: &mut Made) -> JsResult<JsValue> {
         Tree::BigInt(text) => {
             boa_engine::JsBigInt::from_string(text).map_or(JsValue::undefined(), JsValue::from)
         }
+        Tree::TransferredPort(index) => match ports.get(*index) {
+            Some(port) => keep(made, port.clone()),
+            None => JsValue::undefined(),
+        },
         Tree::Seen(at) => made
             .get(*at)
             .cloned()
@@ -472,18 +511,18 @@ fn make(tree: &Tree, to: &mut Context, made: &mut Made) -> JsResult<JsValue> {
             byte_offset,
             byte_length,
         } => make_shared_view(*kind, buffer, *byte_offset, *byte_length, to, made)?,
-        Tree::Map(_) | Tree::Set(_) | Tree::Array(_) => make_collection(tree, to, made)?,
+        Tree::Map(_) | Tree::Set(_) | Tree::Array(_) => make_collection(tree, to, made, ports)?,
         Tree::Object(fields) => {
             let proto = to.intrinsics().constructors().object().prototype();
             let object = JsObject::with_object_proto_in(proto, to.heap_mut());
             made.push(object.clone());
             for (name, item) in fields {
-                let item = make(item, to, made)?;
+                let item = make(item, to, made, ports)?;
                 object.create_data_property_or_throw(name.to_js_string(), item, to)?;
             }
             object.into()
         }
-        Tree::Error(fields) => make_error(fields, to, made)?,
+        Tree::Error(fields) => make_error(fields, to, made, ports)?,
     })
 }
 
@@ -494,6 +533,7 @@ fn make_error(
     fields: &[(CloneText, Tree)],
     to: &mut Context,
     made: &mut Made,
+    ports: &[JsObject],
 ) -> JsResult<JsValue> {
     let name = fields.iter().find_map(|(key, item)| match item {
         Tree::String(text) if key.eq_ascii("name") => Some(text.to_string_lossy()),
@@ -517,7 +557,7 @@ fn make_error(
         if standard && key.eq_ascii("name") {
             continue;
         }
-        let item = make(item, to, made)?;
+        let item = make(item, to, made, ports)?;
         crate::native::hidden(&object, key.to_js_string(), item, to)?;
     }
     Ok(object.into())
@@ -624,14 +664,19 @@ fn make_shared_view(
     Ok(keep(made, view))
 }
 
-fn make_collection(tree: &Tree, to: &mut Context, made: &mut Made) -> JsResult<JsValue> {
+fn make_collection(
+    tree: &Tree,
+    to: &mut Context,
+    made: &mut Made,
+    ports: &[JsObject],
+) -> JsResult<JsValue> {
     Ok(match tree {
         Tree::Map(pairs) => {
             let map = JsMap::new(to);
             made.push(map.clone().into());
             for (key, item) in pairs {
-                let key = make(key, to, made)?;
-                let item = make(item, to, made)?;
+                let key = make(key, to, made, ports)?;
+                let item = make(item, to, made, ports)?;
                 map.set(key, item, to)?;
             }
             map.into()
@@ -640,7 +685,7 @@ fn make_collection(tree: &Tree, to: &mut Context, made: &mut Made) -> JsResult<J
             let set = JsSet::new(to);
             made.push(set.clone().into());
             for item in items {
-                let item = make(item, to, made)?;
+                let item = make(item, to, made, ports)?;
                 set.add(item, to)?;
             }
             set.into()
@@ -649,7 +694,7 @@ fn make_collection(tree: &Tree, to: &mut Context, made: &mut Made) -> JsResult<J
             let array = JsArray::new(to)?;
             made.push(array.clone().into());
             for (at, item) in items.iter().enumerate() {
-                let item = make(item, to, made)?;
+                let item = make(item, to, made, ports)?;
                 array.create_data_property_or_throw(at as u32, item, to)?;
             }
             array.into()

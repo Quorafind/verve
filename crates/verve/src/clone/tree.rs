@@ -110,6 +110,8 @@ pub(crate) enum Tree {
     Error(Vec<(CloneText, Tree)>),
     Map(Vec<(Tree, Tree)>),
     Set(Vec<Tree>),
+    /// A `MessagePort` carried in the message's transfer list, referenced by its index.
+    TransferredPort(usize),
     Seen(usize),
 }
 
