@@ -763,7 +763,7 @@ const ELEMENT_ACCESSORS: &[Accessor] = &[
         "assignedSlot",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            let slot = read_dom(cx, |dom| dom.assigned_slot(id));
+            let slot = read_dom(cx, |dom| dom.open_assigned_slot(id));
             Ok(wrap_opt(cx, slot))
         }),
         None,
@@ -1256,9 +1256,7 @@ const HTML_ELEMENT_METHODS: &[Method] = &[
         super::events::click(cx, id, &[], None)?;
         Ok(JsValue::undefined())
     }),
-    ("attachInternals", 0, |_, _, cx| {
-        Ok(native::object(cx).into())
-    }),
+    ("attachInternals", 0, super::platform::attach_internals),
     ("showPopover", 0, popover::show_popover),
     ("hidePopover", 0, popover::hide_popover),
     ("togglePopover", 0, popover::toggle_popover),

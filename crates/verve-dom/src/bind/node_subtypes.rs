@@ -395,7 +395,15 @@ const TEXT_ACCESSORS: &[Accessor] = &[
         }),
         None,
     ),
-    ("assignedSlot", Some(|_, _, _| Ok(JsValue::null())), None),
+    (
+        "assignedSlot",
+        Some(|this, _, cx| {
+            let id = node_of(this)?;
+            let slot = read_dom(cx, |dom| dom.open_assigned_slot(id));
+            Ok(wrap_opt(cx, slot))
+        }),
+        None,
+    ),
 ];
 
 /// `new Text(data)`, `new Comment(data)`, `new DocumentFragment()`: the node made, its object

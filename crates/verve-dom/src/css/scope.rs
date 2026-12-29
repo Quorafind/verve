@@ -183,8 +183,9 @@ pub(super) struct ScopeIndex {
     host_rules: FxHashMap<NodeId, Vec<BucketEntry>>,
     /// The `::slotted` rules of each shadow root's sheets, by the root.
     slotted_rules: FxHashMap<NodeId, Vec<BucketEntry>>,
-    /// The `::part` rules, which reach into a shadow tree from outside.
-    part_rules: Vec<BucketEntry>,
+    /// The `::part` rules, filed by the tree their sheet lives in (only matching parts of shadow
+    /// trees hosted directly in that tree).
+    part_rules: FxHashMap<NodeId, Vec<BucketEntry>>,
 }
 
 impl ScopeIndex {
@@ -193,7 +194,7 @@ impl ScopeIndex {
         match reach {
             Reach::Host => self.host_rules.entry(tree).or_default().push(entry),
             Reach::Slotted => self.slotted_rules.entry(tree).or_default().push(entry),
-            Reach::Part => self.part_rules.push(entry),
+            Reach::Part => self.part_rules.entry(tree).or_default().push(entry),
             Reach::Own => {}
         }
     }
@@ -210,8 +211,11 @@ impl ScopeIndex {
         id: NodeId,
         mut emit: impl FnMut(&[BucketEntry]),
     ) {
-        if !self.part_rules.is_empty() && dom.shadow_host(dom.root_of(id)).is_some() {
-            emit(&self.part_rules);
+        if !self.part_rules.is_empty()
+            && let Some(host) = dom.shadow_host(dom.root_of(id))
+            && let Some(list) = self.part_rules.get(&dom.root_of(host))
+        {
+            emit(list);
         }
         if !self.host_rules.is_empty()
             && let Some(hosted) = dom.shadow_root(id)

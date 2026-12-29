@@ -104,7 +104,7 @@ fn tell_slots(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsV
         std::mem::take(&mut state.slots.changed)
     };
     for slot in slots {
-        let init = [("bubbles", false.into()), ("composed", false.into())];
+        let init = [("bubbles", true.into()), ("composed", false.into())];
         let told = super::events::fire_at(context, slot, "Event", "slotchange", &init, false);
         if let Err(error) = told {
             verve::report(context, &error);

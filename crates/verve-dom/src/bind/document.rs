@@ -482,57 +482,13 @@ const DOCUMENT_METHODS: &[Method] = &[
         });
         Ok(node)
     }),
-    ("elementFromPoint", 2, |_, args, cx| {
-        let x = arg(args, 0).to_number(cx)? as f32;
-        let y = arg(args, 1).to_number(cx)? as f32;
-        let found = crate::hit_test(&crate::layout_provider::fresh(cx).borrow(), x, y)
-            .first()
-            .copied();
-        Ok(wrap_opt(cx, found))
+    ("elementFromPoint", 2, |this, args, cx| {
+        let doc = document_of(this, cx);
+        super::platform::element_from_point(doc, args, cx)
     }),
     ("elementsFromPoint", 2, |this, args, cx| {
-        let x = arg(args, 0).to_number(cx)? as f32;
-        let y = arg(args, 1).to_number(cx)? as f32;
         let doc = document_of(this, cx);
-        let shared = crate::layout_provider::fresh(cx);
-        let (root, hit, hook) = {
-            let state = shared.borrow();
-            (
-                state.dom.document_element(doc),
-                crate::hit_test(&state, x, y),
-                state.box_query_hook.clone(),
-            )
-        };
-        // The element hit, then the elements around it whose box holds the point (an empty `body`
-        // under absolute content does not), and the root element last, as Chromium lists them.
-        let mut found: Vec<NodeId> = hit
-            .into_iter()
-            .enumerate()
-            .filter(|(at, node)| {
-                if *at == 0 {
-                    return true;
-                }
-                if Some(*node) == root {
-                    return false;
-                }
-                let rect = if let Some(hook) = &hook {
-                    match hook(crate::BoxQuery::Rect(*node)) {
-                        crate::BoxAnswer::Rect(rect) => rect,
-                        _ => None,
-                    }
-                } else {
-                    shared.borrow().rects.get(node).copied()
-                };
-                rect.is_some_and(|rect| rect.contains(x, y))
-            })
-            .map(|(_, node)| node)
-            .collect();
-        if let Some(root) = root.filter(|root| !found.is_empty() && found.last() != Some(root)) {
-            found.push(root);
-        }
-        // A `sequence<Element>`: an array, not a `NodeList`.
-        let found = found.into_iter().map(|id| wrap(cx, id)).collect();
-        Ok(native::array(cx, found))
+        super::platform::elements_from_point(doc, args, cx)
     }),
     ("caretRangeFromPoint", 2, |_, args, cx| {
         super::caret::range_from_point(cx, args)

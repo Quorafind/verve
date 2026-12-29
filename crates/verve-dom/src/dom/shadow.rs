@@ -3,7 +3,7 @@
 //! cascade inherits along. A shadow root is a node the arena owns, kept apart from its host's
 //! children: it is reached through its host, and lives and dies with it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{Dom, Node, NodeId, NodeKind};
 
@@ -84,6 +84,7 @@ pub(super) struct Shadows {
     roots: HashMap<NodeId, Shadow>,
     hosts: HashMap<NodeId, NodeId>,
     assigned: HashMap<NodeId, Vec<NodeId>>,
+    internals: HashSet<NodeId>,
 }
 
 impl Shadows {
@@ -96,6 +97,7 @@ impl Shadows {
     pub(super) fn forget(&mut self, id: NodeId) -> Option<NodeId> {
         self.roots.remove(&id);
         self.assigned.remove(&id);
+        self.internals.remove(&id);
         self.hosts.remove(&id)
     }
 }
@@ -371,6 +373,12 @@ impl Dom {
         false
     }
 
+    /// Records that `host` has attached an `ElementInternals` instance; returns `false` if already
+    /// attached (W3C HTML requires throwing `NotSupportedError` on repeat calls).
+    pub(crate) fn attach_internals(&mut self, host: NodeId) -> bool {
+        self.exists(host) && self.shadows.internals.insert(host)
+    }
+
     /// The slot `node` is assigned to, when its parent is a host with a shadow root.
     pub(crate) fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
         let root = self.shadow_root(self.parent(node)?)?;
@@ -388,6 +396,16 @@ impl Dom {
                     .get(slot)
                     .is_some_and(|list| list.contains(&node)),
             })
+    }
+
+    /// The `<slot>` exposed to `Slottable.assignedSlot`: returns `None` when the assigned slot
+    /// lives inside a `mode: 'closed'` shadow tree.
+    pub(crate) fn open_assigned_slot(&self, node: NodeId) -> Option<NodeId> {
+        let slot = self.assigned_slot(node)?;
+        let root = self.root_of(slot);
+        self.shadow(root)
+            .is_some_and(|s| s.mode == ShadowMode::Open)
+            .then_some(slot)
     }
 
     /// What is assigned to a slot: its slottables.

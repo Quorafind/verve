@@ -64,6 +64,7 @@ pub fn parent(
             super::window_proxy::proxy(context, super::window_proxy::Browsing::Frame(iframe)).into()
         }));
     }
+    let origin = verve::dom_events::event_target(event).and_then(|v| node_id(&v));
     let next = {
         let state = shared(context);
         let state = state.borrow();
@@ -71,6 +72,12 @@ pub fn parent(
         match state.dom.assigned_slot(id).or_else(|| state.dom.parent(id)) {
             Some(parent) => Some(parent),
             None if composed => state.dom.shadow_host(id),
+            // WHATWG DOM: a non-composed event dispatched at a slotted light-DOM node crosses out
+            // of the shadow root it was slotted into, because the shadow root is not a
+            // shadow-including ancestor of the event's original target.
+            None if origin.is_some_and(|o| !state.dom.shadow_including_contains(id, o)) => {
+                state.dom.shadow_host(id)
+            }
             None => None,
         }
     };

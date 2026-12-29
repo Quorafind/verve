@@ -366,7 +366,7 @@ pub(crate) fn hit_test(state: &State, x: f32, y: f32) -> Vec<NodeId> {
         if !dom.is_shown(*node) {
             continue;
         }
-        let depth = bind::node::ancestry(dom, *node).len();
+        let depth = std::iter::successors(Some(*node), |n| dom.flat_parent(*n)).count();
         let better = match best {
             None => true,
             Some((d, other)) => depth > d || (depth == d && dom.order(*node, other).is_gt()),
@@ -379,10 +379,12 @@ pub(crate) fn hit_test(state: &State, x: f32, y: f32) -> Vec<NodeId> {
         return Vec::new();
     };
     let mut path = vec![target];
-    let mut at = dom.parent_element(target);
+    let mut at = dom.flat_parent(target);
     while let Some(parent) = at {
-        path.push(parent);
-        at = dom.parent_element(parent);
+        if dom.get(parent).is_some_and(|n| n.is_element()) {
+            path.push(parent);
+        }
+        at = dom.flat_parent(parent);
     }
     path
 }

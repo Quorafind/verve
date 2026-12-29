@@ -198,6 +198,8 @@ pub enum Kind {
     #[cfg(feature = "gpu")]
     WebGlTransformFeedback,
     CustomRegistry,
+    /// An `ElementInternals` bound to its host element `id`.
+    ElementInternals,
     /// An instance whose state is all in its own properties.
     Plain,
     /// An `Attr`: `id` is its element (`NONE` once it was taken off), `serial` its attribute.

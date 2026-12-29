@@ -137,7 +137,7 @@ fn slots_answer_what_they_show_and_say_when_it_changes() {
         page.runtime.run_microtasks();
         assert_eq!(
             page.eval("seen.map(s => s.join(':')).join(' ')"),
-            "plain:true:false:false"
+            "plain:true:true:false"
         );
     });
 }
@@ -662,5 +662,211 @@ fn an_unknown_mode_is_a_type_error() {
             ),
             "true TypeError"
         );
+    });
+}
+
+#[test]
+fn closed_shadow_hides_assigned_slot_and_text_assigned_slot_works() {
+    on_page(|| {
+        let mut page = shadow_page();
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const closed = hosted('txt<span id=c>C</span>', '<slot></slot>', { mode: 'closed' });
+                    const open = hosted('txt<span id=o>O</span>', '<slot></slot>', { mode: 'open' });
+                    const openSlot = open.root.querySelector('slot');
+                    return [
+                        closed.host.firstChild.assignedSlot === null,
+                        closed.host.firstElementChild.assignedSlot === null,
+                        open.host.firstChild.assignedSlot === openSlot,
+                        open.host.firstElementChild.assignedSlot === openSlot,
+                    ].join(' ');
+                })()
+                "#
+            ),
+            "true true true true"
+        );
+    });
+}
+
+#[test]
+fn non_composed_events_from_slotted_light_dom_bubble_out_to_light_ancestors() {
+    on_page(|| {
+        let mut page = shadow_page();
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const { host, root } = hosted('<span id=light>L</span>', '<div id=wrap><slot></slot><b id=inner>I</b></div>', { mode: 'closed' });
+                    host.id = 'host';
+                    const light = host.firstElementChild;
+                    const inner = root.getElementById('inner');
+                    const wrap = root.getElementById('wrap');
+                    const log = [];
+                    let outerPath = '';
+                    wrap.addEventListener('ping', e => log.push('wrap:' + e.target.id));
+                    host.addEventListener('ping', e => log.push('host:' + e.target.id));
+                    document.body.addEventListener('ping', e => {
+                        log.push('body:' + e.target.id);
+                        outerPath = e.composedPath().map(n => n.id || n.nodeName || 'window').join('>');
+                    });
+                    // Light DOM slotted node with composed:false still bubbles to light ancestors
+                    light.dispatchEvent(new CustomEvent('ping', { bubbles: true, composed: false }));
+                    // Inner shadow node with composed:false must stop at the shadow root
+                    inner.dispatchEvent(new CustomEvent('ping', { bubbles: true, composed: false }));
+                    return log.join(',') + ' | ' + outerPath;
+                })()
+                "#
+            ),
+            "wrap:light,host:light,body:light,wrap:inner | light>host>BODY>HTML>#document>window"
+        );
+    });
+}
+
+#[test]
+fn retarget_sets_at_target_phase_and_skips_collapsed_related_target() {
+    on_page(|| {
+        let mut page = shadow_page();
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const { host, root } = hosted('', '<i id=a></i><i id=b></i>', { mode: 'closed' });
+                    host.id = 'host';
+                    const a = root.getElementById('a');
+                    const b = root.getElementById('b');
+                    const phases = [];
+                    host.addEventListener('click', e => phases.push('cap:' + e.eventPhase + ':' + e.target.id), true);
+                    host.addEventListener('click', e => phases.push('bub:' + e.eventPhase + ':' + e.target.id));
+                    a.dispatchEvent(new Event('click', { bubbles: true, composed: true }));
+
+                    let outerOver = 0;
+                    let innerOver = 0;
+                    root.addEventListener('mouseover', () => innerOver++);
+                    host.addEventListener('mouseover', () => outerOver++);
+                    document.body.addEventListener('mouseover', () => outerOver++);
+                    // Moving between two nodes inside the same closed shadow collapses target === relatedTarget
+                    // at host/body and must be suppressed outside the shadow tree.
+                    a.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, composed: true, relatedTarget: b }));
+                    // Moving from outside body into the shadow must fire at host with relatedTarget === body.
+                    let seenRel = '';
+                    host.addEventListener('mouseover', e => { seenRel = e.relatedTarget ? e.relatedTarget.tagName : 'null'; });
+                    a.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, composed: true, relatedTarget: document.body }));
+                    return [phases.join(','), innerOver, outerOver, seenRel].join(' | ');
+                })()
+                "#
+            ),
+            "cap:2:host,bub:2:host | 2 | 2 | BODY"
+        );
+    });
+}
+
+#[test]
+fn attach_internals_exposes_closed_shadow_root_and_rejects_second_call() {
+    on_page(|| {
+        let mut page = shadow_page();
+        assert_eq!(
+            page.eval(
+                r#"
+                (() => {
+                    const form = document.createElement('form');
+                    const host = document.createElement('x-widget');
+                    form.append(host);
+                    document.body.append(form);
+                    const internals = host.attachInternals();
+                    const before = internals.shadowRoot === null;
+                    const closed = host.attachShadow({ mode: 'closed' });
+                    let secondErr = '';
+                    try { host.attachInternals(); } catch (e) { secondErr = e.name; }
+                    let ctorErr = '';
+                    try { new ElementInternals(); } catch (e) { ctorErr = e.name; }
+                    return [
+                        internals instanceof ElementInternals,
+                        before,
+                        host.shadowRoot === null,
+                        internals.shadowRoot === closed,
+                        internals.form === form,
+                        internals.validity.valid,
+                        secondErr,
+                        ctorErr,
+                    ].join(' ');
+                })()
+                "#
+            ),
+            "true true true true true true NotSupportedError TypeError"
+        );
+    });
+}
+
+#[test]
+fn element_from_point_retargets_closed_shadow_and_shadow_root_method_works() {
+    on_page(|| {
+        let mut page = shadow_page();
+        page.eval(
+            r#"
+            window.outside = document.createElement('div');
+            window.outside.id = 'outside';
+            document.body.append(window.outside);
+            const { host, root } = hosted('', '<span id=secret>S</span>', { mode: 'closed' });
+            host.id = 'host';
+            window.host = host;
+            window.root = root;
+            "#,
+        );
+        let (outside, host, secret, body, html) = {
+            let dom = page.document.dom();
+            let outside = dom.query(dom.document, "#outside").expect("outside");
+            let host = dom.query(dom.document, "#host").expect("host");
+            let root = dom.shadow_root(host).expect("shadow root");
+            let secret = dom.query(root, "#secret").expect("secret");
+            (outside, host, secret, dom.body, dom.html)
+        };
+        let r = verve_dom::Rect::new;
+        page.document.set_layout(
+            &mut page.runtime,
+            [
+                (html, r(0., 0., 800., 600.)),
+                (body, r(0., 0., 800., 600.)),
+                (outside, r(200., 10., 100., 40.)),
+                (host, r(10., 10., 120., 40.)),
+                (secret, r(20., 15., 80., 25.)),
+            ],
+        );
+        assert_eq!(
+            page.eval(
+                r#"
+                [
+                    document.elementFromPoint(40, 25)?.id,
+                    document.elementsFromPoint(40, 25).map(e => e.id || e.tagName).join(','),
+                    root.elementFromPoint(40, 25)?.id,
+                    root.elementsFromPoint(40, 25).map(e => e.id || e.tagName).join(','),
+                    String(root.elementFromPoint(240, 25)),
+                    document.elementFromPoint(240, 25)?.id,
+                ].join(' | ')
+                "#
+            ),
+            "host | host,BODY,HTML | secret | secret | null | outside"
+        );
+    });
+}
+
+#[test]
+fn slotchange_bubbles_inside_shadow_root_without_crossing_host() {
+    on_page(|| {
+        let mut page = shadow_page();
+        page.eval(
+            r#"
+            const { host, root } = hosted('', '<div><slot></slot></div>', { mode: 'closed' });
+            window.seen = [];
+            root.addEventListener('slotchange', e => seen.push('root:' + e.bubbles + ':' + e.composed));
+            host.addEventListener('slotchange', () => seen.push('host'));
+            window.host = host;
+            "#,
+        );
+        page.runtime.run_microtasks();
+        page.eval("seen.length = 0; host.append(document.createElement('span'));");
+        page.runtime.run_microtasks();
+        assert_eq!(page.eval("seen.join(',')"), "root:true:false");
     });
 }

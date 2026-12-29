@@ -388,6 +388,190 @@ pub fn attach_shadow(this: &JsValue, args: &[JsValue], context: &mut Context) ->
     Ok(object)
 }
 
+const SHADOW_ROOT_METHODS: &[Method] = &[
+    ("elementFromPoint", 2, |this, args, cx| {
+        let root = node_of(this)?;
+        element_from_point(root, args, cx)
+    }),
+    ("elementsFromPoint", 2, |this, args, cx| {
+        let root = node_of(this)?;
+        elements_from_point(root, args, cx)
+    }),
+];
+
+/// `DocumentOrShadowRoot.elementFromPoint(x, y)`: retargets hit results against `root` so a
+/// document or outer shadow tree cannot pierce into an inner shadow tree.
+pub(super) fn element_from_point(
+    root: NodeId,
+    args: &[JsValue],
+    cx: &mut Context,
+) -> JsResult<JsValue> {
+    let x = arg(args, 0).to_number(cx)? as f32;
+    let y = arg(args, 1).to_number(cx)? as f32;
+    let shared = crate::layout_provider::fresh(cx);
+    let state = shared.borrow();
+    let hit = crate::hit_test(&state, x, y);
+    let found = hit.first().copied().and_then(|node| {
+        let seen = state.dom.retarget(node, Some(root));
+        (state.dom.root_of(seen) == root).then_some(seen)
+    });
+    drop(state);
+    Ok(wrap_opt(cx, found))
+}
+
+/// `DocumentOrShadowRoot.elementsFromPoint(x, y)`: retargets and deduplicates hit elements in
+/// `root`'s tree scope.
+pub(super) fn elements_from_point(
+    root: NodeId,
+    args: &[JsValue],
+    cx: &mut Context,
+) -> JsResult<JsValue> {
+    let x = arg(args, 0).to_number(cx)? as f32;
+    let y = arg(args, 1).to_number(cx)? as f32;
+    let shared = crate::layout_provider::fresh(cx);
+    let (is_shadow, doc_el, hit, hook) = {
+        let state = shared.borrow();
+        let is_shadow = state.dom.is_shadow_root(root);
+        let doc_el = (!is_shadow)
+            .then(|| state.dom.document_element(root))
+            .flatten();
+        (
+            is_shadow,
+            doc_el,
+            crate::hit_test(&state, x, y),
+            state.box_query_hook.clone(),
+        )
+    };
+    let mut found: Vec<NodeId> = Vec::new();
+    for (at, node) in hit.into_iter().enumerate() {
+        let include = if at == 0 {
+            true
+        } else if Some(node) == doc_el {
+            false
+        } else {
+            let rect = if let Some(hook) = &hook {
+                match hook(crate::BoxQuery::Rect(node)) {
+                    crate::BoxAnswer::Rect(rect) => rect,
+                    _ => None,
+                }
+            } else {
+                shared.borrow().rects.get(&node).copied()
+            };
+            rect.is_some_and(|rect| rect.contains(x, y))
+        };
+        if !include {
+            continue;
+        }
+        let seen = {
+            let state = shared.borrow();
+            let retargeted = state.dom.retarget(node, Some(root));
+            (state.dom.root_of(retargeted) == root).then_some(retargeted)
+        };
+        if let Some(seen) = seen
+            && !found.contains(&seen)
+        {
+            found.push(seen);
+        }
+    }
+    if !is_shadow
+        && let Some(doc_el) = doc_el.filter(|r| !found.is_empty() && found.last() != Some(r))
+    {
+        found.push(doc_el);
+    }
+    let found = found.into_iter().map(|id| wrap(cx, id)).collect();
+    Ok(native::array(cx, found))
+}
+
+/// `element.attachInternals()`: returns a single `ElementInternals` bound to `this` whose
+/// `.shadowRoot` exposes both open and closed shadow roots hosted by the element.
+pub(super) fn attach_internals(
+    this: &JsValue,
+    _: &[JsValue],
+    cx: &mut Context,
+) -> JsResult<JsValue> {
+    let host = node_of(this)?;
+    if !with_dom(cx, |dom| dom.attach_internals(host)) {
+        return Err(super::dom_error(
+            cx,
+            "Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.",
+            "NotSupportedError",
+        ));
+    }
+    Ok(native_instance(cx, "ElementInternals", Kind::ElementInternals, host).into())
+}
+
+fn internals_host(this: &JsValue) -> JsResult<NodeId> {
+    handle_of(this, Kind::ElementInternals)
+        .ok_or_else(|| type_error("Illegal invocation: not an ElementInternals"))
+}
+
+const ELEMENT_INTERNALS_ACCESSORS: &[Accessor] = &[
+    (
+        "shadowRoot",
+        Some(|this, _, cx| {
+            let host = internals_host(this)?;
+            let root = read_dom(cx, |dom| dom.shadow_root(host));
+            Ok(wrap_opt(cx, root))
+        }),
+        None,
+    ),
+    (
+        "form",
+        Some(|this, _, cx| {
+            let host = internals_host(this)?;
+            let form = read_dom(cx, |dom| {
+                let mut at = dom.parent(host);
+                while let Some(id) = at {
+                    if dom.get(id).and_then(|n| n.tag()) == Some("form") {
+                        return Some(id);
+                    }
+                    at = dom.parent(id);
+                }
+                None
+            });
+            Ok(wrap_opt(cx, form))
+        }),
+        None,
+    ),
+    (
+        "labels",
+        Some(|_, _, cx| Ok(native::array(cx, Vec::new()))),
+        None,
+    ),
+    ("willValidate", Some(|_, _, _| Ok(false.into())), None),
+    ("validationMessage", Some(|_, _, _| Ok(js_text(""))), None),
+    (
+        "validity",
+        Some(|_, _, cx| {
+            let obj = native::object(cx);
+            for key in [
+                "valueMissing",
+                "typeMismatch",
+                "patternMismatch",
+                "tooLong",
+                "tooShort",
+                "rangeUnderflow",
+                "rangeOverflow",
+                "stepMismatch",
+                "badInput",
+                "customError",
+            ] {
+                set(&obj, key, false, cx)?;
+            }
+            set(&obj, "valid", true, cx)?;
+            Ok(obj.into())
+        }),
+        None,
+    ),
+];
+
+const ELEMENT_INTERNALS_METHODS: &[Method] = &[
+    ("setFormValue", 1, |_, _, _| Ok(JsValue::undefined())),
+    ("setValidity", 1, |_, _, _| Ok(JsValue::undefined())),
+    ("checkValidity", 0, |_, _, _| Ok(true.into())),
+    ("reportValidity", 0, |_, _, _| Ok(true.into())),
+];
+
 const SHADOW_ROOT_ACCESSORS: &[Accessor] = &[
     (
         "host",
@@ -733,8 +917,17 @@ fn install_nodes_and_registry(context: &mut Context) -> JsResult<()> {
         "ShadowRoot",
         illegal_constructor,
         Some("DocumentFragment"),
-        &[],
+        SHADOW_ROOT_METHODS,
         SHADOW_ROOT_ACCESSORS,
+        true,
+    )?;
+    simple_class(
+        context,
+        "ElementInternals",
+        illegal_constructor,
+        None,
+        ELEMENT_INTERNALS_METHODS,
+        ELEMENT_INTERNALS_ACCESSORS,
         true,
     )?;
     simple_class(

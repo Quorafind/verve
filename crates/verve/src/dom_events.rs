@@ -46,7 +46,9 @@ pub(crate) use host_event::{address_event, finish_event};
 pub(crate) use abort::iterate;
 use abort::{SIGNAL_ACCESSORS, SIGNAL_METHODS, SIGNAL_STATICS};
 pub(crate) use abort::{abort, dependent_signal, new_signal};
-pub use hooks::{EventParent, EventScope, is_composed, set_event_parent, set_event_scope};
+pub use hooks::{
+    EventParent, EventScope, event_target, is_composed, set_event_parent, set_event_scope,
+};
 pub use host::{
     hold, host_id, host_target_beside_in, host_target_in, keep, kept, legacy_host_target_in,
 };
@@ -1117,7 +1119,6 @@ pub fn dispatch_value(target: &JsValue, event: &JsObject, context: &mut Context)
         }
         return Ok(!get(&event.clone().into(), "defaultPrevented", context)?.to_boolean());
     }
-    let path = hooks::path_of(target, event, context)?;
     let (kind, bubbles) = {
         let data = event.downcast_mut::<EventData>().expect("an event");
         let mut state = data.0.borrow_mut();
@@ -1131,11 +1132,23 @@ pub fn dispatch_value(target: &JsValue, event: &JsObject, context: &mut Context)
         }
         state.dispatching = true;
         state.target = HeapVal::from(target.clone());
-        state.path = path.iter().cloned().map(HeapVal::from).collect();
         state.stop = false;
         state.stop_now = false;
         (state.kind.clone(), state.bubbles)
     };
+    let path = match hooks::path_of(target, event, context) {
+        Ok(path) => path,
+        Err(err) => {
+            if let Some(data) = event.downcast_ref::<EventData>() {
+                data.0.borrow_mut().dispatching = false;
+            }
+            return Err(err);
+        }
+    };
+    {
+        let data = event.downcast_mut::<EventData>().expect("an event");
+        data.0.borrow_mut().path = path.iter().cloned().map(HeapVal::from).collect();
+    }
     // Capturing, from the top down to the target's parent; then the target; then bubbling.
     let mut steps: Vec<(usize, u8, Option<bool>)> = Vec::with_capacity(path.len() * 2);
     for at in (1..path.len()).rev() {
@@ -1154,7 +1167,16 @@ pub fn dispatch_value(target: &JsValue, event: &JsObject, context: &mut Context)
         let Some(holder) = holder(this, context) else {
             continue;
         };
-        hooks::apply(context, scope.as_ref(), this, target, event);
+        let effective_phase = match hooks::apply(context, scope.as_ref(), this, target, event) {
+            hooks::ScopeDecision::Skip => continue,
+            hooks::ScopeDecision::Dispatch { at_target } => {
+                if at_target {
+                    2
+                } else {
+                    phase
+                }
+            }
+        };
         {
             let data = event.downcast_mut::<EventData>().expect("an event");
             let mut state = data.0.borrow_mut();
@@ -1162,7 +1184,7 @@ pub fn dispatch_value(target: &JsValue, event: &JsObject, context: &mut Context)
                 break;
             }
             state.current = HeapVal::from(this.clone());
-            state.phase = phase;
+            state.phase = effective_phase;
         }
         match invoke::invoke_listeners(&holder, this, &kind, event, capture, true, context) {
             Ok(false) => {}

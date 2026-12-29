@@ -46,6 +46,15 @@ pub fn is_composed(event: &JsObject) -> bool {
         .is_some_and(|data| data.0.borrow().composed)
 }
 
+/// The current target stored on `event` (set to the original dispatch target while building the
+/// event path, and updated during dispatch).
+pub fn event_target(event: &JsObject) -> Option<JsValue> {
+    event
+        .downcast_ref::<EventData>()
+        .map(|data| data.0.borrow().target.to_js_value())
+        .filter(|v| !v.is_null_or_undefined())
+}
+
 /// The targets an event dispatched at `target` goes through, target first, as the host's
 /// [`EventParent`] has them.
 pub(super) fn path_of(
@@ -83,6 +92,16 @@ pub(super) fn scope_of(
     )))
 }
 
+/// Outcome of applying an [`EventScope`] for a listener target on the dispatch path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScopeDecision {
+    /// Invoke listeners on this node; `at_target` is true when retargeted `target == node`.
+    Dispatch { at_target: bool },
+    /// Both `target` and `relatedTarget` collapsed to the same outer node across a shadow boundary;
+    /// WHATWG DOM skips invoking listeners at this target.
+    Skip,
+}
+
 /// Sets what the event's `target` and `relatedTarget` are while it is heard by `node`.
 pub(super) fn apply(
     context: &mut Context,
@@ -90,18 +109,28 @@ pub(super) fn apply(
     node: &JsValue,
     target: &JsValue,
     event: &JsObject,
-) {
+) -> ScopeDecision {
     let Some((scope, related)) = scope else {
-        return;
+        return ScopeDecision::Dispatch { at_target: false };
     };
     let seen = (scope.retarget)(node, target, context);
-    let related = (!related.is_undefined()).then(|| (scope.retarget)(node, related, context));
+    let has_related = !related.is_null_or_undefined();
+    let seen_related = has_related.then(|| (scope.retarget)(node, related, context));
+    if let Some(ref rel) = seen_related
+        && seen == *rel
+        && target != related
+    {
+        return ScopeDecision::Skip;
+    }
     if let Some(data) = event.downcast_ref::<EventData>() {
         let mut state = data.0.borrow_mut();
-        state.target = HeapVal::from_js_value(seen);
-        if let Some(related) = related {
-            set_field(&mut state, "relatedTarget", related);
+        state.target = HeapVal::from_js_value(seen.clone());
+        if let Some(rel) = seen_related {
+            set_field(&mut state, "relatedTarget", rel);
         }
+    }
+    ScopeDecision::Dispatch {
+        at_target: *node == seen,
     }
 }
 
