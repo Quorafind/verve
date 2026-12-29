@@ -80,8 +80,6 @@ pub struct Strings {
     pub window_title: &'static str,
     pub subtitle_install: &'static str,
     pub subtitle_upgrade: &'static str,
-    pub badge_online: &'static str,
-    pub badge_offline: &'static str,
     pub badge_default_apps: &'static str,
     pub btn_install: &'static str,
     pub btn_upgrade: &'static str,
@@ -117,7 +115,6 @@ pub struct Strings {
     pub uninstall_done_title: &'static str,
     pub uninstall_done_subtitle: &'static str,
     pub failed_title: &'static str,
-    pub footer_note: &'static str,
 }
 
 impl Strings {
@@ -125,8 +122,6 @@ impl Strings {
         window_title: "Verve Browser 安装程序",
         subtitle_install: "纯 Rust 打造的 GPU 加速现代浏览器",
         subtitle_upgrade: "检测到已安装版本，将保留数据并直接升级",
-        badge_online: "在线安装",
-        badge_offline: "离线安装包",
         badge_default_apps: "已注册默认应用 ✓",
         btn_install: "安装 Verve Browser",
         btn_upgrade: "立即升级",
@@ -162,15 +157,12 @@ impl Strings {
         uninstall_done_title: "已完成卸载",
         uninstall_done_subtitle: "Verve Browser 已从系统移除，感谢使用",
         failed_title: "安装未能完成",
-        footer_note: "免管理员权限 · 可随时在系统设置中卸载",
     };
 
     const EN: Self = Self {
         window_title: "Verve Browser Setup",
         subtitle_install: "A GPU-accelerated browser built from scratch in Rust",
         subtitle_upgrade: "Existing installation detected — upgrading in place",
-        badge_online: "Online Installer",
-        badge_offline: "Offline Package",
         badge_default_apps: "Default Apps ✓",
         btn_install: "Install Verve Browser",
         btn_upgrade: "Upgrade Now",
@@ -206,7 +198,6 @@ impl Strings {
         uninstall_done_title: "Uninstall complete",
         uninstall_done_subtitle: "Verve Browser has been removed from this device",
         failed_title: "Installation failed",
-        footer_note: "Per-user install · No administrator privileges required",
     };
 
     pub const fn for_lang(lang: Lang) -> Self {

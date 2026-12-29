@@ -364,18 +364,6 @@ pub fn render_frame(
         }
     }
 
-    // Minimal footer note
-    texts.push(TextDraw {
-        rect: Rect::new(24.0, logical_h - 32.0, logical_w - 48.0, 20.0),
-        text: s.footer_note.to_owned(),
-        size_pt: 11.0,
-        weight: 400,
-        color: p.ink_muted,
-        align: TextAlign::Center,
-        font: FontKind::Ui,
-        multiline: false,
-    });
-
     Some(FrameOutput { pixmap: pm, texts })
 }
 
@@ -577,7 +565,7 @@ fn draw_ready(
     let content_w = w - pad * 2.0;
 
     texts.push(TextDraw {
-        rect: Rect::new(pad, 186.0, content_w, 34.0),
+        rect: Rect::new(pad, 192.0, content_w, 34.0),
         text: "Verve Browser".to_owned(),
         size_pt: 25.0,
         weight: 600,
@@ -593,7 +581,7 @@ fn draw_ready(
         s.subtitle_install
     };
     texts.push(TextDraw {
-        rect: Rect::new(pad, 224.0, content_w, 24.0),
+        rect: Rect::new(pad, 230.0, content_w, 24.0),
         text: subtitle.to_owned(),
         size_pt: 13.0,
         weight: 400,
@@ -602,19 +590,6 @@ fn draw_ready(
         font: FontKind::Ui,
         multiline: false,
     });
-
-    let mode_tag = if model.is_offline() {
-        s.badge_offline
-    } else {
-        s.badge_online
-    };
-    let badge_text = match (&model.existing, model.display_version()) {
-        (Some(old), Some(new_v)) => format!("v{} → {new_v} · {mode_tag}", old.version),
-        (Some(old), None) => format!("v{} → latest · {mode_tag}", old.version),
-        (None, Some(new_v)) => format!("{new_v} · {mode_tag}"),
-        (None, None) => format!("{} · {mode_tag}", model.edition.id().to_uppercase()),
-    };
-    draw_pill(pm, texts, scale, w * 0.5, 260.0, &badge_text, p);
 
     let btn_label = if model.existing.is_some() {
         s.btn_upgrade
@@ -628,14 +603,14 @@ fn draw_ready(
         scale,
         p,
         ButtonSpec {
-            rect: Rect::new(pad, 314.0, content_w, 46.0),
+            rect: Rect::new(pad, 286.0, content_w, 46.0),
             label: btn_label,
             primary: true,
             cid: ControlId::PrimaryAction,
         },
     );
 
-    let toggle_rect = Rect::new((w - 172.0) * 0.5, 376.0, 172.0, 30.0);
+    let toggle_rect = Rect::new((w - 172.0) * 0.5, 350.0, 172.0, 30.0);
     if model.hovered == Some(ControlId::ToggleOptions) {
         fill_round_rect(pm, scale, toggle_rect, 8.0, p.surface_subtle, 255);
     }
@@ -779,7 +754,7 @@ fn draw_options_card(
 ) {
     let pad = 36.0;
     let card_w = WINDOW_WIDTH - pad * 2.0;
-    let card = Rect::new(pad, 414.0, card_w, 224.0);
+    let card = Rect::new(pad, 394.0, card_w, 224.0);
     fill_round_rect(pm, scale, card, 12.0, p.surface, 255);
     stroke_round_rect(pm, scale, card, 12.0, 1.0, p.rule, 255);
 
@@ -935,7 +910,7 @@ fn draw_installing(
             scale,
             p,
             ButtonSpec {
-                rect: Rect::new((w - 128.0) * 0.5, 422.0, 128.0, 34.0),
+                rect: Rect::new((w - 128.0) * 0.5, 386.0, 128.0, 34.0),
                 label: s.btn_cancel,
                 primary: false,
                 cid: ControlId::CancelInstall,
@@ -961,7 +936,7 @@ fn draw_done(
     let content_w = w - pad * 2.0;
 
     texts.push(TextDraw {
-        rect: Rect::new(pad, 188.0, content_w, 34.0),
+        rect: Rect::new(pad, 184.0, content_w, 34.0),
         text: s.done_title.to_owned(),
         size_pt: 24.0,
         weight: 600,
@@ -972,7 +947,7 @@ fn draw_done(
     });
 
     texts.push(TextDraw {
-        rect: Rect::new(pad, 226.0, content_w, 24.0),
+        rect: Rect::new(pad, 220.0, content_w, 24.0),
         text: s.done_subtitle.to_owned(),
         size_pt: 12.5,
         weight: 400,
@@ -991,7 +966,7 @@ fn draw_done(
     } else {
         format!("v{version} · {}", edition.id().to_uppercase())
     };
-    draw_pill(pm, texts, scale, w * 0.5, 260.0, &badge, p);
+    draw_pill(pm, texts, scale, w * 0.5, 250.0, &badge, p);
 
     draw_button(
         pm,
@@ -1000,7 +975,7 @@ fn draw_done(
         scale,
         p,
         ButtonSpec {
-            rect: Rect::new(pad, 314.0, content_w, 46.0),
+            rect: Rect::new(pad, 296.0, content_w, 46.0),
             label: s.btn_launch,
             primary: true,
             cid: ControlId::PrimaryAction,
@@ -1014,14 +989,14 @@ fn draw_done(
         scale,
         p,
         ButtonSpec {
-            rect: Rect::new(pad, 372.0, content_w, 40.0),
+            rect: Rect::new(pad, 354.0, content_w, 40.0),
             label: s.btn_default_browser,
             primary: false,
             cid: ControlId::SetDefaultBrowser,
         },
     );
 
-    let folder_rect = Rect::new((w - 160.0) * 0.5, 426.0, 160.0, 28.0);
+    let folder_rect = Rect::new((w - 160.0) * 0.5, 406.0, 160.0, 28.0);
     if model.hovered == Some(ControlId::OpenFolder) {
         fill_round_rect(pm, scale, folder_rect, 7.0, p.surface_subtle, 255);
     }
@@ -1061,7 +1036,7 @@ fn draw_failed(
         multiline: false,
     });
 
-    let err_box = Rect::new(pad, 236.0, content_w, 96.0);
+    let err_box = Rect::new(pad, 232.0, content_w, 92.0);
     fill_round_rect(pm, scale, err_box, 10.0, p.surface, 255);
     stroke_round_rect(pm, scale, err_box, 10.0, 1.0, p.danger, 140);
     texts.push(TextDraw {
@@ -1087,7 +1062,7 @@ fn draw_failed(
         scale,
         p,
         ButtonSpec {
-            rect: Rect::new(pad, 354.0, content_w, 44.0),
+            rect: Rect::new(pad, 340.0, content_w, 44.0),
             label: s.btn_retry,
             primary: true,
             cid: ControlId::RetryInstall,
@@ -1100,7 +1075,7 @@ fn draw_failed(
         scale,
         p,
         ButtonSpec {
-            rect: Rect::new(pad, 408.0, content_w, 38.0),
+            rect: Rect::new(pad, 394.0, content_w, 38.0),
             label: s.btn_choose_offline,
             primary: false,
             cid: ControlId::ChooseOfflineZip,

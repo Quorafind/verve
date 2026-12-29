@@ -8,8 +8,8 @@ use crate::payload::EmbeddedPayload;
 use crate::windows_sys_ext::ExistingInstall;
 
 pub const WINDOW_WIDTH: f32 = 460.0;
-pub const HEIGHT_COMPACT: f32 = 508.0;
-pub const HEIGHT_EXPANDED: f32 = 684.0;
+pub const HEIGHT_COMPACT: f32 = 456.0;
+pub const HEIGHT_EXPANDED: f32 = 656.0;
 pub const TITLEBAR_HEIGHT: f32 = 44.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -116,23 +116,6 @@ impl Model {
         }
     }
 
-    pub fn is_offline(&self) -> bool {
-        self.offline_zip.is_some() || self.embedded.is_some()
-    }
-
-    pub fn display_version(&self) -> Option<String> {
-        if let Some(v) = &self.version_override {
-            return Some(format!("v{v}"));
-        }
-        if let Some(emb) = &self.embedded {
-            return Some(format!("v{}", emb.meta.version));
-        }
-        if let Screen::Done { version, .. } = &self.screen {
-            return Some(format!("v{version}"));
-        }
-        None
-    }
-
     pub fn needs_animation_timer(&self) -> bool {
         if self.reduce_motion {
             return false;
@@ -149,16 +132,16 @@ impl Model {
         let w = WINDOW_WIDTH;
         out.push(HitRegion {
             id: ControlId::PrimaryAction,
-            rect: Rect::new(pad, 314.0, content_w, 46.0),
+            rect: Rect::new(pad, 286.0, content_w, 46.0),
         });
         out.push(HitRegion {
             id: ControlId::ToggleOptions,
-            rect: Rect::new((w - 172.0) * 0.5, 376.0, 172.0, 30.0),
+            rect: Rect::new((w - 172.0) * 0.5, 350.0, 172.0, 30.0),
         });
         if !self.options_expanded {
             return;
         }
-        let card_y = 414.0;
+        let card_y = 394.0;
         let inner_x = pad + 16.0;
         let inner_w = content_w - 32.0;
         if self.embedded.is_none() {
@@ -211,31 +194,31 @@ impl Model {
             Screen::Installing { .. } => {
                 out.push(HitRegion {
                     id: ControlId::CancelInstall,
-                    rect: Rect::new((w - 128.0) * 0.5, 422.0, 128.0, 34.0),
+                    rect: Rect::new((w - 128.0) * 0.5, 386.0, 128.0, 34.0),
                 });
             }
             Screen::Done { .. } => {
                 out.push(HitRegion {
                     id: ControlId::PrimaryAction,
-                    rect: Rect::new(pad, 314.0, content_w, 46.0),
+                    rect: Rect::new(pad, 296.0, content_w, 46.0),
                 });
                 out.push(HitRegion {
                     id: ControlId::SetDefaultBrowser,
-                    rect: Rect::new(pad, 372.0, content_w, 40.0),
+                    rect: Rect::new(pad, 354.0, content_w, 40.0),
                 });
                 out.push(HitRegion {
                     id: ControlId::OpenFolder,
-                    rect: Rect::new((w - 160.0) * 0.5, 426.0, 160.0, 28.0),
+                    rect: Rect::new((w - 160.0) * 0.5, 406.0, 160.0, 28.0),
                 });
             }
             Screen::Failed { .. } => {
                 out.push(HitRegion {
                     id: ControlId::RetryInstall,
-                    rect: Rect::new(pad, 354.0, content_w, 44.0),
+                    rect: Rect::new(pad, 340.0, content_w, 44.0),
                 });
                 out.push(HitRegion {
                     id: ControlId::ChooseOfflineZip,
-                    rect: Rect::new(pad, 408.0, content_w, 38.0),
+                    rect: Rect::new(pad, 394.0, content_w, 38.0),
                 });
             }
             Screen::UninstallConfirm => {
