@@ -20,7 +20,7 @@ use verve_browser::shell::inbox::Inbox;
 use verve_browser::shell::navigation::{Navigation, NavigationOutcome};
 use verve_browser::shell::surface::SoftwareSurface;
 use verve_browser::shell::tabs::{TabInfo, TabMeta, Tabs};
-use verve_browser::timeline::TimelineWorker;
+use verve_browser::timeline::{TimelineWorker, Visit};
 use verve_browser::workspace::{Pin, SavedTab, Workspace, WorkspaceFile};
 use verve_page::{CompositionEvent, PageInput};
 
@@ -46,6 +46,12 @@ enum Focus {
     Address,
     Popup,
     Page,
+}
+
+pub(super) struct Toast {
+    pub text: String,
+    pub until: Instant,
+    pub snapshot: Option<(Visit, PathBuf)>,
 }
 
 pub(super) struct Tab {
@@ -168,7 +174,7 @@ pub(super) struct Browser {
     pub layout_ui: super::customize::State,
     pub panes: Panes,
     pub pending_clipboard: Option<String>,
-    pub message: Option<(String, Instant)>,
+    pub message: Option<Toast>,
     pub archive_check: Option<Instant>,
     pub purge_deadline: [Option<Instant>; 2],
     pub metadata_due: Option<Instant>,
@@ -436,7 +442,20 @@ impl Browser {
     }
 
     pub fn toast(&mut self, message: impl Into<String>) {
-        self.message = Some((message.into(), Instant::now() + Duration::from_secs(3)));
+        self.message = Some(Toast {
+            text: message.into(),
+            until: Instant::now() + Duration::from_secs(3),
+            snapshot: None,
+        });
+        (self.wake)();
+    }
+
+    pub fn toast_snapshot_saved(&mut self, visit: Visit, path: PathBuf) {
+        self.message = Some(Toast {
+            text: format!("Snapshot saved · {}", path.display()),
+            until: Instant::now() + Duration::from_secs(6),
+            snapshot: Some((visit, path)),
+        });
         (self.wake)();
     }
 

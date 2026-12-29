@@ -63,12 +63,12 @@ impl Browser {
         if let Some(due) = self.archive_check {
             tx.wake_after(due.saturating_duration_since(now));
         }
-        if let Some((_, until)) = self.message.as_ref() {
-            if *until <= now {
+        if let Some(toast) = self.message.as_ref() {
+            if toast.until <= now {
                 self.message = None;
                 changed = true;
             } else {
-                tx.wake_after(*until - now);
+                tx.wake_after(toast.until - now);
             }
         }
         let tab = &self.tabs[self.active];

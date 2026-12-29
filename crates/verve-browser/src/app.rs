@@ -131,7 +131,7 @@ pub struct BrowserWindow {
     pane_drop: Option<(u64, bool)>,
     swipe: panes::Swipe,
     archive_check: Option<Instant>,
-    notice: Option<(String, Instant)>,
+    notice: Option<journal::Notice>,
     tabs: Vec<BrowserTab>,
     active: usize,
     next_tab_id: u64,

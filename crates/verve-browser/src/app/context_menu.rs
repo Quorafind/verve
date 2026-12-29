@@ -47,7 +47,9 @@ impl BrowserWindow {
             can_forward: session.can_forward(),
             loading: session.is_loading(),
             #[cfg(feature = "renderer-process")]
-            renderer_pid: session.renderer_pid(),
+            renderer_pid: crate::shell::context_menu::show_renderer_pid()
+                .then(|| session.renderer_pid())
+                .flatten(),
         };
         self.page_menu = Some(PageMenu::new(params, context));
         true
@@ -82,17 +84,12 @@ impl BrowserWindow {
             Reload => self.reload_or_stop(window, cx),
             #[cfg(feature = "renderer-process")]
             CopyRendererPid(pid) => cx.write_text(pid.to_string()),
-            CopyPage | CopyLink | CopyMedia => {
-                let text = match action {
-                    CopyLink => params.link_url,
-                    CopyMedia => params.src_url,
-                    _ => {
-                        let session = self.tabs[self.active].session.borrow();
-                        let Some(url) = crate::shell::navigation::copy_url(session.url()) else {
-                            return;
-                        };
-                        url
-                    }
+            CopyPageScreenshot => self.copy_page_screenshot(cx),
+            CopyLink | CopyMedia => {
+                let text = if action == CopyLink {
+                    params.link_url
+                } else {
+                    params.src_url
                 };
                 cx.write_text(text);
             }

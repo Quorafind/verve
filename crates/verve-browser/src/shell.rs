@@ -2,6 +2,7 @@
 //! 处理操作，负责执行窗口、焦点、剪贴板和绘制等平台效果。
 
 pub mod brand;
+pub mod clipboard_image;
 pub mod commands;
 pub use verve_browser_components as components;
 #[cfg(feature = "devtools")]

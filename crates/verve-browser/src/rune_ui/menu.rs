@@ -31,7 +31,9 @@ impl Browser {
             can_forward: tab.session.can_forward(),
             loading: tab.session.is_loading(),
             #[cfg(feature = "renderer-process")]
-            renderer_pid: tab.session.renderer_pid(),
+            renderer_pid: verve_browser::shell::context_menu::show_renderer_pid()
+                .then(|| tab.session.renderer_pid())
+                .flatten(),
             little: self.is_little(),
             preview: self.model().peek_parent().is_some(),
         };
@@ -83,12 +85,7 @@ impl Browser {
             Reload => return self.navigate(Navigation::ReloadOrStop),
             #[cfg(feature = "renderer-process")]
             CopyRendererPid(pid) => return tx.copy(pid.to_string()),
-            CopyPage => {
-                if let Some(url) = verve_browser::shell::navigation::copy_url(tab.session.url()) {
-                    tx.copy(url);
-                }
-                return;
-            }
+            CopyPageScreenshot => return self.copy_page_screenshot(),
             CopyLink => return tx.copy(params.link_url),
             CopyMedia => return tx.copy(params.src_url),
             OpenLink | OpenMedia => {

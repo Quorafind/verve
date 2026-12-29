@@ -109,6 +109,7 @@ fn favorite_uses_current_space_and_snapshot_works_with_recording_off(
         assert!(browser.save_snapshot(cx).is_err(), "stale viewport");
         browser.tabs[index].last_viewport = viewport;
         browser.save_snapshot(cx).expect("snapshot queued");
+        browser.copy_page_screenshot(cx);
         let tabs = browser.tabs.len();
         browser.prompt(crate::app::commands::Mode::History(true), window, cx);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -117,6 +118,19 @@ fn favorite_uses_current_space_and_snapshot_works_with_recording_off(
             std::thread::yield_now();
         }
         assert_eq!(browser.journal.search.page.entries.len(), 1);
+        let notice = browser.notice.as_ref().expect("saved snapshot notice");
+        assert!(
+            notice.text.starts_with("Snapshot saved · ") && notice.text.ends_with("page.png"),
+            "notice should include saved snapshot path: {}",
+            notice.text
+        );
+        assert!(notice.snapshot.is_some());
+        browser.open_notice_snapshot(window, cx);
+        assert!(browser.snapshot_open());
+        assert!(browser.notice.is_none());
+        browser.close_snapshot(window, cx);
+        assert!(!browser.snapshot_open());
+
         browser.choose_visit(0, window, cx);
         assert!(!browser.palette_open());
         assert!(browser.snapshot_open());
@@ -144,4 +158,14 @@ fn favorite_uses_current_space_and_snapshot_works_with_recording_off(
         assert!(png.is_file());
         assert!(png.with_file_name("elements.json").is_file());
     });
+    cx.run_until_parked();
+    let clip = cx.read_from_clipboard().expect("copied screenshot item");
+    assert!(
+        clip.entries().iter().any(|entry| matches!(
+            entry,
+            gpui::ClipboardEntry::Image(image)
+                if image.format == gpui::ImageFormat::PNG && image.bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        )),
+        "clipboard should contain an encoded PNG screenshot"
+    );
 }

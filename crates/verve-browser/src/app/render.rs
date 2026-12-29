@@ -309,7 +309,7 @@ impl Render for BrowserWindow {
             .children(self.render_snapshot(theme, cx))
             .children(self.render_boosts(theme, cx))
             .when(self.palette_open(), |d| d.child(self.palette.clone()))
-            .children(self.render_notice(theme))
+            .children(self.render_notice(theme, cx))
             .children(self.render_page_menu(window, theme, cx))
             .children(self.render_sidebar_menu(window, theme, cx))
             .children(self.render_switcher(window, theme, cx))

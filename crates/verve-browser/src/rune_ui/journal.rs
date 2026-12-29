@@ -22,6 +22,7 @@ pub(super) struct Journal {
     search: Search,
     snapshot: Option<Snapshot>,
     copying: Option<CopyJob>,
+    copying_screenshot: Option<CopyScreenshotJob>,
 }
 
 struct Snapshot {
@@ -37,6 +38,16 @@ struct CopyJob {
     generation: u64,
     viewport: (f32, f32, f32),
     result: Receiver<Result<(usize, String), serde_json::Error>>,
+}
+
+type RenderedScreenshot = (Vec<u8>, u32, u32, Vec<u8>);
+
+struct CopyScreenshotJob {
+    tab: u64,
+    profile: u64,
+    generation: u64,
+    viewport: (f32, f32, f32),
+    result: Receiver<std::io::Result<RenderedScreenshot>>,
 }
 
 impl Browser {
@@ -99,7 +110,7 @@ impl Browser {
     }
 
     pub(super) fn poll_journal(&mut self) -> bool {
-        let mut changed = self.poll_viewer() | self.poll_copy();
+        let mut changed = self.poll_viewer() | self.poll_copy() | self.poll_copy_screenshot();
         while let Some(event) = self.timeline.as_ref().and_then(TimelineWorker::try_recv) {
             match event {
                 TimelineEvent::WriteError(e) => self.toast(format!("Could not save history · {e}")),
@@ -110,7 +121,15 @@ impl Browser {
                     if visit.profile != self.workspace.current().profile {
                         continue;
                     }
-                    self.toast("Snapshot saved");
+                    if let Some(path) = self
+                        .timeline
+                        .as_ref()
+                        .and_then(|w| w.snapshot_path(&visit).ok())
+                    {
+                        self.toast_snapshot_saved(visit.clone(), path);
+                    } else {
+                        self.toast("Snapshot saved");
+                    }
                     if self.history_open() == Some(true)
                         && self.journal.search.visible(visit.profile, Some(true))
                     {
@@ -183,6 +202,44 @@ impl Browser {
         }
     }
 
+    pub(super) fn copy_page_screenshot(&mut self) {
+        if self.journal.copying_screenshot.is_some() {
+            self.toast("Capturing page screenshot…");
+            return;
+        }
+        let Some((tab, frame)) = self.journal_frame() else {
+            self.toast("Waiting for the page to render");
+            return;
+        };
+        let glyphs = self.fonts.snapshot(&frame.page.list);
+        let capture = SnapshotFrame::new(
+            frame,
+            tab.surface.images.clone(),
+            tab.capture_videos(),
+            glyphs,
+        );
+        let (send, result) = async_channel::bounded(1);
+        let job = CopyScreenshotJob {
+            tab: tab.meta().id,
+            profile: tab.meta().profile,
+            generation: tab.session.generation(),
+            viewport: tab.viewport,
+            result,
+        };
+        let wake = self.wake.clone();
+        let task = std::thread::Builder::new()
+            .name("rune-page-screenshot".into())
+            .spawn(move || {
+                let _ = send.try_send(capture.render_png_and_rgba());
+                wake();
+            });
+        if task.is_ok() {
+            self.journal.copying_screenshot = Some(job);
+        } else {
+            self.toast("Could not capture page screenshot");
+        }
+    }
+
     pub(super) fn copy_elements(&mut self) {
         if self.journal.copying.is_some() {
             self.toast("Collecting page elements…");
@@ -243,6 +300,39 @@ impl Browser {
             _ => self.toast("Could not export page elements"),
         }
         self.journal.copying = None;
+        true
+    }
+
+    fn poll_copy_screenshot(&mut self) -> bool {
+        let Some(job) = &self.journal.copying_screenshot else {
+            return false;
+        };
+        let current = self.model().tab_in_scope(self.active)
+            && self.tabs.get(self.active).is_some_and(|tab| {
+                tab.meta().id == job.tab
+                    && tab.meta().profile == job.profile
+                    && tab.session.generation() == job.generation
+                    && tab.viewport == job.viewport
+            })
+            && self.page_ready();
+        if !current {
+            self.journal.copying_screenshot = None;
+            self.toast("Page changed · Copy cancelled");
+            return true;
+        }
+        match job.result.try_recv() {
+            Err(async_channel::TryRecvError::Empty) => return false,
+            Ok(Ok((png, width, height, rgba))) => {
+                match verve_browser::shell::clipboard_image::write_clipboard_image(
+                    &png, width, height, &rgba,
+                ) {
+                    Ok(()) => self.toast("Page screenshot copied"),
+                    Err(_) => self.toast("Could not copy page screenshot"),
+                }
+            }
+            _ => self.toast("Could not copy page screenshot"),
+        }
+        self.journal.copying_screenshot = None;
         true
     }
 
@@ -315,6 +405,24 @@ impl Browser {
         if let Some(snapshot) = self.current_snapshot()
             && rune::reveal_path(&snapshot.path).is_err()
         {
+            self.toast("Could not reveal snapshot");
+        }
+    }
+
+    pub(super) fn open_saved_snapshot(&mut self) {
+        let Some((visit, path)) = self.message.take().and_then(|t| t.snapshot) else {
+            return;
+        };
+        if visit.profile == self.workspace.current().profile {
+            self.show_snapshot(visit, path);
+        }
+    }
+
+    pub(super) fn reveal_saved_snapshot(&mut self) {
+        let Some((_, path)) = self.message.take().and_then(|t| t.snapshot) else {
+            return;
+        };
+        if rune::reveal_path(&path).is_err() {
             self.toast("Could not reveal snapshot");
         }
     }
@@ -513,5 +621,28 @@ mod tests {
         }
         assert!(web_url("https://example.org"));
         assert_eq!(preview(&"页".repeat(200)).len(), 510);
+    }
+
+    #[test]
+    fn saved_snapshot_toast_includes_path_and_opens_viewer() {
+        let mut browser = Browser::new(None, false, None).expect("browser");
+        let profile = browser.workspace.current().profile;
+        let mut visit = Visit::new(
+            profile,
+            1,
+            2,
+            VisitKind::Snapshot,
+            "https://example.org",
+            "Saved",
+        );
+        visit.snapshot = Some("a".repeat(32));
+        let path = PathBuf::from("snapshots").join("page.png");
+        browser.toast_snapshot_saved(visit, path.clone());
+        let toast = browser.message.as_ref().expect("saved toast");
+        assert!(toast.text.contains(&path.to_string_lossy().into_owned()));
+        assert!(toast.snapshot.is_some());
+        browser.open_saved_snapshot();
+        assert!(browser.snapshot_open());
+        assert!(browser.message.is_none());
     }
 }

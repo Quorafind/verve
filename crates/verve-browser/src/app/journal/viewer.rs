@@ -251,8 +251,73 @@ impl BrowserWindow {
         )
     }
 
-    pub(in crate::app) fn render_notice(&self, theme: BrowserTheme) -> Option<AnyElement> {
-        let (text, _) = self.notice.as_ref()?;
+    pub(in crate::app) fn render_notice(
+        &self,
+        theme: BrowserTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let notice = self.notice.as_ref()?;
+        let has_snapshot = notice.snapshot.is_some();
+        let mut pill = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .rounded_lg()
+            .shadow_md()
+            .bg(rgb(theme.text))
+            .text_color(rgb(theme.toolbar))
+            .text_size(px(13.))
+            .max_w(relative(0.88))
+            .px(px(14.))
+            .py(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .child(notice.text.clone()),
+            );
+        if has_snapshot {
+            pill = pill
+                .child(
+                    div()
+                        .id("notice-snapshot-view")
+                        .role(gpui::Role::Button)
+                        .flex_none()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme.muted))
+                        .px(px(9.))
+                        .py(px(3.))
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(theme.muted)).text_color(rgb(theme.text)))
+                        .child("View")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_notice_snapshot(window, cx);
+                            cx.stop_propagation();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("notice-snapshot-reveal")
+                        .role(gpui::Role::Button)
+                        .flex_none()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme.muted))
+                        .px(px(9.))
+                        .py(px(3.))
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(theme.muted)).text_color(rgb(theme.text)))
+                        .child("Show in folder")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.reveal_notice_snapshot(cx);
+                            cx.stop_propagation();
+                        })),
+                );
+        }
         Some(
             div()
                 .absolute()
@@ -261,19 +326,7 @@ impl BrowserWindow {
                 .w_full()
                 .flex()
                 .justify_center()
-                .child(
-                    div()
-                        .rounded_lg()
-                        .shadow_md()
-                        .bg(rgb(theme.text))
-                        .text_color(rgb(theme.toolbar))
-                        .text_size(px(13.))
-                        .max_w(relative(0.84))
-                        .px(px(16.))
-                        .py(px(9.))
-                        .truncate()
-                        .child(text.clone()),
-                )
+                .child(pill)
                 .into_any_element(),
         )
     }

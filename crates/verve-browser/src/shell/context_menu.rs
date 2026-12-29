@@ -11,7 +11,7 @@ pub enum Action {
     Back,
     Forward,
     Reload,
-    CopyPage,
+    CopyPageScreenshot,
     #[cfg(feature = "renderer-process")]
     CopyRendererPid(u32),
     OpenLink,
@@ -47,6 +47,14 @@ impl Item {
         }
         self.label.into()
     }
+}
+
+/// Release builds hide diagnostic renderer PIDs from the page context menu unless explicitly
+/// opted in via `VERVE_SHOW_RENDERER_PID`.
+#[cfg(feature = "renderer-process")]
+pub fn show_renderer_pid() -> bool {
+    cfg!(debug_assertions)
+        || std::env::var_os("VERVE_SHOW_RENDERER_PID").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 /// 菜单弹出时的浏览器状态。页面本身提供的内容由 `ContextMenuParams` 携带。
@@ -154,7 +162,7 @@ impl PageMenu {
                     if context.loading { "Stop" } else { "Reload" },
                     true,
                 ),
-                (CopyPage, "Copy Page Address", true),
+                (CopyPageScreenshot, "Copy Page Screenshot", true),
             ]);
             if !selected {
                 menu.group(&[(SelectAll, "Select All", true)]);
@@ -433,11 +441,12 @@ mod tests {
                 (Back, true),
                 (Forward, false),
                 (Reload, false),
-                (CopyPage, false),
+                (CopyPageScreenshot, false),
             ]
         );
         assert!(menu.items()[7].enabled && !menu.items()[8].enabled);
         assert_eq!(menu.items()[9].label, "Stop");
+        assert_eq!(menu.items()[10].label, "Copy Page Screenshot");
         assert!(menu.choose(8).is_none());
     }
 

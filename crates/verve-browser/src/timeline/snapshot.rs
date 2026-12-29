@@ -39,7 +39,24 @@ impl SnapshotFrame {
         }
     }
 
-    fn png(&self) -> io::Result<Vec<u8>> {
+    /// Renders the frozen viewport into an encoded PNG byte buffer.
+    pub fn render_png(&self) -> io::Result<Vec<u8>> {
+        let pixmap = self.render_pixmap()?;
+        screenshot::encode_png(pixmap).map_err(io::Error::other)
+    }
+
+    /// Renders the frozen viewport into PNG bytes plus raw RGBA dimensions and pixels
+    /// (for platforms whose clipboard benefits from both PNG and DIB/bitmap formats).
+    pub fn render_png_and_rgba(&self) -> io::Result<(Vec<u8>, u32, u32, Vec<u8>)> {
+        let pixmap = self.render_pixmap()?;
+        let width = pixmap.width();
+        let height = pixmap.height();
+        let rgba = pixmap.data().to_vec();
+        let png = screenshot::encode_png(pixmap).map_err(io::Error::other)?;
+        Ok((png, width, height, rgba))
+    }
+
+    fn render_pixmap(&self) -> io::Result<tiny_skia::Pixmap> {
         let [w, h] = self.frame.page.viewport.map(|v| v.round() as u32);
         if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 64 * 1024 * 1024 {
             return Err(io::Error::new(
@@ -47,7 +64,7 @@ impl SnapshotFrame {
                 "Invalid snapshot size",
             ));
         }
-        let pixmap = screenshot::render_with_text(
+        screenshot::render_with_text(
             &self.frame.page.list,
             &self.images,
             &self.videos,
@@ -56,15 +73,14 @@ impl SnapshotFrame {
             &|_| None,
             self.glyphs.as_ref(),
         )
-        .ok_or_else(|| io::Error::other("Cannot render snapshot"))?;
-        screenshot::encode_png(pixmap).map_err(io::Error::other)
+        .ok_or_else(|| io::Error::other("Cannot render snapshot"))
     }
 }
 
 impl Timeline {
     /// 保存视口 PNG、元素几何和访问上下文。只有全部写入后才添加可检索的快照记录。
     pub fn save_snapshot(&self, visit: Visit, snapshot: SnapshotFrame) -> io::Result<Visit> {
-        let png = snapshot.png()?;
+        let png = snapshot.render_png()?;
         self.write_snapshot(visit, &png, &snapshot.frame.geometry())
     }
 

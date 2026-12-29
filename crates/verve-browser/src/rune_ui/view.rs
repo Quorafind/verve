@@ -131,26 +131,65 @@ pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>) -> El {
     {
         root = root.child(overlay);
     }
-    if let Some((message, _)) = &s.message {
-        let width = (size.0 - 32.).clamp(1., 480.);
-        let bottom = if s.snapshot_open() {
-            size.1 * 0.04 + 100.
-        } else {
-            66.
-        };
-        root = root.child(
-            row()
-                .key("toast")
-                .absolute((size.0 - width) / 2., (size.1 - bottom).max(0.))
-                .size(width, 38.)
-                .center()
-                .radius(12.)
-                .px(12.)
-                .fill(Color::srgb(t.text).alpha(0.93))
-                .child(label(message, 13., 510., t.page).min_w(0.).shrink()),
-        );
+    if let Some(toast_el) = render_toast(s, t, size) {
+        root = root.child(toast_el);
     }
     root
+}
+
+fn render_toast(s: &Browser, t: Theme, size: (f32, f32)) -> Option<El> {
+    let toast = s.message.as_ref()?;
+    let has_snapshot = toast.snapshot.is_some();
+    let max_w = if has_snapshot { 700. } else { 480. };
+    let width = (size.0 - 32.).clamp(1., max_w);
+    let bottom = if s.snapshot_open() {
+        size.1 * 0.04 + 100.
+    } else {
+        66.
+    };
+    let text_el = label(&toast.text, 13., 510., t.page).min_w(0.).shrink();
+    let mut bar = row()
+        .key("toast")
+        .absolute((size.0 - width) / 2., (size.1 - bottom).max(0.))
+        .size(width, 40.)
+        .center_y()
+        .gap(8.)
+        .radius(12.)
+        .px(12.)
+        .no_window_drag()
+        .hit()
+        .fill(Color::srgb(t.text).alpha(0.93));
+    if has_snapshot {
+        let action = |key: &'static str, title: &'static str, press: fn(&mut Browser)| {
+            row()
+                .key(key)
+                .role("button")
+                .label(title)
+                .h(26.)
+                .px(9.)
+                .radius(7.)
+                .center()
+                .border(1., Color::srgb(t.muted))
+                .hover(Color::srgb(t.muted).alpha(0.45))
+                .child(label(title, 12., 500., t.page))
+                .on_press(press)
+        };
+        bar = bar
+            .child(text_el.grow(1.))
+            .child(action(
+                "toast-snapshot-view",
+                "View",
+                Browser::open_saved_snapshot,
+            ))
+            .child(action(
+                "toast-snapshot-reveal",
+                "Show in folder",
+                Browser::reveal_saved_snapshot,
+            ));
+    } else {
+        bar = bar.center().child(text_el);
+    }
+    Some(bar)
 }
 
 fn desktop(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
