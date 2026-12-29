@@ -1151,3 +1151,64 @@ fn o30_for_in_direct_callback_slow_deopt() {
         assert_eq!(got, expected, "mismatch in {tier:?}");
     }
 }
+
+#[test]
+fn o31_osr_for_in_and_for_of_entry_type_mismatch_preserves_iterator() {
+    let script = r#"
+        "use strict";
+        // Regression: hoisting an OSR-entry `GuardInt32` into the entry block of an active
+        // `for...in` or `for...of` loop must preserve the live virtual iterator slot in
+        // `osr_entry_fs` instead of overwriting it with `this`/`env`/`args` from `osr_buf`.
+        function scanForIn(obj, initAcc) {
+            let acc = initAcc;
+            let n = 0;
+            for (const k in obj) {
+                n = (n + 1) | 0;
+                acc = acc + 1;
+                if (k === "trigger") {
+                    acc = acc + 0.5;
+                }
+            }
+            return acc + ":" + n;
+        }
+        function scanForOf(iter, initAcc) {
+            let acc = initAcc;
+            let n = 0;
+            for (const v of iter) {
+                n = (n + 1) | 0;
+                acc = acc + v;
+            }
+            return acc + ":" + n;
+        }
+
+        const bigObj = {};
+        for (let i = 0; i < 60; i++) {
+            bigObj["k" + i] = i;
+        }
+        // Warm OSR with integer `acc` so `repr` hoists `GuardInt32(acc)` into OSR entry.
+        const r1 = scanForIn.call({ marker: true }, bigObj, 0);
+        // Re-enter OSR with non-Int32 `acc` (`0.25`) so the hoisted entry guard fails with
+        // `TypeMismatch` directly at the `IteratorNext` header.
+        const r2 = scanForIn.call({ marker: true }, bigObj, 0.25);
+
+        const set = new Set();
+        for (let i = 0; i < 60; i++) {
+            set.add(i);
+        }
+        const r3 = scanForOf.call({ marker: true }, set, 0);
+        const r4 = scanForOf.call({ marker: true }, set, 0.25);
+        r1 + "|" + r2 + "|" + r3 + "|" + r4
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0");
+
+    for tier in [TierMode::Default, TierMode::T2Eager] {
+        let mut ctx = Context::default();
+        ctx.jit_options_mut().apply_tier(tier);
+        let got = ctx.eval(Source::from_bytes(script)).expect("jit");
+        crate::opt::bg::wait_bg_compiles_for_test(&mut ctx);
+        assert_eq!(got, expected, "mismatch in {tier:?}");
+    }
+}

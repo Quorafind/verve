@@ -379,9 +379,13 @@ pub(crate) fn can_build_osr_entry_fs(func: &Func) -> bool {
     slot_count.is_some()
 }
 
-/// Synthesizes a top-level [`FrameState`] at the OSR entry bytecode offset from `LoadFrameReg`s.
+/// Synthesizes a top-level [`FrameState`] at the OSR entry bytecode offset from `LoadFrameReg`s,
+/// preferring the canonical `func.osr_entry_fs` when supplied by the OSR graph builder.
 pub(crate) fn build_osr_entry_fs(func: &mut Func) -> Option<FsId> {
     let (_, osr_pc) = func.osr_entry?;
+    if let Some(fs_id) = func.osr_entry_fs {
+        return func.frame_states.get(fs_id).map(|_| fs_id);
+    }
     let (function, slot_count) = func.frame_states.iter_enumerated().find_map(|(_, fs)| {
         fs.outer
             .is_none()

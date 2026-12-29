@@ -27,6 +27,7 @@ impl FuncBuilder {
                 allocations: IndexVec::new(),
                 entry: BlockId::new(0),
                 osr_entry: None,
+                osr_entry_fs: None,
                 try_exc_pcs: Vec::new(),
                 binding_stacks: Vec::new(),
             },
@@ -58,6 +59,10 @@ impl FuncBuilder {
     /// Marks `block` as the OSR entry for the loop header at `bytecode_offset`.
     pub fn set_osr_entry(&mut self, block: BlockId, bytecode_offset: u32) {
         self.0.osr_entry = Some((block, bytecode_offset));
+    }
+    /// Sets the canonical [`FrameState`] used by guards hoisted into the OSR entry block.
+    pub fn set_osr_entry_fs(&mut self, fs: FsId) {
+        self.0.osr_entry_fs = Some(fs);
     }
     /// Appends a new SSA block parameter to `block` and returns its [`ValueId`].
     ///

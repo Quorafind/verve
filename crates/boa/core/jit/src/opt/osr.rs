@@ -11,7 +11,8 @@ use std::collections::{BTreeSet, VecDeque};
 
 use boa_heap::CellPtr;
 use boa_mir::{
-    BlockId, ConstVal, DeoptReason, FuncBuilder, Op, Reg, Repr, Terminator, TypeSet, ValueId,
+    BlockId, ConstVal, DeoptReason, FrameState, FsValue, FuncBuilder, FunctionRef, Op, Reg, Repr,
+    Terminator, TypeSet, ValueId,
 };
 use rustc_hash::FxHashMap;
 
@@ -444,6 +445,7 @@ fn build_osr_ctx(
         let r = Reg::new((base_slots + 2 + i) as u16);
         params.push(b.emit_val(Op::LoadFrameReg(r), None));
     }
+    let mut entry_iter_idx_slot: Option<usize> = None;
     if let Some(entry_lid) = entry_for_of_loop {
         #[allow(clippy::cast_possible_truncation)]
         let r = Reg::new((base_slots + 2 + max_arg_count as usize) as u16);
@@ -452,11 +454,42 @@ fn build_osr_ctx(
         let idx_slot = base_slots + spec.slot_offset + if spec.is_for_in { 2 } else { 1 };
         if idx_slot < loaded_state.len() {
             loaded_state[idx_slot] = neg_slot;
+            entry_iter_idx_slot = Some(idx_slot);
         }
     }
 
+    let live_at_header = live_in.get(&loop_header_pc).copied().unwrap_or(u128::MAX);
+    let entry_registers = loaded_state
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            if i < base_slots {
+                if i < 128 && ((live_at_header >> i) & 1) != 0 {
+                    FsValue::Value(v)
+                } else {
+                    FsValue::OptimizedOut
+                }
+            } else if entry_iter_idx_slot == Some(i) {
+                FsValue::Value(v)
+            } else {
+                FsValue::OptimizedOut
+            }
+        })
+        .collect();
+    let entry_fs = b.create_frame_state(FrameState {
+        function: FunctionRef::new(0),
+        bytecode_offset: loop_header_pc,
+        outer: None,
+        this: FsValue::Undefined,
+        args: Vec::new(),
+        registers: entry_registers,
+        context: FsValue::Undefined,
+        after_call: None,
+    });
+
     let header_bb = pc_to_block[&loop_header_pc];
     b.set_osr_entry(header_bb, loop_header_pc);
+    b.set_osr_entry_fs(entry_fs);
     b.terminate(Terminator::Jump {
         target: header_bb,
         args: loaded_state.clone(),

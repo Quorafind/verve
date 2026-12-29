@@ -58,6 +58,10 @@ pub struct Func {
     pub entry: BlockId,
     /// Optional OSR entry `(block, loop_header_bytecode_offset)`.
     pub osr_entry: Option<(BlockId, u32)>,
+    /// Optional canonical top-level [`FrameState`] for guards hoisted into `entry` before the
+    /// jump to `osr_entry` (preserving exact virtual iterator slots without conflating `osr_buf`
+    /// metadata slots like `this`/`env`/`args`).
+    pub osr_entry_fs: Option<FsId>,
     /// Mapping `(fs_id, outer_try_pc)` for `FrameState`s emitted inside an enclosing outer
     /// `try/catch/finally` handler so thrown JS exceptions deoptimize to `outer_try_pc` and
     /// dispatch to the in-frame handler rather than unwinding out of the function.

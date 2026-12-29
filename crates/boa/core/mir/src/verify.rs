@@ -178,6 +178,11 @@ impl Verifier<'_> {
         {
             self.2.push(E::InvalidOsrBlock(osr));
         }
+        if let Some(fs_id) = f.osr_entry_fs
+            && f.frame_states.get(fs_id).is_none()
+        {
+            self.2.push(E::InvalidFrameStateRef(fs_id));
+        }
         for (bid, blk) in bs.iter_enumerated() {
             self.check_block(bid, blk);
         }

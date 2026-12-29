@@ -2383,3 +2383,91 @@ fn string_eq_short_latin1_lowers_all_lengths_to_verified_clif() {
     .expect("StringEqShortLatin1 must lower to valid verified CLIF for lengths 0..=8");
     assert!(!clif.is_empty());
 }
+
+#[test]
+fn osr_hoisted_guard_uses_explicit_osr_entry_fs_instead_of_clobbering_extra_slots() {
+    use crate::index::Reg;
+    use crate::pass::repr::propagate_types_and_simplify_boxes;
+
+    // Mimic an OSR function with 2 base register slots (r0, acc) and 2 extra virtual-iterator
+    // slots (r2, r3). OSR entry loads r0..r1 from frame regs 0..1, then loads `this` (reg 2) and
+    // `env` (reg 3), and `neg_slot` (reg 4) into virtual slot 3.
+    let mut b = FuncBuilder::new();
+    let r0 = b.emit_val(Op::LoadFrameReg(Reg::new(0)), None);
+    let r1 = b.emit_val(Op::LoadFrameReg(Reg::new(1)), None);
+    let this_v = b.emit_val(Op::LoadFrameReg(Reg::new(2)), None);
+    let env_v = b.emit_val(Op::LoadFrameReg(Reg::new(3)), None);
+    let neg_iter_slot = b.emit_val(Op::LoadFrameReg(Reg::new(4)), None);
+    let undef = b.emit_val(Op::Const(ConstVal::Undefined), None);
+    let entry_fs = b.create_frame_state(FrameState {
+        registers: vec![
+            FsValue::Value(r0),
+            FsValue::Value(r1),
+            FsValue::OptimizedOut,
+            FsValue::Value(neg_iter_slot),
+        ],
+        this: FsValue::Value(this_v),
+        context: FsValue::Value(env_v),
+        ..empty_fs(0, 42)
+    });
+    b.set_osr_entry_fs(entry_fs);
+
+    let header = b.create_block();
+    let body = b.create_block();
+    let exit = b.create_block();
+    let p_r0 = b.add_block_param(header, Repr::Tagged, TypeSet::ANY_JS);
+    let p_r1 = b.add_block_param(header, Repr::Tagged, TypeSet::ANY_JS);
+    let p_iter_v = b.add_block_param(header, Repr::Tagged, TypeSet::ANY_JS);
+    let p_iter_idx = b.add_block_param(header, Repr::Tagged, TypeSet::ANY_JS);
+    b.set_osr_entry(header, 42);
+    jump(&mut b, header, vec![r0, r1, undef, neg_iter_slot]);
+
+    b.switch_to_block(header);
+    let fs_hdr = b.create_frame_state(FrameState {
+        registers: vec![
+            FsValue::Value(p_r0),
+            FsValue::Value(p_r1),
+            FsValue::Value(p_iter_v),
+            FsValue::Value(p_iter_idx),
+        ],
+        this: FsValue::Value(this_v),
+        context: FsValue::Value(env_v),
+        ..empty_fs(0, 42)
+    });
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let lim = b.emit_val(Op::Const(ConstVal::Int32(10)), None);
+    b.emit_void(Op::GuardInt32(p_r0), Some(fs_hdr));
+    let u0 = b.emit_val(Op::UnboxInt32(p_r0), None);
+    let cond = b.emit_val(Op::CmpI32(IntCmp::Lt, u0, lim), None);
+    branch(&mut b, cond, body, vec![], exit, vec![]);
+
+    b.switch_to_block(body);
+    let next_i = b.emit_val(Op::AddI32(u0, one, OnOverflow::Deopt), Some(fs_hdr));
+    let next_box = b.emit_val(Op::BoxInt32(next_i), None);
+    jump(&mut b, header, vec![next_box, p_r1, p_iter_v, p_iter_idx]);
+
+    b.switch_to_block(exit);
+    b.terminate(Terminator::Return(p_r0));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    let _ = propagate_types_and_simplify_boxes(&mut func);
+    assert_eq!(verify(&func), Ok(()));
+
+    let entry = func.entry;
+    let hoisted_guard = func.blocks[entry]
+        .insts
+        .iter()
+        .copied()
+        .find(|&iid| matches!(func.insts[iid].op, Op::GuardInt32(_)))
+        .expect("repr must hoist loop-carried GuardInt32 to OSR entry");
+    let guard_fs_id = func.insts[hoisted_guard]
+        .fs
+        .expect("hoisted guard must carry a FrameState");
+    assert_eq!(guard_fs_id, entry_fs);
+    let guard_fs = &func.frame_states[guard_fs_id];
+    assert_eq!(guard_fs.registers[2], FsValue::OptimizedOut);
+    assert_eq!(guard_fs.registers[3], FsValue::Value(neg_iter_slot));
+    assert_ne!(guard_fs.registers[2], FsValue::Value(this_v));
+    assert_ne!(guard_fs.registers[3], FsValue::Value(env_v));
+}
