@@ -383,13 +383,29 @@ fn unsupported_patterns_budget_limits_and_unwind_lifecycle() {
     assert!(simple.compile_jit(&zero_live).is_none());
     assert_eq!(zero_live.live_bytes(), 0);
 
-    // Budget sufficient for at most one page fails on the second width and rolls back cleanly.
-    let one_page_live = Rc::new(LiveCode::new(CodeLimits {
-        max_live_bytes: 4096,
-        max_total_bytes: 4096,
-    }));
-    assert!(simple.compile_jit(&one_page_live).is_none());
-    assert_eq!(one_page_live.live_bytes(), 0);
+    // 小程序的两种字符宽度可共用内存页。用需要两次映射的程序实测第一次
+    // 分配的字节数，确保第二次遇到预算限制时确实释放了第一次的映射。
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let large = CompiledRegex::compile(&"[a-z][0-9]".repeat(512), Flags::empty()).unwrap();
+        let probe = Rc::new(LiveCode::unlimited());
+        let latin1 = super::compile_program(large.program(), super::ElemWidth::Latin1, &probe)
+            .expect("Latin-1 must compile");
+        let first_bytes = probe.live_bytes();
+        let utf16 = super::compile_program(large.program(), super::ElemWidth::Utf16, &probe)
+            .expect("UTF-16 must compile");
+        assert!(probe.live_bytes() > first_bytes);
+        drop((latin1, utf16));
+
+        let limited = Rc::new(LiveCode::new(CodeLimits {
+            max_live_bytes: first_bytes,
+            max_total_bytes: first_bytes,
+        }));
+        assert!(large.compile_jit(&limited).is_none());
+        assert_eq!(limited.total_bytes(), first_bytes);
+        assert_eq!(limited.live_bytes(), 0);
+        assert_eq!(limited.regions(), 0);
+    }
 
     // Unwind registration on Windows x64 and complete reclamation on drop.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
