@@ -28,7 +28,7 @@ impl Browser {
         let mut changed = self.poll_little(tx);
         #[cfg(feature = "devtools")]
         {
-            changed |= self.poll_console();
+            changed |= self.poll_console(tx);
         }
         let updates = self.poll_pages(tx);
         if updates.refresh_select {

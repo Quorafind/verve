@@ -45,6 +45,8 @@ pub(crate) use self::lifecycle::mem_dump_enabled;
 use crate::cookies::BrowserCookies;
 use crate::url_bar::{START_URL, error_page_html, is_allowed_navigation, start_page_html};
 
+#[cfg(feature = "devtools")]
+pub use self::tab_session::ConsoleEval;
 pub use self::tab_session::{MenuEdit, TabInit, TabSession};
 
 // 两个窗口各自是独立的可执行程序。在第一个页面线程启动前选择输出，
@@ -208,13 +210,23 @@ enum ResumeTurn {
     Thawed,
 }
 
+/// 只跟踪本次前台导航。自动堆回收不清理文档，不能充当一次周期清理。
+#[derive(Default, PartialEq, Eq)]
+enum LoadingSweep {
+    #[default]
+    Initial,
+    AfterPublish,
+    Collected,
+}
+
 /// Timer throttling, idle/periodic GC sweeps, background hibernation, and trace dump state.
 struct LifecycleState {
     timers_ran: Instant,
     idle: verve_page::IdleSweep,
-    last_wheel: Option<Instant>,
+    last_scroll_input: Option<Instant>,
     last_heavy_turn: Option<Instant>,
     last_sweep: Instant,
+    loading_sweep: LoadingSweep,
     hidden_since: Option<Instant>,
     #[cfg(feature = "renderer-process")]
     release_hidden_early: bool,
@@ -234,7 +246,7 @@ struct LifecycleState {
     last_mem_dump: Instant,
     last_webgl_check: Instant,
     load_finished_at: Option<Instant>,
-    /// Post-load progressive cleanup stage (`0`: pending, `1`: +3s sweep done, `2`: +8s sweep done).
+    /// 已经完成的加载后分段清理次数。
     post_load_stage: u8,
     trace_dumped: bool,
 }
@@ -245,9 +257,10 @@ impl LifecycleState {
         Self {
             timers_ran: now,
             idle: verve_page::IdleSweep::new(now),
-            last_wheel: None,
+            last_scroll_input: None,
             last_heavy_turn: None,
             last_sweep: now,
+            loading_sweep: LoadingSweep::Initial,
             hidden_since: (!visible).then_some(now),
             #[cfg(feature = "renderer-process")]
             release_hidden_early: false,
@@ -479,6 +492,7 @@ impl WebPageGuest {
 
     fn load_url_from(&mut self, url: &str, source: RequestSource) {
         self.note_activity();
+        self.lifecycle.loading_sweep = LoadingSweep::Initial;
         self.lifecycle.load_finished_at = None;
         self.lifecycle.post_load_stage = 0;
         self.stopped = false;

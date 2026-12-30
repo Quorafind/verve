@@ -1,6 +1,6 @@
 //! Loopback CLI control command handlers for [`BrowserWindow`].
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::{Context, Window};
 
@@ -33,6 +33,14 @@ impl BrowserWindow {
                 continue;
             }
             match req.command {
+                ControlCommand::Eval(ref script) => {
+                    let reply = self.console_eval_reply(script.clone(), Some(req.deadline()), cx);
+                    cx.background_executor()
+                        .spawn(async move {
+                            req.respond(reply.await);
+                        })
+                        .detach();
+                }
                 ControlCommand::Elements => self.control_elements(req, cx),
                 ControlCommand::Click { .. } => {
                     changed |= self.control_click(req, window, cx);
@@ -215,7 +223,7 @@ impl BrowserWindow {
             ControlCommand::Discard(target) => self.exec_discard_command(target, window, cx),
             ControlCommand::Freeze(idx) => self.exec_freeze_command(idx, true),
             ControlCommand::Resume(idx) => self.exec_freeze_command(idx, false),
-            ControlCommand::Eval(script) => self.exec_eval_command(script),
+            ControlCommand::Eval(_) => ("ERR eval requires asynchronous dispatch".into(), false),
             // 内嵌 DevTools 会把响应写入诊断日志；元素内容只交给显式控制通道。
             ControlCommand::Elements | ControlCommand::Click { .. } => (
                 "ERR use verve-console --ctl <ctl_file> for page automation".into(),
@@ -365,17 +373,28 @@ impl BrowserWindow {
         (format!("OK discard tab[{index}] discarded={did}"), did)
     }
 
-    fn exec_eval_command(&self, script: String) -> (String, bool) {
-        let Some(tab) = self.tabs.get(self.active) else {
-            return ("ERR no active tab".into(), false);
-        };
-        match tab
-            .session
-            .borrow()
-            .eval_blocking(script, Duration::from_secs(5))
-        {
-            Ok(val) => (format!("OK {val}"), false),
-            Err(err) => (format!("ERR {err}"), false),
+    // 同步入队以固定目标文档和命令顺序，等待期间不持有页面或窗口的借用。
+    pub(super) fn console_eval_reply(
+        &self,
+        script: String,
+        limit: Option<Instant>,
+        cx: &Context<Self>,
+    ) -> impl Future<Output = String> + Send + 'static + use<> {
+        let job = self.tabs.get(self.active).map(|tab| {
+            let pending = tab.session.borrow().eval_console(script, limit);
+            let timer = cx
+                .background_executor()
+                .timer(pending.deadline().saturating_duration_since(Instant::now()));
+            (pending, timer)
+        });
+        async move {
+            let Some((pending, timer)) = job else {
+                return "ERR no active tab".into();
+            };
+            match pending.wait(timer).await {
+                Ok(val) => format!("OK {val}"),
+                Err(err) => format!("ERR {err}"),
+            }
         }
     }
 

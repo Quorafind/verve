@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use verve::isolate::{Guest, InterruptHandle, Outbox};
 use verve_page::PageView;
 
-use super::{ResumeTurn, TabEvent, WebPageGuest};
+use super::{LoadingSweep, ResumeTurn, TabEvent, WebPageGuest};
 
 /// Hidden tabs throttle script timers (`setTimeout`/`setInterval`) to 1 Hz.
 const HIDDEN_BEAT: Duration = Duration::from_secs(1);
@@ -22,9 +22,9 @@ const FOREGROUND_TIMER_BUDGET: Duration = Duration::from_millis(12);
 /// detached nodes never accumulate into multi-dozen-megabyte sawtooth spikes.
 const ACTIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(6);
 
-// 只避让前台的计划清理，上限锚定原截止；连续滚轮不能无限推迟。
-const WHEEL_SWEEP_QUIET: Duration = Duration::from_millis(200);
-const WHEEL_SWEEP_MAX_DELAY: Duration = Duration::from_secs(2);
+// 前台滚轮和页面滚动共用一次短暂避让。连续输入和重帧都以原截止为上限起点。
+const SCROLL_SWEEP_QUIET: Duration = Duration::from_millis(200);
+const SCROLL_SWEEP_MAX_DELAY: Duration = Duration::from_secs(2);
 
 // 前台首次加载后清理在连续重帧/长任务（如框架水合与首屏入场动画）期间短暂避让，
 // 上限锚定原截止，不推迟后台标签页或后续周期清理。
@@ -100,6 +100,7 @@ impl WebPageGuest {
         self.media.backend.set_hidden(hidden);
         self.lifecycle.freeze_retry_after = None;
         if hidden {
+            self.lifecycle.loading_sweep = LoadingSweep::Initial;
             self.lifecycle.resume_turn = ResumeTurn::Normal;
             self.publish.pending_pointer_move = None;
             self.lifecycle
@@ -346,13 +347,38 @@ impl WebPageGuest {
 
     /// 仅在 can_idle_sweep 成立时查询。初次早休眠已包含完整清理，
     /// 等待期间只由 hibernate_due 唤醒，避免再安排一次零延迟 GC。
-    fn idle_sweep_delay(&self) -> Option<Duration> {
+    pub(super) fn idle_sweep_delay(
+        &self,
+        now: Instant,
+        pressure: verve_page::memory::Pressure,
+    ) -> Option<Duration> {
         let hidden = self.document.is_hidden();
         #[cfg(feature = "renderer-process")]
         if hidden && self.lifecycle.release_hidden_early && !self.lifecycle.hibernated {
             return None;
         }
-        self.lifecycle.idle.delay(hidden)
+        let delay = self.lifecycle.idle.delay(hidden)?;
+        // 长任务结束加载时，加载前累计的空闲时间可能已经到期。近期已完整回收过，
+        // 则并入首次加载后清理。截止锚定加载结束，后续重帧不续期，也不跨过活动周期。
+        if delay.is_zero()
+            && !hidden
+            && !self.stopped
+            && pressure == verve_page::memory::Pressure::Normal
+            && self.lifecycle.post_load_stage == 0
+            && let Some(finished) = self.lifecycle.load_finished_at
+            && self
+                .lifecycle
+                .last_heavy_turn
+                .is_some_and(|t| t >= finished)
+            && self.lifecycle.last_sweep < finished
+            && let Some(due) = self.post_load_sweep_at()
+            && due <= self.lifecycle.last_sweep + ACTIVE_SWEEP_INTERVAL
+            && now < due
+            && self.lifecycle.loading_sweep == LoadingSweep::Collected
+        {
+            return Some(due.duration_since(now));
+        }
+        Some(delay)
     }
 
     /// Notes whether the layout was used (laid out, or asked for geometry) since the last look.
@@ -415,16 +441,19 @@ impl WebPageGuest {
         }
         // 刚切回的连续输入可能分属多轮。只避让计划清理，不推迟活动页的周期回收。
         let resume = self.lifecycle.idle.after_resume(due).min(active);
-        let due = self.lifecycle.last_wheel.map_or(due, |last_wheel| {
-            due.max((last_wheel + WHEEL_SWEEP_QUIET).min(due + WHEEL_SWEEP_MAX_DELAY))
-        });
+        let scroll = self
+            .lifecycle
+            .last_scroll_input
+            .map_or(due, |last_scroll_input| {
+                due.max((last_scroll_input + SCROLL_SWEEP_QUIET).min(due + SCROLL_SWEEP_MAX_DELAY))
+            });
         if self.lifecycle.post_load_stage == 0
             && let Some(last_heavy) = self.lifecycle.last_heavy_turn
         {
             let quiet = (last_heavy + HEAVY_SWEEP_QUIET).min(due + HEAVY_SWEEP_MAX_DELAY);
-            return resume.max(due).max(quiet);
+            return resume.max(scroll).max(quiet);
         }
-        resume.max(due)
+        resume.max(scroll)
     }
 
     pub(super) fn periodic_sweep_due(&self, now: Instant) -> Option<Duration> {
@@ -462,7 +491,46 @@ impl WebPageGuest {
         self.lifecycle.last_webgl_check = self.lifecycle.last_sweep;
     }
 
+    pub(super) fn sweep_after_turn(
+        &mut self,
+        now: Instant,
+        elapsed: Duration,
+        pressure: verve_page::memory::Pressure,
+    ) {
+        if pressure >= verve_page::memory::Pressure::Collect {
+            self.lifecycle.last_scroll_input = None;
+        }
+        if !self.document.is_hidden() && elapsed >= HEAVY_TURN_THRESHOLD {
+            self.lifecycle.last_heavy_turn = Some(now);
+            // 超长任务可能一次越过周期清理的最晚期限。只给本次内容发布让路，
+            // 不消费清理、不重置原截止时间，也不提前读取会推进发布版本的绘制列表。
+            if self.lifecycle.loading_sweep != LoadingSweep::AfterPublish
+                && pressure == verve_page::memory::Pressure::Normal
+                && self.lifecycle.load_finished_at.is_none()
+                && now >= self.periodic_sweep_at(None)
+                && !self.stopped
+                && self.document.is_loading()
+                && !self.document.awaiting_commit()
+                && !self.document.holds_paint()
+                && self.document.has_pending_update()
+            {
+                self.lifecycle.loading_sweep = LoadingSweep::AfterPublish;
+                return;
+            }
+        }
+        self.maybe_idle_sweep_with_pressure(now, pressure);
+    }
+
+    #[cfg(test)]
     pub(super) fn maybe_idle_sweep(&mut self, now: Instant) {
+        self.maybe_idle_sweep_with_pressure(now, verve_page::memory::Pressure::Normal);
+    }
+
+    fn maybe_idle_sweep_with_pressure(
+        &mut self,
+        now: Instant,
+        pressure: verve_page::memory::Pressure,
+    ) {
         if !self.document.is_loading() && self.lifecycle.load_finished_at.is_none() {
             self.lifecycle.load_finished_at = Some(now);
         }
@@ -491,12 +559,14 @@ impl WebPageGuest {
             self.trim_background_caches();
             return;
         }
+        // 发布后加载可能已结束，不能再等一个新的空闲窗口。
+        let owed = self.lifecycle.loading_sweep == LoadingSweep::AfterPublish;
         let idle = self.can_idle_sweep();
-        if idle && self.idle_sweep_delay() != Some(Duration::ZERO) {
+        if !owed && idle && self.idle_sweep_delay(now, pressure) != Some(Duration::ZERO) {
             return;
         }
         let post_load = self.post_load_sweep_at();
-        if idle || now >= self.periodic_sweep_at(post_load) {
+        if owed || idle || now >= self.periodic_sweep_at(post_load) {
             // 两条路径都会完整清理文档。登记已到期的一轮，避免定时器唤醒后立即重复回收。
             // 前台空闲或播放动画时，首次窗口的后半段也可合并。后续截止时间保持不变。
             if post_load.is_some_and(|due| {
@@ -518,6 +588,12 @@ impl WebPageGuest {
                 verve_page::allocator::purge();
             }
             self.lifecycle.last_sweep = Instant::now();
+            self.lifecycle.loading_sweep =
+                if self.lifecycle.load_finished_at.is_none() && !self.document.is_hidden() {
+                    LoadingSweep::Collected
+                } else {
+                    LoadingSweep::Initial
+                };
             if !idle {
                 self.lifecycle.last_webgl_check = self.lifecycle.last_sweep;
             }
@@ -694,13 +770,10 @@ impl Guest for WebPageGuest {
             return;
         }
         let now = Instant::now();
-        if !self.document.is_hidden() && now.duration_since(work_started) >= HEAVY_TURN_THRESHOLD {
-            self.lifecycle.last_heavy_turn = Some(now);
-        }
         {
             let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::BrowserSweep);
             let previous = self.lifecycle.last_sweep;
-            self.maybe_idle_sweep(now);
+            self.sweep_after_turn(now, now.duration_since(work_started), pressure);
             if self.lifecycle.last_sweep != previous
                 && std::env::var_os("VERVE_TRACE_RECLAIM").is_some()
             {
@@ -725,6 +798,9 @@ impl Guest for WebPageGuest {
         if self.lifecycle.frozen {
             return None;
         }
+        if self.lifecycle.loading_sweep == LoadingSweep::AfterPublish {
+            return Some(Duration::ZERO);
+        }
         let held = self
             .document
             .is_hidden()
@@ -745,7 +821,7 @@ impl Guest for WebPageGuest {
         let release = self.images.next_release();
         let idle_sweep = self
             .can_idle_sweep()
-            .then(|| self.idle_sweep_delay())
+            .then(|| self.idle_sweep_delay(Instant::now(), verve_page::memory::Pressure::Normal))
             .flatten();
         let active_sweep = self.periodic_sweep_due(Instant::now());
         let hibernate = self.hibernate_due();

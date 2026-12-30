@@ -1,5 +1,6 @@
 use std::rc::Rc;
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::Duration;
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use serde_json::Value;
@@ -10,6 +11,15 @@ use crate::ctl::parse_command;
 
 // 复用正式请求队列和后台执行器，不启动网络服务，也不触碰真实用户数据。
 fn request(browser: &Entity<BrowserWindow>, cx: &mut VisualTestContext, command: &str) -> String {
+    let result = enqueue(browser, cx, command);
+    wait_reply(cx, command, result)
+}
+
+fn enqueue(
+    browser: &Entity<BrowserWindow>,
+    cx: &mut VisualTestContext,
+    command: &str,
+) -> mpsc::Receiver<String> {
     let (request, result) = ControlRequest::new(parse_command(command).expect("valid command"));
     let (tx, rx) = async_channel::bounded(1);
     tx.try_send(request).expect("queue request");
@@ -17,6 +27,10 @@ fn request(browser: &Entity<BrowserWindow>, cx: &mut VisualTestContext, command:
         view.ctl_rx = Some(rx);
         view.drain_control_requests(window, cx);
     });
+    result
+}
+
+fn wait_reply(cx: &mut VisualTestContext, command: &str, result: mpsc::Receiver<String>) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         cx.run_until_parked();
@@ -26,6 +40,59 @@ fn request(browser: &Entity<BrowserWindow>, cx: &mut VisualTestContext, command:
             Err(err) => panic!("{command}: {err}"),
         }
     }
+}
+
+#[gpui::test]
+fn busy_page_keeps_console_and_cli_responsive(cx: &mut TestAppContext) {
+    // 回包来自真实页面线程，使用 GPUI 的外部唤醒模式，结束后恢复测试调度。
+    let executor = cx.background_executor.clone();
+    executor.allow_parking();
+    let (browser, cx) = open_test_browser(vec!["about:blank".to_owned()], cx);
+    cx.run_until_parked();
+    let session = browser.read_with(cx, |view, _| Rc::clone(&view.tabs[view.active].session));
+    let (started, ready) = mpsc::channel();
+    let (release, signal) = mpsc::channel();
+    // 零时限只放弃调用端的等待。页面线程收到放行信号前无法处理求值。
+    let _ = session.borrow().with_guest_blocking(
+        move |_| {
+            let _ = started.send(());
+            let _ = signal.recv_timeout(Duration::from_secs(3));
+        },
+        Duration::ZERO,
+    );
+    ready
+        .recv_timeout(Duration::from_secs(5))
+        .expect("page busy");
+
+    browser.update_in(cx, |view, window, cx| {
+        view.submit_devtools_input("window.consoleProbe = 40".into(), window, cx);
+        view.submit_devtools_input(":eval window.consoleProbe += 2".into(), window, cx);
+    });
+    let result = enqueue(&browser, cx, "eval window.consoleProbe");
+    let tabs = enqueue(&browser, cx, "tabs");
+    assert!(tabs.try_recv().unwrap().starts_with("tabs="));
+    assert_eq!(result.try_recv(), Err(TryRecvError::Empty));
+    release
+        .send(())
+        .expect("UI must dispatch while page is busy");
+    assert_eq!(wait_reply(cx, "eval", result), "OK 42");
+    executor.forbid_parking();
+}
+
+#[gpui::test]
+fn cli_eval_reports_exceptions_and_recovers(cx: &mut TestAppContext) {
+    // 回包来自真实页面线程，使用 GPUI 的外部唤醒模式，结束后恢复测试调度。
+    let executor = cx.background_executor.clone();
+    executor.allow_parking();
+    let (browser, cx) = open_test_browser(vec!["about:blank".to_owned()], cx);
+    cx.run_until_parked();
+    let error = request(&browser, cx, "eval throw new Error('console-probe')");
+    assert!(
+        error.starts_with("ERR ") && error.contains("console-probe"),
+        "{error}"
+    );
+    assert_eq!(request(&browser, cx, "eval 6 * 7"), "OK 42");
+    executor.forbid_parking();
 }
 
 fn painted_button(browser: &Entity<BrowserWindow>, cx: &mut VisualTestContext) -> (String, String) {

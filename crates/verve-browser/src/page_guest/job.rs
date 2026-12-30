@@ -1,10 +1,22 @@
 //! 页面唯一的命令集。宿主的回调只留在本进程，不传递闭包、指针或系统句柄。
+use std::time::Instant;
+
 use verve::isolate::Isolate;
 use verve_page::{ContextMenuParams, PageInput};
 
 #[cfg(feature = "renderer-process")]
 use super::process::RendererProcess;
 use super::{MenuEdit, WebPageGuest, input};
+
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub(super) struct Evaluation {
+    pub(super) script: String,
+    #[cfg_attr(feature = "renderer-process", serde(with = "deadline"))]
+    pub(super) deadline: Instant,
+}
 
 #[cfg_attr(
     feature = "renderer-process",
@@ -25,7 +37,7 @@ pub(super) enum Job {
     Stop,
     ExitFullscreen,
     Edit(Box<ContextMenuParams>, MenuEdit),
-    Evaluate(String),
+    Evaluate(Evaluation),
     Flush,
     #[cfg(feature = "renderer-process")]
     PickBoost {
@@ -81,7 +93,14 @@ impl Job {
                 }
             }
             Self::Edit(params, edit) => guest.edit_from_menu(&params, edit),
-            Self::Evaluate(script) => return Reply::Value(guest.eval_string(&script)),
+            Self::Evaluate(eval) => {
+                // 已过期的排队命令不能再产生副作用。已经进入 JS 的任务仍按原有语义执行。
+                return Reply::Value(if Instant::now() >= eval.deadline {
+                    Err("eval timed out in page queue".into())
+                } else {
+                    guest.eval_string(&eval.script)
+                });
+            }
             Self::Flush => guest.flush_and_trace(),
             #[cfg(feature = "renderer-process")]
             Self::PickBoost { site, node, point } => {
@@ -108,7 +127,7 @@ impl Job {
 }
 
 // 单调时钟只属于当前进程。把排队和传输时间也计入控制请求的过期判断。
-#[cfg(all(feature = "renderer-process", feature = "devtools", feature = "gpui"))]
+#[cfg(feature = "renderer-process")]
 mod deadline {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::time::{Instant, SystemTime};

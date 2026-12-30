@@ -4,19 +4,23 @@
 mod boost_guest;
 #[cfg(feature = "renderer-process")]
 mod boost_pick;
+#[cfg(feature = "devtools")]
+mod console_eval;
+#[cfg(feature = "devtools")]
+pub use console_eval::ConsoleEval;
 #[cfg(all(feature = "devtools", feature = "gpui"))]
 mod control_click;
 
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use verve::browser_net::RequestSource;
 use verve::isolate::{Isolate, Options as IsolateOptions};
 use verve_layout::TextMeasurer;
 use verve_page::{LiveVideoFrames, PageInput, PageView, VideoFrameTable};
 
-use super::job::{Job, Renderer, Reply};
+use super::job::{Evaluation, Job, Renderer, Reply};
 use super::{PageConfig, TabAction, TabEvent, WebPageGuest};
 use crate::cookies::BrowserCookies;
 use crate::history::{History, fallback_title};
@@ -824,20 +828,41 @@ impl TabSession {
         }
     }
 
-    /// Sends an evaluation closure to the active isolate (used in tests and CLI verification).
+    fn request_eval(
+        &self,
+        script: String,
+        deadline: Instant,
+        complete: impl FnOnce(Result<String, String>) + Send + 'static,
+    ) {
+        // 提交时即固定当前文档的渲染器。切页、销毁和超时都不能转交给另一个页面。
+        let Some(renderer) = self.renderer.as_ref() else {
+            return complete(Err("no active isolate".into()));
+        };
+        renderer.request(
+            Job::Evaluate(Evaluation { script, deadline }),
+            move |reply| {
+                complete(match reply {
+                    Reply::Value(value) => value,
+                    _ => Err("unexpected eval reply".into()),
+                });
+            },
+        );
+    }
+
+    /// 仅用于无头校验和测试。交互式控制台必须保持窗口线程可用。
     pub fn eval_blocking(&self, script: String, timeout: Duration) -> Result<String, String> {
-        let renderer = self
-            .renderer
-            .as_ref()
-            .ok_or_else(|| "no active isolate".to_owned())?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or("invalid eval timeout")?;
         let (tx, rx) = std::sync::mpsc::channel();
-        renderer.request(Job::Evaluate(script), move |reply| {
-            if let Reply::Value(value) = reply {
-                let _ = tx.send(value);
-            }
+        self.request_eval(script, deadline, move |reply| {
+            let _ = tx.send(reply);
         });
-        rx.recv_timeout(timeout)
-            .map_err(|_| "eval timed out".to_owned())?
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                std::sync::mpsc::RecvTimeoutError::Timeout => "eval timed out",
+                std::sync::mpsc::RecvTimeoutError::Disconnected => "eval renderer disconnected",
+            })?
     }
 
     /// Runs `job` on the active isolate's thread and waits for its answer (diagnostics and tests).

@@ -98,7 +98,7 @@ fn heavy_foreground_turns_defer_only_initial_post_load_sweep_with_cap() {
             guest.lifecycle.last_sweep = now;
             guest.lifecycle.load_finished_at = Some(now);
             guest.lifecycle.post_load_stage = 0;
-            guest.lifecycle.last_wheel = None;
+            guest.lifecycle.last_scroll_input = None;
 
             let base_due = now + POST_LOAD_SWEEP_1;
             guest.lifecycle.last_heavy_turn = None;

@@ -131,7 +131,7 @@ impl WebPageGuest {
         smooth: Option<Instant>,
     ) {
         if dx != 0. || dy != 0. {
-            self.lifecycle.last_wheel = Some(Instant::now());
+            self.lifecycle.last_scroll_input = Some(Instant::now());
         }
         let node = live_node(&self.document, target);
         let allowed = match node {
@@ -340,6 +340,14 @@ impl WebPageGuest {
             self.publish.needs_publish = true;
             self.pending_events
                 .push(TabEvent::FullscreenChanged(fullscreen));
+        }
+        // 帧回调中的滚动也会在清理前交付。与滚轮共用安静期，不能叠加两份宽限。
+        if !scrolls.is_empty()
+            && self.lifecycle.load_finished_at.is_some()
+            && !self.document.is_hidden()
+            && !self.document.is_loading()
+        {
+            self.lifecycle.last_scroll_input = Some(Instant::now());
         }
         self.layout
             .reveal(&mut self.runtime, &self.document, scrolls);
