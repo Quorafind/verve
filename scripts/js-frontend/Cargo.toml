@@ -1,0 +1,32 @@
+[package]
+name = "js-front"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+memory = []
+
+[dependencies]
+oxc_allocator = "=0.146.0"
+oxc_parser = "=0.146.0"
+oxc_semantic = "=0.146.0"
+oxc_span = "=0.146.0"
+serde_json = "1"
+url = "2.5"
+boa_engine = { version = "=0.22.0", default-features = false, features = ["annex-b", "jit"] }
+verve = { path = "../../target/js-front-v1/snapshot/verve", default-features = false, features = ["jit", "diagnostics", "web-crypto", "intl", "url-pattern", "compression-streams"] }
+verve-dom = { path = "../../target/js-front-v1/snapshot/verve-dom", default-features = false }
+
+[patch.crates-io]
+boa_engine = { path = "../../target/js-front-v1/snapshot/boa/core/engine" }
+boa_ast = { path = "../../target/js-front-v1/snapshot/boa/core/ast" }
+boa_parser = { path = "../../target/js-front-v1/snapshot/boa/core/parser" }
+boa_interner = { path = "../../target/js-front-v1/snapshot/boa/core/interner" }
+boa_macros = { path = "../../target/js-front-v1/snapshot/boa/core/macros" }
+boa_string = { path = "../../target/js-front-v1/snapshot/boa/core/string" }
+
+[profile.release.package.cranelift-codegen]
+opt-level = "s"

@@ -18,7 +18,6 @@ use super::web_contents::record_of;
 use crate::hub::CaptureRect;
 use crate::ids::ContentsId;
 use crate::msg::ToRenderer;
-use crate::pixels::NativeImage;
 
 /// What a member answers.
 enum Answer {
@@ -134,12 +133,7 @@ pub(crate) fn capture_page(
         }
         None => None,
     };
-    let image = shared(context)
-        .hub
-        .capture_page(contents, rect)
-        .unwrap_or_else(NativeImage::empty);
-    let wrapped = super::native_image::wrap(context, image)?;
-    native::settled(Ok(wrapped), context)
+    shared(context).calls.capture(context, contents, rect)
 }
 
 /// `webContents.setAudioMuted(muted)` / `webContents.audioMuted = muted`.

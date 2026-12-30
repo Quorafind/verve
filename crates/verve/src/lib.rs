@@ -329,8 +329,8 @@ struct Shared {
     /// line can copy it out before calling it: a sink that writes to this console again must not
     /// find the cell borrowed.
     console_sink: RefCell<Option<ConsoleSinkRc>>,
-    /// The user agent `navigator` answers, when the embedder set one.
-    user_agent: RefCell<Option<String>>,
+    /// 各 realm、Worker 和网络请求共享宿主选择的浏览器身份。
+    navigator: RefCell<navigator::Identity>,
     /// `console.time`'s labels and when each was started; `console.count`'s counts.
     console_timers: RefCell<HashMap<String, Millis>>,
     console_counts: RefCell<HashMap<String, u64>>,
@@ -650,6 +650,9 @@ impl Runtime {
             builder = builder.snapshot(blueprint);
         }
         let mut context = builder.build().expect("a Boa context builds");
+        // 网页和它创建的 Worker 共用前端选择。Node 保持其原有的宿主语义。
+        #[cfg(feature = "oxc-direct")]
+        context.set_oxc_direct(bindings.process.is_none());
         let boa_us = t_start.map(|t| t.elapsed().as_micros());
         // Deep recursion through natives stops with a RangeError before the thread's stack
         // runs out: half of it, on a thread whose size is known (see `set_thread_stack`).
@@ -702,7 +705,7 @@ impl Runtime {
             ),
             console: RefCell::new(Vec::new()),
             console_sink: RefCell::new(None),
-            user_agent: RefCell::new(None),
+            navigator: RefCell::default(),
             lazy: RefCell::new(HashMap::new()),
             lazy_values: RefCell::new(HashMap::new()),
             console_timers: RefCell::new(HashMap::new()),

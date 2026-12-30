@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Browser release version without leading 'browser-v' (e.g. 0.2.1)"
+        description: "Browser release version without leading 'browser-v' (e.g. 0.2.2)"
         required: true
-        default: "0.2.1"
+        default: "0.2.2"
       rune:
         description: "Also build and verify the standalone Rune Windows x64 artifact"
         type: boolean
@@ -156,7 +156,7 @@ jobs:
           $online = "VerveBrowserSetup-v$env:VERSION-win32-${{ matrix.arch }}.exe"
           $offline = "VerveBrowserSetup-v$env:VERSION-win32-${{ matrix.arch }}-offline.exe"
           Copy-Item -LiteralPath $stub -Destination $online
-          & scripts/pack-offline-setup.ps1 -Stub $stub -Zip $env:ARCHIVE -Version $env:VERSION -Edition gpui -Out $offline
+          & ./scripts/pack-offline-setup.ps1 -Stub $stub -Zip $env:ARCHIVE -Version $env:VERSION -Edition gpui -Out $offline
           $onlineSize = (Get-Item -LiteralPath $online).Length
           $offlineSize = (Get-Item -LiteralPath $offline).Length
           "$online : $onlineSize bytes" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
@@ -166,10 +166,10 @@ jobs:
         shell: pwsh
         run: |
           cargo test --locked -p verve-setup
+          if ($LASTEXITCODE -ne 0) { throw "Setup tests failed with exit code $LASTEXITCODE" }
           $online = "VerveBrowserSetup-v$env:VERSION-win32-${{ matrix.arch }}.exe"
           $offline = "VerveBrowserSetup-v$env:VERSION-win32-${{ matrix.arch }}-offline.exe"
-          $smokeDir = Join-Path ([System.IO.Path]::GetTempPath()) "verve-setup-ci-smoke"
-          if (Test-Path -LiteralPath $smokeDir) { Remove-Item -LiteralPath $smokeDir -Recurse -Force }
+          $smokeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("verve-setup-ci-" + [System.Guid]::NewGuid().ToString("N"))
           & "./$offline" --silent --dir $smokeDir --no-launch --no-system-integration | Out-Host
           if ($LASTEXITCODE -ne 0) { throw "Offline installer smoke install failed with exit code $LASTEXITCODE" }
           $installedExe = Join-Path $smokeDir "verve-browser.exe"
@@ -348,38 +348,22 @@ jobs:
       - name: Create GitHub Release
         shell: bash
         run: |
-          notes=$(cat <<EOF
-          ## Verve Browser v${VERSION}
+          notes=$(cat <<'EOF'
+          ## Verve Browser
 
-          Standalone pure-Rust GPU-accelerated multi-tab web browser built directly on \`verve\` (JIT v2 + Immix GC), \`verve-dom\`, \`verve-layout\`, \`verve-page\`, and \`verve-gpu\` (WebGL 1/2 & WebGPU) — zero Chromium, zero Electron dependencies. Ships both the six-platform GPUI desktop browser and the Windows x64 Rune frontend.
+          - Windows users can choose an online installer, an offline installer with the browser included, or a portable ZIP. Both installers support x64 and ARM64.
+          - You can now copy screenshots to the clipboard. The browser also updates how it handles iframe focus and Shadow DOM content.
+          - The style engine skips some repeated checks for CSS `:has()` selectors. Scrolling and script execution can still pause on complex pages.
 
-          ### What's New in v${VERSION}
-          - **Fixed Inline Link & Element Interaction Under \`renderer-process\`**: Layout hit testing (\`verve-layout\`) now resolves shaped glyph runs back to their owning inline elements (\`<a>\`, \`<span>\`, nested \`<a><b>\`, pseudo-elements) while respecting \`pointer-events: none\`, stacking order, and text-shadow exclusion; cross-process frame projection now forwards inline text hitboxes, cursors, and \`HostSnapshot\` link metadata to both GPUI and Rune hosts.
-          - **Bottom-Left Loading Status & Hover Link Overlay (GPUI + Rune)**: Displays hovered link destinations with top priority and honest DOM load-milestone progress (\`Waiting for <host>…\` → \`Loading <host>…\` → \`Finishing <host>…\`) during external page loads across main viewports, Peek cards, and Little windows without intercepting clicks.
-          - **Hidden-Window Commit Memory Reclamation (Round 21)**: Shared GPUI \`DomView\` visibility reclamation drops derived paint plans, hitboxes, and rebuildable textures while hidden/minimized; Windows D3D11 native windows shrink swap-chain/depth targets to 1×1 while hidden and rebuild seamlessly on show/readback.
-          - **Renderer-Process Interaction E2E Guard**: Added offline multi-process E2E test suite (\`renderer_process_interaction\`) verifying inline navigation bars, \`onclick\` / \`addEventListener\`, \`pointer-events: none\` overlays, form typing, post-scroll inline navigation, and bottom-left status transitions.
+          Choose the archive matching your operating system and CPU. The separate Rune build is for Windows x64. Verify downloads with `SHASUMS256.txt`.
 
-          ### Highlights
-          - **Per-Document Renderer Processes by Default (\`renderer-process\`)**: Both GPUI and Rune release builds isolate each loaded external document in its own child process of the same executable (provides crash isolation, not an OS permission sandbox; in-process thread builds remain available as an explicit compile-time fallback).
-          - **Verve Browser Rune (Windows x64)**: Now published alongside GPUI as \`verve-browser-rune-v${VERSION}-win32-x64.zip\` with shared browser controls and headless \`--demo --cpu --snap\` capture.
-          - **Customizable Chrome & Native Identity**: Dockable left/top/right panels (\`Ctrl+Shift+U\`) via \`verve-browser-components\`, plus embedded Windows \`VERSIONINFO\` displaying **Verve Browser** in the taskbar, Alt+Tab, and Task Manager.
-          - **JS Engine, GC & Rendering**: Boa T2 JIT now compiles \`for...in\`, strict-mode read-only \`arguments\`, and \`hasOwnProperty\` / \`Object.hasOwn\` with hardened polymorphic native-call feedback; merged \`collect_gc\` heap scans with heavy-frame deferral; VRP9 tile delta compression; scroll-offset preservation on deferred SVG repaints; dependency-tracked SVG gradient repaints; viewport-edge rounded-card reuse; same-value ARIA/data fast path; hidden-tab freezing and cache trimming.
-          - **Compile-Time Web/Node Split**: Browser builds no longer pull in Node host modules implicitly; the minimal headless web kernel (\`small\` profile, win32-x64) is **18.20 MiB** (**7.10 MiB** ZIP), or **20.15 MiB** (**7.98 MiB** ZIP) with PNG output.
+          ## 更新说明
 
-          ### Benchmarks (Windows x64, JIT v2 + \`renderer-process\`)
-          - **Shipping Binary Sizes (win32-x64)**: \`verve-browser.exe\` **54.74 MiB**; \`verve-browser-rune.exe\` **77.88 MiB**.
-          - **Public GitHub Homepage (shipping \`opt-level="s"\` release binary, 1280×800, web fonts, 3 rounds × first/repeat, 3 processes/round)**:
-            - First visit median: commit **1,087 ms**, first text **2,637 ms**, load **5,554 ms**, large text **8,505 ms** (paired \`opt-level=3\` v19 runs: load **4,730 ms**, large text **6,710 ms**).
-            - Repeat visit (same process) median: commit **333 ms**, first text **832 ms**, load **1,984 ms**, large text **4,937 ms** (paired \`opt-level=3\` v19 runs: load **1,718 ms**, large text **4,082 ms**).
-            - Process-tree peak commit median: **518.62 MiB**. In 4-tab GPUI desktop window comparisons (\`docs/renderer-process-performance.zh-CN.md\`), process isolation lowers idle commit by **23–33 MiB** and peak commit by **29–44 MiB**, while per-document process startup and revisits still carry extra cross-process CPU overhead.
-          - **Offline GitHub DOM & CSS Suite (13/13 full-parity checks passed, 0 full-tree rebuilds, shipping \`opt-level="s"\` binary)**: width resize **11.16 ms**, height **2.80 ms**, both **11.02 ms**, cross-breakpoint **20.74 ms**, class toggle **0.23 ms**, paint-only **1.24 ms**, geometry mutation **2.71 ms**.
-          - **Offline JS Framework Updates (Boa T2 JIT, paired AB/BA)**: React **−34.5%** (\`140.31 → 91.86 ms\`, P95 **−27.5%**), Hydrate **−19.7% to −34.8%**, Vue **−7.6% to −9.1%**.
+          - Windows x64 和 ARM64 均提供在线安装器、内含浏览器的离线安装器和便携 ZIP 包。
+          - 支持将截图复制到剪贴板，调整了 iframe 焦点处理和 Shadow DOM 内容显示。
+          - 样式引擎会跳过部分重复的 CSS `:has()` 匹配检查。复杂页面在滚动或执行脚本时仍可能卡顿。
 
-          ### Included Assets
-          - Windows native installers with Verve brand animations & Default Browser registration (\`VerveBrowserSetup-v${VERSION}-win32-{x64,arm64}.exe\` online & \`-offline.exe\` self-contained)
-          - Six-platform GPUI \`verve-browser\` archives (\`verve-browser-v${VERSION}-<platform>-<arch>.zip|.tar.gz\`)
-          - Windows x64 Rune archive (\`verve-browser-rune-v${VERSION}-win32-x64.zip\`)
-          - \`SHASUMS256.txt\`
+          请按操作系统和处理器架构选择压缩包。独立的 Rune 版本适用于 Windows x64。下载后可用 `SHASUMS256.txt` 校验文件。
           EOF
           )
           tag_ref="refs/tags/$TAG"

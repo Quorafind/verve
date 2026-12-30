@@ -22,7 +22,7 @@ use verve_electron::msg::{
     WindowOp, WindowOptions,
 };
 use verve_layout::{DisplayList, ImageTable};
-use verve_page::{HoverNotice, VideoFrameTable};
+use verve_page::{HoverNotice, PageView};
 use verve_webview::{AppRegion, DomView, GpuiMeasurer, Shown, regions_of, white};
 
 #[cfg(feature = "browser-components")]
@@ -598,89 +598,52 @@ impl Window {
         .detach();
     }
 
-    /// Hands the window the display list its page published, and the regions it is dragged by if
-    /// the list is a new one. The same list again only ends the wheel's prediction.
-    pub fn show_list(&self, list: Arc<DisplayList>, cx: &mut AsyncApp) {
-        verve_electron::trace::mark(verve_electron::trace::Point::ListStart);
-        let shown = self.handle.update(cx, |view, _, cx| {
-            let shown = view.show(Arc::clone(&list));
-            if shown != Shown::Unchanged {
+    /// 一次提交同一帧的文档、图片、视频和显示列表，避免重显时向 GPUI
+    /// 多次提交中间状态。即使前一步已要求重绘，后续表和输入回执也必须更新。
+    pub fn show_frame(&self, generation: u64, frame: &PageView, cx: &mut AsyncApp) {
+        let shown = self.handle.update(cx, |view, window, cx| {
+            let mut redraw = view.note_document(generation);
+            if let Some(update) = &frame.update {
+                let page = (frame.ime_rect, frame.applied, &frame.gliding[..]);
+                if view.set_page(update.snapshot.clone(), page) {
+                    window.invalidate_character_coordinates();
+                    redraw = true;
+                }
+            } else {
+                redraw |= view.ack_frame(frame.applied, &frame.gliding);
+            }
+            redraw |= view.show_images(Arc::clone(&frame.images));
+            redraw |= view.show_videos(Arc::clone(&frame.videos));
+            let shown = frame.display_list.as_ref().map(|list| {
+                verve_electron::trace::mark(verve_electron::trace::Point::ListStart);
+                let shown = view.show(Arc::clone(list));
+                redraw |= shown != Shown::Unchanged;
+                shown
+            });
+            if let Some(select) = frame.open_select {
+                redraw |= view.open_popup(select);
+            }
+            if redraw {
                 cx.notify();
             }
             shown
         });
-        if !matches!(shown, Ok(Shown::New)) {
-            return;
+        // 仅有输入确认或窗口更新失败时，屏幕上仍可能是隐藏前的显示列表。
+        if matches!(&shown, Ok(Some(_))) {
+            self.reporter.submitted(generation, frame.applied);
         }
-        verve_electron::trace::mark(verve_electron::trace::Point::FirstList);
-        let regions = regions_of(&list);
-        if *self.listed.borrow() != regions {
-            self.listed.replace(regions.clone());
-            self.set_app_regions(regions, cx);
+        if let (Ok(Some(Shown::New)), Some(list)) = (shown, &frame.display_list) {
+            verve_electron::trace::mark(verve_electron::trace::Point::FirstList);
+            let regions = regions_of(list);
+            if *self.listed.borrow() != regions {
+                self.listed.replace(regions.clone());
+                self.set_app_regions(regions, cx);
+            }
         }
     }
 
-    /// Hands the window the page its renderer published and where its caret is: what a link, a
-    /// field and a cursor are read from, and where the input method puts its candidate window.
-    pub fn show_page(
-        &self,
-        snapshot: verve_dom::Snapshot,
-        (caret, applied, gliding): (Option<verve_dom::Rect>, u64, &[verve_dom::NodeId]),
-        cx: &mut AsyncApp,
-    ) {
-        let _ = self.handle.update(cx, |view, window, cx| {
-            if view.set_page(snapshot, (caret, applied, gliding)) {
-                window.invalidate_character_coordinates();
-                cx.notify();
-            }
-        });
-    }
-
-    /// Lightweight acknowledgement when a page processed input or a frame without a new DOM
-    /// snapshot (e.g. scroll glide or no-op animation frame).
-    pub fn ack_frame(&self, applied: u64, gliding: &[verve_dom::NodeId], cx: &mut AsyncApp) {
-        let _ = self.handle.update(cx, |view, _, cx| {
-            if view.ack_frame(applied, gliding) {
-                cx.notify();
-            }
-        });
-    }
-
-    /// The page now shows the document `generation`; a pop-up of an earlier one is closed.
-    pub fn note_document(&self, generation: u64, cx: &mut AsyncApp) {
-        let _ = self.handle.update(cx, |view, _, cx| {
-            if view.note_document(generation) {
-                cx.notify();
-            }
-        });
-    }
-
-    /// Opens the pop-up of the drop-down `<select>` the page asked for, from the list it was
-    /// handed. The window is drawn again.
-    pub fn open_popup(&self, select: verve_dom::NodeId, cx: &mut AsyncApp) {
-        let _ = self.handle.update(cx, |view, _, cx| {
-            if view.open_popup(select) {
-                cx.notify();
-            }
-        });
-    }
-
-    /// Hands the window the pictures its page has decoded.
-    pub fn show_images(&self, table: Arc<ImageTable>, cx: &mut AsyncApp) {
-        let _ = self.handle.update(cx, |view, _, cx| {
-            if view.show_images(table) {
-                cx.notify();
-            }
-        });
-    }
-
-    /// Hands the window the latest live video frame table without rebuilding its display list.
-    pub fn show_videos(&self, table: Arc<VideoFrameTable>, cx: &mut AsyncApp) {
-        let _ = self.handle.update(cx, |view, _, cx| {
-            if view.show_videos(table) {
-                cx.notify();
-            }
-        });
+    pub fn resume(&self) -> crate::report::Resume {
+        self.reporter.resume()
     }
 
     /// What the window draws now: its display list, how big the page was drawn, the color under

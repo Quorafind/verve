@@ -251,14 +251,22 @@ impl Selector {
             .map(|class| TargetedKey::Class(class))
     }
 
+    /// 仅本元素的标签、ID、类，不会在其他元素上读状态或属性。
+    pub(in crate::css) fn local_key_only(&self) -> bool {
+        self.relative.is_none()
+            && matches!(self.parts.as_slice(),
+                [(part, Combinator::None)] if part.reach == Reach::Own && part.pseudo.is_empty() && part.attrs.is_empty()
+            )
+    }
+
     /// What the subject must be — an id, `:root`, the rarest class, a tag, an attribute — for
     /// an index of rules to file it under.
-    pub(in crate::css) fn key_with(&self, class_freq: &FxHashMap<&str, usize>) -> RuleKey {
+    pub(in crate::css) fn key_with(&self, class_freq: &FxHashMap<&str, usize>) -> RuleKey<'_> {
         let Some((subject, _)) = self.parts.first() else {
             return RuleKey::Any;
         };
         if let Some(id) = &subject.id {
-            return RuleKey::Id(id.clone());
+            return RuleKey::Id(id);
         }
         if subject.pseudo.iter().any(|p| matches!(p, Pseudo::Root)) {
             return RuleKey::Root;
@@ -268,16 +276,16 @@ impl Selector {
             .iter()
             .min_by_key(|c| class_freq.get(c.as_str()).copied().unwrap_or(usize::MAX))
         {
-            return RuleKey::Class(class.clone());
+            return RuleKey::Class(class);
         }
         if let Some(tag) = &subject.tag {
-            return RuleKey::Tag(tag.clone());
+            return RuleKey::Tag(tag);
         }
         if let Some(attr) = subject.attrs.first()
             && attr.ns == super::AttrNs::None
             && !attr.name.bytes().any(|b| b.is_ascii_uppercase())
         {
-            return RuleKey::Attr(attr.name.clone());
+            return RuleKey::Attr(&attr.name);
         }
         RuleKey::Any
     }

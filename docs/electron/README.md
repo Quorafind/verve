@@ -18,9 +18,20 @@ target/electron-renderer/dist/electron.exe --headless tests/electron/apps/render
 cargo build --locked --release -p verve-gpui --bin electron --no-default-features --features jit
 ```
 
-最后一条验证命令确认页面通过 IPC 发回的 PID 与宿主不同，并与 `webContents.getOSProcessId()` 一致。`assemble-dist.mjs` 直接复制选定的可执行文件，将该 `dist` 交给应用打包工具即可。只更换 `app.asar` 或修改应用运行参数无法切换编译特性。
+上面的 `--headless` 命令确认页面通过 IPC 发回的 PID 与宿主不同，并与 `webContents.getOSProcessId()` 一致。`assemble-dist.mjs` 直接复制选定的可执行文件，将该 `dist` 交给应用打包工具即可。只更换 `app.asar` 或修改应用运行参数无法切换编译特性。
 
-使用 [Electron release](../../.github/workflows/electron-release.yml) 时，版本标签触发和默认手动运行均启用 `renderer-process`（独立文档子进程）并直接发布。若需构建进程内单进程线程回退包，可在手动运行中取消勾选 `renderer_process`，汇总产物名为 `release-assets-single-process`。内部 ZIP 文件名和 npm 包名保持兼容，请用独立的构建号区分两种产物。
+`oxc-direct` 可以单独启用，仅为未启用 Node 集成且没有窗口或会话预加载脚本的网页打开 Oxc 直编。主进程和带预加载的页面沿用原处理方式。
+
+[Electron release](../../.github/workflows/electron-release.yml) 的版本标签构建启用 JIT 和默认独立渲染进程，关闭 Oxc 直编。手动运行时，`renderer_process` 默认勾选，`oxc_direct` 默认关闭。各平台使用同一组选项。
+
+| `renderer_process` | `oxc_direct` | 本地构建参数 |
+| --- | --- | --- |
+| 开 | 关 | `--features jit` |
+| 开 | 开 | `--features jit,oxc-direct` |
+| 关 | 关 | `--no-default-features --features jit` |
+| 关 | 开 | `--no-default-features --features jit,oxc-direct` |
+
+手动运行只生成工作流产物。各配置沿用相同的平台文件名，例如 `electron-v39.2.0-verve.7-win32-x64.zip`，校验文件为 `SHASUMS256.txt`。请将不同构建的产物分目录保存。
 
 ### 接入与排错
 
@@ -34,6 +45,93 @@ cargo build --locked --release -p verve-gpui --bin electron --no-default-feature
   80 MiB。不要依赖跨进程共享原生视频纹理句柄。
 - 在源代码目录运行 `cargo test --locked -p verve-gpui --features renderer-process --test renderer_process`，
   可验证双窗口故障隔离、预加载与 IPC、端口转移、协议和权限、IndexedDB 换页读回。
+
+### 单页与全局内存预算
+
+Browser 和 Electron 共用 [页面预算](../../crates/verve-page/src/memory.rs)。
+独立渲染模式下每份文档有自己的进程。默认每页 1024 MiB，可在启动程序前以
+`VERVE_RENDERER_MEMORY_MIB` 指定整数 MiB，最小 64。此值按文档进程分别生效，
+例如六个窗口分别有自己的单页预算。Windows 独立渲染版另有一层总预算。
+同一宿主创建的所有渲染器及其子进程共享 `VERVE_GLOBAL_MEMORY_MIB`，
+64 位默认 4096 MiB，32 位默认 2048 MiB，最小 64 MiB。
+宿主本身不占这个池。两层都限制提交量，配置须在启动前设置。
+
+- JS 堆预算为配置值的 75%，默认 768 MiB。引擎在安全点对活对象和已登记的
+  外部内存执行检查，超出时先完整回收，仍超出可抛出 `RangeError`。单次过大的
+  `ArrayBuffer`、`SharedArrayBuffer` 及扩容预留会在分配前拒绝。
+  仍被页面引用的对象必须由页面放弃，回收器不会主动删除它们。
+- Windows 独立渲染进程读入文档之前加入新 Job，同时限制进程和该 Job 的累计
+  在用提交量。限制包括同进程里的 Worker 和原生分配。内存不足时系统可拒绝分配，
+  不可恢复的原生分配失败可能令该渲染进程退出。应用可监听 `render-process-gone`，
+  不应依赖退出原因一定为 `oom`。配置无效或无法加入 Job 会拒绝启动该页。
+- 线程版和其他平台只有文档 JS 预算。JS 预算不覆盖所有 Worker、图形资源或
+  主进程中的数据。Windows Job 也不等于驻留内存上限，不追溯加入前的开销。
+  应用持有的 IPC 副本、大图片、原生对象和未保存的编辑状态需要应用自身管理。
+
+应用应在重要状态变化时保存草稿，避免把终止回调当作唯一保存时机。
+[复测两页的内存隔离](../../scripts/browser-bench/README.md#单页内存上限和存活窗口)
+可以核对活引用、清除引用和拒绝过大申请之后的行为。
+
+Windows 上，真正隐藏、允许后台节流、空闲至少一秒且没有待处理工作的窗口，
+可在等待消息时原址压缩可获益的独占大数组。窗口保留文档、脚本对象和提交额度。
+下一个 IPC 请求或显示事件到来时先还原，再执行页面任务。设置
+`backgroundThrottling: false`、活跃媒体、未完成的请求或计划中的定时器会阻止压缩。
+只有 `show: false` 时，页面初始仍可绘制。若应用要求初始页面也隐藏，
+使用 `paintWhenInitiallyHidden: false`。这种内存内恢复不能跨导航、卸载、崩溃或退出。
+
+### 接近总额度时的回收顺序
+
+Windows 独立渲染版在已有事件循环的安全点读取同一宿主全部渲染器的当前提交量，
+每页最多每 500 ms 读取一次。读取不可用时，保留原有硬限额与常规空闲回收。
+
+- 达到 70% 时，先归还可重建的视口外解码图、空闲堆块和分配器缓存。
+- 达到 85% 时，优先对后台及空闲页面执行完整回收，提前清理隐藏页的可重建资源。
+- 达到 93% 时，允许活动页在任务结束后回收。Browser 也会请求提前冻结符合条件
+  的后台页。不会为此强制终止页面。各档退级留 5 个百分点余量，同档回收通常
+  至少间隔 10 秒，临界档至少 3 秒。
+
+正常隐藏约 1 秒后，允许节流的 Electron 页面在加载和媒体条件允许时会清理
+布局、JIT、图片等缓存，有定时器的页面仍继续调度。Browser 和 Electron
+共享快速切换策略。刚恢复可见且停留不足 2 秒又隐藏时，先清视口外可重建图片，
+在本次隐藏满 2 秒后才安排深度清理。后台脚本不会延长这段时间。首次隐藏、
+正常停留后隐藏仍沿用原来时限。观察到 70% 压力即取消宽限，达到 85% 时
+符合条件的隐藏页可立即清理。显式冻结无需等待。
+
+深度清理后可能需要从原始文档字节重新解码静态图。
+无截止时间、可停止轮询的页面才进一步冷藏数组，适用范围包括
+大块独占 ArrayBuffer 和普通 JS 数组中整页为相同标量的部分。两者都保留提交额度。
+任何活对象都可能持续占用预算。单次突发分配仍可能先遇到系统硬限。
+
+### 多窗口的内存与回收
+
+Browser 和 Electron 都用 Boa 回收 JS 对象。共用的
+[`IdleSweep`](../../crates/verve-page/src/idle.rs) 在页面没有加载、动画和滑动时安排一次空闲清理。
+前台空闲期为两秒，后台可以提前回收。脚本需要的活对象仍然保留。
+文档空闲清理在一次完整 GC 标记时解除 JIT 机器码与反馈向量的缓存引用。
+挂起的生成器仍可保留必要的向量数据。需要把映射字节码重新绑定到惰性桩时，
+迁移完成后还会再回收一次。普通运行时的 GC 不主动解绑这些热缓存。
+应用主线程没有 DOM，使用同一计时逻辑清理运行时。
+Browser 的标签休眠和冻结条件不应用于 Electron 的隐藏窗口。
+
+Windows 独立渲染构建复用 Browser 的系统堆回收钩子和 MSVC 延迟导入规则。
+每个文档仍有独立的地址空间、JS 堆和生命周期。应用若保留大量隐藏窗口，
+请用[多窗口复测](../../scripts/browser-bench/README.md#electron-多窗口内存)分别检查
+宿主和整树的专用提交、私有工作集以及关闭后的存量。无头运行和 GPUI 分开测量。
+
+GPUI 版 Browser 和 Electron 共用 WebView 的窗口可见性处理。隐藏或最小化窗口时，
+WebView 保留最新页面数据，释放可重建的绘制计划和页面纹理。Windows D3D11
+还会把交换链和深度目标缩到 1×1，首次绘制或重新显示时按当前尺寸恢复。
+失焦不会触发这套回收。应用设置的 `backgroundThrottling` 仍决定隐藏期间的页面更新。
+要验证恢复后的内容，可运行[显隐循环](../../scripts/browser-bench/README.md#electron-隐藏和恢复窗口)。
+在 Windows 上还可用原生窗口检查隐藏恢复和最小化期间更新的图块。
+
+```powershell
+cargo test --locked -p verve-gpui --features renderer-process --test window hidden_surface:: -- --ignored --test-threads=1
+```
+
+## 早期设计和交付计划
+
+> 下文保留最初的线程架构和体积预算。当前默认构建及其回退方式见上方打包说明。
 
 > 本目录是 **Verve 替换 Electron** 的总体方案和分包任务书。每个 `packages/Pxx-*.md` 是一个可独立交付的工作包，
 > 写给实现者（DeepSeek）看：目标、要改的文件、接口契约、步骤、验收、不做什么。
@@ -80,14 +178,14 @@ electron-builder / electron-forge 打包出来的应用照常运行。
    `getBoundingClientRect`/`offsetHeight` 就是对的（CodeMirror 这类应用的硬性需求）。
    不用"每个 DOM 节点变一个 GPUI `Div`"的做法：GPUI 的样式缺 inline、fixed/sticky、z-index、多色边框、
    复杂 grid 轨道等，而且尺寸会晚一帧。
-3. **默认使用一个进程和多个线程**。Electron 的主进程、每个渲染进程，在这里各是一个 `verve::isolate`
+3. **早期设计使用一个进程和多个线程**。Electron 的主进程、每个渲染进程，在这里各是一个 `verve::isolate`
    （独立线程、独立 Boa 堆、互不阻塞、panic 只结束自己）。GPUI 占用操作系统主线程。
 4. **对外表现与 Electron 39 一致**：`process.versions.electron === '39.2.0'`、事件顺序、错误信息、
    默认值都以 Electron 文档和真实 Electron 的行为为准；做不到的显式抛错（`ERR_NOT_SUPPORTED`
    风格），不静默吞掉。
 5. **体积是功能**。每个包新增依赖都要在 PR 里写明 release 体积增量（`P01` 提供脚本）。
 
-## 3. 默认构建的总体架构
+## 3. 线程回退构建的总体架构
 
 ```
 electron.exe（crates/verve-gpui 的 bin）

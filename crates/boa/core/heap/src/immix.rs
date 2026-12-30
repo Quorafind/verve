@@ -95,6 +95,8 @@ pub struct BlockSideTable {
     finalizer_bitmap: [Cell<u64>; BITMAP_WORDS],
     pinned_bitmap: RefCell<Option<Rc<[Cell<u64>; BITMAP_WORDS]>>>,
     finalizers: RefCell<Vec<u16>>,
+    // 与旧代行标记同步。迁移源在 unmark 后统一重建，期间不读取此值。
+    marked_bytes: Cell<usize>,
     _pinned: PhantomPinned,
 }
 
@@ -125,6 +127,7 @@ impl BlockSideTable {
             finalizer_bitmap: [const { Cell::new(0) }; BITMAP_WORDS],
             pinned_bitmap: RefCell::new(None),
             finalizers: RefCell::new(Vec::new()),
+            marked_bytes: Cell::new(0),
             _pinned: PhantomPinned,
         }
     }
@@ -143,7 +146,13 @@ impl BlockSideTable {
         }
     }
 
+    pub(crate) fn marked_bytes(&self) -> usize {
+        self.marked_bytes.get()
+    }
+
     fn mark_lines_old(&self, offset: usize, size: usize) {
+        self.marked_bytes.set(self.marked_bytes.get() + size);
+        debug_assert!(self.marked_bytes.get() <= BLOCK_SIZE - IMMIX_HEADER_BYTES);
         for mark in &self.line_marks[offset / LINE_SIZE..=(offset + size - 1) / LINE_SIZE] {
             mark.set(LINE_OLD);
         }
@@ -322,6 +331,7 @@ impl BlockSideTable {
     }
 
     pub(crate) fn clear(&self, reset_all: bool) {
+        self.marked_bytes.set(0);
         for word in &self.mark_bitmap {
             word.set(0);
         }
@@ -349,6 +359,7 @@ impl BlockSideTable {
     /// redundant `mark_bitmap` / `finalizer_bitmap` zeroing when already clean.
     pub(crate) fn clear_dead_young(&self) {
         debug_assert!(!self.has_any_marked());
+        self.marked_bytes.set(0);
         for word in &self.alloc_bitmap {
             word.set(0);
         }
@@ -489,6 +500,7 @@ impl ImmixBlock {
         }
     }
     pub(crate) fn rebuild_lines_and_finalizers_from_marks(&self) {
+        self.side.marked_bytes.set(0);
         for mark in &self.side.line_marks {
             mark.set(LINE_FREE);
         }
@@ -827,6 +839,10 @@ impl ImmixSpace {
 
     /// Drops excess completely empty blocks from the free pool back to the allocator.
     pub(crate) fn trim_free_pool(&mut self, max_pooled: usize) {
+        // 已在预算内时保留索引容量，显式清空仍归还整个分配。
+        if max_pooled != 0 && self.free_blocks.len() <= max_pooled {
+            return;
+        }
         while self.free_blocks.len() > max_pooled {
             if let Some(id) = self.free_blocks.pop() {
                 self.blocks.remove(&id);
@@ -876,4 +892,15 @@ fn collect_block_finalizers(b: &ImmixBlock, only_unmarked: bool, out: &mut Vec<C
         }
         keep
     });
+}
+
+#[test]
+fn pool_budget_preserves_spare_indices_until_explicit_clear() {
+    let mut space = ImmixSpace::default();
+    space.free_blocks.reserve(32);
+    let capacity = space.free_blocks.capacity();
+    space.trim_free_pool(4);
+    assert_eq!(space.free_blocks.capacity(), capacity);
+    space.trim_free_pool(0);
+    assert_eq!(space.free_blocks.capacity(), 0);
 }

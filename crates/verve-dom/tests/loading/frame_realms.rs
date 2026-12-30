@@ -304,7 +304,7 @@ fn cross_origin_iframe_secure_context_and_worker_use_frame_origin() {
                 ),
                 (Some("child.example"), "/w.js") => (
                     "text/javascript",
-                    "postMessage(self.origin + ':' + self.isSecureContext);",
+                    "postMessage([self.origin, self.isSecureContext, typeof navigator.userAgentData].join(':'));",
                 ),
                 _ => ("text/plain", "missing"),
             };
@@ -321,9 +321,9 @@ fn cross_origin_iframe_secure_context_and_worker_use_frame_origin() {
         }
     }
 
-    for (top_url, expected_secure) in [
-        ("https://top.example/index.html", "true"),
-        ("http://top.example/index.html", "false"),
+    for (top_url, expected_secure, expected_data) in [
+        ("https://top.example/index.html", "true", "object"),
+        ("http://top.example/index.html", "false", "undefined"),
     ] {
         on_page(move || {
             let mut page = Page::new(Options {
@@ -344,7 +344,9 @@ fn cross_origin_iframe_secure_context_and_worker_use_frame_origin() {
             }
             assert_eq!(
                 page.eval("window.got"),
-                format!("{expected_secure}|https://child.example:true|https://child.example"),
+                format!(
+                    "{expected_secure}|https://child.example:{expected_secure}:{expected_data}|https://child.example"
+                ),
                 "top_url={top_url}"
             );
         });

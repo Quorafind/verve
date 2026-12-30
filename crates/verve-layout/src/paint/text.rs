@@ -50,7 +50,7 @@ impl Painter<'_> {
     /// The items for the inline content of box `index`, if it holds any.
     pub(super) fn inline_content(&mut self, index: usize) {
         let tree = self.tree;
-        let Some(layout) = tree.inline[index].clone() else {
+        let Some(layout) = tree.inline[index].as_deref() else {
             self.editable_caret(index, None);
             return;
         };
@@ -75,7 +75,7 @@ impl Painter<'_> {
                 self.text.snapshot,
                 self.text.measurer,
                 tree.boxes[owner].node,
-                &layout,
+                layout,
             )
         });
         let selected = own.as_ref().or_else(|| self.text.selection.get(&index));
@@ -181,7 +181,10 @@ impl Painter<'_> {
         if pushed_text_clip {
             self.items.push(PaintItem::PopTextClip);
         }
-        self.text_field(index, &wanted);
+        // 普通文本已在查询选区时排除表单控件。匿名盒与选区所属盒不同，需独立判断。
+        if own.is_some() || owner != index {
+            self.text_field(index, &wanted);
+        }
         self.editable_caret(index, Some(&wanted));
         self.wanted_buf = wanted;
     }

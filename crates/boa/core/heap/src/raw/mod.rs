@@ -1159,6 +1159,45 @@ pub unsafe fn cell_payload_prefix_ref<'a, T: 'static>(cell: CellPtr) -> &'a T {
     }
 }
 
+pub(crate) fn visit_unused_immix_pages(
+    space: &mut crate::immix::ImmixSpace,
+    page_size: usize,
+    mut visit: impl FnMut(&mut [core::mem::MaybeUninit<u8>]),
+) {
+    if !page_size.is_power_of_two() || !(LINE_SIZE..BLOCK_SIZE).contains(&page_size) {
+        return;
+    }
+    let active = space.bump;
+    for block in space.blocks.values_mut() {
+        let base = block.mem.base_addr();
+        // 仍可被 JIT 用作快速分配的区域可能尚未登记到位图，跳过整个所在块。
+        if block.in_free_pool
+            || (active.cursor < active.limit && (active.cursor & BLOCK_MASK) == base)
+        {
+            continue;
+        }
+        // 首个页面存放 slab 与 side table 指针。分配器对跨行对象的每一行
+        // 都做标记，不能只查对象起点所在的页。末尾用哨兵结束最后一个区间。
+        let mut start = page_size;
+        for off in (page_size..=BLOCK_SIZE).step_by(page_size) {
+            if off < BLOCK_SIZE
+                && (off / LINE_SIZE..(off + page_size) / LINE_SIZE)
+                    .all(|line| block.side.line_mark(line) == 0)
+            {
+                continue;
+            }
+            if off > start {
+                let ptr = block.mem.slot_ptr(start, off - start);
+                // SAFETY: 独占 ImmixSpace，且完整页均在同一对齐块的空闲行中，
+                // 不触及元数据或任何活对象。新对象在使用前由分配路径初始化。
+                let pages = unsafe { core::slice::from_raw_parts_mut(ptr.cast(), off - start) };
+                visit(pages);
+            }
+            start = off + page_size;
+        }
+    }
+}
+
 /// Owned, aligned, zero-initialized memory region backing all three heap spaces.
 #[derive(Debug)]
 pub(crate) struct RawRegion {

@@ -25,7 +25,7 @@ use crate::value::{Dim, DimVal, Units, call_arguments, number, pixels};
 pub(super) fn read_layout_style(
     reader: &mut Reader,
     context: &ReadContext,
-    node: NodeId,
+    border: [f32; 4],
     tag: Option<&str>,
     display: Display,
     position: Position,
@@ -37,8 +37,15 @@ pub(super) fn read_layout_style(
     Option<Replaced>,
     Follow,
 ) {
+    let node = reader.node;
     let mut style = taffy::Style::default();
-    let wm = writing_mode_of(reader.snapshot, reader.node);
+    let wm = writing_mode_of(reader.snapshot, node);
+    style.border = Rect {
+        top: length(border[0]),
+        right: length(border[1]),
+        bottom: length(border[2]),
+        left: length(border[3]),
+    };
     style.writing_mode = wm;
     reader.writing_mode = wm;
     let (aspect_has_auto, css_aspect) = reader
@@ -455,7 +462,6 @@ fn parse_aspect_ratio(text: &str) -> (bool, Option<f32>) {
 fn spacing(reader: &mut Reader, style: &mut taffy::Style) {
     let mut margin = [auto::<LengthPercentageAuto>(); 4];
     let mut padding = [zero::<LengthPercentage>(); 4];
-    let mut border = [zero::<LengthPercentage>(); 4];
     for i in 0..4 {
         margin[i] = match reader.text(MARGIN_SIDES[i]) {
             None => zero(),
@@ -484,7 +490,6 @@ fn spacing(reader: &mut Reader, style: &mut taffy::Style) {
                 _ => zero(),
             };
         }
-        border[i] = length(reader.border_side(i));
     }
     style.margin = Rect {
         top: margin[0],
@@ -497,12 +502,6 @@ fn spacing(reader: &mut Reader, style: &mut taffy::Style) {
         right: padding[1],
         bottom: padding[2],
         left: padding[3],
-    };
-    style.border = Rect {
-        top: border[0],
-        right: border[1],
-        bottom: border[2],
-        left: border[3],
     };
 }
 

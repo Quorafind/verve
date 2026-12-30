@@ -8,10 +8,11 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use gpui::AsyncApp;
 use verve_electron::Hub;
-use verve_electron::hub::CaptureRect;
+use verve_electron::hub::{CaptureRect, CaptureReply, MAX_CAPTURES};
 use verve_electron::ids::{ContentsId, WindowId};
 use verve_electron::msg::{AppEvent, FromShell, ToRendererInput, ToShell, WindowOp};
 use verve_electron::{NativeImage, Representation};
@@ -23,8 +24,22 @@ use crate::inspector::overlay::PickEvent;
 use crate::inspector::windows::{self as inspector_windows, Inspectors};
 use crate::native::{self, Native};
 use crate::platform;
+use crate::report::{Resume, ResumeFrame};
 use crate::window::{self, Opening, Window};
 use verve_webview::AppRegion;
+
+pub(crate) struct PageCapture {
+    contents: ContentsId,
+    generation: u64,
+    rect: Option<CaptureRect>,
+    reply: CaptureReply,
+}
+
+struct WaitingCapture {
+    request: PageCapture,
+    frame: ResumeFrame,
+    _timeout: gpui::Task<()>,
+}
 
 /// What lands in the shell's queue.
 pub(crate) enum Item {
@@ -52,6 +67,7 @@ pub(crate) enum Item {
         rect: Option<CaptureRect>,
         reply: std::sync::mpsc::SyncSender<Option<NativeImage>>,
     },
+    CaptureAsync(PageCapture),
     /// A menu item was chosen, a tray icon touched or a global hotkey pressed.
     #[cfg(any(windows, target_os = "macos"))]
     Native(native::Event),
@@ -113,6 +129,23 @@ impl Inbox {
         self.wake();
     }
 
+    pub fn capture(
+        &self,
+        contents: ContentsId,
+        generation: u64,
+        rect: Option<CaptureRect>,
+        reply: CaptureReply,
+    ) {
+        if !self.wake.is_closed() {
+            self.push_item(Item::CaptureAsync(PageCapture {
+                contents,
+                generation,
+                rect,
+                reply,
+            }));
+        }
+    }
+
     /// Queues `msg` and wakes the shell.
     pub fn push(&self, msg: ToShell) {
         self.push_item(Item::Msg(msg));
@@ -136,6 +169,8 @@ pub(crate) struct Shell {
     native: Native,
     /// The screenshot `--screenshot` asked for, until it is taken.
     capture: Option<Capture>,
+    waiting: Vec<WaitingCapture>,
+    raster: Option<async_channel::Sender<(PageCapture, window::Look)>>,
     /// The inspector windows (P43).
     inspectors: Inspectors,
     /// The clipboard when the shell must not touch the desktop's (`VERVE_NO_SYSTEM_DIALOGS`):
@@ -155,6 +190,8 @@ impl Shell {
             windows: BTreeMap::new(),
             dark: None,
             capture: None,
+            waiting: Vec::new(),
+            raster: None,
             inspectors: Inspectors::new(),
             held: verve_dom::ClipboardData::default(),
         }
@@ -178,6 +215,7 @@ impl Shell {
             self.apply(item, cx).await;
         }
         self.draw(cx);
+        self.finish_captures(cx);
         self.inspectors.pump(cx);
         if let Some(capture) = &mut self.capture
             && capture.poll(self.windows.values().next(), cx)
@@ -239,6 +277,7 @@ impl Shell {
                 let image = self.capture_page(contents, rect, cx);
                 let _ = reply.send(image);
             }
+            Item::CaptureAsync(request) => self.begin_capture(request, cx),
             #[cfg(any(windows, target_os = "macos"))]
             Item::Native(event) => self.native.heard(event, &self.hub),
         }
@@ -442,6 +481,84 @@ impl Shell {
         }
     }
 
+    fn begin_capture(&mut self, request: PageCapture, cx: &mut AsyncApp) {
+        let Some(window) = self
+            .windows
+            .values()
+            .find(|w| w.contents == request.contents)
+        else {
+            return;
+        };
+        if self.hub.page_generation(request.contents) != request.generation {
+            return;
+        }
+        draw_window(&self.hub, &mut self.inspectors, window, cx);
+        let now = Instant::now();
+        if let Some(frame) = window.resume().waiting(request.generation, now) {
+            // 正常情况由下一次窗口更新唤醒。只有等不到帧才需额外唤醒一次。
+            let wake = self.inbox.wake.clone();
+            let timer = cx.background_executor().timer(frame.deadline - now);
+            let timeout = cx.spawn(async move |_| {
+                timer.await;
+                let _ = wake.try_send(());
+            });
+            self.waiting.push(WaitingCapture {
+                request,
+                frame,
+                _timeout: timeout,
+            });
+        } else if let Some(look) = window.look(cx) {
+            self.rasterize(request, look, cx);
+        }
+    }
+
+    fn finish_captures(&mut self, cx: &mut AsyncApp) {
+        let mut i = 0;
+        while i < self.waiting.len() {
+            let pending = &self.waiting[i];
+            let contents = pending.request.contents;
+            let window = self.windows.values().find(|w| w.contents == contents);
+            let state = window.map(Window::resume).unwrap_or_default();
+            let generation = self.hub.page_generation(contents);
+            if state.waiting(generation, Instant::now()) == Some(pending.frame) {
+                i += 1;
+                continue;
+            }
+            let pending = self.waiting.remove(i);
+            // 关闭、跨文档、再隐藏或超时均丢弃应答句柄，结算为空图。
+            if state == Resume::Ready(pending.frame)
+                && generation == pending.request.generation
+                && let Some(look) = window.and_then(|w| w.look(cx))
+            {
+                self.rasterize(pending.request, look, cx);
+            }
+        }
+    }
+
+    fn rasterize(&mut self, request: PageCapture, look: window::Look, cx: &AsyncApp) {
+        if self.hub.page_generation(request.contents) != request.generation {
+            return;
+        }
+        let jobs = self.raster.get_or_insert_with(|| {
+            let (tx, rx) = async_channel::bounded::<(PageCapture, window::Look)>(MAX_CAPTURES);
+            let hub = Arc::downgrade(&self.hub);
+            // 后台串行生成像素，最多同时分配一个全尺寸绘制缓冲。
+            cx.background_executor()
+                .spawn(async move {
+                    while let Ok((request, look)) = rx.recv().await {
+                        if hub.upgrade().is_some_and(|app| {
+                            app.page_generation(request.contents) == request.generation
+                        }) {
+                            request.reply.send(render_capture(look, request.rect));
+                        }
+                    }
+                })
+                .detach();
+            tx
+        });
+        let _ = jobs.try_send((request, look));
+    }
+
     /// Rasterizes page `contents` offline into a [`NativeImage`], optionally cropped to `rect`.
     fn capture_page(
         &mut self,
@@ -449,29 +566,68 @@ impl Shell {
         rect: Option<CaptureRect>,
         cx: &mut AsyncApp,
     ) -> Option<NativeImage> {
-        self.draw(cx);
         let window = self.windows.values().find(|w| w.contents == contents)?;
-        let (list, viewport, background, images) = window.look(cx)?;
-        let size = (
-            viewport.0.round().max(1.0) as u32,
-            viewport.1.round().max(1.0) as u32,
-        );
-        let color = background.map(|c| [c.r, c.g, c.b, c.a]);
-        let pixmap = crate::screenshot::render_with(&list, &images, size, color, &|_| None)?;
-        let (width, height) = (pixmap.width(), pixmap.height());
-        let mut pixels = pixmap.take();
-        verve_dom::canvas::unpremultiply(&mut pixels);
-        let image = NativeImage::from_rep(Representation {
-            scale: 1.0,
-            width,
-            height,
-            rgba: pixels.into(),
-        });
-        Some(match rect {
-            Some(r) => image.crop(r.x, r.y, r.width, r.height),
-            None => image,
-        })
+        // 先取目标窗口刚发布的帧。其他窗口仍由 process 在本轮末统一刷新。
+        draw_window(&self.hub, &mut self.inspectors, window, cx);
+        render_capture(window.look(cx)?, rect)
     }
+}
+
+fn render_capture(
+    (list, viewport, background, images): window::Look,
+    rect: Option<CaptureRect>,
+) -> Option<NativeImage> {
+    let size = (
+        viewport.0.round().max(1.0) as u32,
+        viewport.1.round().max(1.0) as u32,
+    );
+    let color = background.map(|c| [c.r, c.g, c.b, c.a]);
+    let pixmap = crate::screenshot::render_with(&list, &images, size, color, &|_| None)?;
+    let (width, height) = (pixmap.width(), pixmap.height());
+    Some(captured_image(pixmap.take(), width, height, rect))
+}
+
+/// 先绘制完整视口以保留遮罩和滤镜的邻域，再在原像素缓冲中压紧截图区域。
+/// 这里固定为 1 倍图，避免对整帧去预乘、构造 NativeImage 后再复制整帧裁剪。
+fn captured_image(
+    mut pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    rect: Option<CaptureRect>,
+) -> NativeImage {
+    let (width, height) = if let Some(r) = rect {
+        let w = r.width.min(width.saturating_sub(r.x));
+        let h = r.height.min(height.saturating_sub(r.y));
+        if w == 0 || h == 0 {
+            return NativeImage::empty();
+        }
+        // 输入来自已成功分配的连续 RGBA8 Pixmap，目标行永远不在源行之后。
+        let stride = width as usize * 4;
+        let bytes = w as usize * 4;
+        let start = r.y as usize * stride + r.x as usize * 4;
+        let len = bytes * h as usize;
+        if stride == bytes {
+            if start != 0 {
+                pixels.copy_within(start..start + len, 0);
+            }
+        } else {
+            for row in 0..h as usize {
+                let src = start + row * stride;
+                pixels.copy_within(src..src + bytes, row * bytes);
+            }
+        }
+        pixels.truncate(len);
+        (w, h)
+    } else {
+        (width, height)
+    };
+    verve_dom::canvas::unpremultiply(&mut pixels);
+    NativeImage::from_rep(Representation {
+        scale: 1.0,
+        width,
+        height,
+        rgba: pixels.into(),
+    })
 }
 
 fn draw_window(hub: &Arc<Hub>, inspectors: &mut Inspectors, window: &Window, cx: &mut AsyncApp) {
@@ -483,29 +639,54 @@ fn draw_window(hub: &Arc<Hub>, inspectors: &mut Inspectors, window: &Window, cx:
         return;
     };
     verve_electron::trace::mark(verve_electron::trace::Point::ShellView);
-    window.note_document(generation, cx);
     if view.wants_frame {
         let throttled = hub
             .preferences_of(window.contents)
             .is_none_or(|prefs| prefs.background_throttling);
         window.ask_frame(throttled, cx);
     }
-    if let Some(update) = &view.update {
-        let page = (view.ime_rect, view.applied, &view.gliding[..]);
-        window.show_page(update.snapshot.clone(), page, cx);
-    } else {
-        window.ack_frame(view.applied, &view.gliding, cx);
-    }
-    // The pictures first: the list that names them is drawn with them.
-    window.show_images(view.images, cx);
-    window.show_videos(view.videos, cx);
-    let list = view.display_list;
-    inspectors.page(window.contents, generation, view.update, list.clone(), cx);
-    if let Some(list) = list {
-        window.show_list(list, cx);
-    }
-    // After the list: the pop-up hangs from the select's box in it.
-    if let Some(select) = view.open_select {
-        window.open_popup(select, cx);
+    window.show_frame(generation, &view, cx);
+    inspectors.page(
+        window.contents,
+        generation,
+        view.update,
+        view.display_list,
+        cx,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_regions_match_native_crop_including_alpha_and_overlapping_rows() {
+        let pixels: Vec<_> = (0u8..20)
+            .flat_map(|i| match i % 3 {
+                0 => [i, 0, 4, 255],
+                1 => [i, 2, 18, 121],
+                _ => [0; 4],
+            })
+            .collect();
+        let full = captured_image(pixels.clone(), 5, 4, None);
+        for (x, y, width, height) in [
+            (0, 0, 5, 4),
+            (1, 0, 4, 4),
+            (0, 1, 5, 2),
+            (2, 1, 1, 3),
+            (4, 3, u32::MAX, u32::MAX),
+            (u32::MAX, 0, 2, 1),
+            (0, 4, 5, 4),
+            (1, 1, 0, 3),
+        ] {
+            let rect = CaptureRect {
+                x,
+                y,
+                width,
+                height,
+            };
+            let result = captured_image(pixels.clone(), 5, 4, Some(rect));
+            assert_eq!(result, full.crop(x, y, width, height), "{rect:?}");
+        }
     }
 }

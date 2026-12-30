@@ -30,7 +30,7 @@ use crate::calc_expr::{CalcExpr, encode_calc_handle};
 use crate::display_list::{AppRegionKind, Cursor, Rgba, ScrollbarWidth};
 use crate::grid;
 use crate::layout_tree::Natural;
-use crate::paint_style::{Paint, border_side_width};
+use crate::paint_style::Paint;
 use crate::props_anchor::read_anchor_spec;
 pub(crate) use crate::props_anchor::{AnchorSide, AnchorSpec, MultiCol};
 use crate::replaced::Replaced;
@@ -956,18 +956,6 @@ const PADDING_SIDES: [&str; 4] = [
     "padding-bottom",
     "padding-left",
 ];
-const BORDER_WIDTH_SIDES: [&str; 4] = [
-    "border-top-width",
-    "border-right-width",
-    "border-bottom-width",
-    "border-left-width",
-];
-const BORDER_STYLE_SIDES: [&str; 4] = [
-    "border-top-style",
-    "border-right-style",
-    "border-bottom-style",
-    "border-left-style",
-];
 
 /// Fast display classification for `node` without constructing `BoxProps` or `Paint`.
 /// Matches `read_props` (including blockification and unstyled `<slot>` -> `contents`).
@@ -1149,15 +1137,6 @@ impl<'a> Reader<'a> {
             _ => zero(),
         }
     }
-
-    /// A border side's width: nothing when its style is `none`, as CSS says.
-    fn border_side(&self, side: usize) -> f32 {
-        border_side_width(
-            self.text(BORDER_WIDTH_SIDES[side]),
-            self.text(BORDER_STYLE_SIDES[side]),
-            &self.units,
-        )
-    }
 }
 
 fn parse_intrinsic_size(text: &str) -> Option<IntrinsicSize> {
@@ -1189,16 +1168,6 @@ fn parse_fit_content_dim(text: &str, units: &Units) -> Option<Dim> {
     length_percent(arg.trim(), units)
 }
 
-/// The `display` [`read`] lays the node out with: its own or its element's initial one, as
-/// [`as_laid_out`] takes it.
-fn laid_out_display(reader: &Reader<'_>, tag: Option<&str>, blockify: bool) -> Display {
-    let declared = reader
-        .text("display")
-        .or_else(|| initial_value("display", tag));
-    let display = Display::parse(declared.unwrap_or("inline"));
-    as_laid_out(reader.snapshot, reader.node, display, blockify)
-}
-
 /// Reads one node.
 pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     let snapshot = context.snapshot;
@@ -1224,15 +1193,8 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         );
     let is_aside = float || position.is_out_of_flow();
     let blockify = is_aside || context.blockify;
-    let display = laid_out_display(&reader, tag, blockify);
-    let (mut style, subgrid, multicol, picture, follow) =
-        read_layout_style(&mut reader, context, node, tag, display, position, float);
-    let rendered_legend = !is_aside && crate::fieldset::is_rendered_legend(snapshot, node);
-    if rendered_legend {
-        crate::fieldset::settle_legend(snapshot, node, &mut style);
-    }
-    let transform = transform_of(&reader);
-    reader.unsupported += u32::from(transform.as_ref().is_some_and(|t| t.lossy));
+    let display = as_laid_out(snapshot, node, raw_display, blockify);
+    // 布局和绘制使用同一份物理边框宽度。透明边框仍占空间，none 和 hidden 则不占。
     let paint = Paint::read(
         snapshot,
         Some(node),
@@ -1240,6 +1202,21 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         &reader.units,
         reader.color,
     );
+    let (mut style, subgrid, multicol, picture, follow) = read_layout_style(
+        &mut reader,
+        context,
+        paint.border().widths,
+        tag,
+        display,
+        position,
+        float,
+    );
+    let rendered_legend = !is_aside && crate::fieldset::is_rendered_legend(snapshot, node);
+    if rendered_legend {
+        crate::fieldset::settle_legend(snapshot, node, &mut style);
+    }
+    let transform = transform_of(&reader);
+    reader.unsupported += u32::from(transform.as_ref().is_some_and(|t| t.lossy));
     let (isolated, contains_fixed, contains_bfc) =
         containment(&reader, transform.is_some(), paint.has_clip_or_mask());
     // A frame is the initial containing block of the document in it.

@@ -217,6 +217,16 @@ class GithubInlineTests(unittest.TestCase):
                 self.assertFalse((root / "result").exists())
                 server.assert_not_called()
 
+    def test_textures_require_verified_pixels_on_both_visits(self):
+        stats = dict(profile("isolated"), requests=2, served=2)
+        title = "textures verified"
+        out = GITHUB_OUTPUT.replace('"127.0.0.1"', f'"{title}"')
+        self.assertEqual(table.verify_static(out, CHECKS, URL, stats, "isolated", title), 6671)
+        for bad in (out.replace(title, "textures failed", 1), out.replace(title, "pending"),
+                    out.replace("6671", "0", 1)):
+            with self.assertRaises(ValueError):
+                table.verify_static(bad, CHECKS, URL, stats, "isolated", title)
+
     def test_two_visits_require_matching_paint_and_complete_windows(self):
         stats = dict(profile("isolated"), requests=2, served=2)
         self.assertEqual(table.verify_github(GITHUB_OUTPUT, CHECKS, URL, stats, "isolated"), 6671)

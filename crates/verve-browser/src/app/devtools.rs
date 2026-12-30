@@ -2,6 +2,8 @@
 
 #[cfg(feature = "devtools")]
 mod enabled {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use gpui::{Context, KeyDownEvent, Window};
 
     use super::super::BrowserWindow;
@@ -13,6 +15,20 @@ mod enabled {
     const HELP_TEXT: &str = "JS expressions evaluate in the active tab. Browser CLI commands: \
 :tabs, :mem, :open <url>, :open-bg <url>, :select <idx>, :nav <url>, :close [idx], \
 :reload, :back, :forward, :discard [idx], :devtools [on|off], :clear, :quit";
+
+    // 诊断环由所有窗口共享，清空后忽略先前提交的表达式回显。
+    static CLEAR_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+    fn emit_cli_reply(tab_id: u64, tab_url: &str, reply: &str) {
+        for line in reply.lines() {
+            let verdict = if line.starts_with("ERR ") {
+                Verdict::Page
+            } else {
+                Verdict::Info
+            };
+            crate::diag::emit_repl(verdict, "repl_out", tab_id, tab_url, line);
+        }
+    }
 
     impl BrowserWindow {
         /// Intercepts `Ctrl+Shift+I` / `Cmd+Shift+I` / `F12` in capture phase so web pages cannot
@@ -144,6 +160,7 @@ mod enabled {
         }
 
         fn clear_devtools(&mut self, cx: &mut Context<Self>) {
+            CLEAR_EPOCH.fetch_add(1, Ordering::Relaxed);
             crate::diag::clear_ring();
             self.devtools.state.last_seq = crate::diag::latest_seq();
             cx.notify();
@@ -189,7 +206,7 @@ mod enabled {
             }
         }
 
-        fn submit_devtools_input(
+        pub(in crate::app) fn submit_devtools_input(
             &mut self,
             raw: String,
             window: &mut Window,
@@ -211,20 +228,57 @@ mod enabled {
                     &tab_url,
                     &format!("> {trimmed}"),
                 );
-                let (reply, _) = self.exec_control_command(
-                    crate::ctl::ControlCommand::Eval(trimmed.to_owned()),
-                    window,
-                    cx,
-                );
-                let (verdict, kind, body) = match reply.strip_prefix("OK ") {
-                    Some(ok) => (Verdict::Info, "repl_out", format!("<- {ok}")),
-                    None => (Verdict::Page, "repl_err", reply),
-                };
-                crate::diag::emit_repl(verdict, kind, tab_id, &tab_url, &body);
+                self.eval_devtools(trimmed.to_owned(), tab_id, tab_url, false, cx);
             }
             self.devtools.state.last_seq = crate::diag::latest_seq();
             self.devtools.scroll.scroll_to_bottom();
             cx.notify();
+        }
+
+        fn eval_devtools(
+            &self,
+            script: String,
+            tab_id: u64,
+            tab_url: String,
+            cli: bool,
+            cx: &mut Context<Self>,
+        ) {
+            let epoch = CLEAR_EPOCH.load(Ordering::Relaxed);
+            let generation = self
+                .tabs
+                .get(self.active)
+                .map(|tab| tab.session.borrow().generation());
+            let response = self.console_eval_reply(script, None, cx);
+            cx.spawn(async move |this, cx| {
+                let reply = response.await;
+                let _ = this.update(cx, |browser, cx| {
+                    if CLEAR_EPOCH.load(Ordering::Relaxed) != epoch {
+                        return;
+                    }
+                    // 切换标签保留原归属，原文档已关闭或替换则丢弃回显。
+                    if let Some(generation) = generation
+                        && !browser.tabs.iter().any(|tab| {
+                            let session = tab.session.borrow();
+                            session.id() == tab_id && session.generation() == generation
+                        })
+                    {
+                        return;
+                    }
+                    if cli {
+                        emit_cli_reply(tab_id, &tab_url, &reply);
+                    } else {
+                        let (verdict, kind, body) = match reply.strip_prefix("OK ") {
+                            Some(ok) => (Verdict::Info, "repl_out", format!("<- {ok}")),
+                            None => (Verdict::Page, "repl_err", reply),
+                        };
+                        crate::diag::emit_repl(verdict, kind, tab_id, &tab_url, &body);
+                    }
+                    if browser.pump_devtools() {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
 
         fn run_devtools_cli(
@@ -251,16 +305,12 @@ mod enabled {
                 return;
             }
             match crate::ctl::parse_command(cmd_text) {
+                Ok(crate::ctl::ControlCommand::Eval(script)) => {
+                    self.eval_devtools(script, tab_id, tab_url.to_owned(), true, cx);
+                }
                 Ok(cmd) => {
                     let (reply, mutated) = self.exec_control_command(cmd, window, cx);
-                    for line in reply.lines() {
-                        let verdict = if line.starts_with("ERR ") {
-                            Verdict::Page
-                        } else {
-                            Verdict::Info
-                        };
-                        crate::diag::emit_repl(verdict, "repl_out", tab_id, tab_url, line);
-                    }
+                    emit_cli_reply(tab_id, tab_url, &reply);
                     if mutated {
                         self.sync_window_meta(window);
                     }

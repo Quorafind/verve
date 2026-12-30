@@ -63,7 +63,9 @@ impl AnimationStore {
                 if let Some(base) = computed.cascaded_pseudo(node, part)
                     && let Some(values) = self.composite(group, now)
                 {
-                    pseudos.insert((node, part), overlay_style(&base, values));
+                    let key = (node, part);
+                    let previous = computed.pseudo().get(&key).map(|entry| &entry.style);
+                    pseudos.insert(key, overlay_style(&base, values, previous));
                 }
             } else if let Some(base) = computed.cascaded_ref(node)
                 && let Some(values) = self.composite(group, now)
@@ -76,7 +78,9 @@ impl AnimationStore {
         let inherited = inherited_values(dom, computed, &direct);
         let mut shown: HashMap<_, _> = direct
             .into_iter()
-            .map(|(node, (base, values))| (node, overlay_style(base, values)))
+            .map(|(node, (base, values))| {
+                (node, overlay_style(base, values, computed.style_arc(node)))
+            })
             .collect();
         for (child, property, value) in inherited {
             if let Some(base) = computed.cascaded_ref(child) {
@@ -97,8 +101,29 @@ impl AnimationStore {
     }
 }
 
-fn overlay_style(base: &Style, mut values: Style) -> Arc<Style> {
+/// 步进动画常会连续多帧给出相同结果。先核实覆盖的值，再按旧样式和当前
+/// 级联的差异核实其余属性，避免先复制完整样式再丢弃。继承层变化走常规合成。
+fn matches_overlay(base: &Style, values: &Style, previous: &Style) -> bool {
+    !values.has_inherited()
+        && values.custom_key() == 0
+        && !base.has_explicit_inherits()
+        && !previous.has_explicit_inherits()
+        && base.shares_inherited_with(previous)
+        && base.custom_key() == previous.custom_key()
+        && values
+            .own()
+            .iter()
+            .all(|(name, value)| previous.own().get(name) == Some(value))
+        && base.for_each_plain_diff(previous, |name| values.own().contains_key(name))
+}
+
+fn overlay_style(base: &Style, mut values: Style, previous: Option<&Arc<Style>>) -> Arc<Style> {
     join_position_axes(base, &mut values);
+    if let Some(previous) = previous
+        && matches_overlay(base, &values, previous)
+    {
+        return Arc::clone(previous);
+    }
     let mut shown = base.clone();
     shown.extend(values);
     Arc::new(shown)
@@ -110,10 +135,16 @@ fn inherited_values(
     direct: &FxHashMap<NodeId, (&Arc<Style>, Style)>,
 ) -> Vec<(NodeId, String, String)> {
     let mut inherited = Vec::new();
+    // 沿用后进先出的继承顺序，所有属性和目标共用本次采样的临时栈。
+    let mut stack = Vec::new();
     for (&node, (base, values)) in direct {
+        let children = dom.style_children_view(node);
+        if children.is_empty() {
+            continue;
+        }
         for (property, value) in values.iter() {
             let inherited_base = is_inherited(property).then(|| base.get(property));
-            let mut stack = dom.style_children(node);
+            stack.extend_from_slice(&children);
             while let Some(child) = stack.pop() {
                 let Some(style) = computed.cascaded_ref(child) else {
                     continue;
@@ -128,9 +159,59 @@ fn inherited_values(
                     continue;
                 }
                 inherited.push((child, property.clone(), value.clone()));
-                stack.extend(dom.style_children(child));
+                stack.extend_from_slice(&dom.style_children_view(child));
             }
         }
     }
     inherited
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn style(key: &str, value: &str) -> Style {
+        Style::from_iter([(key.to_owned(), value.to_owned())])
+    }
+
+    #[test]
+    fn unchanged_steps_reuse_the_shown_style_but_new_inputs_do_not() {
+        let mut base = style("transform", "translateX(1px)");
+        base.insert("color".into(), "red".into());
+        base.insert("--theme".into(), "day".into());
+        let opacity = || style("opacity", "0");
+        let old = overlay_style(&base, opacity(), None);
+        let next = overlay_style(&base, opacity(), Some(&old));
+        assert!(Arc::ptr_eq(&old, &next));
+
+        let moved = overlay_style(&base, style("opacity", "1"), Some(&old));
+        assert_eq!(moved["opacity"], "1");
+        assert_eq!(old["opacity"], "0");
+        for (name, value) in [
+            ("transform", "none"),
+            ("color", "blue"),
+            ("--theme", "night"),
+        ] {
+            let mut changed = base.clone();
+            changed.insert(name.into(), value.into());
+            let shown = overlay_style(&changed, opacity(), Some(&old));
+            assert_eq!(shown[name], value);
+            assert_eq!(shown["opacity"], "0");
+        }
+        base.mark_explicit_inherit("transform");
+        let explicit = overlay_style(&base, opacity(), Some(&old));
+        assert!(explicit.is_explicit_inherit("transform"));
+    }
+
+    #[test]
+    fn overlay_reuse_cannot_keep_a_finished_property_or_drop_inherited_animation_values() {
+        let base = style("opacity", "1");
+        let old = overlay_style(&base, style("transform", "rotate(30deg)"), None);
+        let shown = overlay_style(&base, style("opacity", "1"), Some(&old));
+        assert!(!shown.contains_key("transform"));
+        for (key, value) in [("color", "red"), ("--size", "10px")] {
+            let fresh = overlay_style(&base, style(key, value), Some(&shown));
+            assert_eq!(fresh[key], value);
+        }
+    }
 }

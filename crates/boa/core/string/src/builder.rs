@@ -1,7 +1,7 @@
 use crate::r#type::{InternalStringType, Latin1, Utf16};
 use crate::{JsStr, JsStrVariant, JsString, SequenceString, alloc_overflow};
 use std::{
-    alloc::{Layout, alloc, dealloc, realloc},
+    alloc::{Layout, dealloc, realloc},
     marker::PhantomData,
     ops::{Add, AddAssign},
     ptr::{self, NonNull},
@@ -82,15 +82,8 @@ impl<D: InternalStringType> JsStringBuilder<D> {
             return Self::new();
         }
         let layout = Self::new_layout(cap);
-        #[allow(clippy::cast_ptr_alignment)]
-        // SAFETY:
-        // The layout size of `RawJsString` is never zero, since it has to store
-        // the length of the string and the reference count.
-        let ptr = unsafe { alloc(layout) };
-
-        let Some(ptr) = NonNull::new(ptr.cast()) else {
-            std::alloc::handle_alloc_error(layout)
-        };
+        let ptr = SequenceString::<D>::allocate_storage(layout)
+            .unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
         Self {
             cap: Self::capacity_from_layout(layout),
             len: 0,
@@ -103,26 +96,6 @@ impl<D: InternalStringType> JsStringBuilder<D> {
     #[must_use]
     fn is_allocated(&self) -> bool {
         self.inner != NonNull::dangling()
-    }
-
-    /// Returns the inner sequence string's layout.
-    ///
-    /// # Safety
-    ///
-    /// Caller should ensure that the inner is allocated.
-    #[must_use]
-    unsafe fn current_layout(&self) -> Layout {
-        // SAFETY:
-        // 1. Caller should ensure that the inner is allocated.
-        // 2. `unwrap_unchecked` is safe because this layout was successfully
-        //    allocated previously with the same capacity, so it cannot overflow.
-        unsafe {
-            Layout::for_value(self.inner.as_ref())
-                .extend(Layout::array::<D::Byte>(self.capacity()).unwrap_unchecked())
-                .unwrap_unchecked()
-                .0
-                .pad_to_align()
-        }
     }
 
     /// Returns the pointer of `data` of inner.
@@ -149,29 +122,25 @@ impl<D: InternalStringType> JsStringBuilder<D> {
     /// Inner logic of `allocate`.
     ///
     /// Use `realloc` here because it has a better performance than using combination of `alloc`, `copy` and `dealloc`.
-    #[allow(clippy::cast_ptr_alignment)]
     fn allocate_inner(&mut self, new_layout: Layout) {
         let new_ptr = if self.is_allocated() {
             let old_ptr = self.inner.as_ptr();
-            // SAFETY:
-            // Allocation check has been made above.
-            let old_layout = unsafe { self.current_layout() };
+            // build_inner 之前头部尚未初始化，直接从分配容量还原布局。
+            let old_layout = Self::new_layout(self.capacity());
+            // 末尾对齐填充也计入容量。仅容量数字不同无需重新分配。
+            if old_layout == new_layout {
+                return;
+            }
             // SAFETY:
             // Valid pointer is required by `realloc` and pointer is checked above to be valid.
             // The layout size of the sequence string is never zero, since it has to store
             // the length of the string and the reference count.
-            unsafe { realloc(old_ptr.cast(), old_layout, new_layout.size()) }
+            unsafe { NonNull::new(realloc(old_ptr.cast(), old_layout, new_layout.size())) }
+                .map(NonNull::cast)
         } else {
-            // SAFETY:
-            // The layout size of the sequence string is never zero, since it has to store
-            // the length of the string and the reference count.
-            unsafe { alloc(new_layout) }
+            SequenceString::<D>::allocate_storage(new_layout)
         };
-
-        let Some(new_ptr) = NonNull::new(new_ptr.cast::<SequenceString<D>>()) else {
-            std::alloc::handle_alloc_error(new_layout)
-        };
-        self.inner = new_ptr;
+        self.inner = new_ptr.unwrap_or_else(|| std::alloc::handle_alloc_error(new_layout));
         self.cap = Self::capacity_from_layout(new_layout);
     }
 
@@ -221,18 +190,7 @@ impl<D: InternalStringType> JsStringBuilder<D> {
     }
 
     fn new_layout(cap: usize) -> Layout {
-        let new_layout = Layout::array::<D::Byte>(cap)
-            .and_then(|arr| Layout::new::<SequenceString<D>>().extend(arr))
-            .map(|(layout, offset)| (layout.pad_to_align(), offset))
-            .map_err(|_| None);
-        match new_layout {
-            Ok((new_layout, offset)) => {
-                debug_assert_eq!(offset, D::DATA_OFFSET);
-                new_layout
-            }
-            Err(None) => alloc_overflow(),
-            Err(Some(layout)) => std::alloc::handle_alloc_error(layout),
-        }
+        SequenceString::<D>::storage_layout(cap).unwrap_or_else(|| alloc_overflow())
     }
 
     /// Similar to [`Vec::reserve`]
@@ -372,9 +330,7 @@ impl<D: InternalStringType> Drop for JsStringBuilder<D> {
     #[inline]
     fn drop(&mut self) {
         if self.is_allocated() {
-            // SAFETY:
-            // Allocation check has been made above.
-            let layout = unsafe { self.current_layout() };
+            let layout = Self::new_layout(self.capacity());
             // SAFETY:
             // layout: All the checks for the validity of the layout have already been made on `allocate_inner`.
             // `NonNull` verified for us that the pointer returned by `alloc` is valid,

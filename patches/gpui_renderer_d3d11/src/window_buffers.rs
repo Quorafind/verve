@@ -72,6 +72,7 @@ impl Buffers {
     }
 
     fn release(&mut self) {
+        self.renderer.release_draw_buffers();
         let _ = self.target.release(|size| {
             self.renderer.resize_window(size)?;
             // 隐藏后可能长期没有 Present，立即提交解除绑定和旧资源的释放。
@@ -212,26 +213,24 @@ mod tests {
     use gpui::size;
 
     #[cfg(feature = "test-support")]
-    #[test]
-    fn hidden_hwnd_releases_actual_targets_and_restores_full_readback() -> Result<()> {
-        use windows::{
-            Win32::{
-                Graphics::Direct3D11::D3D11_TEXTURE2D_DESC,
-                UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP},
-            },
-            core::w,
-        };
-        struct TestWindow(HWND);
-        impl Drop for TestWindow {
-            fn drop(&mut self) {
-                // SAFETY: 只在创建该窗口的测试线程销毁它。
-                unsafe {
-                    let _ = DestroyWindow(self.0);
-                }
+    struct TestWindow(HWND);
+
+    #[cfg(feature = "test-support")]
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: 只在创建该窗口的测试线程销毁它。
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
             }
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn test_window() -> Result<TestWindow> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP};
+        use windows::core::w;
         // SAFETY: 系统自带窗口类，字符串常量有效，不传递用户数据。
-        let window = TestWindow(unsafe {
+        Ok(TestWindow(unsafe {
             CreateWindowExW(
                 Default::default(),
                 w!("STATIC"),
@@ -246,17 +245,77 @@ mod tests {
                 None,
                 None,
             )?
-        });
+        }))
+    }
+
+    #[cfg(feature = "test-support")]
+    fn font_params() -> FontRenderingParams {
+        FontRenderingParams {
+            gamma_ratios: gpui::get_gamma_correction_ratios(1.8),
+            grayscale_enhanced_contrast: 1.0,
+            subpixel_enhanced_contrast: 0.5,
+            is_bgr: false,
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn two_windows_share_uploads_without_reusing_scene_or_device_state() -> Result<()> {
+        let a = test_window()?;
+        let b = test_window()?;
         let session = crate::D3D11Session::new(false)?;
-        let mut renderer = session.create_renderer(
-            window.0,
-            FontRenderingParams {
-                gamma_ratios: gpui::get_gamma_correction_ratios(1.8),
-                grayscale_enhanced_contrast: 1.0,
-                subpixel_enhanced_contrast: 0.5,
-                is_bgr: false,
-            },
-        )?;
+        let mut first = session.create_renderer(a.0, font_params())?;
+        let mut second = session.create_renderer(b.0, font_params())?;
+        let uploads = |r: &D3D11Renderer| r.buffers.borrow().renderer.uploads();
+        let check = |renderer: &mut D3D11Renderer,
+                     width: i32,
+                     color: gpui::Hsla,
+                     expected: [u8; 4]|
+         -> Result<()> {
+            let mut scene = Scene::default();
+            scene.insert_primitive(crate::headless::tests::solid_quad(
+                0.,
+                0.,
+                width as f32,
+                20.,
+                color,
+            ));
+            scene.finish();
+            let viewport = size(DevicePixels(width), DevicePixels(20));
+            renderer.resize(viewport);
+            let image = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
+            assert_eq!(image.size(), viewport);
+            assert_eq!(
+                image.pixels()[width as usize * 10 + width as usize / 2],
+                expected
+            );
+            Ok(())
+        };
+        assert!(uploads(&first).is_none() && uploads(&second).is_none());
+        check(&mut first, 50, gpui::red(), [0, 0, 255, 255])?;
+        assert!(uploads(&first).is_some() && uploads(&second).is_none());
+        check(&mut second, 80, gpui::blue(), [255, 0, 0, 255])?;
+        assert_eq!(uploads(&first), uploads(&second));
+        check(&mut first, 50, gpui::red(), [0, 0, 255, 255])?;
+        first.buffers.borrow_mut().set_visible(false);
+        assert!(uploads(&first).is_none() && uploads(&second).is_some());
+        first.buffers.borrow_mut().set_visible(true);
+        let replacement = crate::D3D11Session::new(false)?;
+        replacement.recover_renderer(&mut first)?;
+        first.mark_drawable();
+        check(&mut first, 50, gpui::red(), [0, 0, 255, 255])?;
+        assert_ne!(uploads(&first), uploads(&second));
+        check(&mut second, 80, gpui::blue(), [255, 0, 0, 255])?;
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn hidden_hwnd_releases_actual_targets_and_restores_full_readback() -> Result<()> {
+        use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
+        let window = test_window()?;
+        let session = crate::D3D11Session::new(false)?;
+        let mut renderer = session.create_renderer(window.0, font_params())?;
         let actual = |renderer: &D3D11Renderer| {
             let texture = renderer.buffers.borrow().renderer.render_target().unwrap();
             let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -286,6 +345,7 @@ mod tests {
             assert_eq!(hidden.size(), viewport);
             assert_eq!(hidden.as_bytes(), image.as_bytes());
             assert_eq!(actual(&renderer), MINIMUM);
+            assert!(renderer.buffers.borrow().renderer.uploads().is_none());
         }
         drop(renderer);
         assert!(WINDOWS.with(|windows| !windows.borrow().contains_key(&key)));

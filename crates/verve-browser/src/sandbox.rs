@@ -42,6 +42,8 @@ pub(crate) fn sandbox_runtime(
     let mut runtime = Runtime::new();
     #[cfg(not(feature = "node-host"))]
     let mut runtime = Runtime::new_web();
+    runtime.set_browser_identity(env!("CARGO_PKG_VERSION"));
+    verve_page::memory::configure_page(&mut runtime);
     // Balance GC responsiveness and memory compactness for browser tabs: 10 MiB initial budget,
     // 130% heap growth factor, and 10 MiB external off-heap budget avoid startup GC churn while
     // keeping discarded DASH `ArrayBuffer`s compact so single-video RAM stays well under 500 MB.

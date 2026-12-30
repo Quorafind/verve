@@ -10,6 +10,9 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 mod form_state;
 mod parse;
 mod reads;
+mod relative;
+#[cfg(test)]
+mod relative_tests;
 mod visit;
 use crate::dom::{Dom, Namespace, Node, NodeId, NodeKind};
 use form_state::{indeterminate, is_default};
@@ -175,6 +178,12 @@ pub(super) struct MatchMemo {
     // Lives for one query: it is not reused after the nodes, the styles or the scope change.
     states: FxHashMap<(usize, NodeId, usize, u8), bool>,
     relative: FxHashMap<(usize, NodeId), bool>,
+    // 只在不含嵌套选择器的单段后代查询中复用，轮末随匹配缓存一起释放。
+    relative_pending: Vec<NodeId>,
+    // 每个后继选择器只记最近的同结果区间，单次长后缀不再产生逐节点的预填项。
+    following: FxHashMap<usize, (NodeId, std::ops::Range<usize>, bool)>,
+    #[cfg(test)]
+    relative_visits: usize,
     nth: FxHashMap<(usize, NodeId, String), FxHashMap<NodeId, i32>>,
 }
 
@@ -382,7 +391,7 @@ impl Selector {
 
     /// Matches a relative selector rightwards from its anchor: its left end may not borrow an
     /// ancestor from beyond the anchor.
-    fn matches_relative(
+    pub(super) fn matches_relative(
         &self,
         dom: &Dom,
         anchor: NodeId,
@@ -393,6 +402,24 @@ impl Selector {
         if let Some(found) = cache.relative.get(&key) {
             return *found;
         }
+        let result = if let Some(compound) = self.plain_relative_target() {
+            self.matches_plain_relative(compound, dom, anchor, matching, cache)
+        } else if self.required_state_absent(dom, matching) {
+            false
+        } else {
+            self.matches_relative_general(dom, anchor, matching, cache)
+        };
+        cache.relative.insert(key, result);
+        result
+    }
+
+    fn matches_relative_general(
+        &self,
+        dom: &Dom,
+        anchor: NodeId,
+        matching: &MatchContext,
+        cache: &mut MatchMemo,
+    ) -> bool {
         let mut frontier = vec![anchor];
         for part in (0..self.parts.len()).rev() {
             let hop = if part + 1 == self.parts.len() {
@@ -416,10 +443,12 @@ impl Selector {
                 if overlapping && !seen.insert(at) {
                     continue;
                 }
-                if self.parts[part].0.matches(dom, at, matching, cache) {
+                if self.parts[part]
+                    .0
+                    .matches_candidate(dom, at, matching, cache)
+                {
                     // :has() 只询问是否存在。最后一步首次命中时无需收集其余候选。
                     if part == 0 {
-                        cache.relative.insert(key, true);
                         return true;
                     }
                     frontier.push(at);
@@ -436,7 +465,6 @@ impl Selector {
                 break;
             }
         }
-        cache.relative.insert(key, false);
         false
     }
 
@@ -518,6 +546,27 @@ impl Compound {
             shape.pseudo.push(Pseudo::Root);
         }
         shape
+    }
+
+    /// 只取不依赖作用域或伪类状态的单个正向条件。后代、直接子元素以外的
+    /// 关系，以及否定、并集和跨树选择器仍走原有传播。
+    pub(super) fn required_descendant(&self) -> Option<&Selector> {
+        let list = match self.pseudo.as_slice() {
+            [Pseudo::Has(list)]
+            | [Pseudo::Root, Pseudo::Has(list)]
+            | [Pseudo::Has(list), Pseudo::Root] => list,
+            _ => return None,
+        };
+        let [selector] = list.0.as_slice() else {
+            return None;
+        };
+        (self.reach == Reach::Own
+            && selector.plain_relative_target().is_some()
+            && !matches!(
+                selector.relative,
+                Some(Combinator::Next | Combinator::Subsequent)
+            ))
+        .then_some(selector)
     }
 
     /// Whether the element has what the compound says of it, and no more is asked.

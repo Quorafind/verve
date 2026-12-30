@@ -154,11 +154,20 @@ pub(super) fn ring(
 
 /// Converts straight-alpha BGRA pixels into a tiny-skia premultiplied RGBA pixmap.
 pub(super) fn bgra_to_pixmap(bytes: &[u8], width: u32, height: u32) -> Option<Pixmap> {
-    let mut rgba = bytes.to_vec();
-    for pixel in rgba.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    verve_dom::canvas::premultiply(&mut rgba);
     let size = tiny_skia::IntSize::from_wh(width, height)?;
+    let (pixels, tail) = bytes.as_chunks::<4>();
+    if !tail.is_empty() || pixels.len() != (width as usize).checked_mul(height as usize)? {
+        return None;
+    }
+    // 直接写入目标通道顺序。分块检查透明度，让不透明区域免做预乘。
+    let mut rgba = Vec::with_capacity(pixels.len());
+    for block in pixels.chunks(1024) {
+        let start = rgba.len();
+        rgba.extend(block.iter().map(|&[b, g, r, a]| [r, g, b, a]));
+        if block.iter().any(|p| p[3] != 255) {
+            verve_dom::canvas::premultiply(rgba[start..].as_flattened_mut());
+        }
+    }
+    let rgba = rgba.into_flattened();
     Pixmap::from_vec(rgba, size)
 }

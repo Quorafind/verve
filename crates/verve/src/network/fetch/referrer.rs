@@ -104,7 +104,7 @@ const POLICIES: [&str; 8] = [
 ];
 
 /// Whether `url` is potentially trustworthy: `https`, `wss`, or the loopback.
-fn trustworthy(url: &url::Url) -> bool {
+pub(super) fn trustworthy(url: &url::Url) -> bool {
     if matches!(url.scheme(), "https" | "wss") {
         return true;
     }

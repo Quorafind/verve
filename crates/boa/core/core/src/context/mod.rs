@@ -132,6 +132,10 @@ struct IsolateConfig {
     optimizer_options: OptimizerOptions,
     heap_options: HeapOptions,
     lazy_compile: bool,
+    #[cfg(feature = "oxc-direct")]
+    oxc_direct: bool,
+    #[cfg(feature = "oxc-direct")]
+    oxc_counts: [u64; 2],
     parser_identifier: u32,
 }
 
@@ -700,6 +704,29 @@ impl Context {
     #[inline]
     pub fn set_lazy_compile(&mut self, lazy: bool) {
         self.config.lazy_compile = lazy;
+    }
+
+    /// Whether new UTF-8 JavaScript sources use the direct Oxc compiler.
+    #[cfg(feature = "oxc-direct")]
+    pub const fn oxc_direct(&self) -> bool {
+        self.config.oxc_direct
+    }
+
+    /// Select the front end for subsequent scripts and modules in this context.
+    #[cfg(feature = "oxc-direct")]
+    pub fn set_oxc_direct(&mut self, enabled: bool) {
+        self.config.oxc_direct = enabled;
+    }
+
+    /// Successful direct compilations of scripts and modules, excluding cache hits.
+    #[cfg(feature = "oxc-direct")]
+    pub const fn oxc_compilation_counts(&self) -> [u64; 2] {
+        self.config.oxc_counts
+    }
+
+    #[cfg(feature = "oxc-direct")]
+    pub(crate) fn record_oxc_compilation(&mut self, module: bool) {
+        self.config.oxc_counts[usize::from(module)] += 1;
     }
 
     /// Changes the strictness mode of the context.
@@ -1658,6 +1685,10 @@ impl ContextBuilder {
                 optimizer_options: OptimizerOptions::OPTIMIZE_ALL,
                 heap_options,
                 lazy_compile: lazy_compile_default(),
+                #[cfg(feature = "oxc-direct")]
+                oxc_direct: false,
+                #[cfg(feature = "oxc-direct")]
+                oxc_counts: [0; 2],
                 parser_identifier: 0,
             },
             #[cfg(feature = "temporal")]

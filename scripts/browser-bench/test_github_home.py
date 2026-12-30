@@ -307,6 +307,7 @@ subprocess.Popen([sys.executable, '-I', '-B', '-c', {child!r}],
         stats = dict(cpu_ms=64, host_cpu_ms=24, process_count=3,
                      peak_commit_bytes=8 * 2**20, wall_ms=2000,
                      samples=dict(visits=[row, dict(row, cpu_ms=4, user_ms=3, kernel_ms=1,
+                                                   host_cpu_ms=1.75, host_kernel_ms=0.25,
                                                    memory_comparable=False, max_memory_interval_ms=146,
                                                    job_peak_commit_bytes=7 * 2**20)],
                                   tail=dict(row, cpu_ms=None)))
@@ -316,6 +317,7 @@ subprocess.Popen([sys.executable, '-I', '-B', '-c', {child!r}],
         self.assertIn("| 1 | 复访 | 4.00 | 3.00 | 1.00 | 不可估 | 不可估 | 9 | 43.00 | 146.00 | 不可比 |", report)
         self.assertIn("| 1 | 截图及退出 | 不可估 |", report)
         self.assertIn("| 146.00 | 不可比 | 7.00 |", report)
+        self.assertIn("| 7.00 | 缺失 | 1.75 | 0.25 |", report)
         self.assertIn("| 7.00 | 缺失 |", report)
 
     def test_build_flag_and_accounting_belong_to_each_pair_of_visits(self):

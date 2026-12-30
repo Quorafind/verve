@@ -61,11 +61,18 @@ fn repeated_media_queries_share_only_the_current_cascades_answers() {
             ..Environment::default()
         };
         let mut media = super::ActiveMedia::new(&env);
-        let freq = media.class_frequencies([&first, &second].into_iter());
+        let mut freq = super::FxHashMap::default();
+        for rule in first.rules.iter().chain(second.rules.iter()) {
+            let state = media.initial_state(rule, &mut freq);
+            assert_eq!(
+                state == super::RuleState::Active,
+                rule.media.iter().all(|q| q.matches(&env))
+            );
+        }
         assert_eq!(freq.get("a").copied(), (width >= 600.).then_some(2));
         assert_eq!(freq.get("c").copied(), reduced.then_some(1));
         assert_eq!(media.results.len(), 2);
-        for rule in first.rules.iter().chain(&second.rules) {
+        for rule in first.rules.iter().chain(second.rules.iter()) {
             assert_eq!(
                 media.matches(rule),
                 rule.media.iter().all(|q| q.matches(&env))

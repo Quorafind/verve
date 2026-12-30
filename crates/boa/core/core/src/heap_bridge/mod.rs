@@ -195,6 +195,10 @@ impl Context {
     /// `RawGlobalSlot`, `Vm`, and `Context` roots, relocating movable root slots in place, and
     /// routing any newly dead `FinalizationRegistry` targets into pending cleanups.
     pub fn collect_heap(&mut self) {
+        self.collect_heap_inner(false);
+    }
+
+    fn collect_heap_inner(&mut self, release_idle_caches: bool) {
         #[cfg(feature = "jit")]
         (crate::vm::jit::hooks().poll_bg_compiles)(self);
         // Clear off-heap weak caches before GC so no `WeakSlot` dangles.
@@ -204,7 +208,11 @@ impl Context {
         self.vm.trace_heap_roots(&mut visitor);
         Trace::trace(&self.root_shape, &mut visitor);
         Trace::trace(&self.private_elements, &mut visitor);
-        self.heap.collect_with_roots_visitor(&visitor);
+        if release_idle_caches {
+            self.heap.collect_idle_with_roots_visitor(&visitor);
+        } else {
+            self.heap.collect_with_roots_visitor(&visitor);
+        }
         self.process_pending_finalizations();
     }
 
@@ -268,35 +276,29 @@ impl Context {
         detached_any
     }
 
-    /// Advances two-epoch bytecode and feedback-vector aging when no JS frame is active, flushing
-    /// cold mmap-backed `CodeBlock`s back to their lazy stubs and detaching cold `FeedbackVector`s
-    /// so a follow-up full GC reclaims their off-heap bytecode, constant pools, and scopes.
-    ///
-    /// Caller must run a full GC immediately beforehand so `for_each_live_cell` visits only live,
-    /// accurately relocated heap cells (preventing dead old-gen cells from chasing relocated or
-    /// freed young-gen `stub`/`sfi` pointers).
-    fn age_cold_bytecode_and_feedback(&mut self, force: bool) -> bool {
-        if self.vm.frames.len() > 1 {
-            return false;
-        }
+    /// 仅在没有活动 JS 帧且完整 GC 刚刚完成时调用。清理过程中不能再触发 GC，
+    /// 旧代码与桩地址只在本次遍历和函数重绑之间使用，不跨越下一次迁移。
+    fn detach_idle_mapped_bytecode(&self) -> bool {
+        debug_assert!(self.vm.frames.len() <= 1);
         let mut flushed_codes = rustc_hash::FxHashMap::<usize, CellPtr>::default();
         self.heap.for_each_live_cell(|cell, kind| {
+            // 映射字节码需要跨对象重绑，必须等存活单元全部迁移完再处理。
             if is_managed_cell::<crate::vm::CodeBlock>(cell, kind)
-                && let Some(stub_cell) = crate::vm::CodeBlock::age_for_flush_cell(cell, force)
+                && let Some(stub_cell) = crate::vm::CodeBlock::age_for_flush_cell(cell, true)
             {
                 flushed_codes.insert(cell.addr(), stub_cell);
             }
         });
-        let mut detached_any = !flushed_codes.is_empty();
+        if flushed_codes.is_empty() {
+            return false;
+        }
         let fn_kind = &raw const crate::object::cell::FUNCTION_OBJECT_CELL_KIND;
         self.heap.for_each_live_cell(|cell, kind| {
-            if core::ptr::eq(kind, fn_kind)
-                && crate::object::cell::cell_function_flush_if_cold(cell, &flushed_codes)
-            {
-                detached_any = true;
+            if core::ptr::eq(kind, fn_kind) {
+                let _ = crate::object::cell::cell_function_flush_if_cold(cell, &flushed_codes);
             }
         });
-        detached_any
+        true
     }
 
     /// Trims descriptor lookup hash caches, dead weak shape transition tables, transient
@@ -344,30 +346,12 @@ impl Context {
         self.vm.jit_state.flush_code_caches();
         crate::bytecompiler::clear_sym_string_cache_for(self.interner().id());
 
-        // Collect dead cells first so cross-cell cache eviction only inspects live cells.
-        self.collect_heap();
-
-        self.heap.for_each_live_cell(|cell, kind| {
-            #[cfg(feature = "jit")]
-            if core::ptr::eq(kind, &raw const crate::vm::sfi::SFI_CELL_KIND) {
-                crate::vm::sfi::SharedFunctionInfo::clear_baseline_code(cell);
-                return;
-            }
-            if core::ptr::eq(kind, &raw const crate::vm::feedback::FEEDBACK_CELL_KIND) {
-                crate::vm::feedback::FeedbackCell::clear_vector(cell);
-                return;
-            }
-            if core::ptr::eq(kind, &raw const crate::vm::feedback::FEEDBACK_VECTOR_KIND) {
-                crate::vm::feedback::FeedbackVector::clear_caches_for_idle(cell);
-                return;
-            }
-            if core::ptr::eq(kind, &raw const crate::object::shape::v2::SHAPE_CELL_KIND) {
-                crate::object::shape::v2::ShapeCell::trim_idle_caches(cell);
-            }
-        });
-
-        let _ = self.age_cold_bytecode_and_feedback(true);
-        self.collect_heap();
+        // JIT 和反馈向量在首次标记时即从各自的可达所有者解除引用。
+        self.collect_heap_inner(true);
+        if self.detach_idle_mapped_bytecode() {
+            self.collect_heap();
+        }
+        // 形状转换表只有弱边，描述符索引不追踪 GC 单元。最后一次迁移后统一裁剪。
         self.trim_post_gc_caches(true);
         self.heap.trim_free_pools(0);
         #[cfg(feature = "jit")]

@@ -132,6 +132,7 @@ pub fn create_shared_byte_data_block(
             .into());
     }
 
+    super::check_buffer_reservation(size, context)?;
     let size = size.try_into().map_err(|e| {
         JsNativeError::range().with_message(format!("couldn't allocate the data block: {e}"))
     })?;

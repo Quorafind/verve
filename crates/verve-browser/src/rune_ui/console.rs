@@ -2,10 +2,11 @@
 
 use rune::{El, Ime, Tx};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::Instant;
 use verve_browser::{
     address_bar::AddressKeyOutcome,
     diag::{self, DiagEntry, LocalConsole, Verdict},
+    page_guest::ConsoleEval,
     shell::{
         console::{ConsoleState, PANEL_HEIGHT},
         keys::{ConsoleShortcut, KeyInput},
@@ -21,10 +22,18 @@ pub(super) fn panel(s: &Browser) -> Option<El> {
     (height > 0.).then(|| view::panel(s, height))
 }
 
+// 与本地日志同寿命。收件时即使活动页已改变，结果仍属于提交时的页面。
+struct PendingEval {
+    tab_id: u64,
+    url: String,
+    eval: ConsoleEval,
+}
+
 #[derive(Default)]
 pub(super) struct Console {
     profile: Option<u64>,
     log: Option<Arc<LocalConsole>>,
+    pending: Vec<PendingEval>,
     state: ConsoleState,
     focused: bool,
     preedit: String,
@@ -82,10 +91,40 @@ impl Console {
     }
 
     fn clear(&mut self) {
+        self.pending.clear();
         if let Some(log) = &self.log {
             log.clear();
         }
         self.snapshot();
+    }
+
+    fn wake_for_deadline(&self, tx: &mut Tx) {
+        if let Some(due) = self.pending.iter().map(|p| p.eval.deadline()).min() {
+            tx.wake_after(due.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    fn receive(&mut self, profile: u64, tx: &mut Tx) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let Some(log) = self.log_for(profile).cloned().filter(|_| self.state.open) else {
+            self.pending.clear();
+            return;
+        };
+        // 不让慢页面挡住其他标签页的回包。正常回包由页面唤醒，定时器只负责超时。
+        self.pending.retain(|pending| {
+            let Some(result) = pending.eval.try_result() else {
+                return true;
+            };
+            let (verdict, kind, message) = match result {
+                Ok(value) => (Verdict::Info, "repl_out", format!("<- {value}")),
+                Err(error) => (Verdict::Page, "repl_err", format!("ERR {error}")),
+            };
+            log.emit_repl(verdict, kind, pending.tab_id, &pending.url, &message);
+            false
+        });
+        self.wake_for_deadline(tx);
     }
 
     fn edited(&mut self) {
@@ -158,16 +197,18 @@ impl Browser {
 
     fn close_console(&mut self) {
         self.console.state.open = false;
+        self.console.pending.clear();
         self.console.entries.clear();
         self.console.log = None;
         self.focus_page();
     }
 
-    pub(super) fn poll_console(&mut self) -> bool {
+    pub(super) fn poll_console(&mut self, tx: &mut Tx) -> bool {
         if self.fullscreen && self.console.focused {
             self.blur_console();
             self.sync_focus();
         }
+        self.console.receive(self.workspace.current().profile, tx);
         if self.console_height() > 0.
             && self
                 .console
@@ -252,6 +293,7 @@ impl Browser {
                 c.state.input.clear();
                 c.edited();
                 self.submit_console(&text);
+                self.console.wake_for_deadline(tx);
             }
             AddressKeyOutcome::Cancel => {
                 c.state.input.clear();
@@ -343,11 +385,12 @@ impl Browser {
             }
         } else {
             emit(Verdict::Info, "repl_in", &format!("> {line}"));
-            // 与 GPUI 一样，在提交瞬间选定会话并使用相同超时，绝不向之后激活的页面重发。
-            match session.eval_blocking(line.to_owned(), Duration::from_secs(5)) {
-                Ok(value) => output(&format!("<- {value}")),
-                Err(error) => emit(Verdict::Page, "repl_err", &format!("ERR {error}")),
-            }
+            let pending = PendingEval {
+                tab_id: session.id(),
+                url: session.url().to_owned(),
+                eval: session.eval_console(line.to_owned(), None),
+            };
+            self.console.pending.push(pending);
         }
         self.console.snapshot();
     }
@@ -356,6 +399,32 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncollected_console_replies_do_not_survive_clear_close_or_profile_switch() {
+        let mut browser = Browser::new(None, false, None).expect("browser");
+        browser.open(verve_browser::url_bar::START_URL.into(), true);
+        browser.open_console();
+        browser.submit_console("1");
+        let pending = &browser.console.pending[0];
+        assert_eq!(pending.tab_id, browser.current().session.id());
+        assert_eq!(pending.url, browser.current().session.url());
+        browser.submit_console(":clear");
+        assert!(browser.console.pending.is_empty());
+
+        browser.submit_console("2");
+        assert_eq!(browser.console.pending.len(), 1);
+        browser.close_console();
+        assert!(browser.console.pending.is_empty());
+        browser.open_console();
+        browser.submit_console("3");
+        assert_eq!(browser.console.pending.len(), 1);
+        let profile = browser.workspace.current().profile;
+        browser.console.switch_profile(profile.wrapping_add(1));
+        browser.console.switch_profile(profile);
+        assert!(browser.console.pending.is_empty());
+        assert!(browser.console.log.is_none());
+    }
 
     #[test]
     fn switching_profiles_forgets_drafts_history_and_pending_paste_even_when_returning() {

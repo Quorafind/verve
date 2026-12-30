@@ -161,11 +161,16 @@ fn settle(context: &mut Context) {
                     })
                 }
             };
-        if !state.link_sources.is_empty()
+        if (state.load.blocking_sheets > 0 || !state.link_sources.is_empty())
             && moved.iter().any(|(_, joined)| !joined)
-            && state.prune_links()
         {
-            state.sheets_changed();
+            let state = &mut *state;
+            if state.load.blocking_sheets > 0 {
+                state.load.suspend_detached_sheets(&state.dom);
+            }
+            if !state.link_sources.is_empty() && state.prune_links() {
+                state.sheets_changed();
+            }
         }
         let connected_roots: Vec<NodeId> =
             moved.iter().filter(|(_, c)| *c).map(|(n, _)| *n).collect();

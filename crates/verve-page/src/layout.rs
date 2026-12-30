@@ -22,7 +22,28 @@ use crate::MemoryFields;
 
 /// What the document is told of the boxes after `update`.
 fn lay_out(engine: &mut LayoutEngine, update: &verve_dom::Update) -> Layout {
+    // 首次建树和深睡后首次重建共用此路径，包括可见性回调中的同步几何读取。
+    static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VERVE_TRACE_RECLAIM").is_some_and(|v| v == "1")
+    });
+    let started = (*TRACE && !engine.holds_layout()).then(Instant::now);
     let stats = engine.update_geometry(&update.snapshot, &update.changes);
+    if let Some(started) = started {
+        use std::io::Write;
+        let elapsed = started.elapsed().as_micros();
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros();
+        let line = format!(
+            "verve_geometry pid={} time_us={time} elapsed_us={elapsed} full={} nodes={} shaped={}\n",
+            std::process::id(),
+            stats.full,
+            stats.relayout_nodes,
+            stats.shaped_runs
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
     if verve::timing::enabled() {
         use verve::timing::{Counter, count};
         count(Counter::LayoutNodes, stats.relayout_nodes);
@@ -354,6 +375,11 @@ impl PageLayout {
         self.glides.nodes().collect()
     }
 
+    /// 空闲调度只需判断是否仍有滚动，避免为每次轮询分配节点列表。
+    pub(crate) fn has_glides(&self) -> bool {
+        self.glides.nodes().next().is_some()
+    }
+
     fn scroll(&self, runtime: &mut Runtime, document: &Document, request: &ScrollRequest) {
         document.ensure_layout();
         let moved = self.engine.borrow_mut().apply_scroll_deferred(request);
@@ -490,6 +516,34 @@ mod tests {
         "return [e.id, r.x, r.y, r.width, r.height, e.getClientRects().length, ",
         "e.scrollWidth, e.scrollHeight]; }))"
     );
+
+    #[test]
+    fn cold_rebuild_keeps_transparent_borders_in_geometry_and_rechecks_widths() {
+        on_page(|| {
+            let (mut runtime, document, mut layout) = page_of(concat!(
+                "<div id=x style='box-sizing:content-box;width:100px;height:30px;font-size:20px;",
+                "border-top:thin solid red;border-right:9px hidden blue;",
+                "border-bottom:6px none;border-left:0.5em solid transparent'></div>"
+            ));
+            let rect = |runtime: &mut Runtime| {
+                let value = runtime
+                    .eval("(() => { const r=document.getElementById('x').getBoundingClientRect(); return [r.width,r.height].join(',') })()")
+                    .unwrap();
+                verve::native::text_of(&value, runtime.context()).unwrap()
+            };
+            assert_eq!(rect(&mut runtime), "110,31");
+            let original = layout.list().0;
+            layout.hibernate(&document);
+            assert!(!layout.holds_layout());
+            assert_eq!(rect(&mut runtime), "110,31");
+            assert!(layout.list().0.items == original.items);
+            layout.hibernate(&document);
+            runtime
+                .eval("document.getElementById('x').style.fontSize = '24px'")
+                .unwrap();
+            assert_eq!(rect(&mut runtime), "112,31");
+        });
+    }
 
     #[test]
     fn what_a_script_reads_after_an_edit_in_place_is_what_a_page_made_of_the_markup_reads() {

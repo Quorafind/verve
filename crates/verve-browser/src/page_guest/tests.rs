@@ -6,6 +6,9 @@ use verve_layout::HeadlessMeasurer;
 
 use super::*;
 
+mod idle_sweep;
+mod navigation;
+
 #[cfg(feature = "jit")]
 use crate::sandbox::{
     TAB_JIT_MAX_COMPILED_FUNCS, TAB_JIT_MAX_LIVE_BYTES, TAB_JIT_MAX_TOTAL_BYTES, TAB_JIT_THRESHOLD,
@@ -596,6 +599,33 @@ fn eval(guest: &mut WebPageGuest, script: &str) -> String {
 }
 
 #[test]
+fn form_draft_tracks_changes_to_defaults_and_skips_detached_controls() {
+    let mut guest = headless_guest(true);
+    guest.document.load_html(
+        &mut guest.runtime,
+        "https://page.test/",
+        "<input id=c type=checkbox checked><input id=t value=base><select><option>A</option><option>B</option></select>",
+    );
+    guest.tick();
+    eval(
+        &mut guest,
+        "window.c = document.getElementById('c'); window.t = document.getElementById('t'); window.s = document.querySelector('select'); 'ok'",
+    );
+    assert!(!guest.document.dom().has_form_draft());
+    for (script, dirty) in [
+        ("c.checked = false", true),
+        ("c.checked = true", false),
+        ("s.selectedIndex = 1", true),
+        ("s.selectedIndex = 0", false),
+        ("t.value = 'draft'", true),
+        ("t.remove(); 'ok'", false),
+    ] {
+        eval(&mut guest, script);
+        assert_eq!(guest.document.dom().has_form_draft(), dirty, "{script}");
+    }
+}
+
+#[test]
 fn freeze_events_hold_local_tasks_and_resume_the_document_tree() {
     let mut guest = headless_guest(true);
     guest.document.load_html(
@@ -639,6 +669,16 @@ fn freeze_events_hold_local_tasks_and_resume_the_document_tree() {
     guest.set_manual_freeze(true);
     guest.tick();
     assert!(guest.lifecycle.frozen);
+    assert!(guest.pending_events.windows(2).any(|pair| matches!(
+        pair,
+        [
+            TabEvent::FormDraft { epoch: 7 },
+            TabEvent::FreezeChanged {
+                epoch: 7,
+                frozen: true
+            }
+        ]
+    )));
     assert!(!guest.needs_idle_poll());
     assert_eq!(guest.next_due(), None);
     assert!(guest.eval_string("freezeLog.join(',')").is_err());
@@ -671,105 +711,128 @@ fn freeze_events_hold_local_tasks_and_resume_the_document_tree() {
 }
 
 #[test]
-fn active_animation_sweep_also_handles_nearby_first_post_load_cleanup() {
+fn ordinary_show_publishes_before_timers_and_due_cleanup_without_losing_frames() {
     let mut guest = headless_guest(true);
-    eval(&mut guest, "requestAnimationFrame(() => {}); 'pending'");
-    let now = Instant::now();
-    // 首次加载用了约 4.5 秒，活动页的第六秒与加载后第二秒只相隔半秒。
-    guest.lifecycle.load_finished_at = Some(now - Duration::from_millis(1500));
-    guest.lifecycle.last_sweep = now - Duration::from_secs(6);
-    let collections = guest.runtime.heap_stats().full_collections;
-    guest.maybe_idle_sweep(now);
-    assert!(guest.runtime.heap_stats().full_collections > collections);
-    assert_eq!(guest.lifecycle.post_load_stage, 1);
-    assert_eq!(
-        guest.periodic_sweep_due(now),
-        Some(Duration::from_millis(4500))
+    guest.set_tab_visibility(false, 1);
+    eval(
+        &mut guest,
+        r#"
+        window.log = [];
+        document.addEventListener('visibilitychange', () => {
+            log.push(document.visibilityState);
+            Promise.resolve().then(() => log.push('micro'));
+        });
+        setTimeout(() => log.push('timer'), 0);
+        requestAnimationFrame(() => log.push('frame'));
+        'ok'
+        "#,
     );
-    let collections = guest.runtime.heap_stats().full_collections;
-    guest.maybe_idle_sweep(now + Duration::from_millis(500));
-    assert_eq!(guest.runtime.heap_stats().full_collections, collections);
-    guest.maybe_idle_sweep(now + Duration::from_millis(4500));
+    guest.set_tab_visibility(true, 2);
+    guest.apply_input(PageInput::Frame { now: 0. });
+    assert_eq!(eval(&mut guest, "log.join()"), "visible,micro,frame");
+    // 让页面持续请求帧，切回时加载后第二次清理已经到期。
+    eval(&mut guest, "requestAnimationFrame(() => {}); 'ok'");
+    let now = Instant::now();
+    guest.lifecycle.load_finished_at = Some(now - Duration::from_secs(7));
+    guest.lifecycle.last_sweep = now;
+    guest.lifecycle.post_load_stage = 1;
+    guest.tick();
+    assert!(guest.publish(1, true).is_some());
+    assert_eq!(eval(&mut guest, "log.join()"), "visible,micro,frame");
+    assert_eq!(guest.lifecycle.post_load_stage, 1);
+    assert_eq!(guest.next_due(), Some(Duration::ZERO));
+
+    // 重复可见命令不能续期，旧隐藏命令也不能覆盖本次切回。
+    guest.set_tab_visibility(true, 2);
+    guest.set_tab_visibility(false, 1);
+    guest.tick();
+    assert_eq!(eval(&mut guest, "log.join()"), "visible,micro,frame,timer");
+    assert_eq!(guest.lifecycle.post_load_stage, 1);
+    assert_eq!(guest.periodic_sweep_due(now), Some(Duration::from_secs(1)));
+    guest.maybe_idle_sweep(now + Duration::from_secs(1));
     assert_eq!(guest.lifecycle.post_load_stage, 2);
-    assert!(guest.runtime.heap_stats().full_collections > collections);
 }
 
 #[test]
-fn active_sweep_keeps_early_and_background_post_load_cleanup() {
-    for (visible, elapsed) in [(true, 500), (false, 1500)] {
+fn hidden_wake_does_not_replay_expired_post_load_gc_after_hibernation() {
+    let mut guest = headless_guest(true);
+    guest.set_tab_visibility(false, 1);
+    let now = Instant::now();
+    guest.lifecycle.hidden_since = Some(now - HIBERNATE_DELAY);
+    guest.lifecycle.load_finished_at = Some(now - Duration::from_secs(7));
+    guest.lifecycle.post_load_stage = 1;
+    guest.maybe_idle_sweep(now);
+    assert!(guest.lifecycle.hibernated);
+    let previous = guest.runtime.heap_stats().full_collections;
+    let after = guest.lifecycle.last_sweep;
+    assert_eq!(
+        guest.periodic_sweep_due(after),
+        Some(Duration::from_secs(6))
+    );
+    guest.maybe_idle_sweep(after);
+    assert_eq!(guest.runtime.heap_stats().full_collections, previous);
+    assert_eq!(guest.lifecycle.post_load_stage, 1);
+    guest.lifecycle.last_sweep = Instant::now() - Duration::from_secs(6);
+    guest.maybe_idle_sweep(Instant::now());
+    assert!(guest.runtime.heap_stats().full_collections > previous);
+    let last = guest.lifecycle.last_sweep;
+    guest.set_tab_visibility(true, 2);
+    assert_eq!(guest.lifecycle.post_load_stage, 2);
+    assert_eq!(guest.lifecycle.last_sweep, last);
+    eval(&mut guest, "requestAnimationFrame(() => {}); 'ok'");
+    // 11 秒的第三次清理仍按原加载时刻到期。
+    guest.maybe_idle_sweep(now + Duration::from_secs(3));
+    assert_eq!(guest.lifecycle.post_load_stage, 2);
+    guest.maybe_idle_sweep(now + Duration::from_secs(4));
+    assert_eq!(guest.lifecycle.post_load_stage, 3);
+}
+
+#[test]
+fn resume_consumes_overdue_startup_sweeps_only_after_real_hibernation() {
+    for deep_sleep in [false, true] {
         let mut guest = headless_guest(true);
-        eval(&mut guest, "requestAnimationFrame(() => {}); 'pending'");
-        if !visible {
-            guest.set_tab_visibility(false, 1);
-        }
+        guest.set_tab_visibility(false, 1);
         let now = Instant::now();
-        guest.lifecycle.load_finished_at = Some(now - Duration::from_millis(elapsed));
-        guest.lifecycle.last_sweep = now - Duration::from_secs(6);
-        let collections = guest.runtime.heap_stats().full_collections;
-        guest.maybe_idle_sweep(now);
-        assert!(guest.runtime.heap_stats().full_collections > collections);
-        assert_eq!(guest.lifecycle.post_load_stage, 0);
+        guest.lifecycle.load_finished_at = Some(now - Duration::from_secs(12));
+        if deep_sleep {
+            guest.lifecycle.hidden_since = Some(now - HIBERNATE_DELAY);
+            guest.maybe_idle_sweep(now);
+            assert!(guest.lifecycle.hibernated);
+        }
+        let previous = guest.runtime.heap_stats().full_collections;
+        let last = Instant::now() - Duration::from_secs(1);
+        guest.lifecycle.last_sweep = last;
+        guest.set_tab_visibility(true, 2);
         assert_eq!(
-            guest.periodic_sweep_due(now),
-            Some(Duration::from_millis(2000 - elapsed))
+            guest.lifecycle.post_load_stage,
+            if deep_sleep { 3 } else { 0 }
         );
+        eval(&mut guest, "requestAnimationFrame(() => {}); 'ok'");
+        guest.maybe_idle_sweep(Instant::now());
+        if deep_sleep {
+            assert_eq!(guest.runtime.heap_stats().full_collections, previous);
+            assert_eq!(guest.lifecycle.last_sweep, last);
+            guest.maybe_idle_sweep(last + Duration::from_secs(6));
+        }
+        assert!(guest.runtime.heap_stats().full_collections > previous);
     }
 }
 
 #[test]
-fn foreground_sweep_waits_for_wheel_quiet_without_starving() {
+fn idle_page_collects_once_and_rearms_after_input() {
     let mut guest = headless_guest(true);
-    eval(&mut guest, "requestAnimationFrame(() => {}); 'pending'");
-    let loaded = Instant::now();
-    let nominal = loaded + Duration::from_secs(2);
-    let maximum = nominal + Duration::from_secs(2);
-    guest.lifecycle.load_finished_at = Some(loaded);
-    guest.lifecycle.last_sweep = loaded;
-    guest.lifecycle.last_wheel = Some(nominal - Duration::from_millis(50));
-
-    let collections = guest.runtime.heap_stats().full_collections;
-    assert_eq!(
-        guest.periodic_sweep_due(nominal),
-        Some(Duration::from_millis(150))
-    );
-    guest.maybe_idle_sweep(nominal);
-    assert_eq!(guest.lifecycle.post_load_stage, 0);
-    assert_eq!(guest.runtime.heap_stats().full_collections, collections);
-    assert_eq!(
-        guest.periodic_sweep_due(nominal + Duration::from_millis(150)),
-        Some(Duration::ZERO)
-    );
-
-    let fresh_wheel = maximum - Duration::from_millis(20);
-    guest.lifecycle.last_wheel = Some(fresh_wheel);
-    assert_eq!(
-        guest.periodic_sweep_due(fresh_wheel),
-        Some(Duration::from_millis(20))
-    );
-    guest.maybe_idle_sweep(fresh_wheel);
-    assert_eq!(guest.lifecycle.post_load_stage, 0);
-    assert_eq!(guest.periodic_sweep_due(maximum), Some(Duration::ZERO));
-    guest.maybe_idle_sweep(maximum);
-    assert_eq!(guest.lifecycle.post_load_stage, 1);
-    assert!(guest.runtime.heap_stats().full_collections > collections);
-}
-
-#[test]
-fn hidden_sweeps_are_not_delayed_by_foreground_wheel_input() {
-    let mut guest = headless_guest(true);
-    eval(&mut guest, "requestAnimationFrame(() => {}); 'pending'");
-    let loaded = Instant::now();
-    let nominal = loaded + Duration::from_secs(2);
-    guest.lifecycle.load_finished_at = Some(loaded);
-    guest.lifecycle.last_sweep = loaded;
-    guest.lifecycle.last_wheel = Some(nominal);
-    assert_eq!(
-        guest.periodic_sweep_due(nominal),
-        Some(Duration::from_millis(200))
-    );
-
-    guest.set_tab_visibility(false, 1);
-    assert_eq!(guest.periodic_sweep_due(nominal), Some(Duration::ZERO));
+    let now = Instant::now();
+    guest.lifecycle.idle = verve_page::IdleSweep::new(now - Duration::from_secs(3));
+    let before = guest.runtime.heap_stats().full_collections;
+    guest.maybe_idle_sweep(now);
+    assert_eq!(guest.runtime.heap_stats().full_collections, before + 1);
+    assert!(!guest.lifecycle.idle.pending());
+    guest.maybe_idle_sweep(now);
+    assert_eq!(guest.runtime.heap_stats().full_collections, before + 1);
+    guest.note_activity();
+    assert!(guest.lifecycle.idle.pending());
+    guest.maybe_idle_sweep(now);
+    assert_eq!(guest.runtime.heap_stats().full_collections, before + 1);
 }
 
 #[test]
@@ -918,25 +981,69 @@ fn renderer_coalesces_hidden_idle_sweep_with_first_early_hibernation() {
     let now = Instant::now();
     // 将隐藏时间固定在计时起点，避免测试线程被抢占时错过短暂的等待窗口。
     guest.lifecycle.hidden_since = Some(now + Duration::from_secs(5));
-    guest.lifecycle.idle_swept = false;
+    guest.note_activity();
     let before = guest.runtime.heap_stats().full_collections;
     assert_eq!(guest.next_due(), Some(Duration::from_millis(80)));
     guest.maybe_idle_sweep(now);
     assert_eq!(guest.runtime.heap_stats().full_collections, before);
-    assert!(!guest.lifecycle.idle_swept);
+    assert!(guest.lifecycle.idle.pending());
     assert_eq!(guest.next_due(), Some(Duration::from_millis(80)));
 
     guest.lifecycle.hidden_since = Some(now - Duration::from_millis(80));
     assert_eq!(guest.next_due(), Some(Duration::ZERO));
     guest.maybe_idle_sweep(now);
-    assert!(guest.lifecycle.hibernated && guest.lifecycle.idle_swept);
+    assert!(guest.lifecycle.hibernated && !guest.lifecycle.idle.pending());
     assert!(guest.runtime.heap_stats().full_collections > before);
 
     // 后台脚本重新活动后仍可立即执行普通清理。
-    guest.lifecycle.idle_swept = false;
+    guest.note_activity();
     assert_eq!(guest.next_due(), Some(Duration::ZERO));
     guest.maybe_idle_sweep(now);
-    assert!(guest.lifecycle.idle_swept);
+    assert!(!guest.lifecycle.idle.pending());
+}
+
+#[cfg(feature = "renderer-process")]
+#[test]
+fn rapid_tab_returns_keep_layout_temporarily_and_honor_background_edits() {
+    let mut guest = headless_guest(true);
+    guest.lifecycle.release_hidden_early = true;
+    guest.document.load_html(
+        &mut guest.runtime,
+        "https://page.test/",
+        "<!doctype html><div id=box style='width:100px'>edit</div>",
+    );
+    guest.tick();
+    assert!(guest.publish(1, true).is_some());
+    guest.set_tab_visibility(false, 1);
+    guest.set_tab_visibility(true, 2);
+    guest.set_tab_visibility(false, 3);
+    guest.lifecycle.hidden_since = Some(Instant::now() - Duration::from_millis(250));
+    let before = guest.runtime.heap_stats().full_collections;
+    guest.tick();
+    assert!(!guest.lifecycle.hibernated);
+    assert!(guest.layout.holds_layout());
+    assert_eq!(guest.runtime.heap_stats().full_collections, before);
+    assert_eq!(guest.periodic_sweep_due(Instant::now()), None);
+    assert!(guest.hibernate_due().is_some_and(|d| !d.is_zero()));
+    eval(
+        &mut guest,
+        "document.getElementById('box').style.width = '180px'; 'ok'",
+    );
+    guest.set_tab_visibility(true, 4);
+    assert!(guest.publish(2, false).is_some());
+    assert_eq!(
+        eval(
+            &mut guest,
+            "String(document.getElementById('box').offsetWidth)"
+        ),
+        "180"
+    );
+    guest.set_tab_visibility(false, 5);
+    guest.lifecycle.hidden_since = Some(Instant::now() - Duration::from_secs(3));
+    guest.tick();
+    assert!(guest.lifecycle.hibernated && !guest.layout.holds_layout());
+    assert!(guest.runtime.heap_stats().full_collections > before);
+    assert!(!guest.lifecycle.idle.switching());
 }
 
 #[cfg(feature = "renderer-process")]

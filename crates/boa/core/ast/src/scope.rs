@@ -344,7 +344,7 @@ impl Scope {
     }
 
     /// Adjust the binding indices to exclude local bindings and drop transient `Sym` index memory.
-    pub(crate) fn reorder_binding_indices(&self) {
+    pub fn reorder_binding_indices(&self) {
         let mut bindings = self.inner.bindings.borrow_mut();
         let mut index = 0;
         for binding in bindings.iter_mut() {
@@ -387,7 +387,7 @@ impl Scope {
     }
 
     /// Set the index of this scope.
-    pub(crate) fn set_index(&self, index: u32) {
+    pub fn set_index(&self, index: u32) {
         self.inner.index.set(index);
     }
 
@@ -522,7 +522,7 @@ impl Scope {
 
     /// Marks this function scope as an arrow function's: one whose `this` is its
     /// enclosing function's.
-    pub(crate) fn mark_arrow(&self) {
+    pub fn mark_arrow(&self) {
         self.inner.arrow.set(true);
     }
 
@@ -538,18 +538,19 @@ impl Scope {
     /// `super` or `new.target`, matching ECMAScript `Contains(Super | NewTarget)` boundaries.
     #[inline]
     pub(crate) fn mark_super_or_new_target_in_enclosing_function_scope(&self) {
-        let mut current = self;
-        loop {
-            if current.is_function() && !current.inner.arrow.get() {
-                current.inner.has_super_or_new_target.0.set(true);
-                return;
-            }
-            if let Some(outer) = &current.inner.outer {
-                current = outer;
-            } else {
-                return;
-            }
+        if let Some(scope) = self.nearest_non_arrow_function() {
+            scope.inner.has_super_or_new_target.0.set(true);
         }
+    }
+
+    // 预解析块体箭头时还没有箭头自己的作用域，当前层就可能是绑定 this 的
+    // 普通函数。完整解析时则从箭头内部开始，两条路径都只跳过箭头和块作用域。
+    fn nearest_non_arrow_function(&self) -> Option<&Self> {
+        let mut current = self;
+        while !current.is_function() || current.inner.arrow.get() {
+            current = current.inner.outer.as_ref()?;
+        }
+        Some(current)
     }
 
     /// Escape enclosing function environment's `this`.
@@ -557,22 +558,8 @@ impl Scope {
     /// The function whose `this` it is: past every arrow function on the way, which has none
     /// of its own — so `this` in an arrow within an arrow keeps the method's.
     pub fn escape_this_in_enclosing_function_scope(&self) {
-        let mut current = self;
-        let mut crossed_function_border = false;
-
-        loop {
-            if crossed_function_border && current.is_function() && !current.inner.arrow.get() {
-                current.inner.this_escaped.set(true);
-                return;
-            }
-            if let Some(outer) = &current.inner.outer {
-                if current.is_function() {
-                    crossed_function_border = true;
-                }
-                current = outer;
-            } else {
-                return;
-            }
+        if let Some(scope) = self.nearest_non_arrow_function() {
+            scope.inner.this_escaped.set(true);
         }
     }
 
@@ -585,7 +572,7 @@ impl Scope {
 
     /// Creates a mutable binding while recording its interned `Sym` in the transient analysis index.
     #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn create_mutable_binding_with_sym(
+    pub fn create_mutable_binding_with_sym(
         &self,
         sym: Sym,
         name: JsString,
@@ -643,7 +630,7 @@ impl Scope {
 
     /// Creates an immutable binding while recording its interned `Sym` in the transient analysis index.
     #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn create_immutable_binding_with_sym(&self, sym: Sym, name: JsString, strict: bool) {
+    pub fn create_immutable_binding_with_sym(&self, sym: Sym, name: JsString, strict: bool) {
         let already_exists = self
             .has_binding_sym(sym)
             .unwrap_or_else(|| self.has_binding(&name));

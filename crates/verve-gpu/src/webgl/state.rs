@@ -209,6 +209,8 @@ pub struct GlTexture {
     pub height: u32,
     pub depth: u32,
     pub mip_levels: u32,
+    /// Fixed number of levels allocated through texStorage2D.
+    pub immutable: bool,
     pub format: wgpu::TextureFormat,
     pub texture: Option<wgpu::Texture>,
     pub view: Option<wgpu::TextureView>,
@@ -216,8 +218,6 @@ pub struct GlTexture {
     pub sampler: Option<wgpu::Sampler>,
     /// Bumped when texture view or sampler parameters change to invalidate cached bind groups.
     pub generation: u64,
-    /// CPU copy of level-0 RGBA8 pixels when mipmaps may be generated on CPU.
-    pub level0_rgba8: Option<Vec<u8>>,
 }
 
 impl Default for GlTexture {
@@ -234,13 +234,13 @@ impl GlTexture {
             height: 0,
             depth: 1,
             mip_levels: 1,
+            immutable: false,
             format: wgpu::TextureFormat::Rgba8Unorm,
             texture: None,
             view: None,
             params: SamplerParams::default(),
             sampler: None,
             generation: 1,
-            level0_rgba8: None,
         }
     }
 

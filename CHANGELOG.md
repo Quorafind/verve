@@ -4,6 +4,24 @@ All notable changes to **Verve** (`verve` CLI, Verve `electron` runtime, and `ve
 
 ---
 
+## [browser v0.2.2 / electron v39.2.0-verve.7] — 2026-12-30
+
+### English
+
+- **Browser** adds online and offline Windows installers, registers Verve as a default browser candidate, and lets users copy page screenshots and snapshot paths.
+- **Web compatibility** improves frame input and focus, event retargeting across closed shadow roots, navigation headers and resource timing. Workers support transferable buffers and message ports, plus module loading from blob URLs.
+- **JavaScript and rendering** use Oxc direct compilation for browser scripts and modules, defer function compilation, and reuse CSS `:has()` results with targeted invalidation. Repeated class writes preserve mutation notifications. Expired console commands are skipped before execution.
+- **Electron** keeps one renderer process per document by default. Optional `oxc-direct` applies to web pages with Node integration disabled and no window or session preloads. The [packaging guide](docs/electron/README.md) covers thread fallback, resource pressure and hidden windows.
+
+### 简体中文
+
+- **浏览器**新增 Windows 在线和离线安装程序，可将 Verve 注册为默认浏览器候选项。支持复制网页截图和快照路径。
+- **网页兼容性**改进了框架内的输入和焦点、封闭 Shadow DOM 的事件重定向、导航请求头与资源计时。Worker 支持转移缓冲区和消息端口，以及从 Blob URL 加载模块。
+- **JavaScript 与渲染**在浏览器中使用 Oxc 直编网页脚本和模块，延迟编译函数。CSS `:has()` 可复用匹配结果，并按变更范围使缓存失效。重复写入相同的类名仍会触发变更通知。控制台在执行前跳过已超时的排队命令。
+- **Electron** 默认继续为每份文档启动独立渲染进程。可选的 `oxc-direct` 仅适用于关闭 Node 集成且没有窗口或会话预加载脚本的网页。[打包指南](docs/electron/README.md) 补充了线程回退、资源压力和隐藏窗口的验证方法。
+
+---
+
 ## [browser v0.2.0 / electron v39.2.0-verve.5] — 2026-12-29
 
 Major architecture, multi-process isolation, frontend, and JIT v2 performance release across **Verve Browser** (GPUI six-platform + Rune Windows x64) and **Verve Electron** (`v39.2.0-verve.5`).

@@ -24,6 +24,28 @@ struct DeferredClassic {
     name: String,
     source: String,
     global: u64,
+    frontend: Frontend,
+}
+
+impl DeferredClassic {
+    fn parse(&self, context: &mut Context) -> JsResult<Script> {
+        let source = Source::from_bytes(self.source.as_str()).with_path(Path::new(&self.name));
+        // 直编在 parse 阶段生成代码块。只对空闲写回的副本立即编译全部函数，
+        // 不执行脚本，也不改变首访时返回给页面的懒编译代码块。
+        #[cfg(feature = "oxc-direct")]
+        if self.frontend == Frontend::Oxc && context.lazy_compile() {
+            struct RestoreLazy<'a>(&'a mut Context);
+            impl Drop for RestoreLazy<'_> {
+                fn drop(&mut self) {
+                    self.0.set_lazy_compile(true);
+                }
+            }
+            let restore = RestoreLazy(context);
+            restore.0.set_lazy_compile(false);
+            return Script::parse(source, None, restore.0);
+        }
+        Script::parse(source, None, context)
+    }
 }
 
 /// Queue of classic `<script>` sources deferred from synchronous eager code-cache compilation.
@@ -47,7 +69,7 @@ impl DeferredQueue {
 impl CodeCache {
     /// Defers eager code-cache compilation for a cold classic `<script>` until the page settles
     /// or `flush_now` runs, avoiding ~200–350 ms of synchronous cold-load compilation stalls.
-    pub(crate) fn defer_classic(&self, name: &str, source: &str, global: u64) {
+    fn defer_classic(&self, name: &str, source: &str, global: u64, frontend: Frontend) {
         let mut state = self.state.borrow_mut();
         if state.deferred.bytes.saturating_add(source.len()) > DEFER_SOURCE_CAP {
             return;
@@ -57,6 +79,7 @@ impl CodeCache {
             name: name.to_owned(),
             source: source.to_owned(),
             global,
+            frontend,
         });
         state.deferred.since.get_or_insert_with(Instant::now);
     }
@@ -94,17 +117,14 @@ impl CodeCache {
             };
             // Only serialize when the realm's global lexical scope still matches the snapshot
             // captured at load time so stored global binding slots remain exact.
-            if boa_engine::code_cache::global_scope_fingerprint(context) == entry.global
-                && let Ok(script) = Script::parse(
-                    Source::from_bytes(entry.source.as_str()).with_path(Path::new(&entry.name)),
-                    None,
-                    context,
-                )
+            if entry.frontend == Frontend::current(context)
+                && boa_engine::code_cache::global_scope_fingerprint(context) == entry.global
+                && let Ok(script) = entry.parse(context)
                 && script.can_be_written_down()
                 && let Ok(Some(bytes)) = script.code_cache(context)
             {
                 self.store(
-                    Kind::Classic,
+                    Kind::Classic(entry.frontend),
                     &entry.name,
                     &entry.source,
                     entry.global,
@@ -119,22 +139,47 @@ impl CodeCache {
     }
 }
 
+/// 同一可执行文件可同时托管不同前端，不能只靠构建指纹区分。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Frontend {
+    Boa,
+    #[cfg(feature = "oxc-direct")]
+    Oxc,
+}
+
+impl Frontend {
+    fn current(_context: &Context) -> Self {
+        #[cfg(feature = "oxc-direct")]
+        if _context.oxc_direct() {
+            return Self::Oxc;
+        }
+        Self::Boa
+    }
+}
+
 /// What an entry's code is: a module's, or a script's — a CommonJS module's wrapper.
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
-    Module,
-    Script,
+    Module(Frontend),
+    Script(Frontend),
     /// A page's classic script, kept per address: see [`classic_script`].
-    Classic,
+    Classic(Frontend),
 }
 
 impl Kind {
     /// What a key says the code is: a module's and a script's code of one source text differ.
     pub(super) const fn domain(self) -> &'static [u8] {
         match self {
-            Self::Module => b"module\0",
-            Self::Script => b"script\0",
-            Self::Classic => b"classic\0",
+            Self::Module(Frontend::Boa) => b"module\0",
+            Self::Script(Frontend::Boa) => b"script\0",
+            Self::Classic(Frontend::Boa) => b"classic\0",
+            // 直编的生成规则不兼容时单独升级版本，保留原有 Boa 键。
+            #[cfg(feature = "oxc-direct")]
+            Self::Module(Frontend::Oxc) => b"oxc-direct-v1/module\0",
+            #[cfg(feature = "oxc-direct")]
+            Self::Script(Frontend::Oxc) => b"oxc-direct-v1/script\0",
+            #[cfg(feature = "oxc-direct")]
+            Self::Classic(Frontend::Oxc) => b"oxc-direct-v1/classic\0",
         }
     }
 }
@@ -181,7 +226,8 @@ fn module_cached(source: &str, path: &Path, context: &mut Context) -> JsResult<M
         return Module::parse(Source::from_bytes(source).with_path(path), None, context);
     };
     let global = boa_engine::code_cache::global_scope_fingerprint(context);
-    match cache.load(Kind::Module, "", source, global) {
+    let kind = Kind::Module(Frontend::current(context));
+    match cache.load(kind, "", source, global) {
         Ok(Some(bytes)) => {
             if let Ok(module) =
                 Module::from_code_cache_authenticated(bytes, source, Some(path), None, context)
@@ -205,7 +251,7 @@ fn module_cached(source: &str, path: &Path, context: &mut Context) -> JsResult<M
     let module = Module::parse(Source::from_bytes(source).with_path(path), None, context)?;
     // A module that fails to compile fails when it is linked, as without the cache.
     if let Ok(Some(bytes)) = module.code_cache(context) {
-        cache.store(Kind::Module, "", source, global, bytes);
+        cache.store(kind, "", source, global, bytes);
         cache.count(|stats| stats.stored += 1);
     }
     Ok(module)
@@ -227,7 +273,8 @@ fn script_cached(source: &str, path: &Path, context: &mut Context) -> JsResult<S
         return Script::parse(Source::from_bytes(source).with_path(path), None, context);
     };
     let global = boa_engine::code_cache::global_scope_fingerprint(context);
-    let missed = match read_script(&cache, source, path, global, context) {
+    let kind = Kind::Script(Frontend::current(context));
+    let missed = match read_script(&cache, kind, source, path, global, context) {
         Ok(Some(script)) => {
             cache.count(|stats| stats.cjs_hits += 1);
             timing::note_cache("hit");
@@ -249,7 +296,7 @@ fn script_cached(source: &str, path: &Path, context: &mut Context) -> JsResult<S
     }
     match script.code_cache(context) {
         Ok(Some(bytes)) => {
-            cache.store(Kind::Script, "", source, global, bytes);
+            cache.store(kind, "", source, global, bytes);
             cache.count(|stats| stats.cjs_stored += 1);
         }
         // Its wrapper compiles to code that cannot be written down; see `cjs_skipped`.
@@ -264,12 +311,13 @@ fn script_cached(source: &str, path: &Path, context: &mut Context) -> JsResult<S
 /// cannot be read back.
 fn read_script(
     cache: &CodeCache,
+    kind: Kind,
     source: &str,
     path: &Path,
     global: u64,
     context: &mut Context,
 ) -> Result<Option<Script>, ()> {
-    let bytes = match cache.load(Kind::Script, "", source, global) {
+    let bytes = match cache.load(kind, "", source, global) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Ok(None),
         Err(()) => return Err(()),
@@ -313,7 +361,9 @@ fn classic_cached(source: &str, name: &str, keep: bool, context: &mut Context) -
         return Script::parse(Source::from_bytes(source).with_path(path), None, context);
     };
     let global = boa_engine::code_cache::global_scope_fingerprint(context);
-    let missed = match cache.load(Kind::Classic, name, source, global) {
+    let frontend = Frontend::current(context);
+    let kind = Kind::Classic(frontend);
+    let missed = match cache.load(kind, name, source, global) {
         Ok(Some(bytes)) => {
             match Script::from_code_cache_authenticated(bytes, source, Some(path), None, context) {
                 Ok(script) => {
@@ -350,11 +400,66 @@ fn classic_cached(source: &str, name: &str, keep: bool, context: &mut Context) -
     if script.has_global_lexicals() {
         cache.drain_deferred(context, true);
         if let Ok(Some(bytes)) = script.code_cache(context) {
-            cache.store(Kind::Classic, name, source, global, bytes);
+            cache.store(kind, name, source, global, bytes);
             cache.count(|stats| stats.script_stored += 1);
         }
     } else {
-        cache.defer_classic(name, source, global);
+        cache.defer_classic(name, source, global, frontend);
     }
     Ok(script)
+}
+
+#[cfg(all(test, feature = "oxc-direct"))]
+mod frontend_tests {
+    use super::*;
+
+    #[test]
+    fn frontend_domains_are_disjoint_and_keep_existing_keys() {
+        let mut context = Context::default();
+        context.set_oxc_direct(false);
+        let boa = Frontend::current(&context);
+        assert_eq!(Kind::Module(boa).domain(), b"module\0");
+        assert_eq!(Kind::Script(boa).domain(), b"script\0");
+        assert_eq!(Kind::Classic(boa).domain(), b"classic\0");
+        context.set_oxc_direct(true);
+        let direct = Frontend::current(&context);
+        let domains = [boa, direct]
+            .into_iter()
+            .flat_map(|frontend| {
+                [
+                    Kind::Module(frontend),
+                    Kind::Script(frontend),
+                    Kind::Classic(frontend),
+                ]
+            })
+            .map(Kind::domain)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(domains.len(), 6);
+    }
+
+    #[test]
+    fn deferred_direct_compile_restores_lazy_and_never_evaluates() -> JsResult<()> {
+        let mut context = Context::default();
+        context.set_oxc_direct(true);
+        context.set_lazy_compile(true);
+        let mut entry = DeferredClassic {
+            name: "deferred.js".into(),
+            source: "globalThis.cacheProbe = function () { return 7; };".into(),
+            global: boa_engine::code_cache::global_scope_fingerprint(&context),
+            frontend: Frontend::current(&context),
+        };
+        let script = entry.parse(&mut context)?;
+        assert!(context.lazy_compile());
+        assert!(script.code_cache(&mut context)?.is_some());
+        assert!(
+            context
+                .global_object()
+                .get(boa_engine::js_string!("cacheProbe"), &mut context)?
+                .is_undefined()
+        );
+        entry.source = "function (".into();
+        assert!(entry.parse(&mut context).is_err());
+        assert!(context.lazy_compile());
+        Ok(())
+    }
 }

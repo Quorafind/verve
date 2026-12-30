@@ -68,7 +68,7 @@ fn source(this: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     Ok(js_text(&absolute_url(context, id, value)))
 }
 
-/// Setting the source starts the load at once, as in a browser, so its events are due.
+/// Setting the source selects a request now, even when fetching waits for layout.
 fn set_source(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let id = node_of(this)?;
     let value = text_of(&arg(args, 0), context)?;
@@ -87,36 +87,100 @@ pub(crate) fn sync(state: &mut State, node: NodeId) {
     let density = chosen.as_ref().map_or(1., |(_, density)| *density);
     let base = state.document_base(state.dom.node_document(node));
     let wanted = chosen.and_then(|(source, _)| resolve(&base, &source));
+    // 禁用脚本时不能通过按需请求泄露滚动位置。
+    let lazy = state
+        .dom
+        .get(node)
+        .and_then(|n| n.attr("loading"))
+        .is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
+        && state.runs_scripts(node);
     let named = state
         .images
         .nodes
         .get(&node)
         .and_then(|img| img.url.as_deref());
     if named == wanted.as_deref() {
-        if let Some(img) = state.images.nodes.get_mut(&node) {
-            img.density = density;
+        if let Some(url) = wanted {
+            update_loading(state, node, &url, density, !lazy);
         }
         return;
     }
+    if named.is_some() {
+        state.images.stop_waiting(node);
+    }
     let status = match &wanted {
-        Some(url) => start_load(state, url, Keep::WhileNamed),
+        // 无布局的宿主仍可加载图片。内联数据和已有结果可直接使用。
+        Some(url)
+            if lazy
+                && (state.layout_hook.is_some() || state.rects.contains_key(&node))
+                && !url.starts_with("data:")
+                && !state.images.has(url)
+                && !state.images.failed.contains(url) =>
+        {
+            state.images.defer(node);
+            Status::Loading
+        }
+        Some(url) => start_load(state, url, Keep::WhileNamed, !lazy),
         None => Status::Idle,
     };
     if matches!(status, Status::Loaded | Status::Broken) {
-        state.images.events.push((node, status));
+        notify(
+            &mut state.load,
+            &mut state.images.events,
+            node,
+            status,
+            !lazy,
+        );
     }
     let img = ElementImage {
         url: wanted,
         status,
+        blocks_load: !lazy,
         waiting: Vec::new(),
         density,
     };
     state.images.nodes.insert(node, img);
 }
 
+/// 已经选好地址后更改 loading。先设置 src 再设置 lazy 也应当生效，
+/// 但不会撤回已发出的请求或其他消费者正在等待的图片。
+fn update_loading(state: &mut State, node: NodeId, url: &str, density: f32, blocking: bool) {
+    let Some(img) = state.images.nodes.get_mut(&node) else {
+        return;
+    };
+    img.density = density;
+    if img.status != Status::Loading || img.blocks_load == blocking {
+        return;
+    }
+    if blocking {
+        img.blocks_load = true;
+        state.images.deferred.remove(&node);
+        request(state, url, true);
+        return;
+    }
+    let queued = |r: &Request| matches!(r, Request::Image(address) if address == url);
+    if !state.requests.iter().any(queued) {
+        return;
+    }
+    let Some(pending) = state.images.loading.get_mut(url) else {
+        return;
+    };
+    img.blocks_load = false;
+    pending.blocking -= 1;
+    if state.layout_hook.is_none() && !state.rects.contains_key(&node) {
+        pending.resumed = true;
+        return;
+    }
+    if pending.blocking == 0 && !pending.resumed {
+        let _ = state.requests.extract_if(queued).next();
+        state.images.loading.remove(url);
+    }
+    state.images.defer(node);
+}
+
 /// Where a load of `url` stands as it starts: already known, readable here, or asked of the
 /// embedder.
-pub(crate) fn start_load(state: &mut State, url: &str, keep: Keep) -> Status {
+pub(super) fn start_load(state: &mut State, url: &str, keep: Keep, blocks_load: bool) -> Status {
     if state.images.has(url) {
         return Status::Loaded;
     }
@@ -148,11 +212,37 @@ pub(crate) fn start_load(state: &mut State, url: &str, keep: Keep) -> Status {
             Status::Broken
         }
         None => {
-            if state.images.loading.insert(url.to_owned()) {
-                state.requests.push(Request::Image(url.to_owned()));
-            }
+            request(state, url, blocks_load);
             Status::Loading
         }
+    }
+}
+
+fn request(state: &mut State, url: &str, blocks_load: bool) {
+    let pending = state
+        .images
+        .loading
+        .entry(url.to_owned())
+        .or_insert_with(|| {
+            state.requests.push(Request::Image(url.to_owned()));
+            Default::default()
+        });
+    if blocks_load {
+        pending.blocking += 1;
+    } else {
+        pending.resumed = true;
+    }
+}
+
+pub(super) fn resume(state: &mut State, node: NodeId) {
+    if state.images.deferred.remove(&node)
+        && let Some(url) = state
+            .images
+            .nodes
+            .get(&node)
+            .and_then(|img| img.url.clone())
+    {
+        request(state, &url, false);
     }
 }
 
@@ -186,6 +276,28 @@ pub(crate) fn resolve(document: &url::Url, source: &str) -> Option<String> {
 /// A `decode()` promise waiting for its image.
 type Waiting = Vec<(NodeId, WeakJsObject)>;
 
+fn event_name(status: Status) -> &'static str {
+    match status {
+        Status::Loaded => "load",
+        _ => "error",
+    }
+}
+
+/// 普通图片的成功或失败通知属于当前文档的加载任务。其余通知仍按常规异步派发。
+fn notify(
+    load: &mut crate::load::Load,
+    events: &mut Vec<(NodeId, Status)>,
+    node: NodeId,
+    status: Status,
+    blocking: bool,
+) {
+    if blocking && load.active && load.ready != crate::load::Ready::Complete {
+        load.notices.push((node, event_name(status)));
+    } else {
+        events.push((node, status));
+    }
+}
+
 /// The loader's answer for `url`: the elements waiting for it are loaded or broken, the events
 /// they are owed are queued, and the `decode()` promises waiting on them come back to be settled.
 /// An element that already has its answer is owed nothing more.
@@ -198,7 +310,14 @@ pub(crate) fn settle(state: &mut State, url: &str, outcome: Status) -> Waiting {
         .iter_mut()
         .filter(|(_, img)| img.url.as_deref() == Some(url) && img.status == Status::Loading)
     {
-        state.images.events.push((*node, outcome));
+        state.images.deferred.remove(node);
+        notify(
+            &mut state.load,
+            &mut state.images.events,
+            *node,
+            outcome,
+            img.blocks_load,
+        );
         img.status = outcome;
         waiting.extend(img.waiting.drain(..).map(|promise| (*node, promise)));
     }
@@ -225,13 +344,16 @@ pub(crate) fn deliver(context: &mut Context, waiting: Waiting, failure: Option<&
 /// Queues the `load` and `error` events the elements are owed, each as a task of its own: a
 /// handler set right after `src` still hears it, as in a browser.
 pub(crate) fn flush_events(context: &mut Context) {
+    let cancelled = std::mem::take(&mut shared(context).borrow_mut().images.cancelled);
+    for (node, promise) in cancelled {
+        if let Err(error) = settle_promise(context, node, &promise, Some(UNDECODABLE)) {
+            verve::report(context, &error);
+        }
+    }
     let owed = std::mem::take(&mut shared(context).borrow_mut().images.events);
     for (node, status) in owed {
         let fire = closure(context, "image event", 0, fire_event, ());
-        let name = match status {
-            Status::Loaded => "load",
-            _ => "error",
-        };
+        let name = event_name(status);
         let args = vec![node.into(), js_text(name)];
         verve::set_timeout(context, fire.into(), 0., false, args);
     }
@@ -245,17 +367,24 @@ fn fire_event(_: &JsValue, args: &[JsValue], _: &(), context: &mut Context) -> J
     } else {
         Ok(false)
     };
-    // Heard: the element goes back to being kept by what refers to it, unless a listener
-    // started another load.
-    let state = shared(context);
-    let mut state = state.borrow_mut();
-    let loading = (state.images.nodes.get(&node)).is_some_and(|img| img.status == Status::Loading);
-    if !loading {
-        state.images.kept.remove(&node);
-    }
-    drop(state);
+    release_image(context, node);
     fired?;
     Ok(JsValue::undefined())
+}
+
+/// The element returns to normal reachability unless a listener started another load.
+pub(crate) fn release_image(context: &Context, node: NodeId) {
+    let state = shared(context);
+    let mut state = state.borrow_mut();
+    if !state.images.kept.is_empty()
+        && !state
+            .images
+            .nodes
+            .get(&node)
+            .is_some_and(|img| img.status == Status::Loading)
+    {
+        state.images.kept.remove(&node);
+    }
 }
 
 // ─── What an `<img>` reports ────────────────────────────────────────────────────────────────
@@ -291,6 +420,7 @@ pub(crate) fn report(context: &mut Context, node: NodeId) -> Report {
         }
     };
     if report.status == Status::Loading
+        && !shared(context).borrow().images.deferred.contains(&node)
         && let Some(wrapper) = bind::node::existing_wrapper(context, node)
     {
         shared(context)

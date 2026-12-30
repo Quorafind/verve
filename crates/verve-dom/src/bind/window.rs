@@ -13,6 +13,7 @@ use boa_engine::{
     object::LegacyPlatformObject,
     property::{Attribute, PropertyDescriptor},
 };
+use verve::browser_net::RequestSource;
 use verve::native::{
     self, arg, arg_text, closure, function, get, illegal_constructor, js_text, text_of, type_error,
 };
@@ -23,6 +24,7 @@ use super::{
     opt_string, set, webidl_class,
 };
 use crate::css::MediaQuery;
+use crate::dom::NodeId;
 use crate::state::{FrameClock, shared};
 use crate::storage::{StorageChange, StorageOperation, StorageRead, StorageReply};
 
@@ -50,9 +52,23 @@ pub(crate) fn opens_elsewhere(target: &str) -> bool {
     )
 }
 
+/// 在派发导航事件前记录发起文档，避免回调或宿主取队列时读到新的来源或激活状态。
+pub(super) fn navigation_source(context: &Context, doc: NodeId, trusted: bool) -> RequestSource {
+    let state = shared(context);
+    let state = state.borrow();
+    RequestSource {
+        origin: Some(state.document_origin(doc)),
+        user_activated: trusted || state.has_activation(),
+    }
+}
+
+pub(super) fn script_source(context: &Context) -> RequestSource {
+    navigation_source(context, super::frames::window_document(context), false)
+}
+
 /// Asks the embedder to open `url` in the window `target` names (`_blank` is none): a link with a
 /// `target` is a `window.open` and must reach the embedder's say, not load into this window.
-pub(crate) fn open_window(context: &mut Context, url: &str, target: &str) -> JsResult<()> {
+pub(super) fn open_window(context: &Context, url: &str, target: &str, source: RequestSource) {
     let name = if target.eq_ignore_ascii_case("_blank") {
         String::new()
     } else {
@@ -63,8 +79,10 @@ pub(crate) fn open_window(context: &mut Context, url: &str, target: &str) -> JsR
         name,
         features: String::new(),
     };
-    shared(context).borrow_mut().requests.push(open);
-    Ok(())
+    shared(context)
+        .borrow_mut()
+        .requests
+        .push_from(open, source);
 }
 
 /// What a page's own navigation to an address it may not go to comes to: Chromium throws
@@ -83,6 +101,16 @@ fn refuse(context: &mut Context, url: &url::Url) -> bool {
 }
 
 pub fn navigate(context: &mut Context, href: &str, replace: bool) -> JsResult<()> {
+    let source = script_source(context);
+    navigate_from(context, href, replace, source)
+}
+
+pub(super) fn navigate_from(
+    context: &mut Context,
+    href: &str,
+    replace: bool,
+    source: RequestSource,
+) -> JsResult<()> {
     let doc = super::frames::window_document(context);
     let resolved = shared(context).borrow().parse_url_for(doc, href).ok();
     let Some(new) = resolved else {
@@ -127,10 +155,11 @@ pub fn navigate(context: &mut Context, href: &str, replace: bool) -> JsResult<()
         }
         let state = shared(context);
         let mut state = state.borrow_mut();
-        state.requests.push(crate::Request::Navigate {
+        let request = crate::Request::Navigate {
             url: new.to_string(),
             replace,
-        });
+        };
+        state.requests.push_from(request, source);
         state.touch();
         return Ok(());
     }
@@ -266,10 +295,11 @@ const LOCATION_METHODS: &[Method] = &[
             crate::load::frame_go(cx, iframe, url);
             return Ok(JsValue::undefined());
         }
+        let source = navigation_source(cx, doc, false);
         shared(cx)
             .borrow_mut()
             .requests
-            .push(crate::Request::Reload);
+            .push_from(crate::Request::Reload, source);
         Ok(JsValue::undefined())
     }),
     ("toString", 0, |_, _, cx| {
@@ -1038,7 +1068,8 @@ const WINDOW_FUNCTIONS: &[Method] = &[
                 name,
                 features,
             };
-            shared(cx).borrow_mut().requests.push(open);
+            let source = script_source(cx);
+            shared(cx).borrow_mut().requests.push_from(open, source);
         }
         Ok(JsValue::null())
     }),
@@ -1207,41 +1238,18 @@ fn install_screen(context: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
-/// Makes `navigator` the window's: the user agent and language the embedder gave, and a
-/// clipboard whose writes the embedder carries out.
-fn install_navigator(context: &mut Context, options: &crate::Options) -> JsResult<()> {
+/// 运行时负责身份信息，窗口只安装宿主提供的剪贴板。
+fn install_navigator(context: &mut Context) -> JsResult<()> {
     let navigator = context
         .global_object()
         .get(js_string!("navigator"), context)?;
     let Some(navigator) = navigator.as_object() else {
         return Ok(());
     };
-    if let Some(agent) = &options.user_agent {
-        for (key, value) in [
-            ("userAgent", agent.as_str()),
-            ("appVersion", agent.trim_start_matches("Mozilla/")),
-        ] {
-            navigator.define_property_or_throw(
-                JsString::from(key),
-                PropertyDescriptor::builder()
-                    .value(js_text(value))
-                    .writable(true)
-                    .enumerable(true)
-                    .configurable(true),
-                context,
-            )?;
-        }
-    }
-    if let Some(language) = &options.language {
-        navigator.set(js_string!("language"), js_text(language), false, context)?;
-        let languages = native::array(context, vec![js_text(language)]);
-        navigator.set(js_string!("languages"), languages, false, context)?;
-    }
-    super::clipboard::install_clipboard(context, &navigator)?;
-    Ok(())
+    super::clipboard::install_clipboard(context, &navigator)
 }
 
-pub fn install(context: &mut Context, options: &crate::Options) -> JsResult<()> {
+pub fn install(context: &mut Context) -> JsResult<()> {
     install_window_global(context)?;
     crate::load::timing::install(context)?;
     install_location_and_history(context)?;
@@ -1249,7 +1257,7 @@ pub fn install(context: &mut Context, options: &crate::Options) -> JsResult<()> 
     install_storage(context)?;
     install_media_query_list(context)?;
     install_screen(context)?;
-    install_navigator(context, options)?;
+    install_navigator(context)?;
     super::form_data::install(context)?;
     Ok(())
 }
@@ -1398,14 +1406,25 @@ fn install_media_query_list(context: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
-/// `isSecureContext`, a getter: the document's address, and with it whether it is a secure
-/// context, changes.
+/// 导航后重新判断当前文档及所有祖先。安装尚未完成或 DOM 正在修改时不授予访问。
+pub(crate) fn secure_context(context: &Context) -> bool {
+    let Some(state) = crate::state::try_shared(context) else {
+        return false;
+    };
+    let Ok(state) = state.try_borrow() else {
+        return false;
+    };
+    let doc = super::frames::window_document(context);
+    if doc == state.dom.document {
+        return state.schemes.is_secure(&state.url);
+    }
+    // 验证祖先链完整后再按来源文档判定，兼顾 about:blank 和 srcdoc 的继承。
+    state.fully_active(doc) && super::frames::is_secure_document(&state, doc)
+}
+
 fn define_secure_context(context: &mut Context, global: &JsObject) -> JsResult<()> {
     let secure = native::function(context, "get isSecureContext", 0, |_, _, cx| {
-        let doc = super::frames::window_document(cx);
-        let state = shared(cx);
-        let state = state.borrow();
-        Ok(super::frames::is_secure_document(&state, doc).into())
+        Ok(secure_context(cx).into())
     });
     global.define_property_or_throw(
         js_string!("isSecureContext"),

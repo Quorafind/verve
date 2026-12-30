@@ -4,11 +4,20 @@
 //!    native addons loaded in the main process or unsandboxed renderers resolve against the host
 //!    process image on Windows, Linux, and macOS.
 
+#[cfg(feature = "renderer-process")]
+#[path = "../verve-browser/build/window_imports.rs"]
+mod window_imports;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     export_napi_symbols(&target_os);
     if target_os == "windows" {
+        #[cfg(feature = "renderer-process")]
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rerun-if-changed=../verve-browser/build/window_imports.rs");
+            window_imports::delay_window_imports("electron");
+        }
         embed_windows_resources();
     }
 }

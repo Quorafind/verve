@@ -60,6 +60,11 @@ pub(crate) fn origin_value_of(object: &JsObject, context: &Context) -> Option<Or
 
 /// Whether the worker's global scope runs in a WHATWG potentially trustworthy (secure) context.
 fn is_secure_context(context: &Context) -> bool {
+    // 页面 Worker 与 navigator 共用宿主判定，包含创建者和祖先文档的限制。
+    // 独立 Runtime 没有页面上下文，继续按脚本地址判断。
+    if crate::browser_net::web_page(context) {
+        return crate::navigator::is_secure_context(context);
+    }
     let Some(url) = base(context) else {
         return false;
     };

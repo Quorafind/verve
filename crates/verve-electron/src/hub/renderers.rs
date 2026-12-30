@@ -72,11 +72,12 @@ pub(super) struct RendererSlot {
 
 impl RendererSlot {
     #[cfg(feature = "renderer-process")]
-    pub(super) fn received(&self, generation: u64, view: RendererView) {
+    pub(super) fn received(&self, generation: u64, view: RendererView) -> bool {
         let mut waiting = lock(&self.view);
-        if self.generation() == generation && !self.gone.load(Ordering::SeqCst) {
-            store_view(&mut waiting, view);
+        if self.generation() != generation || self.gone.load(Ordering::SeqCst) {
+            return false;
         }
+        store_received(&mut waiting, view)
     }
 
     #[cfg(feature = "renderer-process")]
@@ -158,6 +159,24 @@ impl RendererSlot {
         }
         has_view || wake_devtools
     }
+}
+
+/// 宿主和 renderer_view 在同一把锁下交接。未读帧已有唤醒，取走后的
+/// 第一帧重新唤醒。绘制线程仍须区分隐藏通知和待编码帧，不走这里。
+#[cfg(feature = "renderer-process")]
+fn store_received(waiting: &mut Option<RendererView>, view: RendererView) -> bool {
+    let wake = waiting.is_none();
+    if view.display_list.is_none()
+        && let Some(unread) = waiting.as_mut()
+    {
+        // 隐藏没有新画面，保留未读的快照、清单和配套图表。
+        unread.applied = view.applied;
+        unread.wants_frame = false;
+        unread.gliding.clear();
+    } else {
+        store_view(waiting, view);
+    }
+    wake
 }
 
 pub(super) fn store_view(waiting: &mut Option<RendererView>, mut view: RendererView) {
@@ -640,6 +659,47 @@ mod tests {
             videos: std::sync::Arc::default(),
             open_select: None,
         }
+    }
+
+    #[cfg(feature = "renderer-process")]
+    #[test]
+    fn hidden_keeps_unread_pixels_and_rearms_the_wake_after_consumption() {
+        use verve_browser::page_guest::process::frame::Decoder;
+
+        let decoder = Decoder::default();
+        let mut visible = view_changing(vec![5]);
+        visible.applied = 10;
+        visible.display_list = Some(Arc::default());
+        visible.open_select = Some(5);
+        visible.wants_frame = true;
+        let images = visible.images.clone();
+        let mut waiting = None;
+        assert!(store_received(&mut waiting, visible));
+        assert!(!store_received(&mut waiting, decoder.hidden_view(11)));
+        let hidden = waiting.take().unwrap();
+        assert_eq!(hidden.applied, 11);
+        assert!(!hidden.wants_frame);
+        assert!(hidden.display_list.is_some());
+        assert!(Arc::ptr_eq(&hidden.images, &images));
+        assert_eq!(hidden.open_select, Some(5));
+        assert_eq!(hidden.update.unwrap().changes.nodes, [5]);
+
+        let prior = decoder.hidden_view(12);
+        assert!(store_received(&mut waiting, decoder.hidden_view(13)));
+        let notice = waiting.as_ref().unwrap();
+        assert!(notice.display_list.is_none());
+        assert!(Arc::ptr_eq(&prior.images, &notice.images));
+        assert!(Arc::ptr_eq(&prior.videos, &notice.videos));
+
+        let mut resumed = view_changing(vec![7]);
+        resumed.applied = 14;
+        resumed.display_list = Some(Arc::default());
+        resumed.wants_frame = true;
+        assert!(!store_received(&mut waiting, resumed));
+        let latest = waiting.take().unwrap();
+        assert_eq!(latest.applied, 14);
+        assert!(latest.wants_frame);
+        assert_eq!(latest.update.unwrap().changes.nodes, [7]);
     }
 
     #[test]

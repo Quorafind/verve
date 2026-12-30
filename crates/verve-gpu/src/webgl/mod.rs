@@ -3,6 +3,7 @@
 mod batch;
 pub mod constants;
 mod draw;
+mod mipmap;
 mod resources;
 mod shared;
 pub mod state;

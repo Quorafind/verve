@@ -180,8 +180,9 @@ pub(crate) fn sync_overlay(context: &Context) {
 
 /// Moves the transitions and animations to `now`: brings the styles up to date, which begins
 /// what the cascade now asks for, advances the store, and delivers the events it reached.
-/// Answers whether anything is still moving.
-pub(crate) fn advance(context: &mut Context, now: f64) -> bool {
+/// 只有内部时钟需要当场选择下一帧。宿主时钟会在页面回调之后再按最新的
+/// 显示状态查询 wants_frame，避免提前遍历一次动画目标的祖先链。
+pub(crate) fn advance<const CHECK_NEXT: bool>(context: &mut Context, now: f64) -> bool {
     let Some(document) = Document::at(context) else {
         return false;
     };
@@ -207,9 +208,10 @@ pub(crate) fn advance(context: &mut Context, now: f64) -> bool {
             view.restyled.insert(node);
             view.partitions.insert(dom.partition_of(node));
         }
-        let animating = state
-            .animations
-            .is_animating(|node| is_drawn(dom, &view.computed, node));
+        let animating = CHECK_NEXT
+            && state
+                .animations
+                .is_animating(|node| is_drawn(dom, &view.computed, node));
         (state.animations.take_events(), animating)
     };
     deliver(context, events);
@@ -252,7 +254,7 @@ pub(crate) fn flush_events(context: &mut Context) {
 /// One tick of the realm's own clock: the frame's work for animations, and the next frame if
 /// something still moves.
 pub(crate) fn tick(context: &mut Context, now: f64) {
-    if advance(context, now) {
+    if advance::<true>(context, now) {
         bind::window::schedule_frame(context);
     }
 }

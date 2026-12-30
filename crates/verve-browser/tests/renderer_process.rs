@@ -1,4 +1,4 @@
-//! 用真实浏览器子进程验证共享 Profile、独立页面状态和跨代回收。全程离线、无窗口。
+//! 用真实浏览器子进程验证共享 Profile、独立页面状态和跨代回收。默认离线、无窗口。
 #![cfg(any(feature = "gpui", feature = "rune"))]
 
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -22,7 +22,9 @@ fn deadline() -> Instant {
         #[cfg(not(feature = "rune"))]
         let executable = env!("CARGO_BIN_EXE_verve-browser");
         verve_browser::locations::initialize(None).expect("in-memory workspace");
-        process::enable(executable.into(), process::Mode::Headless);
+        let binary = std::env::var_os("VERVE_TEST_BROWSER_EXE")
+            .map_or_else(|| executable.into(), Into::into);
+        process::enable(binary, process::Mode::Headless);
     });
     Instant::now() + Duration::from_secs(24)
 }
@@ -100,6 +102,57 @@ impl Page {
         self.eval("fetch('/probe').then(r => r.text()).then(s => document.title = s, () => document.title = 'blocked'); 'started'");
         self.wait(expected, |tab, _| tab.title() == expected);
     }
+}
+
+#[test]
+fn page_budget_survives_navigation_without_affecting_another_tab() {
+    // 独立的测试宿主传递低预算，不修改并行测试共享的进程环境。
+    const KEY: &str = "VERVE_RENDERER_MEMORY_MIB";
+    if std::env::var(KEY).as_deref() != Ok("128") {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "page_budget_survives_navigation_without_affecting_another_tab",
+                "--nocapture",
+            ])
+            .env(KEY, "128")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("page budget checked"));
+        return;
+    }
+    let end = deadline();
+    with_site(|site| {
+        let profile = BrowserCookies::new();
+        let mut keep = Page::lazy(41, format!("{site}/read"), &profile, end);
+        let mut test = Page::lazy(42, format!("{site}/read"), &profile, end);
+        let first = keep.loaded("Guest");
+        let second = test.loaded("Guest");
+        assert_ne!(first, second);
+        keep.eval("window.marker = 42");
+        // 100 MiB 小于系统上限，大于引擎预算。分配前应由 JS 拒绝，页面保持可用。
+        let check = |page: &Page| {
+            assert_eq!(
+                page.eval(
+                    r#"(() => {
+                try { new ArrayBuffer(100 * 1024 * 1024); return "allocated" }
+                catch (e) { return e.name + ": " + e.message }
+            })()"#
+                ),
+                "RangeError: Heap memory limit exceeded"
+            );
+            assert_eq!(page.eval("new Uint8Array(16).length"), "16");
+        };
+        check(&test);
+        assert_eq!(test.tab.renderer_pid(), Some(second));
+        test.tab.reload();
+        assert_ne!(test.loaded("Guest"), second);
+        check(&test);
+        assert_eq!(keep.tab.renderer_pid(), Some(first));
+        assert_eq!(keep.eval("window.marker"), "42");
+    });
+    println!("page budget checked");
 }
 
 fn respond(mut stream: TcpStream) -> io::Result<()> {
@@ -297,6 +350,344 @@ fn navigation_keeps_the_latest_renderer_and_history_title() {
 }
 
 #[test]
+fn freezing_keeps_live_state_while_discard_only_keeps_host_backed_storage() {
+    let end = deadline();
+    with_site(|site| {
+        let url = format!("{site}/read");
+        let mut page = Page::lazy(43, url.clone(), &BrowserCookies::new(), end);
+        let pid = page.loaded("Guest");
+        page.eval(
+            r#"
+            localStorage.setItem('saved', 'local');
+            sessionStorage.setItem('saved', 'session');
+            window.editor = { undo: [42] };
+            document.body.setAttribute('data-preview', 'modified');
+            'ready'
+        "#,
+        );
+        let state = r#"[localStorage.getItem('saved'), sessionStorage.getItem('saved'),
+            window.editor && window.editor.undo[0], document.body.getAttribute('data-preview')].join('|')"#;
+        assert_eq!(page.eval(state), "local|session|42|modified");
+        page.tab.set_visible(false);
+        assert!(page.tab.toggle_background_freeze());
+        page.wait("freeze the live document", |tab, _| tab.is_frozen());
+        page.tab.set_visible(true);
+        assert_eq!(page.tab.renderer_pid(), Some(pid));
+        assert_eq!(page.eval(state), "local|session|42|modified");
+
+        // 这个页面没有输入事件。主动卸载后只保留宿主管理的数据，不应沿用旧 JS 堆。
+        page.tab.set_visible(false);
+        assert!(page.tab.discard());
+        assert_eq!(page.tab.url(), url);
+        assert_eq!(page.tab.title(), "Guest");
+        assert_ne!(page.loaded("Guest"), pid);
+        assert_eq!(page.eval(state), "local|session||");
+    });
+}
+
+#[test]
+#[ignore = "由 renderer_frozen_tabs.py 采集四个实际渲染进程的私有工作集"]
+fn frozen_editor_working_set() {
+    let end = deadline();
+    let profile = BrowserCookies::new();
+    let mut pages: Vec<_> = (1..=4)
+        .map(|id| {
+            Page::lazy(
+                id,
+                "data:text/html,<title>Editor</title><textarea>".into(),
+                &profile,
+                end,
+            )
+        })
+        .collect();
+    let pids: Vec<_> = pages.iter_mut().map(|p| p.loaded("Editor")).collect();
+    let stage = |phase: &str| {
+        // 冻结回执早于线程进入等待。留出安静区间，再通知外部取样。
+        thread::sleep(Duration::from_millis(500));
+        let children = pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!("\nVERVE_WINDOWS {phase} {} {children}", std::process::id());
+        io::stdout().flush().unwrap();
+        thread::sleep(Duration::from_millis(400));
+    };
+    stage("empty");
+    for page in &pages {
+        assert_eq!(
+            page.eval(
+                r#"
+            const field = document.querySelector('textarea');
+            field.value = '草稿未保存';
+            field.setSelectionRange(1, 4);
+            const data = new Uint8Array(16 * 1024 * 1024);
+            data.fill(87);
+            window.readDraft = () => field.value === '草稿未保存' &&
+                field.selectionStart === 1 && field.selectionEnd === 4 &&
+                data[0] === 87 && data[8388608] === 87 && data[data.length - 1] === 87;
+            'ready'
+        "#
+            ),
+            "ready"
+        );
+    }
+    stage("written");
+    for page in &mut pages {
+        page.tab.set_visible(false);
+        assert!(page.tab.request_early_freeze());
+        page.wait("automatic freeze", |tab, _| tab.is_frozen());
+        assert!(!page.tab.can_discard_automatically());
+    }
+    stage("frozen");
+    for (page, &pid) in pages.iter_mut().zip(&pids) {
+        page.tab.set_visible(true);
+        assert_eq!(page.eval("readDraft() ? 'ok' : 'lost'"), "ok");
+        assert_eq!(page.tab.renderer_pid(), Some(pid));
+    }
+    stage("awake");
+}
+
+#[test]
+#[ignore = "仅由 renderer_frozen_tabs.py --real 显式启动公开首页联网采样"]
+fn public_tabs_working_set() {
+    measure_public_tabs(false);
+}
+
+#[test]
+#[ignore = "仅由 renderer_frozen_tabs.py --switch 显式启动真实标签轮换"]
+fn public_tabs_switching() {
+    measure_public_tabs(true);
+}
+
+fn measure_public_tabs(switching: bool) {
+    const SITES: [(&str, &str); 3] = [
+        ("GitHub", "https://github.com/"),
+        ("Python", "https://www.python.org/"),
+        ("Wikipedia", "https://en.wikipedia.org/wiki/Main_Page"),
+    ];
+    let end = deadline() + Duration::from_secs(17);
+    let profile = BrowserCookies::new();
+    let mut pages: Vec<_> = SITES
+        .iter()
+        .enumerate()
+        .map(|(i, (_, url))| {
+            let mut page = Page::lazy(i as u64 + 1, url.to_string(), &profile, end);
+            page.tab.set_viewport(900., 600., 1.);
+            page.tab.set_visible(true);
+            page
+        })
+        .collect();
+    let mut painted = [false; 3];
+    let loading_end = Instant::now() + Duration::from_secs(24);
+    let mut ready = None;
+    loop {
+        let mut complete = true;
+        for (i, page) in pages.iter_mut().enumerate() {
+            let (frame, actions) = page.tab.poll();
+            assert!(
+                !actions.contains(&TabAction::RendererExited),
+                "load {}",
+                SITES[i].0
+            );
+            painted[i] |= frame
+                .and_then(|v| v.display_list.as_deref().map(process::is_projected_frame))
+                .unwrap_or(false);
+            complete &=
+                painted[i] && !page.tab.is_loading() && page.tab.title().contains(SITES[i].0);
+        }
+        if complete {
+            if ready.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2) {
+                break;
+            }
+        } else {
+            ready = None;
+        }
+        assert!(
+            Instant::now() < loading_end,
+            "public pages did not finish: {:?}",
+            pages
+                .iter()
+                .map(|p| (p.tab.title(), p.tab.is_loading()))
+                .collect::<Vec<_>>()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    let pids: Vec<_> = pages
+        .iter()
+        .map(|p| p.tab.renderer_pid().unwrap())
+        .collect();
+    let stage = |phase: &str, pages: &[Page]| {
+        let mut ids = String::new();
+        for (i, page) in pages.iter().enumerate() {
+            assert_eq!(page.tab.renderer_pid(), Some(pids[i]));
+            ids.push_str(&format!(" {}", pids[i]));
+        }
+        println!("\nVERVE_WINDOWS {phase} {}{ids}", std::process::id());
+        io::stdout().flush().unwrap();
+        thread::sleep(Duration::from_millis(400));
+    };
+    let inspect = |phase: &str, pages: &[Page], active: Option<usize>, cycles: usize| {
+        for (i, page) in pages.iter().enumerate() {
+            // 切换时只读取前台。后台的隐藏事件在该页面下次显示时回验。
+            if active.is_some_and(|front| front != i) {
+                continue;
+            }
+            if phase == "visible" {
+                assert_eq!(page.eval(r#"(() => {
+                    const doc = document, draft = doc.createElement('textarea');
+                    draft.hidden = true;
+                    doc.body.appendChild(draft);
+                    draft.value = '本地草稿未保存';
+                    draft.setSelectionRange(1, 4);
+                    const changes = [];
+                    doc.addEventListener('visibilitychange', () => changes.push(doc.hidden));
+                    window.__verveCheckPage = () => {
+                        const images = Array.from(doc.querySelectorAll('img'));
+                        const loaded = images.filter(im => im.complete && im.naturalWidth && im.naturalHeight);
+                        return JSON.stringify({
+                            url: location.origin + location.pathname, title: doc.title, state: doc.readyState,
+                            hidden: doc.hidden,
+                            elements: doc.querySelectorAll('*').length, scripts: doc.querySelectorAll('script').length,
+                            text: doc.body.textContent.length, images: images.length, loaded: loaded.length,
+                            pixels: loaded.reduce((n, im) => n + im.naturalWidth * im.naturalHeight, 0),
+                            draft: doc === document && draft.isConnected && draft.value === '本地草稿未保存' &&
+                               draft.selectionStart === 1 && draft.selectionEnd === 4, changes
+                        });
+                    };
+                    return 'ready';
+                })()"#), "ready");
+            }
+            let info: serde_json::Value =
+                serde_json::from_str(&page.eval("window.__verveCheckPage()")).unwrap();
+            println!("\nVERVE_TAB {phase} {i} {info}");
+            assert_eq!(info["url"], SITES[i].1);
+            assert!(info["title"].as_str().unwrap().contains(SITES[i].0));
+            assert_eq!(info["state"], "complete");
+            assert_eq!(info["draft"], true);
+            assert_eq!(info["hidden"], false);
+            assert!(
+                info["text"].as_u64().unwrap() >= 500 && info["elements"].as_u64().unwrap() >= 200
+            );
+            assert!(
+                info["loaded"].as_u64().unwrap() > 0 && info["pixels"].as_u64().unwrap() > 1024
+            );
+            let expected = [true, false].repeat(cycles);
+            assert_eq!(info["changes"], serde_json::json!(expected));
+        }
+    };
+    inspect("visible", &pages, None, 0);
+    stage("visible", &pages);
+    if switching {
+        for page in &mut pages[1..] {
+            page.tab.set_visible(false);
+        }
+        // 每次切换保留约 650 ms。采样标记后的 400 ms 也属于停留时间。
+        let settle = |start: Instant, pages: &mut [Page]| {
+            while start.elapsed() < Duration::from_millis(250) {
+                for page in &mut *pages {
+                    let (_, actions) = page.tab.poll();
+                    assert!(!actions.contains(&TabAction::RendererExited));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        settle(Instant::now(), &mut pages);
+        stage("single", &pages);
+        let mut front = 0;
+        for (step, phase) in [
+            "python_first",
+            "wiki_first",
+            "github_first",
+            "python_again",
+            "wiki_again",
+            "github_again",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let next = (front + 1) % pages.len();
+            let start = Instant::now();
+            pages[front].tab.set_visible(false);
+            pages[next].tab.set_visible(true);
+            // 首个前台脚本应答是切换终点，排除下方完整内容核验及人为停留。
+            let visibility = pages[next].eval("document.hidden ? 'hidden' : 'visible'");
+            let micros = start.elapsed().as_micros();
+            assert_eq!(visibility, "visible");
+            println!("\nVERVE_SWITCH {phase} {next} {micros}");
+            inspect(phase, &pages, Some(next), step / 3 + 1);
+            settle(start, &mut pages);
+            stage(phase, &pages);
+            front = next;
+        }
+    }
+    for page in &mut pages {
+        page.tab.set_visible(false);
+        if !switching {
+            let _ = page.tab.request_early_freeze();
+        }
+    }
+    // 继续消费回执，不能通过 eval 唤醒后台页面。保活拒绝的页面只计作隐藏。
+    let hidden = Instant::now();
+    while hidden.elapsed() < Duration::from_secs(5) {
+        for page in &mut pages {
+            let (_, actions) = page.tab.poll();
+            assert!(!actions.contains(&TabAction::RendererExited));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let frozen: Vec<bool> = pages.iter().map(|p| p.tab.is_frozen()).collect();
+    println!("\nVERVE_FROZEN {}", serde_json::to_string(&frozen).unwrap());
+    stage("hidden", &pages);
+    for page in &mut pages {
+        page.tab.set_visible(true);
+    }
+    inspect("awake", &pages, None, if switching { 3 } else { 1 });
+    thread::sleep(Duration::from_millis(500));
+    stage("awake", &pages);
+}
+
+#[test]
+fn automatic_freeze_protects_form_drafts_without_text_input() {
+    let url = "data:text/html,<title>Form</title><input id=box type=checkbox><textarea>old</textarea><input type=hidden>";
+    let mut page = Page::lazy(44, url.into(), &BrowserCookies::new(), deadline());
+    let pid = page.loaded("Form");
+    page.eval(
+        r#"document.querySelector('textarea').value = 'old';
+           document.getElementById('box').checked = false;
+           document.querySelector('input[type=hidden]').value = 'script-token';
+           'ready'"#,
+    );
+    page.tab.set_visible(false);
+    assert!(page.tab.request_early_freeze());
+    page.wait("freeze unchanged form", |tab, _| tab.is_frozen());
+    assert!(page.tab.can_discard_automatically());
+    assert!(page.tab.can_discard_duplicate());
+
+    page.tab.set_visible(true);
+    page.eval(
+        r#"document.onfreeze = () => { document.querySelector('textarea').value = '未提交' };
+           'ready'"#,
+    );
+    page.tab.set_visible(false);
+    assert!(page.tab.request_early_freeze());
+    page.wait("freeze edited form", |tab, _| tab.is_frozen());
+    assert!(page.tab.has_edited_input());
+    assert!(!page.tab.can_discard_automatically());
+    assert!(!page.tab.discard_duplicate());
+    assert!(!page.tab.discard());
+    page.tab.set_visible(true);
+    assert_eq!(
+        page.eval("document.querySelector('textarea').value"),
+        "未提交"
+    );
+    assert_eq!(page.tab.renderer_pid(), Some(pid));
+    page.tab.reload();
+    assert_ne!(page.loaded("Form"), pid);
+    assert!(!page.tab.has_edited_input());
+}
+
+#[test]
 fn discard_replaces_the_renderer_but_freeze_preserves_its_draft_and_process() {
     let url = "data:text/html,<title>Draft</title><input>".to_owned();
     let mut page = Page::lazy(4, url, &BrowserCookies::new(), deadline());
@@ -315,6 +706,30 @@ fn discard_replaces_the_renderer_but_freeze_preserves_its_draft_and_process() {
     page.wait("input", |_, frame| {
         frame.is_some_and(|v| v.applied >= typed)
     });
+    assert_eq!(
+        page.eval(
+            r#"(() => {
+                const field = document.querySelector('input');
+                const undo = [field.value];
+                field.value += '未保存';
+                field.setSelectionRange(1, 4);
+                window.undoDraft = () => { field.value = undo.pop(); return field.value };
+                const bytes = new Uint8Array(16 * 1024 * 1024);
+                bytes.fill(73);
+                const tail = new Uint8Array(bytes.buffer, bytes.length - 2, 2);
+                tail[1] = 91;
+                document.addEventListener('resume', () => {
+                    const first = bytes[0], last = tail[1];
+                    tail[0] = 37;
+                    window.resumed = [first, bytes[8388608], last, bytes[bytes.length - 2],
+                        bytes.buffer === tail.buffer, field.value, field.selectionStart,
+                        field.selectionEnd].join('|');
+                });
+                return field.value;
+            })()"#
+        ),
+        "草稿未保存"
+    );
     page.tab.set_visible(false);
     assert!(!page.tab.discard());
     assert!(page.tab.toggle_background_freeze());
@@ -322,6 +737,7 @@ fn discard_replaces_the_renderer_but_freeze_preserves_its_draft_and_process() {
         tab.is_frozen() && tab.can_toggle_background_freeze()
     });
     assert_eq!(page.tab.renderer_pid(), Some(pid));
+    assert!(!page.tab.discard());
     page.tab.set_viewport(376., 204., 1.);
     page.tab.set_visible(true);
     page.wait("resized frame after resume", |_, frame| {
@@ -330,6 +746,16 @@ fn discard_replaces_the_renderer_but_freeze_preserves_its_draft_and_process() {
             .is_some_and(|u| u.snapshot.viewport == (376., 204.))
     });
     assert_eq!(page.tab.renderer_pid(), Some(pid));
+    assert_eq!(page.tab.generation(), generation + 1);
+    assert_eq!(
+        page.eval("window.resumed"),
+        "73|73|91|37|true|草稿未保存|1|4"
+    );
+    assert_eq!(
+        page.eval("document.querySelector('input').value"),
+        "草稿未保存"
+    );
+    assert_eq!(page.eval("window.undoDraft()"), "草稿");
     assert_eq!(page.eval("document.querySelector('input').value"), "草稿");
     page.tab
         .navigate(InternalPage::Settings.url().into(), false);

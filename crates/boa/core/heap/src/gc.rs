@@ -140,9 +140,23 @@ pub struct FinalizationToken(pub u64);
 
 type EphemeronValueEntry = (WeakSlotRef, EphemeronValueSlotRef, Option<fn(RawValue)>);
 
+// 根访问器需在回收开始时重新读取可写槽，因此须将直接引用与槽分开。
+// 内部标记只消费 cells 和隐式固定列表，迁移另需可写槽。所有模式都保持
+// Trace 回调可见的 cells() 顺序，弱引用和条件引用的登记也完全相同。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum VisitMode {
+    #[default]
+    General,
+    Mark,
+    Relocate,
+}
+
 /// Reusable collector passed to [`crate::CellKind::trace`] to record outgoing edges.
 #[derive(Debug, Default)]
 pub struct Visitor {
+    mode: VisitMode,
+    // 仅本次空闲完整回收的标记工作队列为 true。逐单元 clear 不改变策略。
+    release_idle_caches: bool,
     pub(crate) cells: Vec<CellPtr>,
     pub(crate) direct_cells: Vec<CellPtr>,
     pub(crate) value_slots: Vec<RawValueSlotRef>,
@@ -160,6 +174,28 @@ impl Visitor {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn marking() -> Self {
+        Self {
+            mode: VisitMode::Mark,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn relocating() -> Self {
+        Self {
+            mode: VisitMode::Relocate,
+            ..Self::default()
+        }
+    }
+
+    /// True only while marking reachable cells in an idle collection. A tracer may
+    /// discard its own reconstructible cache edges before registering any slots.
+    /// Verification, root enumeration and relocation always use ordinary visitors.
+    #[must_use]
+    pub const fn releasing_idle_caches(&self) -> bool {
+        self.release_idle_caches
     }
 
     pub(crate) fn clear(&mut self, all: bool) {
@@ -193,7 +229,9 @@ impl Visitor {
     /// current collection since the caller did not expose a writable slot).
     pub fn visit_cell(&mut self, cell: CellPtr) {
         self.cells.push(cell);
-        self.direct_cells.push(cell);
+        if self.mode == VisitMode::General {
+            self.direct_cells.push(cell);
+        }
         self.readonly_cells.push(cell);
     }
 
@@ -206,11 +244,7 @@ impl Visitor {
             .flatten()
         {
             match CellPtr::from_addr(addr) {
-                Some(ptr) => {
-                    self.cells.push(ptr);
-                    self.direct_cells.push(ptr);
-                    self.readonly_cells.push(ptr);
-                }
+                Some(ptr) => self.visit_cell(ptr),
                 None => self.invalid_raw_targets.push(addr),
             }
         }
@@ -219,7 +253,9 @@ impl Visitor {
     /// Records a relocatable [`Cell<RawValue>`] slot inside a live heap cell so moving GC can
     /// update relocated GC cell pointers in place.
     pub fn visit_raw_value_slot(&mut self, slot: RawValueSlotRef) {
-        self.value_slots.push(slot);
+        if self.mode != VisitMode::Mark {
+            self.value_slots.push(slot);
+        }
         let value = slot.get();
         if let Some(addr) = value
             .is_gc_cell()
@@ -294,6 +330,15 @@ struct MarkWork {
     live_immix: Vec<CellPtr>,
     live_large: Vec<CellPtr>,
     unmovable: HashSet<CellPtr>,
+}
+
+impl MarkWork {
+    fn new() -> Self {
+        Self {
+            visitor: Visitor::marking(),
+            ..Self::default()
+        }
+    }
 }
 
 struct InGcGuard(Rc<Cell<bool>>);
@@ -1347,11 +1392,21 @@ impl Heap {
     ///
     /// Panics if `verify_on_gc` is enabled and verification detects any violation.
     pub fn collect_with_roots_visitor(&mut self, root_visitor: &Visitor) {
+        self.collect_full_with_visitor(root_visitor, false);
+    }
+
+    /// Like [`Self::collect_with_roots_visitor`], allowing reachable cells to drop
+    /// idle cache edges during marking. The VM must be quiescent.
+    pub fn collect_idle_with_roots_visitor(&mut self, root_visitor: &Visitor) {
+        self.collect_full_with_visitor(root_visitor, true);
+    }
+
+    fn collect_full_with_visitor(&mut self, root_visitor: &Visitor, release_idle_caches: bool) {
         if self.verify_on_gc() {
             let pre = self.verify_with_visitor(root_visitor);
             assert!(pre.is_ok(), "pre-GC heap verification failed: {pre:?}");
         }
-        self.collect_full_inner(&[], Some(root_visitor));
+        self.collect_full_inner(&[], Some(root_visitor), release_idle_caches);
         if self.verify_on_gc() {
             let post = self.verify_with_visitor(root_visitor);
             assert!(post.is_ok(), "post-GC heap verification failed: {post:?}");
@@ -1426,7 +1481,7 @@ impl Heap {
         let young_snaps = snapshot_young_blocks(&self.immix);
         self.immix.prepare_minor_gc();
 
-        let mut work = MarkWork::default();
+        let mut work = MarkWork::new();
         self.mark_roots(roots, &mut work);
         if let Some(rv) = root_visitor {
             self.mark_root_visitor(rv, &mut work);
@@ -1475,7 +1530,7 @@ impl Heap {
     /// `ImmixSpace` blocks (or all movable blocks under `move_all`) and keeping survivors
     /// sticky-marked as old-generation cells.
     pub fn collect_full(&mut self, roots: &[CellPtr]) {
-        self.collect_full_inner(roots, None);
+        self.collect_full_inner(roots, None, false);
     }
 
     /// Releases pooled empty Immix blocks above `max_pooled` back to the OS allocator.
@@ -1484,7 +1539,27 @@ impl Heap {
         self.stats.immix_blocks = self.immix.blocks.len();
     }
 
-    fn collect_full_inner(&mut self, roots: &[CellPtr], root_visitor: Option<&Visitor>) {
+    /// Visits whole unused pages inside partially occupied Immix blocks, coalescing
+    /// adjacent pages. The callback may advise the OS to discard their contents, but
+    /// must leave the memory committed, readable and writable for subsequent allocations.
+    /// Call at a mutator safepoint, without re-entering the VM. Invalid or unsupported
+    /// page sizes are ignored.
+    pub fn for_each_unused_page(
+        &mut self,
+        page_size: usize,
+        visit: impl FnMut(&mut [core::mem::MaybeUninit<u8>]),
+    ) {
+        if !self.in_gc.get() {
+            crate::raw::visit_unused_immix_pages(&mut self.immix, page_size, visit);
+        }
+    }
+
+    fn collect_full_inner(
+        &mut self,
+        roots: &[CellPtr],
+        root_visitor: Option<&Visitor>,
+        release_idle_caches: bool,
+    ) {
         let started = Instant::now();
         self.in_gc.set(true);
         let _in_gc = InGcGuard(Rc::clone(&self.in_gc));
@@ -1497,13 +1572,15 @@ impl Heap {
         self.large.prepare_gc();
         self.perm.clear_all_logged();
 
-        let mut work = MarkWork::default();
+        let mut work = MarkWork::new();
+        work.visitor.release_idle_caches = release_idle_caches;
         self.mark_roots(roots, &mut work);
         if let Some(rv) = root_visitor {
             self.mark_root_visitor(rv, &mut work);
         }
         self.trace_perm_roots(&mut work);
         self.mark_to_fixed_point(&mut work);
+        work.visitor.release_idle_caches = false;
         work.unmovable
             .extend(work.visitor.readonly_cells.iter().copied());
         self.clear_weak_and_cleanups(&work.visitor);
@@ -1514,6 +1591,10 @@ impl Heap {
         run_finalizers(&dead);
 
         let evac = self.evacuate_and_relocate_full(&mut work, root_visitor);
+        #[cfg(test)]
+        if evac.moved_objects != 0 {
+            crate::moving::assert_marked_bytes(&self.immix, &work.live_immix);
+        }
 
         self.immix.sweep(self.config.max_pooled_blocks);
         self.immix.trim_free_pool(self.config.max_pooled_blocks);
@@ -1563,7 +1644,7 @@ impl Heap {
             if let Some(rv) = root_visitor {
                 relocate_visitor_slots(rv);
             }
-            let mut visitor = Visitor::new();
+            let mut visitor = Visitor::relocating();
             relocate_cell_list(scanned_remembered, &mut visitor);
             relocate_cell_list(&self.weak_owners, &mut visitor);
             relocate_cell_list(&work.live_large, &mut visitor);
@@ -1577,7 +1658,9 @@ impl Heap {
         work: &mut MarkWork,
         root_visitor: Option<&Visitor>,
     ) -> EvacSummary {
-        let candidates = select_full_candidates(&self.immix, &work.live_immix, self.move_all());
+        #[cfg(test)]
+        crate::moving::assert_marked_bytes(&self.immix, &work.live_immix);
+        let candidates = select_full_candidates(&self.immix, self.move_all());
         let owner_slab = self.global_slab.owner_ptr();
         let summary = evacuate_immix_cells(
             &mut self.immix,
@@ -1599,7 +1682,7 @@ impl Heap {
             if let Some(rv) = root_visitor {
                 relocate_visitor_slots(rv);
             }
-            let mut visitor = Visitor::new();
+            let mut visitor = Visitor::relocating();
             let perm_cells: Vec<CellPtr> = self
                 .perm
                 .cells
@@ -1700,7 +1783,7 @@ impl Heap {
 
     fn scan_remembered(&mut self, work: &mut MarkWork) -> Vec<CellPtr> {
         let remembered = core::mem::take(self.remembered.get_mut());
-        let mut rem_visitor = Visitor::new();
+        let mut rem_visitor = Visitor::marking();
         for &owner in &remembered {
             self.clear_logged(owner);
             rem_visitor.clear(true);

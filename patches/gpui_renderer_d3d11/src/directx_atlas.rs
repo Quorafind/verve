@@ -41,6 +41,8 @@ pub(crate) struct DirectXAtlas {
 }
 
 struct DirectXAtlasTextures {
+    #[cfg(feature = "compact-image-atlas")]
+    trace_id: usize,
     device: ID3D11Device,
     device_context: ID3D11DeviceContext,
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
@@ -49,6 +51,8 @@ struct DirectXAtlasTextures {
 }
 
 struct DirectXAtlasTexture {
+    #[cfg(feature = "compact-image-atlas")]
+    trace_id: usize,
     id: AtlasTextureId,
     dedicated: bool,
     is_image: bool,
@@ -60,9 +64,60 @@ struct DirectXAtlasTexture {
     live_atlas_keys: u32,
 }
 
+#[cfg(feature = "compact-image-atlas")]
+fn atlas_trace_id() -> usize {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    };
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    if *ENABLED.get_or_init(|| {
+        std::env::var_os("VERVE_ATLAS_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    }) {
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
+#[cfg(feature = "compact-image-atlas")]
+impl DirectXAtlasTexture {
+    // 仅记录宿主持有的纹理像素字节，驱动可能延后释放物理显存。
+    fn trace(&self, event: &str) {
+        if self.trace_id == 0 {
+            return;
+        }
+        use std::io::Write;
+        let size = self.allocator.size();
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "verve_atlas event={event} pid={} atlas={} kind={:?} index={} image={} dedicated={} width={} height={} bytes={}",
+            std::process::id(),
+            self.trace_id,
+            self.id.kind,
+            self.id.index,
+            self.is_image,
+            self.dedicated,
+            size.width,
+            size.height,
+            self.byte_size
+        );
+    }
+}
+
+#[cfg(feature = "compact-image-atlas")]
+impl Drop for DirectXAtlasTexture {
+    fn drop(&mut self) {
+        self.trace("drop");
+    }
+}
+
 impl DirectXAtlas {
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
         let state = AtlasState::new(DirectXAtlasTextures {
+            #[cfg(feature = "compact-image-atlas")]
+            trace_id: atlas_trace_id(),
             device: device.clone(),
             device_context: device_context.clone(),
             monochrome_textures: Default::default(),
@@ -258,20 +313,37 @@ impl DirectXAtlasTextures {
         dedicated: bool,
         is_image: bool,
     ) -> Option<&mut DirectXAtlasTexture> {
+        let texture_list = match kind {
+            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
+        };
         let size = if dedicated {
             min_size.min(&MAX_ATLAS_SIZE)
-        } else if cfg!(feature = "compact-image-atlas")
-            && is_image
-            && matches!(kind, AtlasTextureKind::Polychrome)
-            && min_size.height.0 <= 256
-        {
-            // 256 像素图块按行打包。一次分配 1 MiB，放得下四块，字形页不变。
-            Size {
-                height: DevicePixels(256),
-                ..DEFAULT_ATLAS_SIZE
-            }
         } else {
             DEFAULT_ATLAS_SIZE
+        };
+        #[cfg(feature = "compact-image-atlas")]
+        let size = if dedicated || (is_image && kind != AtlasTextureKind::Polychrome) {
+            size
+        } else {
+            // 整行容纳四个 256 图块。较高图片和各类字形先用一张短页，
+            // 同类页用满后恢复正常高度，限制绘制批次。短图页不计入高图页。
+            let height = if min_size.height.0 <= 256 { 256 } else { 512 };
+            let use_short_page = (is_image && height == 256)
+                || !texture_list.textures.iter().flatten().any(|page| {
+                    !page.dedicated
+                        && page.is_image == is_image
+                        && (!is_image || page.allocator.size().height >= height)
+                });
+            if use_short_page {
+                Size {
+                    height: DevicePixels(height),
+                    ..size
+                }
+            } else {
+                size
+            }
         };
         let pixel_format;
         let bind_flag;
@@ -318,11 +390,6 @@ impl DirectXAtlasTextures {
         }
         let texture = texture.unwrap();
 
-        let texture_list = match kind {
-            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
-            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
-            AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
-        };
         let index = texture_list.free_list.pop();
         let view = unsafe {
             let mut view = None;
@@ -335,6 +402,8 @@ impl DirectXAtlasTextures {
             .saturating_mul(size.height.0 as usize)
             .saturating_mul(bytes_per_pixel as usize);
         let atlas_texture = DirectXAtlasTexture {
+            #[cfg(feature = "compact-image-atlas")]
+            trace_id: self.trace_id,
             id: AtlasTextureId {
                 index: index.unwrap_or(texture_list.textures.len()) as u32,
                 kind,
@@ -348,6 +417,8 @@ impl DirectXAtlasTextures {
             view,
             live_atlas_keys: 0,
         };
+        #[cfg(feature = "compact-image-atlas")]
+        atlas_texture.trace("create");
         if let Some(ix) = index {
             texture_list.textures[ix] = Some(atlas_texture);
             texture_list.textures.get_mut(ix).unwrap().as_mut()
@@ -524,14 +595,46 @@ mod tests {
             ..size
         };
         let other = insert_tile(&atlas, make_image_key(4), tall).texture_id;
-        assert_eq!(atlas.texture_bytes(other), 1024 * 1024 * 4);
         if cfg!(feature = "compact-image-atlas") {
+            assert_eq!(atlas.texture_bytes(other), 1024 * 512 * 4);
             assert_ne!(id, other);
             for i in 0..4 {
                 atlas.remove(&make_image_key(i));
             }
             assert!(atlas.get_texture_view(id).is_none());
             assert!(atlas.get_texture_view(other).is_some());
+        } else {
+            assert_eq!(atlas.texture_bytes(other), 1024 * 1024 * 4);
+        }
+    }
+
+    #[cfg(feature = "compact-image-atlas")]
+    #[test]
+    fn compact_pages_pack_then_grow_by_kind_and_content() {
+        let atlas = create_atlas();
+        let mut state = atlas.state.borrow_mut();
+        let backend = &mut state.backend;
+        use AtlasTextureKind::*;
+        for (kind, image, height, bpp) in [
+            (Polychrome, true, 512, 4usize),
+            (Polychrome, false, 256, 4),
+            (Monochrome, false, 256, 1),
+            (Subpixel, false, 256, 4),
+        ] {
+            let size = Size {
+                width: DevicePixels(512),
+                height: DevicePixels(height),
+            };
+            let a = backend.allocate(size, kind, image).unwrap();
+            let b = backend.allocate(size, kind, image).unwrap();
+            let c = backend.allocate(size, kind, image).unwrap();
+            assert_eq!(a.texture_id, b.texture_id);
+            assert_ne!(a.texture_id, c.texture_id);
+            assert_eq!(
+                backend.texture_bytes(a.texture_id),
+                1024 * height as usize * bpp
+            );
+            assert_eq!(backend.texture_bytes(c.texture_id), 1024 * 1024 * bpp);
         }
     }
 

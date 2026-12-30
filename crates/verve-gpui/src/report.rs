@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "browser-components")]
 use verve_browser::shell::components::Config;
@@ -103,6 +104,59 @@ pub(crate) fn diff(old: &Observed, new: &Observed) -> Vec<WindowEvent> {
     events
 }
 
+/// 初次显示（包括创建时隐藏的窗口）没有对应的隐藏输入，不需要等重显。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Resume {
+    #[default]
+    Idle,
+    Hidden(u64),
+    Waiting(ResumeFrame),
+    Ready(ResumeFrame),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResumeFrame {
+    generation: u64,
+    serial: u64,
+    pub deadline: Instant,
+}
+
+impl Resume {
+    fn visibility(self, visible: bool, generation: u64, serial: u64, throttled: bool) -> Self {
+        if !throttled || serial == 0 {
+            Self::Idle
+        } else if !visible {
+            Self::Hidden(generation)
+        } else if self == Self::Hidden(generation) {
+            Self::Waiting(ResumeFrame {
+                generation,
+                serial,
+                deadline: Instant::now() + Duration::from_secs(2),
+            })
+        } else {
+            Self::Idle
+        }
+    }
+
+    fn submitted(self, generation: u64, applied: u64) -> Self {
+        match self {
+            Self::Waiting(frame) if frame.generation == generation && applied >= frame.serial => {
+                Self::Ready(frame)
+            }
+            _ => self,
+        }
+    }
+
+    pub fn waiting(self, generation: u64, now: Instant) -> Option<ResumeFrame> {
+        match self {
+            Self::Waiting(frame) if frame.generation == generation && now < frame.deadline => {
+                Some(frame)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// One window's reports to the main process, and to the page under it.
 pub(crate) struct Reporter {
     hub: Arc<Hub>,
@@ -111,6 +165,7 @@ pub(crate) struct Reporter {
     last: Cell<Observed>,
     closed: Cell<bool>,
     painted: Cell<bool>,
+    resume: Cell<Resume>,
     pub drag: DragAreas,
     #[cfg(feature = "browser-components")]
     layout: std::cell::RefCell<Option<Config>>,
@@ -134,6 +189,7 @@ impl Reporter {
             last: Cell::new(first),
             closed: Cell::new(false),
             painted: Cell::new(false),
+            resume: Cell::default(),
             drag,
             #[cfg(feature = "browser-components")]
             layout: Default::default(),
@@ -174,6 +230,7 @@ impl Reporter {
 
     /// The window is gone: said once, and nothing after it.
     pub fn close(&self) {
+        self.resume.set(Resume::Idle);
         if !self.closed.replace(true) {
             self.hub.from_shell(FromShell::Window {
                 window: self.id,
@@ -229,7 +286,42 @@ impl Reporter {
             (before, next)
         };
         for input in inputs(&before.unwrap_or_default(), &now) {
+            #[cfg(feature = "renderer-process")]
+            let process_host = self.hub.is_process_host();
+            #[cfg(not(feature = "renderer-process"))]
+            let process_host = false;
+            if let ToRendererInput::Visibility(visible) = &input
+                && process_host
+            {
+                let generation = self.hub.page_generation(self.contents);
+                let serial = self
+                    .hub
+                    .input(self.contents, ToRendererInput::Visibility(*visible));
+                let throttled = before.is_some()
+                    && self
+                        .hub
+                        .preferences_of(self.contents)
+                        .is_none_or(|p| p.background_throttling)
+                    && self.hub.page_generation(self.contents) == generation;
+                self.resume.set(
+                    self.resume
+                        .get()
+                        .visibility(*visible, generation, serial, throttled),
+                );
+                continue;
+            }
             self.hub.input(self.contents, input);
+        }
+    }
+
+    pub fn resume(&self) -> Resume {
+        self.resume.get()
+    }
+
+    pub fn submitted(&self, generation: u64, applied: u64) {
+        if matches!(self.resume.get(), Resume::Waiting(_)) {
+            self.resume
+                .set(self.resume.get().submitted(generation, applied));
         }
     }
 
@@ -316,6 +408,42 @@ fn inputs(old: &Observed, new: &Observed) -> Vec<ToRendererInput> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_waits_only_for_a_real_throttled_resume() {
+        assert_eq!(Resume::Idle.visibility(true, 0, 1, true), Resume::Idle);
+        let hidden = Resume::Idle.visibility(false, 0, 2, true);
+        assert_eq!(hidden.visibility(true, 0, 0, true), Resume::Idle);
+        assert_eq!(hidden.visibility(true, 1, 3, true), Resume::Idle);
+        assert_eq!(hidden.visibility(true, 0, 3, false), Resume::Idle);
+        assert_eq!(Resume::Idle.visibility(false, 0, 2, false), Resume::Idle);
+        assert_eq!(Resume::Idle.visibility(false, 0, 0, true), Resume::Idle);
+
+        let now = Instant::now();
+        let waiting = hidden.visibility(true, 0, 3, true);
+        let target = waiting.waiting(0, now).unwrap();
+        assert_eq!(waiting.submitted(1, 4), waiting);
+        assert_eq!(waiting.submitted(0, 2), waiting);
+        assert_eq!(waiting.submitted(0, 3), Resume::Ready(target));
+        assert_eq!(waiting.submitted(0, 9), Resume::Ready(target));
+    }
+
+    #[test]
+    fn capture_wait_ends_on_timeout_navigation_or_a_second_hide() {
+        let now = Instant::now();
+        let waiting = Resume::Idle
+            .visibility(false, 4, 1, true)
+            .visibility(true, 4, 2, true);
+        let target = waiting.waiting(4, now).unwrap();
+        assert_eq!(waiting.waiting(4, target.deadline), None);
+        assert_eq!(waiting.waiting(5, now), None);
+        let hidden = waiting.visibility(false, 4, 3, true);
+        assert_eq!(hidden.waiting(4, now), None);
+        let again = hidden.visibility(true, 4, 4, true);
+        assert_ne!(again.waiting(4, now), Some(target));
+        assert_eq!(again.submitted(4, 2), again);
+        assert_ne!(again.submitted(4, 4), Resume::Ready(target));
+    }
 
     fn at(x: f32, y: f32, width: f32, height: f32) -> Rect {
         Rect {

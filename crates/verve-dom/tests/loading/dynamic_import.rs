@@ -193,6 +193,38 @@ fn nested_template_before_static_imports_waits_for_both_modulepreloads() {
 }
 
 #[test]
+fn import_meta_resolve_maps_an_unfetched_url_and_only_import_requests_it() {
+    on_page(|| {
+        let html = r#"<!doctype html>
+            <script type="importmap">
+              {"imports":{"./bundles/entry.js":"./assets/entry-v2.js"}}
+            </script>
+            <script type="module" src="./bundles/start.js"></script>"#;
+        let files = [
+            (
+                "bundles/start.js",
+                r#"const name = new URL('entry.js', import.meta.url).href;
+                   window.entry = import.meta.resolve(name);
+                   window.run = () => import(window.entry).then(m => window.answer = m.default);"#,
+            ),
+            ("assets/entry-v2.js", "export default 42;"),
+        ];
+        let (mut page, loader, counts, queue) = make_page(&files, &[]);
+        page.document
+            .load_html(&mut page.runtime, "app://site/index.html", html);
+        drain_all(&mut page, &loader, &queue);
+        assert_eq!(page.eval("window.entry"), "app://site/assets/entry-v2.js");
+        assert_eq!(counts.borrow().len(), 1);
+        assert_eq!(counts.borrow()["bundles/start.js"], 1);
+
+        page.eval("window.run(); void 0");
+        drain_all(&mut page, &loader, &queue);
+        assert_eq!(page.eval("window.answer"), "42");
+        assert_eq!(counts.borrow()["assets/entry-v2.js"], 1);
+    });
+}
+
+#[test]
 fn literal_dynamic_import_fetches_only_when_called_and_shares_the_request() {
     on_page(|| {
         let html = r#"<!doctype html>

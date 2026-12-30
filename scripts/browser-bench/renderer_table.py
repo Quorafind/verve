@@ -1,10 +1,11 @@
-"""Windows 动态数据表与离线 GitHub 首页对照。需要启用和禁用 renderer-process 的两份 GPUI 可执行文件。
+"""Windows 动态数据表与离线 GitHub 首页对照。可比较两份独立渲染版或用单进程版作对照。
 
 python -B scripts/browser-bench/renderer_table.py --browser isolated/verve-browser.exe \
     --baseline local/verve-browser.exe --rows 384 --rounds 2 --label table
 
 --scenario github-inline 仅复用 github_home.py 已生成的本地清理片段。
 --scenario modules 校验固定的经典脚本、模块、依赖及动态脚本。
+--scenario textures 校验四张活 WebGL2 纹理及各自的缩小层。
 保留输入摘要，样本缺失或未清理即停止。此场景忽略 --rows。
 """
 
@@ -129,7 +130,7 @@ def verify(rows, signals, stdout, stderr, url, stats, mode):
     return checksum
 
 
-def verify_visits(title, stdout, stderr, url, stats, mode):
+def verify_visits(title, stdout, stderr, url, stats, mode, *, settle_ms=SETTLE_MS):
     report = re.compile(
         rf'url={re.escape(url)} final_url={re.escape(url)} title="{re.escape(title)}" '
         r'elapsed_ms=([0-9]+) paint_items=([1-9][0-9]*) sandbox_clean=true'
@@ -152,8 +153,8 @@ def verify_visits(title, stdout, stderr, url, stats, mode):
         if row["pass"] != number:
             raise ValueError(f"第 {number} 次访问的计时序号不符")
     for row in timings:
-        if not github_metrics.complete_window(row, SETTLE_MS):
-            raise ValueError(f"第 {row['pass']} 次访问未覆盖完整的 {SETTLE_MS} ms 观察窗口，"
+        if not github_metrics.complete_window(row, settle_ms):
+            raise ValueError(f"第 {row['pass']} 次访问未覆盖完整的 {settle_ms} ms 观察窗口，"
                              f"load_ms={row['load_ms']} settle_ms={row['settle_ms']} "
                              f"elapsed_ms={row['elapsed_ms']}")
     expected = 3 if mode == "isolated" else 1
@@ -170,13 +171,17 @@ def verify_visits(title, stdout, stderr, url, stats, mode):
     return [int(match[2]) for match in reports]
 
 
-def verify_github(stdout, stderr, url, stats, mode):
+def verify_static(stdout, stderr, url, stats, mode, title):
     if stats["requests"] != 2 or stats["served"] != 2:
-        raise ValueError("离线 GitHub 首页应恰好请求并提供两次")
-    first, repeat = verify_visits("127.0.0.1", stdout, stderr, url, stats, mode)
+        raise ValueError("固定页面应恰好请求并提供两次")
+    first, repeat = verify_visits(title, stdout, stderr, url, stats, mode)
     if first != repeat:
-        raise ValueError("离线 GitHub 首页首访与复访的绘制项数不一致")
+        raise ValueError("固定页面首访与复访的绘制项数不一致")
     return first
+
+
+def verify_github(stdout, stderr, url, stats, mode):
+    return verify_static(stdout, stderr, url, stats, mode, "127.0.0.1")
 
 
 def verify_modules(stdout, stderr, url, stats, mode):
@@ -188,14 +193,14 @@ def verify_modules(stdout, stderr, url, stats, mode):
 
 
 def measure(folder, exe, mode, rows, html, record, scenario="table"):
-    github = scenario == "github-inline"
+    static = scenario in ("github-inline", "textures")
     scripted = scenario == "modules"
-    handler = {"github-inline": GithubSite, "modules": ModuleSite, "table": Site}[scenario]
+    handler = {"github-inline": GithubSite, "textures": GithubSite, "modules": ModuleSite, "table": Site}[scenario]
     folder.mkdir()
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as site:
         site.prefix = "/" + secrets.token_hex(8) + "/"
         site.fixture, site.pages, site.signals = html, ["1"], []
-        if github or scripted:
+        if static or scripted:
             site.lock = threading.Lock()
             site.requests = site.served = 0
             site.counts = {}
@@ -209,14 +214,15 @@ def measure(folder, exe, mode, rows, html, record, scenario="table"):
             stdout, stderr = execute(folder, scenario, cmd, process_stats=record, samples=True)
         finally:
             site.shutdown()
-            if github or scripted:
+            if static or scripted:
                 with site.lock:
-                    if github:
+                    if static:
                         record.update(requests=site.requests, served=site.served)
                     else:
                         record["resources"] = site.counts.copy()
-        if github:
-            record["paint_items"] = verify_github(stdout, stderr, url, record, mode)
+        if static:
+            title = "textures verified" if scenario == "textures" else "127.0.0.1"
+            record["paint_items"] = verify_static(stdout, stderr, url, record, mode, title)
         elif scripted:
             record["paint_items"] = verify_modules(stdout, stderr, url, record, mode)
         else:
@@ -255,6 +261,11 @@ def report(result):
         description = (f"已清理样本 SHA-256 为 {result['fixture_sha256']}。每轮交替启动两个新进程，"
                        f"每个宿主从回环服务请求两次相同原始样本，均已核对加载后 {SETTLE_MS} ms 观察窗口。")
         checked = f"每次访问均有 {result['paint_items']} 个绘制项。"
+    elif result.get("scenario") == "textures":
+        heading = "WebGL2 纹理与缩小层"
+        description = ("每页保留四张 2048 × 2048 RGBA8 纹理，逐张生成缩小层，"
+                       "核对各自第 0 和 11 层的像素。进程私有驻留和提交不含独立显存。")
+        checked = f"两次访问均验证标题，每次有 {result['paint_items']} 个绘制项。"
     elif result.get("scenario") == "modules":
         heading = "固定脚本资源对照"
         description = (f"每轮交替启动两个新进程，每个宿主访问两次，分别观察加载后 {SETTLE_MS} ms。"
@@ -311,10 +322,13 @@ def report(result):
 
 
 def compare(folder, variants, rows, rounds, scenario="table", *, baseline_renderer_process=False):
-    github = scenario == "github-inline"
     # 同一批次只读取一次，确保两版收到相同原始字节且不会转换换行符。
-    html = (github_fixture.read_inline(DATA / "fixtures" / "github-home-v1.html.txt")
-            if github else modules.pages() if scenario == "modules" else fixture(rows))
+    if scenario == "textures":
+        html = Path(__file__).with_name("renderer_textures.html").read_bytes()
+    elif scenario == "github-inline":
+        html = github_fixture.read_inline(DATA / "fixtures" / "github-home-v1.html.txt")
+    else:
+        html = modules.pages() if scenario == "modules" else fixture(rows)
     folder.mkdir(parents=True, exist_ok=False)
 
     def fingerprints():
@@ -322,7 +336,7 @@ def compare(folder, variants, rows, rounds, scenario="table", *, baseline_render
 
     result = dict(status="incomplete", sha256=fingerprints(), runs=[],
                   baseline_renderer_process=baseline_renderer_process)
-    if github:
+    if scenario in ("github-inline", "textures"):
         result.update(scenario=scenario, fixture_sha256=hashlib.sha256(html).hexdigest())
     elif scenario == "modules":
         result.update(scenario=scenario, fixture_sha256={
@@ -361,7 +375,7 @@ def main():
     baseline_option(parser)
     parser.add_argument("--rounds", type=int, choices=range(1, 11), default=2)
     parser.add_argument("--rows", type=int, default=384)
-    parser.add_argument("--scenario", choices=("table", "github-inline", "modules"), default="table")
+    parser.add_argument("--scenario", choices=("table", "github-inline", "modules", "textures"), default="table")
     parser.add_argument("--label", type=label)
     args = parser.parse_args()
     if os.name != "nt":

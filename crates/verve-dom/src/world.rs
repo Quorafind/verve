@@ -8,7 +8,7 @@ use boa_engine::Context;
 use verve::{Runtime, WorldId};
 
 use crate::state::{SheetOwner, shared};
-use crate::{Document, Options, install_classes};
+use crate::{Document, install_classes};
 
 impl Document {
     /// Makes a world: a new realm of the runtime's context, given the window's classes and its
@@ -32,13 +32,7 @@ pub fn create_world(context: &mut Context) -> Result<WorldId, String> {
     let world = verve::make_world(context).map_err(|error| verve::describe(context, &error))?;
     shared(context).borrow_mut().worlds = world + 1;
     let realm = verve::world_realm(context, world).ok_or("the world is gone")?;
-    let (user_agent, language) = shared(context).borrow().navigator.clone();
-    let options = Options {
-        user_agent,
-        language,
-        ..Options::default()
-    };
-    let installed = verve::in_realm(context, &realm, |cx| install_classes(cx, &options));
+    let installed = verve::in_realm(context, &realm, install_classes);
     installed.map_err(|error| verve::describe(context, &error))?;
     Ok(world)
 }

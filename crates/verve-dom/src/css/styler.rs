@@ -2,9 +2,11 @@
 //! could apply to it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::animate::Keyframes;
 use super::apply::says_revert;
+use super::attr_fn::has_attr_call;
 use super::bloom::{Bloom, bit_positions};
 use super::calc::{has_sibling_count_fn, has_sibling_fn};
 use super::cascade::Origin;
@@ -24,13 +26,13 @@ use crate::dom::marks::Touch;
 use crate::dom::{Dom, Node, NodeId, NodeKind};
 use crate::fxhash::{FxHashMap, FxHashSet};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum RuleKey {
-    Id(String),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum RuleKey<'a> {
+    Id(&'a str),
     Root,
-    Class(String),
-    Tag(String),
-    Attr(String),
+    Class(&'a str),
+    Tag(&'a str),
+    Attr(&'a str),
     Any,
 }
 
@@ -119,29 +121,62 @@ impl BucketEntry {
     }
 }
 
+/// 首个选择器内联，后续同名规则再扩展为有序列表。键只分配一次。
+#[derive(Clone)]
+enum Bucket {
+    One(BucketEntry),
+    Many(Vec<BucketEntry>),
+}
+
+impl std::ops::Deref for Bucket {
+    type Target = [BucketEntry];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::One(first) => std::slice::from_ref(first),
+            Self::Many(entries) => entries,
+        }
+    }
+}
+
+type NamedBuckets = FxHashMap<Box<str>, Bucket>;
+
+const _: () = assert!(size_of::<(Box<str>, Bucket)>() <= size_of::<(String, Vec<BucketEntry>)>());
+
 /// The rules by what their subject must be, each list in the order the rules came; found by a
 /// borrowed name, so that asking for an element's candidates allocates nothing.
 #[derive(Clone, Default)]
 struct Buckets {
     any: Vec<BucketEntry>,
     root: Vec<BucketEntry>,
-    ids: FxHashMap<String, Vec<BucketEntry>>,
-    classes: FxHashMap<String, Vec<BucketEntry>>,
-    tags: FxHashMap<String, Vec<BucketEntry>>,
-    attrs: FxHashMap<String, Vec<BucketEntry>>,
+    ids: NamedBuckets,
+    classes: NamedBuckets,
+    tags: NamedBuckets,
+    attrs: NamedBuckets,
 }
 
 impl Buckets {
-    fn push(&mut self, key: RuleKey, entry: BucketEntry) {
-        let list = match key {
-            RuleKey::Any => &mut self.any,
-            RuleKey::Root => &mut self.root,
-            RuleKey::Id(name) => self.ids.entry(name).or_default(),
-            RuleKey::Class(name) => self.classes.entry(name).or_default(),
-            RuleKey::Tag(name) => self.tags.entry(name).or_default(),
-            RuleKey::Attr(name) => self.attrs.entry(name).or_default(),
+    fn push(&mut self, key: RuleKey<'_>, entry: BucketEntry) {
+        let (map, name) = match key {
+            RuleKey::Any => return self.any.push(entry),
+            RuleKey::Root => return self.root.push(entry),
+            RuleKey::Id(name) => (&mut self.ids, name),
+            RuleKey::Class(name) => (&mut self.classes, name),
+            RuleKey::Tag(name) => (&mut self.tags, name),
+            RuleKey::Attr(name) => (&mut self.attrs, name),
         };
-        list.push(entry);
+        if let Some(list) = map.get_mut(name) {
+            match list {
+                Bucket::One(first) => {
+                    let mut entries = Vec::with_capacity(4);
+                    entries.extend([*first, entry]);
+                    *list = Bucket::Many(entries);
+                }
+                Bucket::Many(entries) => entries.push(entry),
+            }
+        } else {
+            map.insert(name.into(), Bucket::One(entry));
+        }
     }
 }
 
@@ -153,10 +188,69 @@ enum RuleState {
     Inactive,
 }
 
+/// 规则声明不可变。索引一次，复用到每个命中元素，避免反复扫描长变量值。
+#[derive(Clone, Copy, Default)]
+pub(super) struct DeclarationFeatures {
+    pub(super) sibling: bool,
+    pub(super) attr: bool,
+    pub(super) revert: bool,
+}
+
+/// 仅记录声明文本本身的依赖，不记录任何文档或媒体状态。未激活的规则无需扫描。
+/// 规则能在不同文档间共享，标记本身就是完整结果，并发重复计算相同值也安全。
+#[derive(Default, Debug)]
+pub(super) struct DeclarationHints(AtomicU8);
+
+impl Clone for DeclarationHints {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl DeclarationHints {
+    const KNOWN: u8 = 1;
+    const ATTR: u8 = 2;
+    const REVERT: u8 = 4;
+    const SIBLING: u8 = 8;
+    const COUNT: u8 = 16;
+    const STYLE: u8 = 32;
+
+    fn read(&self, declarations: &[Declaration]) -> u8 {
+        let mut flags = self.0.load(Ordering::Relaxed);
+        if flags != 0 {
+            return flags;
+        }
+        flags = Self::KNOWN;
+        for decl in declarations {
+            if flags & Self::ATTR == 0 && has_attr_call(&decl.value) {
+                flags |= Self::ATTR;
+            }
+            if flags & Self::REVERT == 0 && says_revert(decl) {
+                flags |= Self::REVERT;
+            }
+            if flags & Self::COUNT == 0 && has_sibling_fn(&decl.value) {
+                flags |= Self::SIBLING;
+                if has_sibling_count_fn(&decl.value) {
+                    flags |= Self::COUNT;
+                }
+            }
+            if decl.name == "content"
+                && decl.value.contains("attr(")
+                && decl.value.to_ascii_lowercase().contains("style")
+            {
+                flags |= Self::STYLE;
+            }
+        }
+        self.0.store(flags, Ordering::Relaxed);
+        flags
+    }
+}
+
 /// A rule's origin, source order and tree. User agent rules apply in every tree.
 #[derive(Clone)]
 pub(super) struct RuleEntry {
     state: RuleState,
+    pub(super) declarations: DeclarationFeatures,
     pub(super) origin: Origin,
     pub(super) order: usize,
     pub(super) tree: NodeId,
@@ -167,6 +261,10 @@ pub(super) struct RuleEntry {
     pub(super) layer: u32,
     pub(super) rule: Arc<Rule>,
 }
+
+// 复用结构体已有的对齐空隙，不能增加每条规则的驻留开销。
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<RuleEntry>() <= 40);
 
 impl RuleEntry {
     pub(super) fn active(&self) -> bool {
@@ -287,6 +385,8 @@ pub struct Features {
     pub(super) sibling_edge: Vec<AfterReader>,
     /// A selector reads the `style` attribute (`[style]`) or `content: attr(style)`.
     pub(super) reads_style_attr: bool,
+    /// 只有 :has() 参数内的 [style] 才让纯内联写入影响祖先或前置兄弟。
+    has_reads_style_attr: bool,
     /// A selector has `:has()`: a change can reach any ancestor, as the subject of the rule.
     pub(super) has: bool,
     /// 在规则直接目标以外读取的类名和 data-/aria- 属性。
@@ -318,7 +418,7 @@ pub struct Features {
     /// earlier siblings for `:has(+ ...)`) matching one of these need re-evaluation.
     has_subjects: Vec<Compound>,
     /// 仅收集可能改变其他元素匹配结果的 :has()，避免与无关的 :hover 锚点交叉。
-    has_anchors: Vec<Compound>,
+    has_anchors: Vec<(Compound, Option<Box<Selector>>)>,
     /// The shapes of elements that any `:empty` selector can evaluate on.
     empty_subjects: Vec<Compound>,
 }
@@ -353,6 +453,7 @@ impl Features {
                 let name = attr.name.as_str();
                 if name.eq_ignore_ascii_case("style") {
                     self.reads_style_attr = true;
+                    self.has_reads_style_attr |= in_has;
                 } else if !local && name.eq_ignore_ascii_case("class") {
                     self.reads_class_elsewhere = true;
                     self.has_reads_class_attr |= in_has;
@@ -399,7 +500,18 @@ impl Features {
                     push_unique(&mut self.has_before_subjects, shape.clone());
                 }
                 if propagates {
-                    push_unique(&mut self.has_anchors, shape.clone());
+                    let condition = compound.required_descendant();
+                    // 同一锚点可能用于多条规则。条件不同就不能凭其中一条剪枝。
+                    if let Some((_, common)) =
+                        self.has_anchors.iter_mut().find(|(old, _)| old == &shape)
+                    {
+                        if common.as_deref() != condition {
+                            *common = None;
+                        }
+                    } else {
+                        self.has_anchors
+                            .push((shape.clone(), condition.cloned().map(Box::new)));
+                    }
                 }
                 push_unique(&mut self.has_subjects, shape);
             }
@@ -407,23 +519,6 @@ impl Features {
                 push_unique(&mut self.empty_subjects, compound.anchor());
             }
             _ => {}
-        }
-    }
-
-    fn note_declarations(&mut self, declarations: &[Declaration]) {
-        for decl in declarations {
-            if has_sibling_fn(&decl.value) {
-                self.sibling = true;
-                if has_sibling_count_fn(&decl.value) {
-                    self.sibling_count = true;
-                }
-            }
-            if decl.name == "content"
-                && decl.value.contains("attr(")
-                && decl.value.to_ascii_lowercase().contains("style")
-            {
-                self.reads_style_attr = true;
-            }
         }
     }
 
@@ -460,6 +555,7 @@ impl Features {
             other => other,
         };
         match touch {
+            Touch::Style => self.has_reads_style_attr,
             Touch::ClassToken(_) if self.has_reads_class_attr => true,
             Touch::ClassToken(_) | Touch::DataOrAria(_) => {
                 self.attribute_reads.get(&touch).copied().unwrap_or(false)
@@ -506,7 +602,30 @@ impl Features {
     }
 
     pub(super) fn is_has_anchor(&self, dom: &Dom, id: NodeId) -> bool {
-        self.has_anchors.iter().any(|shape| shape.is_on(dom, id))
+        self.has_anchors
+            .iter()
+            .any(|(shape, _)| shape.is_on(dom, id))
+    }
+
+    /// 所有可能从该节点传播的 :has() 都必须依赖同一条件。每个根每轮最多
+    /// 查一次后代，避免大量选择器各自扫描整棵树。
+    pub(super) fn has_anchor_misses(&self, dom: &Dom, id: NodeId) -> bool {
+        let mut required = None;
+        for (shape, condition) in &self.has_anchors {
+            if !shape.is_on(dom, id) {
+                continue;
+            }
+            let Some(selector) = condition.as_deref() else {
+                return false;
+            };
+            if required.is_some_and(|other| other != selector) {
+                return false;
+            }
+            required = Some(selector);
+        }
+        required.is_some_and(|selector| {
+            !selector.matches_relative(dom, id, &Default::default(), &mut Default::default())
+        })
     }
 
     pub(super) fn is_has_before_subject(&self, dom: &Dom, id: NodeId) -> bool {
@@ -556,12 +675,13 @@ fn redundant_links(sheets: &[(Origin, &Sheet, NodeId)], order: &LayerOrder) -> V
         if sheet.base() == other.base()
             && sheet.layers == other.layers
             && (0..sheet.layers.len() as u32).all(|i| order.place(at, i) == order.place(last, i))
-            && sheet.rules.len() == other.rules.len()
-            && sheet
-                .rules
-                .iter()
-                .zip(&other.rules)
-                .all(|(a, b)| Arc::ptr_eq(a, b))
+            && (Arc::ptr_eq(&sheet.rules, &other.rules)
+                || sheet.rules.len() == other.rules.len()
+                    && sheet
+                        .rules
+                        .iter()
+                        .zip(other.rules.iter())
+                        .all(|(a, b)| Arc::ptr_eq(a, b)))
         {
             if skip.is_empty() {
                 skip.resize(sheets.len(), false);
@@ -603,21 +723,17 @@ impl<'a> ActiveMedia<'a> {
             .collect()
     }
 
-    fn class_frequencies(
-        &mut self,
-        sheets: impl Iterator<Item = &'a Sheet>,
-    ) -> FxHashMap<&'a str, usize> {
-        let mut freq = FxHashMap::default();
-        for sheet in sheets {
-            for rule in sheet.rules.iter().filter(|r| self.matches(r)) {
-                for selector in &rule.selectors.0 {
-                    for class in selector.subject().classes() {
-                        *freq.entry(class.as_str()).or_insert(0) += 1;
-                    }
-                }
+    /// 统计主体类频时即记下规则开关，随后建桶不再重复散列媒体条件。
+    fn initial_state(&mut self, rule: &'a Rule, freq: &mut FxHashMap<&'a str, usize>) -> RuleState {
+        if !self.matches(rule) {
+            return RuleState::Deferred;
+        }
+        for selector in &rule.selectors.0 {
+            for class in selector.subject().classes() {
+                *freq.entry(class.as_str()).or_default() += 1;
             }
         }
-        freq
+        RuleState::Active
     }
 }
 
@@ -641,8 +757,7 @@ impl Features {
         }
     }
 
-    fn note_rule(&mut self, rule: &Rule) {
-        self.note_declarations(&rule.declarations);
+    fn note_rule(&mut self, rule: &Rule) -> DeclarationFeatures {
         for scope in &rule.scopes {
             for list in scope.root.iter().chain(scope.limit.iter()) {
                 for selector in &list.0 {
@@ -653,11 +768,23 @@ impl Features {
                 }
             }
         }
-        for selector in &rule.selectors.0 {
+        for (selector, hint) in rule.selectors.0.iter().zip(rule.hints()) {
+            if hint.local_key_only {
+                continue;
+            }
             self.note_after_readers(selector, !rule.scopes.is_empty());
             selector.visit(true, false, &mut |visit, in_has| {
                 self.note(visit, in_has);
             });
+        }
+        let flags = rule.declaration_hints.read(&rule.declarations);
+        self.sibling |= flags & DeclarationHints::SIBLING != 0;
+        self.sibling_count |= flags & DeclarationHints::COUNT != 0;
+        self.reads_style_attr |= flags & DeclarationHints::STYLE != 0;
+        DeclarationFeatures {
+            attr: flags & DeclarationHints::ATTR != 0,
+            sibling: flags & DeclarationHints::SIBLING != 0,
+            revert: flags & DeclarationHints::REVERT != 0,
         }
     }
 }
@@ -691,11 +818,13 @@ impl Styler {
             .iter()
             .enumerate()
             .filter(|(i, _)| skip.is_empty() || !skip[*i]);
+        out.rules
+            .reserve_exact(indexed.clone().map(|(_, (_, sheet, _))| sheet.len()).sum());
         let mut media = ActiveMedia::new(env);
-        let class_freq = media.class_frequencies(indexed.clone().map(|(_, (_, sheet, _))| *sheet));
+        let mut class_freq = FxHashMap::default();
         let mut author_tree: Option<Option<NodeId>> = None;
         for (ordinal, (origin, sheet, tree)) in indexed {
-            for rule in &sheet.rules {
+            for rule in sheet.rules.iter() {
                 if *origin == Origin::Author {
                     author_tree = Some(match author_tree {
                         None => Some(*tree),
@@ -709,7 +838,8 @@ impl Styler {
                     out.media.push(index);
                 }
                 out.rules.push(RuleEntry {
-                    state: RuleState::Deferred,
+                    state: media.initial_state(rule, &mut class_freq),
+                    declarations: DeclarationFeatures::default(),
                     origin: *origin,
                     order: index + 1,
                     tree: *tree,
@@ -717,9 +847,11 @@ impl Styler {
                     layer: order.place(ordinal, rule.layer),
                     rule: Arc::clone(rule),
                 });
-                if media.matches(rule) {
-                    out.enable_rule(index, &class_freq);
-                }
+            }
+        }
+        for index in 0..out.rules.len() {
+            if out.rules[index].active() {
+                out.index_rule(index, &class_freq);
             }
         }
         out.single_tree = author_tree.flatten();
@@ -727,25 +859,24 @@ impl Styler {
         out
     }
 
-    fn enable_rule(&mut self, index: usize, class_freq: &FxHashMap<&str, usize>) {
+    fn index_rule(&mut self, index: usize, class_freq: &FxHashMap<&str, usize>) {
         let entry = &mut self.rules[index];
-        if std::mem::replace(&mut entry.state, RuleState::Active) != RuleState::Deferred {
-            return;
-        }
+        debug_assert!(entry.active());
         let (origin, tree, rule) = (entry.origin, entry.tree, &entry.rule);
         // 选择器依赖只增不减，用于保守地缩小失效范围。实际匹配单独判断规则开关。
-        self.revert |= rule.declarations.iter().any(says_revert);
+        entry.declarations = self.features.note_rule(rule);
+        self.revert |= entry.declarations.revert;
         self.has_container_queries |= !rule.containers.is_empty();
         if !self.has_style_queries {
             self.has_style_queries = rule.containers.iter().any(|q| q.has_style_query());
         }
         self.has_starting_style |= rule.starting;
-        self.features.note_rule(rule);
         let author = origin == Origin::Author;
         let has_scopes = !rule.scopes.is_empty();
-        let uses_sibling_fn = rule.declarations.iter().any(|d| has_sibling_fn(&d.value));
+        let uses_sibling_fn = entry.declarations.sibling;
         for (k, selector) in rule.selectors.0.iter().enumerate() {
-            let required = &rule.required[k];
+            let hint = &rule.hints()[k];
+            let required = &hint.required;
             if !required.is_empty() {
                 self.uses_ancestors = true;
             }
@@ -761,7 +892,7 @@ impl Styler {
                 k,
                 required,
                 selector.pseudo_element().is_some(),
-                rule.selector_pointer[k],
+                hint.pointer,
                 author,
             );
             if reach == Reach::Own {
@@ -769,14 +900,19 @@ impl Styler {
                     continue;
                 }
                 let key = selector.key_with(class_freq);
-                if (has_scopes || uses_sibling_fn || selector.is_sibling_sensitive())
+                if (has_scopes
+                    || uses_sibling_fn
+                    || (!hint.local_key_only && selector.is_sibling_sensitive()))
                     && !matches!(key, RuleKey::Root)
                 {
-                    self.sibling_buckets.push(key.clone(), entry);
+                    self.sibling_buckets.push(key, entry);
                     self.has_sibling_buckets = true;
                 }
-                if selector.is_cousin_sensitive() && !matches!(key, RuleKey::Root) {
-                    self.cousin_buckets.push(key.clone(), entry);
+                if !hint.local_key_only
+                    && selector.is_cousin_sensitive()
+                    && !matches!(key, RuleKey::Root)
+                {
+                    self.cousin_buckets.push(key, entry);
                     self.has_cousin_buckets = true;
                 }
                 self.buckets.push(key, entry);
@@ -792,9 +928,7 @@ impl Styler {
     /// How the rules are filed and what they read, as lines of text: for the benchmark.
     #[doc(hidden)]
     pub fn report(&self) -> String {
-        let count = |lists: &FxHashMap<String, Vec<BucketEntry>>| {
-            lists.values().map(Vec::len).sum::<usize>()
-        };
+        let count = |lists: &NamedBuckets| lists.values().map(|bucket| bucket.len()).sum::<usize>();
         let any = &self.buckets.any;
         let selector = |entry: &BucketEntry| {
             &self.rules[entry.rule as usize].rule.selectors.0[entry.selector as usize]
@@ -905,7 +1039,11 @@ impl Styler {
         let first_class = FxHashMap::default();
         for (index, enabled) in changes {
             if enabled {
-                self.enable_rule(index, &first_class);
+                if std::mem::replace(&mut self.rules[index].state, RuleState::Active)
+                    == RuleState::Deferred
+                {
+                    self.index_rule(index, &first_class);
+                }
             } else {
                 self.rules[index].state = RuleState::Inactive;
             }
@@ -933,7 +1071,7 @@ impl Styler {
         }
         if cand.has_multi_req() {
             let entry = &self.rules[cand.rule as usize];
-            if !entry.rule.required[cand.selector as usize][1..]
+            if !entry.rule.hints()[cand.selector as usize].required[1..]
                 .iter()
                 .all(|token| bloom.may_have(*token))
             {
@@ -1154,3 +1292,189 @@ fn is_document_root(dom: &Dom, node: &Node) -> bool {
 
 #[cfg(test)]
 mod duplicate_links;
+
+#[cfg(test)]
+mod declaration_tests {
+    use super::*;
+    use crate::css::scope::{Matched, matched_rules_into};
+    use crate::css::selector::MatchCache;
+
+    #[test]
+    fn rebuilding_reuses_only_declaration_bits_and_rechecks_media_conditions() {
+        let dom = Dom::new();
+        let sheet = Sheet::parse(
+            ".base { color: red } @media (min-width: 800px) {
+                .tile { --x: sibling-count(); color: revert-layer; content: attr(style) }
+            }",
+        );
+        let build = |width| {
+            Styler::new(
+                &[(Origin::Author, &sheet, dom.document)],
+                &Environment {
+                    width,
+                    ..Environment::default()
+                },
+            )
+        };
+        let hint = |i: usize| sheet.rules[i].declaration_hints.0.load(Ordering::Relaxed);
+        let narrow = build(500.);
+        assert_eq!(hint(0), DeclarationHints::KNOWN);
+        assert_eq!(hint(1), 0);
+        assert!(!narrow.buckets.classes.contains_key("tile"));
+        drop(narrow);
+        for _ in 0..2 {
+            let wide = build(900.);
+            assert!(wide.features.sibling_count && wide.features.reads_style_attr);
+            assert!(wide.rules[1].declarations.attr && wide.rules[1].declarations.revert);
+            assert_eq!(wide.sibling_buckets.classes["tile"].len(), 1);
+            assert_ne!(hint(1), 0);
+        }
+        let narrow = build(500.);
+        assert!(!narrow.rules[1].active());
+        assert!(!narrow.features.sibling_count && !narrow.features.reads_style_attr);
+        assert!(!narrow.revert);
+    }
+
+    #[test]
+    fn rewriting_urls_invalidates_previously_scanned_declarations() {
+        let dom = Dom::new();
+        let sheet = Sheet::parse("body { background-image: url(logo.png) }");
+        let first = Styler::new(
+            &[(Origin::Author, &sheet, dom.document)],
+            &Environment::default(),
+        );
+        assert!(!first.rules[0].declarations.attr);
+        drop(first);
+        let sheet =
+            sheet.with_base(url::Url::parse("https://example.com/assets/main.css").unwrap());
+        assert_eq!(
+            sheet.rules[0].declaration_hints.0.load(Ordering::Relaxed),
+            0
+        );
+        let second = Styler::new(
+            &[(Origin::Author, &sheet, dom.document)],
+            &Environment::default(),
+        );
+        assert_eq!(
+            second.rules[0].declarations.attr,
+            sheet.rules[0]
+                .declarations
+                .iter()
+                .any(|d| has_attr_call(&d.value))
+        );
+        assert_ne!(
+            sheet.rules[0].declaration_hints.0.load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn singleton_and_promoted_buckets_preserve_order_and_ignore_duplicate_classes() {
+        let dom = Dom::new();
+        let sheet = Sheet::parse(
+            ".one, .shared { color: red } .shared { width: 1px }
+             .shared + .dest { color: blue } .shared { width: 2px }",
+        );
+        let styler = Styler::new(
+            &[(Origin::Author, &sheet, dom.document)],
+            &Environment::default(),
+        );
+        assert!(matches!(styler.buckets.classes["one"], Bucket::One(_)));
+        assert!(matches!(styler.buckets.classes["shared"], Bucket::Many(_)));
+        assert!(styler.features.sibling);
+        assert!(styler.sibling_buckets.classes.contains_key("dest"));
+        let names: Vec<Arc<str>> = ["one", "shared", "one", "shared", "a", "b", "c", "d", "one"]
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+        let mut entries = Vec::new();
+        styler.buckets.for_each_class_candidate(&names, |list| {
+            entries.extend(list.iter().map(|e| (e.rule, e.selector)));
+        });
+        assert_eq!(entries, [(0, 0), (0, 1), (1, 0), (3, 0)]);
+    }
+
+    #[test]
+    fn matched_features_equal_rescanning_without_leaking_between_elements() {
+        let dom = Dom::new();
+        let sheet = Sheet::parse(
+            "body { --a: attr(title) } body { --b: calc(sibling-count() + 1); color: revert-layer }
+             head::before { content: attr(title); width: revert; --c: sibling-index() }
+             head { color: red } html { --d: sibling-index() }",
+        );
+        let styler = Styler::new(
+            &[(Origin::Author, &sheet, dom.document)],
+            &Environment::default(),
+        );
+        let mut matched = Matched::default();
+        let mut cache = MatchCache::default();
+        let mut pool = Vec::new();
+        for (id, expected) in [
+            (dom.body, [true, true, true]),
+            (dom.head, [false, false, false]),
+            (dom.html, [false, true, false]),
+            (dom.body, [true, true, true]),
+        ] {
+            matched_rules_into(
+                &dom,
+                &styler,
+                id,
+                true,
+                false,
+                &mut cache,
+                &FxHashMap::default(),
+                None,
+                &mut matched,
+                &mut pool,
+            );
+            let flags = matched.element_features;
+            assert_eq!([flags.attr, flags.sibling, flags.revert], expected);
+            assert_eq!(
+                flags.attr,
+                matched.element.iter().any(|(_, d)| has_attr_call(&d.value))
+            );
+            assert_eq!(
+                flags.sibling,
+                matched
+                    .element
+                    .iter()
+                    .any(|(_, d)| has_sibling_fn(&d.value))
+            );
+            assert_eq!(
+                flags.revert,
+                matched.element.iter().any(|(_, d)| says_revert(d))
+            );
+            if id == dom.head {
+                assert!(!matched.parts.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn function_checks_match_ascii_window_search_including_unicode_prefixes() {
+        for text in [
+            "",
+            "a(",
+            "calc(颜色 + AtTr(title))",
+            "SIBLING-INDEX(",
+            "éSiBlInG-CoUnT()",
+            "attr (title)",
+            "sibling-foo()",
+            "函数(foo) var(名) calc(sibling-index())",
+            "xattr(",
+            "📝(📝(📝(📝(",
+            "sibling-index(1) attr(x)",
+        ] {
+            let contains = |needle: &[u8]| {
+                text.as_bytes()
+                    .windows(needle.len())
+                    .any(|w| w.eq_ignore_ascii_case(needle))
+            };
+            assert_eq!(has_attr_call(text), contains(b"attr("));
+            assert_eq!(
+                has_sibling_fn(text),
+                contains(b"sibling-index(") || contains(b"sibling-count(")
+            );
+        }
+    }
+}

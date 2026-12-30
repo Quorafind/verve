@@ -782,6 +782,18 @@ impl ArrayBuffer {
     }
 }
 
+/// 安全点的堆检查可能晚于本次分配。预留空间也要先检查，避免为极小的
+/// 初始长度直接申请超过整个预算的 `maxByteLength`。此处只限制单个缓冲区。
+#[doc(hidden)]
+pub fn check_buffer_reservation(size: u64, context: &Context) -> JsResult<()> {
+    if let Some(limit) = context.runtime_limits().heap_size_limit()
+        && size > limit as u64
+    {
+        return Err(Context::heap_limit_exceeded());
+    }
+    Ok(())
+}
+
 /// `CreateByteDataBlock ( size )` abstract operation.
 ///
 /// The abstract operation `CreateByteDataBlock` takes argument `size` (a non-negative
@@ -808,6 +820,7 @@ pub fn create_byte_data_block(
         };
         return Err(JsNativeError::range().with_message(message).into());
     }
+    check_buffer_reservation(alloc_size, context)?;
 
     // 1. Let db be a new Data Block value consisting of size bytes. If it is impossible to
     //    create such a Data Block, throw a RangeError exception.

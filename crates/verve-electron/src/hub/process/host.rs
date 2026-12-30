@@ -1,9 +1,9 @@
 //! 宿主只持有当前文档的句柄、输入队列与最新的页面投影。
 //! UI 不等管道和脚本。正常关页由文档自行落盘，读线程在断管后回收。
 use std::io::{self, BufReader};
-use std::process::{Child, Command as Launch, Stdio};
+use std::process::{Child, Command as Launch, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use verve_browser::page_guest::process::frame::Decoder;
@@ -18,20 +18,60 @@ use crate::msg::{
 };
 use crate::renderer_permissions::PagePermissions;
 
-struct ChildHandle(Mutex<Option<Child>>);
+struct ChildHandle {
+    process: Mutex<Option<Child>>,
+    // 保留最早的主动干预，读线程在断管后的清理不能覆盖它。
+    stop_request: OnceLock<&'static str>,
+}
 
 impl ChildHandle {
-    fn stop(&self) {
-        if let Some(child) = lock(&self.0).as_mut() {
+    fn new(process: Child) -> Self {
+        Self {
+            process: Mutex::new(Some(process)),
+            stop_request: OnceLock::new(),
+        }
+    }
+
+    fn stop(&self, source: &'static str) {
+        if let Some(child) = lock(&self.process).as_mut()
+            && !matches!(child.try_wait(), Ok(Some(_)))
+        {
+            let _ = self.stop_request.set(source);
             let _ = child.kill();
         }
+    }
+
+    fn source(&self) -> &'static str {
+        self.stop_request.get().copied().unwrap_or("none")
+    }
+
+    fn status(&self) -> Option<ExitStatus> {
+        lock(&self.process).as_mut()?.try_wait().ok().flatten()
+    }
+
+    fn reap(&self) -> io::Result<ExitStatus> {
+        let mut child = lock(&self.process).take().expect("single renderer reader");
+        if let Ok(Some(status)) = child.try_wait() {
+            return Ok(status);
+        }
+        let _ = self.stop_request.set("reader_cleanup");
+        let _ = child.kill();
+        child.wait()
+    }
+}
+
+fn native_exit(status: ExitStatus) -> String {
+    // Windows 的异常码可能被标准库解释为负数，同时保留原始位模式。
+    match status.code() {
+        Some(code) => format!("{code} (0x{:08X})", code as u32),
+        None => status.to_string(),
     }
 }
 
 impl Drop for ChildHandle {
     fn drop(&mut self) {
         // 启动读线程失败时也必须收回已经创建的子进程。
-        if let Some(mut child) = lock(&self.0).take() {
+        if let Some(mut child) = lock(&self.process).take() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -45,9 +85,12 @@ struct Outgoing {
 
 impl Outgoing {
     fn send(&self, cmd: Command) -> bool {
-        if self.queue.try_send(cmd).is_err() {
+        if let Err(error) = self.queue.try_send(cmd) {
             // 控制消息有顺序依赖。发生背压时不能静默跳过命令或无限积压。
-            self.child.stop();
+            self.child.stop(match error {
+                mpsc::TrySendError::Full(_) => "queue_full",
+                mpsc::TrySendError::Disconnected(_) => "writer_disconnected",
+            });
             return false;
         }
         true
@@ -112,16 +155,17 @@ impl Remote {
             prefs: prefs.clone(),
             graphical: *graphical,
         };
-        let mut child = Launch::new(executable)
-            .arg(ROLE)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
+        let mut child = verve_page::memory::spawn_renderer(
+            Launch::new(executable)
+                .arg(ROLE)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit()),
+        )?;
         let pid = child.id();
         let mut input = child.stdin.take().expect("piped renderer input");
         let output = child.stdout.take().expect("piped renderer output");
-        let child = Arc::new(ChildHandle(Mutex::new(Some(child))));
+        let child = Arc::new(ChildHandle::new(child));
         let (queue, commands) = mpsc::sync_channel(1024);
         let out = Arc::new(Outgoing {
             queue,
@@ -156,17 +200,24 @@ impl Remote {
                     Err(mpsc::RecvTimeoutError::Timeout)
                 )
             {
+                if let Some(child) = writer_child.upgrade() {
+                    let _ = child.stop_request.set("previous_timeout");
+                }
                 return;
             }
+            let mut stage = "boot_write";
             let result = pipe::write(&mut input, &boot).and_then(|()| {
+                stage = "greeting_wait";
                 started
                     .recv_timeout(Duration::from_secs(15))
                     .map_err(|_| invalid("renderer did not start"))?;
+                stage = "command_write";
                 for cmd in commands {
                     pipe::write(&mut input, &cmd)?;
                 }
                 // 释放最后一个发送端即正常退役。即使 JS 停滞也有独立控制线程接收 EOF。
                 drop(input);
+                stage = "exit_timeout";
                 if matches!(
                     started.recv_timeout(Duration::from_secs(5)),
                     Err(mpsc::RecvTimeoutError::Timeout)
@@ -178,12 +229,13 @@ impl Remote {
             if result.is_err()
                 && let Some(child) = writer_child.upgrade()
             {
-                child.stop();
+                child.stop(stage);
             }
         })?;
         thread("electron-renderer-read", move || {
             let mut reason = GoneReason::LaunchFailed;
             let outcome = reader.receive(BufReader::new(output), &mut reason, &ready);
+            let mut pending_exit = false;
             if let Some(hub) = reader.hub.upgrade()
                 && let Some(slot) = hub.slot(contents)
             {
@@ -191,14 +243,30 @@ impl Remote {
                     && slot.generation() == generation
                     && reader.out.strong_count() > 0
                 {
-                    crate::log::stderr!("electron: renderer {contents}/{generation}: {error}");
+                    // 输出管道可能先于进程句柄关闭。仅异常断开时在独立读线程
+                    // 给原生退出状态一次短暂的到达机会，不在 UI 线程或持锁等待。
+                    let status = child.status().or_else(|| {
+                        std::thread::sleep(Duration::from_millis(5));
+                        child.status()
+                    });
+                    pending_exit = status.is_none();
+                    let native = status.map(native_exit).unwrap_or_else(|| "pending".into());
+                    pipe::trace_line(format_args!(
+                        "electron: renderer {contents}/{generation}: {error} pid={pid} reason={reason:?} stop_request={} native_exit={native}",
+                        child.source()
+                    ));
                 }
                 slot.disconnected(generation, reason);
             }
-            child.stop();
-            let reap = lock(&child.0).take();
-            if let Some(mut process) = reap {
-                let _ = process.wait();
+            let result = child.reap();
+            if pending_exit || result.is_err() {
+                let native = result
+                    .map(native_exit)
+                    .unwrap_or_else(|e| format!("wait_failed({e})"));
+                pipe::trace_line(format_args!(
+                    "electron: renderer {contents}/{generation} reaped pid={pid} stop_request={} native_exit={native}",
+                    child.source()
+                ));
             }
             drop(ready);
             drop(finished);
@@ -214,7 +282,7 @@ impl Remote {
     }
 
     pub(in crate::hub) fn abort(self) {
-        self.out.child.stop();
+        self.out.child.stop("force_crash");
     }
 
     pub(in crate::hub) fn retire(self) -> mpsc::Receiver<()> {
@@ -248,7 +316,7 @@ impl Remote {
         let mut ports = Vec::new();
         if let ToRenderer::Post { ports: ends, .. } = &mut value {
             let Ok(ids) = self.ports.export(std::mem::take(ends)) else {
-                self.out.child.stop();
+                self.out.child.stop("port_export");
                 return;
             };
             ports = ids;
@@ -287,8 +355,12 @@ impl Reader {
         *reason = GoneReason::Crashed;
         ready.send(()).map_err(|_| invalid("writer stopped"))?;
         let mut decoder = Decoder::default();
+        let trace_frames = pipe::frame_trace();
+        let mut seq = 0_u64;
         loop {
             let event = pipe::read(&mut stream)?;
+            let received = (trace_frames && matches!(&event, Event::Frame(_)))
+                .then(|| (pipe::wall_us(), Instant::now()));
             let Some(out) = self.out.upgrade() else {
                 // 关页后仍需排空已在传输的内容，让文档正常退出。
                 continue;
@@ -305,26 +377,27 @@ impl Reader {
             match event {
                 Event::Ready(_) => return Err(invalid("duplicate renderer greeting")),
                 Event::Frame(frame) => {
-                    slot.received(self.generation, decoder.decode(*frame)?);
-                    hub.wake();
+                    // 增量必须逐帧解码，只有通知可以合并。
+                    let view = decoder.receive(frame)?;
+                    let decoded = received.map(|_| Instant::now());
+                    let wake = slot.received(self.generation, view);
+                    if wake {
+                        hub.wake();
+                    }
+                    if let (Some((recv_us, started)), Some(decoded)) = (received, decoded) {
+                        seq += 1;
+                        let notify_us = decoded.elapsed().as_micros();
+                        pipe::trace_line(format_args!(
+                            "verve_electron_host pid={} seq={seq} recv_us={recv_us} decode_us={} notify_us={notify_us} wake={wake}",
+                            self.pid,
+                            (decoded - started).as_micros()
+                        ));
+                    }
                 }
                 Event::Hidden(applied) => {
-                    slot.received(
-                        self.generation,
-                        crate::msg::RendererView {
-                            applied,
-                            update: None,
-                            wants_frame: false,
-                            gliding: Vec::new(),
-                            ime_rect: None,
-                            drop_effect: None,
-                            display_list: None,
-                            images: Default::default(),
-                            videos: Default::default(),
-                            open_select: None,
-                        },
-                    );
-                    hub.wake();
+                    if slot.received(self.generation, decoder.hidden_view(applied)) {
+                        hub.wake();
+                    }
                 }
                 Event::Session(query) => {
                     out.send(Command::Session(start::answer(&hub, &self.prefs, query)?));
@@ -398,5 +471,66 @@ impl Reader {
             _ => {}
         }
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_exit_and_first_stop_request_survive_cleanup() {
+        // 正常退出和阻塞两个子测试进程，均不启动 UI 或页面。
+        const EXIT: &str = "renderer-test-exit-37";
+        const BLOCK: &str = "renderer-test-block";
+        if std::env::args_os().any(|arg| arg == EXIT) {
+            std::process::exit(37);
+        }
+        if std::env::args_os().any(|arg| arg == BLOCK) {
+            use std::io::Read;
+            let _ = io::stdin().read_exact(&mut [0]);
+            return;
+        }
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::native_exit_and_first_stop_request_survive_cleanup");
+        let spawn = |marker: &str| {
+            Launch::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--skip", marker])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let natural = ChildHandle::new(spawn(EXIT));
+        let started = Instant::now();
+        while natural.status().is_none() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        natural.stop("command_write");
+        assert_eq!(native_exit(natural.reap().unwrap()), "37 (0x00000025)");
+        assert_eq!(natural.source(), "none");
+
+        let child = Arc::new(ChildHandle::new(spawn(BLOCK)));
+        let (queue, _receiver) = mpsc::sync_channel(0);
+        let out = Outgoing {
+            queue,
+            child: Arc::clone(&child),
+        };
+        assert!(!out.send(Command::Sync(None)));
+        child.stop("force_crash");
+        assert!(!child.reap().unwrap().success());
+        assert_eq!(child.source(), "queue_full");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_exception_preserves_the_native_bits() {
+        use std::os::windows::process::ExitStatusExt;
+
+        assert_eq!(
+            native_exit(ExitStatus::from_raw(0xC000_0005)),
+            "-1073741819 (0xC0000005)"
+        );
     }
 }

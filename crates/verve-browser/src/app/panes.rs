@@ -6,7 +6,7 @@ use super::BrowserWindow;
 use crate::page_guest::TabAction;
 use crate::shell::components::{Component, Dock};
 use crate::shell::layout::{FRAME_PAD, TOP_FRAME_HEIGHT};
-use crate::shell::navigation::StatusPill;
+use crate::shell::navigation::{Navigation, StatusPill};
 pub(super) use crate::shell::panes::Swipe;
 use crate::shell::panes::{PEEK_CONTENT_RADIUS, PEEK_HEADER, PEEK_INSET, PEEK_RADIUS, PeekLayout};
 use crate::ui::chrome::{DraggedTab, render_status_pill};
@@ -336,10 +336,10 @@ impl BrowserWindow {
                 );
             }
             TabAction::Peek { url } if !self.interaction_blocked() => {
+                self.exit_active_fullscreen(window, cx);
                 if self.peek_parent().is_some() {
-                    self.navigate_active(&url, window, cx);
+                    self.navigate(Navigation::Link(&url), window, cx);
                 } else {
-                    self.exit_active_fullscreen(window, cx);
                     if index != self.active {
                         self.activate(index, window, cx);
                     }

@@ -1173,13 +1173,17 @@ impl From<&str> for JsString {
         }
         // Non-ASCII but still Latin1-encodable (U+0080..=U+00FF): chars map 1-to-1 to u8.
         if s.chars().all(|c| c as u32 <= 0xFF) {
-            let bytes: Vec<u8> = s.chars().map(|c| c as u8).collect();
-            let js_str = JsStr::latin1(&bytes);
-            return StaticJsStrings::get_string(&js_str)
-                .unwrap_or_else(|| JsString::from_slice_skip_interning(js_str));
+            let mut bytes = Latin1JsStringBuilder::with_capacity(s.chars().count());
+            bytes.extend(s.chars().map(|c| c as u8));
+            return StaticJsStrings::get_string(&JsStr::latin1(bytes.as_slice()))
+                // SAFETY: 上面已逐字符验证均在 Latin-1 范围内。
+                .unwrap_or_else(|| unsafe { bytes.build_as_latin1() });
         }
-        let s = s.encode_utf16().collect::<Vec<_>>();
-        JsString::from_slice_skip_interning(JsStr::utf16(&s[..]))
+        // Function.prototype.toString 可能一次转换整段多语言源码。按实际码元数
+        // 在最终字符串中编码，避免临时 Vec 反复扩容和向最终缓冲区复制。
+        let mut units = Utf16JsStringBuilder::with_capacity(s.encode_utf16().count());
+        units.extend(s.encode_utf16());
+        units.build()
     }
 }
 

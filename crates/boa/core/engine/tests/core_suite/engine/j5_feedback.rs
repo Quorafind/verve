@@ -179,6 +179,60 @@ fn closures_from_same_site_share_feedback_cell_and_vector_across_moving_gc() {
 }
 
 #[test]
+fn native_call_feedback_drops_incompatible_receiver_targets() {
+    let context = &mut Context::default();
+    disable_eager_t2(context);
+    eval(
+        context,
+        indoc! {r#"
+            function nativeFirst(f) { return f.call(null, -2.5); }
+            function jsFirst(f) { return f.call(null, -2.5); }
+            function mixed(f) { return f.call(null, -2.5); }
+            function a(x) { return x + 1; }
+            function b(x) { return x - 1; }
+            for (let i = 0; i < 12; ++i) {
+                nativeFirst(Math.abs);
+                jsFirst(a);
+                mixed(a);
+            }
+            mixed(b);
+        "#},
+    );
+    let receiver = |context: &mut Context, name: &str| {
+        let vector = function_feedback_vector(context, name);
+        let sfi = FeedbackVector::sfi_cell(vector).expect("function SFI");
+        let meta = SharedFunctionInfo::from_cell(sfi)
+            .feedback_metadata_cell()
+            .expect("feedback metadata");
+        let slot = (0..FeedbackMetadata::cell_slot_count(meta))
+            .find(|&i| FeedbackMetadata::cell_slot_kind(meta, i) == Some(FeedbackSlotKind::Call))
+            .expect("call slot") as u32;
+        assert_eq!(
+            FeedbackVector::call_feedback(vector, slot).0,
+            call_state::MONOMORPHIC_FN
+        );
+        FeedbackVector::call_receiver_feedback(vector, slot)
+    };
+    assert_eq!(
+        receiver(context, "nativeFirst").0,
+        call_state::MONOMORPHIC_FN
+    );
+    assert_eq!(receiver(context, "jsFirst").0, call_state::MONOMORPHIC_SFI);
+    assert_eq!(receiver(context, "mixed").0, call_state::POLYMORPHIC);
+    eval(
+        context,
+        "if (nativeFirst(Math.floor) !== -3 || jsFirst(Math.abs) !== 2.5 ||
+             mixed(Math.ceil) !== -2) throw Error('wrong receiver');",
+    );
+    for name in ["nativeFirst", "jsFirst", "mixed"] {
+        assert_eq!(
+            receiver(context, name),
+            (call_state::UNINITIALIZED, [None; 3])
+        );
+    }
+}
+
+#[test]
 fn call_feedback_transitions_monomorphic_fn_to_sfi_to_megamorphic_and_clears_weak_targets() {
     let context = &mut Context::default();
     disable_eager_t2(context);

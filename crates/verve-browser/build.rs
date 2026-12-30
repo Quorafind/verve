@@ -9,10 +9,14 @@ fn main() {
     // 原生 Rune 窗口初始化时，未优化的布局与合成调用链会耗尽 MSVC 默认的 1 MiB。
     // RUST_MIN_STACK 只作用于新线程。这里只增加主线程的虚拟地址预留，仍按需提交内存。
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        #[cfg(all(feature = "renderer-process", any(feature = "gpui", feature = "rune")))]
+        println!("cargo:rerun-if-changed=build/window_imports.rs");
         #[cfg(feature = "rune")]
         println!("cargo:rustc-link-arg-bin=verve-browser-rune=/STACK:8388608");
-        #[cfg(feature = "renderer-process")]
-        delay_window_imports();
+        #[cfg(all(feature = "renderer-process", feature = "gpui"))]
+        window_imports::delay_window_imports("verve-browser");
+        #[cfg(all(feature = "renderer-process", feature = "rune"))]
+        window_imports::delay_window_imports("verve-browser-rune");
         // 子进程各有自己的系统堆。允许支持的 Windows 合并小分配并回收空闲段。
         #[cfg(all(feature = "renderer-process", feature = "rune", not(feature = "gpui")))]
         {
@@ -92,42 +96,13 @@ fn version_numbers(version: &str) -> String {
     parts.join(",")
 }
 
-// 浏览器和渲染角色复用同一个 exe。把只在窗口、图形设备或外设首次使用时
-// 才需要的 Windows 库交给 MSVC 的延迟导入机制，避免每个子进程都初始化。
 #[cfg(all(
     windows,
     feature = "renderer-process",
-    any(feature = "gpui", feature = "rune", feature = "devtools")
+    any(feature = "gpui", feature = "rune")
 ))]
-fn delay_window_imports() {
-    let common = [
-        "opengl32", "setupapi", "propsys", "shell32", "dwmapi", "uxtheme", "shlwapi", "imm32",
-        // 网络和证书处理集中在宿主。子进程实际使用这些 API 时才加载对应库。
-        "oleaut32", "winhttp", "crypt32", "bcrypt", "psapi", "ws2_32",
-    ];
-    let configure = |bin: &str, extra: &[&str]| {
-        println!("cargo:rustc-link-arg-bin={bin}=delayimp.lib");
-        for library in common.iter().chain(extra) {
-            println!("cargo:rustc-link-arg-bin={bin}=/DELAYLOAD:{library}.dll");
-        }
-    };
-    if cfg!(feature = "rune") {
-        configure("verve-browser-rune", &["iphlpapi"]);
-    }
-    if cfg!(feature = "gpui") {
-        configure(
-            "verve-browser",
-            &[
-                "dxgi",
-                "d3d11",
-                "dcomp",
-                "uiautomationcore",
-                "windowscodecs",
-                "winmm",
-            ],
-        );
-    }
-}
+#[path = "build/window_imports.rs"]
+mod window_imports;
 
 #[cfg(not(all(windows, any(feature = "gpui", feature = "rune", feature = "devtools"))))]
 fn main() {}

@@ -146,6 +146,7 @@ fn run_inner(
     hub.show_inspector_in_window();
     hub.set_shell(Arc::new(Port {
         inbox: inbox.clone(),
+        hub: Arc::downgrade(&hub),
     }));
     if let Some(program) = early {
         hub.start_isolate(program);
@@ -278,6 +279,7 @@ fn file_of(url: &str) -> Option<std::path::PathBuf> {
 /// them, and the OS thread is woken to take them.
 struct Port {
     inbox: Inbox,
+    hub: std::sync::Weak<Hub>,
 }
 
 impl ShellPort for Port {
@@ -291,6 +293,19 @@ impl ShellPort for Port {
 
     fn wake(&self) {
         self.inbox.wake();
+    }
+
+    fn capture_page_async(
+        &self,
+        contents: verve_electron::ids::ContentsId,
+        rect: Option<verve_electron::hub::CaptureRect>,
+        reply: verve_electron::hub::CaptureReply,
+    ) -> Result<(), verve_electron::hub::CaptureReply> {
+        if let Some(hub) = self.hub.upgrade() {
+            self.inbox
+                .capture(contents, hub.page_generation(contents), rect, reply);
+        }
+        Ok(())
     }
 
     fn capture_page(
@@ -325,6 +340,7 @@ mod tests {
                 let (wake, _woken) = async_channel::bounded(1);
                 hub.set_shell(std::sync::Arc::new(super::Port {
                     inbox: super::Inbox::new(wake),
+                    hub: std::sync::Arc::downgrade(&hub),
                 }));
                 let mut runtime = verve::Runtime::new();
                 verve_electron::api::install(&mut runtime, hub);

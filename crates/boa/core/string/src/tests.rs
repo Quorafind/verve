@@ -24,6 +24,43 @@ const fn ascii_to_utf16<const LEN: usize>(ascii: &[u8; LEN]) -> [u16; LEN] {
 }
 
 #[test]
+fn latin1_builder_and_pool_agree_across_page_and_size_boundaries() {
+    use crate::{Latin1, SequenceString};
+
+    let header = size_of::<SequenceString<Latin1>>();
+    for boundary in [4096, 8192, 262_144] {
+        for size in [boundary - 16, boundary, boundary + 1, boundary + 17] {
+            let len = size - header;
+            let layout = SequenceString::<Latin1>::storage_layout(len).unwrap();
+            let mut builder = Latin1JsStringBuilder::with_capacity(len);
+            assert_eq!(header + builder.capacity(), layout.size());
+            if (4096..=262_144).contains(&size) {
+                assert_eq!(layout.size(), size.next_multiple_of(4096));
+            }
+            builder.extend(std::iter::repeat_n(b'x', len));
+            let value = builder.build().unwrap();
+            assert_eq!(value.len(), len);
+            assert!(value.iter().all(|c| c == u16::from(b'x')));
+        }
+    }
+}
+
+#[test]
+fn multilingual_function_source_keeps_code_units_across_alignment_boundaries() {
+    for prefix in ["é", "éÿ", "文", "📚", "é文📚"] {
+        for tail in 0..16 {
+            let source = format!("function f() {{ /*{prefix}{}*/ }}", "x".repeat(tail));
+            let value = JsString::from(source.as_str());
+            assert!(value.iter().eq(source.encode_utf16()));
+            assert_eq!(value.as_str().is_latin1(), prefix.chars().all(|c| c <= 'ÿ'));
+        }
+    }
+    let large = "function f() { /*中文𝄞ë*/ }".repeat(8192);
+    let value = JsString::from(large.as_str());
+    assert!(value.iter().eq(large.encode_utf16()));
+}
+
+#[test]
 fn empty() {
     let s = StaticJsStrings::EMPTY_STRING;
     assert_eq!(&s, &[]);

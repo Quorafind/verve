@@ -345,17 +345,7 @@ impl Module {
         let path = src.path().map(Path::to_path_buf);
         let realm = realm.unwrap_or_else(|| context.realm().clone());
 
-        let mut parser = Parser::new(src);
-        parser.set_identifier(context.next_parser_identifier());
-        parser.set_lazy_preparse(true);
-        let (module, source) =
-            parser.parse_module_with_lazy_source(realm.scope(), context.interner_mut())?;
-
-        let source_text = match source {
-            Some(source) => SourceText::new(source),
-            None => SourceText::from_utf8(parser.utf8_source().unwrap_or("")),
-        };
-        let src = SourceTextModule::new(module, context.interner(), source_text, path.clone());
+        let src = Self::parse_source_text(src, &realm, context)?;
 
         let module = Self {
             inner: RootedBox::new_in(
@@ -374,6 +364,45 @@ impl Module {
             return module.through_code_cache(context);
         }
         Ok(module)
+    }
+
+    fn parse_source_text<R: ReadChar>(
+        src: Source<'_, R>,
+        realm: &Realm,
+        context: &mut Context,
+    ) -> JsResult<SourceTextModule> {
+        let path = src.path();
+        let mut parser = Parser::new(src);
+        // 模块总是严格模式。保持模块未链接，沿用现有依赖加载、链接和求值流程。
+        #[cfg(feature = "oxc-direct")]
+        if context.oxc_direct()
+            && let Some(text) = parser.utf8_source()
+        {
+            let source = SourceText::from_utf8(text);
+            let (code, compiled) = crate::bytecompiler::direct::module(
+                text,
+                source.clone(),
+                path.map(Path::to_path_buf),
+                realm.scope().clone(),
+                context,
+            )?;
+            context.record_oxc_compilation(true);
+            return Ok(SourceTextModule::from_compiled(code, compiled, source));
+        }
+        parser.set_identifier(context.next_parser_identifier());
+        parser.set_lazy_preparse(true);
+        let (module, source) =
+            parser.parse_module_with_lazy_source(realm.scope(), context.interner_mut())?;
+        let source_text = match source {
+            Some(source) => SourceText::new(source),
+            None => SourceText::from_utf8(parser.utf8_source().unwrap_or("")),
+        };
+        Ok(SourceTextModule::new(
+            module,
+            context.interner(),
+            source_text,
+            path.map(Path::to_path_buf),
+        ))
     }
 
     /// The module written down and read back, as [`Module::code_cache`] and

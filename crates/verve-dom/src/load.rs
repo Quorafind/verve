@@ -16,6 +16,7 @@ use web_time::Instant;
 use boa_engine::object::builtins::JsFunction;
 use url::Url;
 use verve::ImportMap;
+use verve::browser_net::RequestSource;
 
 use crate::html::{Step, StreamParser};
 use crate::{Document, FontFaceId, FontOutcome, Request};
@@ -28,6 +29,7 @@ mod handlers;
 mod modules;
 mod net;
 mod preload;
+mod requests;
 mod script;
 mod sheets;
 mod svg;
@@ -37,19 +39,28 @@ pub(crate) use frame_parse::{begin as begin_frame, begin_xml as begin_xml_frame,
 pub use frame_tree::FrameEvent;
 pub(crate) use frame_tree::FrameNumbers;
 pub(crate) use frames::go as frame_go;
+pub(crate) use frames::go_from as frame_go_from;
 pub(crate) use frames::mime_essence;
 pub(crate) use frames::navigate as navigate_frame;
 pub(crate) use frames::shown as frame_shown;
+pub(crate) use requests::is_load_request;
 pub(crate) use sheets::link_has_sheet;
 
 pub(crate) fn is_xml_mime(mime: Option<&str>) -> bool {
     frames::Kind::of(mime) == frames::Kind::Xml
 }
-/// Attribute mutation hook for event handler attributes (`on*`) and `<link>` loading attributes.
+/// Attribute mutation hook for event handlers and resource loading attributes.
 pub(crate) fn attribute(context: &mut boa_engine::Context, node: crate::dom::NodeId, name: &str) {
     handlers::attribute(context, node, name);
     if matches!(name, "href" | "rel" | "media" | "disabled" | "as" | "title") {
         sheets::attribute_changed(context, node, name);
+    }
+    if name == "loading" {
+        let state = crate::state::shared(context);
+        let mut state = state.borrow_mut();
+        if state.images.nodes.contains_key(&node) {
+            crate::canvas::sync_image(&mut state, node);
+        }
     }
 }
 pub(crate) use net::{
@@ -284,7 +295,7 @@ pub(crate) enum Wait {
     /// A `<link>`'s stylesheet or style preload fetch.
     Sheet {
         node: crate::dom::NodeId,
-        blocking: bool,
+        blocking: sheets::SheetBlock,
         blocks_load: bool,
         url: String,
         cors: CorsMode,
@@ -308,8 +319,9 @@ pub(crate) enum Wait {
 
 impl Wait {
     /// Whether `load` waits for it.
-    fn holds_load(&self) -> bool {
+    fn holds_load(&self, images: &crate::canvas::ImageStore) -> bool {
         match self {
+            Wait::Image(url) => images.blocks_load(url),
             Wait::Fetch(..) | Wait::Callback(_) | Wait::Preload(_) => false,
             #[cfg(feature = "web-worker")]
             Wait::Worker(..) => false,
@@ -375,36 +387,6 @@ pub(crate) fn install_worker_source(runtime: &mut verve::Runtime, state: &crate:
             }
         }),
     }));
-}
-
-/// What a worker's script fetch comes to: the text and final URL, when the answer is a success
-/// (a status of 200 to 299) and, for `SameOrigin` fetches, its final address after any redirect
-/// has the document's origin; else why not. `Classic` (`importScripts()`) is fetched `no-cors`
-/// and allows cross-origin addresses and redirects.
-#[cfg(feature = "web-worker")]
-fn worker_script(
-    state: &crate::Shared,
-    requested: &Url,
-    kind: verve::WorkerScriptKind,
-    result: LoadResult,
-) -> Result<verve::FetchedWorkerScript, String> {
-    let bytes = result.body.map_err(|error| error.description)?;
-    if !(200..300).contains(&result.status) {
-        return Err(format!("HTTP status {}", result.status));
-    }
-    if kind == verve::WorkerScriptKind::SameOrigin {
-        let state = state.borrow();
-        if !state.schemes.same_origin(&result.url, requested) {
-            return Err(format!(
-                "the script was redirected to {}, which is of another origin",
-                result.url
-            ));
-        }
-    }
-    Ok(verve::FetchedWorkerScript {
-        text: String::from_utf8_lossy(&bytes).into_owned(),
-        url: Some(result.url),
-    })
 }
 
 /// How far the page's markup has gone.
@@ -656,7 +638,17 @@ impl Document {
     /// arrives, runs its scripts in HTML's order. Progress comes back through
     /// [`Document::take_load_events`].
     pub fn navigate_initial(&self, runtime: &mut verve::Runtime, url: &str) {
-        self.navigate_initial_with(runtime, url, |_| {});
+        self.navigate_initial_from(runtime, url, RequestSource::default());
+    }
+
+    /// 由宿主提供导航发起方。目标文档尚未加载，不能用它自身的地址推断来源。
+    pub fn navigate_initial_from(
+        &self,
+        runtime: &mut verve::Runtime,
+        url: &str,
+        source: RequestSource,
+    ) {
+        self.navigate(runtime, url, source, |_| {});
     }
 
     /// [`Document::navigate_initial`], running `before` once the document is loading
@@ -668,17 +660,22 @@ impl Document {
         url: &str,
         before: impl FnOnce(&mut verve::Runtime),
     ) {
+        self.navigate(runtime, url, RequestSource::default(), before);
+    }
+
+    fn navigate(
+        &self,
+        runtime: &mut verve::Runtime,
+        url: &str,
+        source: RequestSource,
+        before: impl FnOnce(&mut verve::Runtime),
+    ) {
         let Ok(parsed) = Url::parse(url) else {
             return self.fail(url, -300, "ERR_INVALID_URL");
         };
         self.start_load(runtime, &parsed);
         before(runtime);
-        net::start(
-            runtime.context(),
-            parsed,
-            Destination::Document,
-            Wait::Document,
-        );
+        net::start_document(runtime.context(), parsed, source);
         self.pump_loads(runtime);
     }
 
@@ -938,16 +935,6 @@ impl Document {
         self.state.borrow().load.resume
     }
 
-    /// Dispatches any newly queued image/font load requests (e.g. discovered during layout's
-    /// `sync_images`) immediately without waiting for the next isolate tick.
-    pub fn route_load_requests(&self, runtime: &mut verve::Runtime) -> bool {
-        let pending = {
-            let state = self.state.borrow();
-            state.load.active && state.requests.iter().any(is_load_request)
-        };
-        pending && self.route_requests(runtime)
-    }
-
     /// Takes what has arrived and moves the page on as far as it can go. Answers whether
     /// anything happened. The embedder calls it on its beat, and while [`Document::is_loading`].
     pub fn pump_loads(&self, runtime: &mut verve::Runtime) -> bool {
@@ -995,102 +982,6 @@ impl Document {
                 self.state.borrow_mut().load.resume = true;
                 return true;
             }
-        }
-    }
-
-    /// The images, fonts, worker scripts, dynamic module imports, and preloads the page asked for
-    /// are fetched through the loader.
-    fn route_requests(&self, runtime: &mut verve::Runtime) -> bool {
-        let (wanted, dyn_imports, preloads) = {
-            let mut state = self.state.borrow_mut();
-            (
-                std::mem::take(&mut state.load.wanted),
-                std::mem::take(&mut state.load.dyn_imports),
-                std::mem::take(&mut state.load.module_preloads),
-            )
-        };
-        let mut did = !wanted.is_empty() || !dyn_imports.is_empty() || !preloads.is_empty();
-        #[cfg(feature = "web-worker")]
-        {
-            let scripts = std::mem::take(&mut self.state.borrow_mut().load.workers);
-            did |= !scripts.is_empty();
-            for (url, kind, script) in scripts {
-                let requested = url.clone();
-                net::start(
-                    runtime.context(),
-                    url,
-                    Destination::Script,
-                    Wait::Worker(requested, kind, script),
-                );
-            }
-        }
-        for (url, id) in dyn_imports {
-            modules::begin_dynamic(runtime.context(), url, id);
-        }
-        for (node, url) in preloads {
-            modules::preload(runtime.context(), node, url);
-        }
-        for (url, wait) in wanted {
-            net::start(runtime.context(), url, Destination::Style, wait);
-        }
-        let asked: Vec<Request> = {
-            let mut state = self.state.borrow_mut();
-            let (asked, kept) = std::mem::take(&mut state.requests)
-                .into_iter()
-                .partition(|r| matches!(r, Request::Image(_) | Request::LoadFont { .. }));
-            state.requests = kept;
-            asked
-        };
-        did |= !asked.is_empty();
-        for request in asked {
-            let base = self.state.borrow().base_url();
-            match request {
-                Request::Image(url) => match Url::parse(&url) {
-                    Ok(parsed) => {
-                        let (cors, client) = self.image_cors(&url);
-                        crate::img_trace::net_img_start(&url);
-                        net::start_as(
-                            runtime.context(),
-                            (parsed, Destination::Image),
-                            Vec::new(),
-                            (cors, client),
-                            Wait::Image(url),
-                        );
-                    }
-                    Err(_) => self.fail_image(runtime, &url),
-                },
-                // A font is always fetched `cors`, as the CSS Fonts standard says.
-                Request::LoadFont { face, url } => match base.join(&url) {
-                    Ok(parsed) => net::start_as(
-                        runtime.context(),
-                        (parsed, Destination::Font),
-                        Vec::new(),
-                        (CorsMode::Cors { credentials: false }, None),
-                        Wait::Font(face),
-                    ),
-                    Err(_) => self.settle_font(runtime, face, FontOutcome::Failed),
-                },
-                _ => {}
-            }
-        }
-        did
-    }
-
-    /// How the image at `url` is fetched: `cors` when an `<img>` naming it has `crossorigin`,
-    /// and then its pixels do not taint a canvas once the server allows it.
-    fn image_cors(&self, url: &str) -> (CorsMode, Option<crate::dom::NodeId>) {
-        let mut state = self.state.borrow_mut();
-        let asking = state.images.nodes.iter().find_map(|(node, img)| {
-            let attribute = state.dom.get_attr(*node, "crossorigin");
-            (img.url.as_deref() == Some(url) && attribute.is_some())
-                .then(|| (*node, CorsMode::of_attribute(attribute.as_deref())))
-        });
-        match asking {
-            Some((node, cors)) => {
-                state.images.cors.insert(url.to_owned());
-                (cors, Some(node))
-            }
-            None => (CorsMode::NoCors, None),
         }
     }
 
@@ -1196,9 +1087,12 @@ impl Document {
             },
             Wait::Fetch(resolve, reject) => net::answer(runtime, resolve, reject, result),
             #[cfg(feature = "web-worker")]
-            Wait::Worker(requested, kind, script) => {
-                script(worker_script(&self.state, &requested, kind, result))
-            }
+            Wait::Worker(requested, kind, script) => script(requests::worker_script(
+                &self.state,
+                &requested,
+                kind,
+                result,
+            )),
             Wait::Callback(done) => done(result),
             Wait::Preload(key) => {
                 preload::arrived(self, runtime, key, net::Received { result, origin })
@@ -1411,6 +1305,7 @@ impl Document {
         let notices = std::mem::take(&mut self.state.borrow_mut().load.notices);
         for (node, kind) in notices {
             script::fire_on(runtime.context(), node, kind);
+            crate::canvas::release_image(runtime.context(), node);
             did = true;
         }
         did
@@ -1540,7 +1435,7 @@ impl Document {
         true
     }
 
-    /// `complete` and `load`: when every subresource and every script is in.
+    /// `complete` and `load`: when all blocking resources and scripts are in.
     fn complete(&self, runtime: &mut verve::Runtime) -> bool {
         let done = {
             let state = self.state.borrow();
@@ -1551,11 +1446,14 @@ impl Document {
                 && load.pending_xml_scripts.is_empty()
                 && load.frame_parses.is_empty()
                 && load.notices.is_empty()
-                && !load.waiting.values().any(Wait::holds_load)
+                // DOMContentLoaded 处理器可能刚排入普通图片，下一轮才会送到加载器。
+                && !state.requests.iter().any(|request|
+                    matches!(request, Request::Image(url) if state.images.blocks_load(url)))
+                && !load.waiting.values().any(|wait| wait.holds_load(&state.images))
                 && !load
                     .preloads
                     .values()
-                    .any(preload::PreloadEntry::holds_load)
+                    .any(|entry| entry.holds_load(&state.images))
         };
         if !done {
             return false;
@@ -1563,7 +1461,10 @@ impl Document {
         {
             let mut state = self.state.borrow_mut();
             state.load.ready = Ready::Complete;
-            state.load.preloads.clear();
+            state
+                .load
+                .preloads
+                .retain(|key, entry| entry.keep_after_load(key.destination));
         }
         let context = runtime.context();
         script::fire_on_document(context, "readystatechange", false);
@@ -1584,10 +1485,4 @@ fn decode(decoder: &mut encoding_rs::Decoder, bytes: &[u8], last: bool) -> Strin
     // With that much room, the decoder reads all of `bytes`.
     let _ = decoder.decode_to_string(bytes, &mut text, last);
     text
-}
-
-/// Whether `request` is one the loader answers (a picture or a font), which the next pump asks
-/// for.
-pub(crate) fn is_load_request(request: &Request) -> bool {
-    matches!(request, Request::Image(_) | Request::LoadFont { .. })
 }

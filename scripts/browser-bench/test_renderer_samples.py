@@ -14,6 +14,24 @@ import renderer_samples as samples
 
 
 class SampleTests(unittest.TestCase):
+    def test_host_counters_follow_job_boundaries_without_replacing_job_totals(self):
+        rows = [(40, (10000, 6000), None), (40, (20000, 9000), None), (20, (31000, 11000), None)]
+        host = [(5000, 4000), (9000, 8000), (10000, 8000)]
+        trace = samples.report(rows, [(1, 1), (2, 2)], 0, 0, host_cpu=host)
+        samples.finish(trace, dict(cpu_ms=5.1, user_ms=3.7, kernel_ms=1.4))
+        stages = [*trace["visits"], trace["tail"]]
+        self.assertEqual([row["host_cpu_ms"] for row in stages], [0.9, 0.8, 0.1])
+        self.assertEqual([row["host_user_ms"] for row in stages], [0.5, 0.4, 0.1])
+        self.assertEqual([row["host_kernel_ms"] for row in stages], [0.4, 0.4, 0.0])
+        self.assertEqual([row["kernel_ms"] for row in stages], [0.6, 0.3, 0.5])
+        for incomplete in [None, host[:-1], [host[0], (9000, 3999), host[-1]]]:
+            row = samples.report(rows, [(1, 1), (2, 2)], 0, 0, host_cpu=incomplete)["visits"][1]
+            self.assertIsNone(row["host_cpu_ms"])
+            self.assertEqual(row["cpu_ms"], 1.3)
+        partial = samples.report(rows, [(1, 1)], 0, 0, host_cpu=host)
+        self.assertIsNone(partial["visits"][1]["host_cpu_ms"])
+        self.assertIsNone(partial["tail"]["host_cpu_ms"])
+
     def test_markers_need_complete_lines_and_exact_prefix(self):
         stream = io.BytesIO()
         reader = samples.markers(stream)
@@ -237,6 +255,8 @@ time.sleep(.18)
             for stage in [*result["visits"], result["tail"]]:
                 self.assertTrue(stage["available"])
                 self.assertGreaterEqual(stage["cpu_ms"], 0)
+                self.assertGreaterEqual(stage["host_cpu_ms"], 0)
+                self.assertAlmostEqual(stage["host_cpu_ms"], stage["host_user_ms"] + stage["host_kernel_ms"])
                 self.assertGreater(stage["samples"], 0)
                 self.assertGreater(stage["peak_private_bytes"], 0)
 

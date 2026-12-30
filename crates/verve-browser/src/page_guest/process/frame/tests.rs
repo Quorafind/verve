@@ -87,6 +87,79 @@ fn wire(frame: &Frame) -> Frame {
 }
 
 #[test]
+fn repeat_packet_keeps_the_clock_and_input_credit_without_a_new_snapshot() {
+    use super::super::wire::{SHORT_OUTPUT, ToHost, encode_output, read};
+    let mut source = page();
+    source.open_select = None;
+    let mut again = ack(&source);
+    again.applied = u64::MAX;
+    again.wants_frame = true;
+    let mut encoder = Encoder::default();
+    let mut decoder = Decoder::default();
+    let frame = encoder.encode(source, Some(&Glyphs), false).unwrap();
+    let initial = decoder.receive(frame.into_packet()).unwrap();
+    let frame = encoder.encode(again, Some(&Glyphs), false).unwrap();
+    let full_size = postcard::experimental::serialized_size(&frame).unwrap();
+    let packet = frame.into_packet();
+    assert!(matches!(packet, FramePacket::Repeat { .. }));
+    assert!(postcard::experimental::serialized_size(&packet).unwrap() < full_size);
+    let mut scratch = [0; SHORT_OUTPUT];
+    let data = encode_output(&ToHost::Frame(packet), &mut scratch).unwrap();
+    assert!(matches!(data, std::borrow::Cow::Borrowed(_)));
+    let ToHost::Frame(packet) = read::<ToHost>(&mut &data[..]).unwrap() else {
+        panic!("missing repeat");
+    };
+    let next = decoder.receive(packet).unwrap();
+    assert!(next.update.is_none() && next.wants_frame);
+    assert_eq!(next.applied, u64::MAX);
+    assert!(Arc::ptr_eq(&next.images, &initial.images));
+    assert!(Arc::ptr_eq(
+        &next.display_list.unwrap(),
+        &initial.display_list.unwrap()
+    ));
+    let revision = u64::MAX;
+    let repeat = || FramePacket::Repeat {
+        applied: 9,
+        wants_frame: false,
+        revision: Some(revision),
+        scale: 1.,
+    };
+    let revised = decoder.receive(repeat()).unwrap();
+    assert_eq!(revised.update.unwrap().snapshot.revision, revision);
+    decoder.reset();
+    assert!(decoder.receive(repeat()).is_err());
+}
+
+#[test]
+fn repeat_must_not_eat_interaction_changes_or_new_pixels() {
+    let source = page();
+    let second = ack(&source);
+    let node = source.open_select.unwrap();
+    let mut encoder = Encoder::default();
+    let first = encoder.encode(source, Some(&Glyphs), false).unwrap();
+    assert!(matches!(first.into_packet(), FramePacket::Update(_)));
+    let mut next = encoder.encode(second, Some(&Glyphs), false).unwrap();
+    assert!(next.can_repeat());
+    next.open_select = Some(node);
+    assert!(!next.can_repeat());
+    next.open_select = None;
+    next.drop_effect = Some(DropEffect::Copy);
+    assert!(!next.can_repeat());
+    next.drop_effect = None;
+    next.ime_rect = Some(Rect::new(0., 0., 1., 2.));
+    assert!(!next.can_repeat());
+    next.ime_rect = None;
+    next.gliding.push(node);
+    assert!(!next.can_repeat());
+    next.gliding.clear();
+    next.hits = Some(Arc::default());
+    assert!(!next.can_repeat());
+    next.hits = None;
+    next.full = true;
+    assert!(!next.can_repeat());
+}
+
+#[test]
 fn inspection_captures_only_the_requested_observed_frame() {
     use super::super::inspection::Inspector;
     let page = page();
@@ -233,6 +306,170 @@ fn projected_view_preserves_glyphs_popup_and_input_ack() {
 }
 
 #[test]
+fn trimming_paint_caches_keeps_the_last_frame_and_accepts_the_next_delta() {
+    struct Tracked(std::cell::Cell<bool>);
+    impl GlyphRaster for Tracked {
+        fn glyph(&self, font: FontKey, glyph: u32, size: f32) -> Option<Arc<GlyphMask>> {
+            Glyphs.glyph(font, glyph, size)
+        }
+
+        fn release_cached_glyphs(&self) {
+            self.0.set(true);
+        }
+    }
+
+    let glyphs = Tracked(std::cell::Cell::new(false));
+    let mut encoder = Encoder::transparent();
+    let mut decoder = Decoder::default();
+    let mut first = page();
+    first.open_select = None;
+    let mut changed = ack(&first);
+    first.display_list = Some(Arc::new(DisplayList::default()));
+    Arc::make_mut(changed.display_list.as_mut().unwrap()).revision = 1;
+    let unchanged = ack(&first);
+    let frame = encoder.encode(first, Some(&glyphs), false).unwrap();
+    let old = decoder.decode(wire(&frame)).unwrap();
+    assert!(encoder.damage.commands().is_some());
+    encoder.trim_paint_caches(Some(&glyphs));
+    assert!(glyphs.0.get());
+    assert!(encoder.damage.commands().is_none());
+
+    let frame = encoder.encode(unchanged, Some(&glyphs), false).unwrap();
+    assert!(!frame.full && frame.tiles.is_empty() && frame.hits.is_none());
+    let same = decoder.decode(wire(&frame)).unwrap();
+    assert!(Arc::ptr_eq(&old.images, &same.images));
+
+    let frame = encoder.encode(changed, Some(&glyphs), false).unwrap();
+    assert!(!frame.full && !frame.tiles.is_empty());
+    let view = decoder.decode(wire(&frame)).unwrap();
+    let list = view.display_list.unwrap();
+    let image = render_with(&list, &view.images, (520, 270), None, &|_| None).unwrap();
+    assert_eq!(red_pixels(image.data()), 12);
+}
+
+#[test]
+fn canvas_updates_reuse_visible_commands_until_scroll_or_resize() {
+    use verve_layout::{Cursor, ImageFrames, ImageKey, ObjectFit};
+
+    let mut source = page();
+    let id = source.open_select.take().unwrap();
+    let key = ImageKey(1);
+    let bounds = Rect::new(240., 20., 4., 4.);
+    source.display_list = Some(Arc::new(DisplayList {
+        revision: 1,
+        items: vec![
+            PaintItem::PushScroll { node: id },
+            PaintItem::Image {
+                node: id,
+                bounds,
+                clip: bounds,
+                image: key,
+                fit: ObjectFit::Fill,
+                frame: 0,
+            },
+            PaintItem::Hitbox {
+                node: id,
+                bounds,
+                cursor: Cursor::Pointer,
+                app_region: None,
+            },
+            PaintItem::PopScroll,
+        ]
+        .into(),
+        ..Default::default()
+    }));
+    let mut encoder = Encoder::default();
+    let mut decoder = Decoder::default();
+    let mut next = ack(&source);
+    let first = encoder.encode(source, Some(&Glyphs), false).unwrap();
+    decoder.decode(wire(&first)).unwrap();
+    let baseline = encoder.damage.commands().unwrap().as_ptr();
+    for blue in [20, 80] {
+        let pixels = Arc::new(ImageFrames {
+            width: 4,
+            height: 4,
+            frames: vec![(
+                Arc::from([blue, 25, 75, 255].repeat(16)),
+                std::time::Duration::ZERO,
+            )],
+            loops: 1,
+        });
+        next.images = Arc::new(ImageTable::new([(key, pixels.clone())].into()));
+        let frame = encoder.encode(ack(&next), Some(&Glyphs), false).unwrap();
+        assert_eq!(frame.tiles.len(), 1);
+        assert!(frame.hits.is_none());
+        assert_eq!(encoder.damage.commands().unwrap().as_ptr(), baseline);
+        let view = decoder.decode(wire(&frame)).unwrap();
+        let list = view.display_list.unwrap();
+        let image = render_with(&list, &view.images, (520, 270), None, &|_| None).unwrap();
+        let offset = (20 * 520 + 240) * 4;
+        assert_eq!(&image.data()[offset..offset + 4], &[75, 25, blue, 255]);
+        // 图像表换代但可见位图未换代。
+        next.images = Arc::new(ImageTable::new([(key, pixels)].into()));
+        let same = encoder.encode(ack(&next), Some(&Glyphs), false).unwrap();
+        assert!(same.tiles.is_empty() && same.hits.is_none());
+    }
+    let list = Arc::make_mut(next.display_list.as_mut().unwrap());
+    list.revision += 1;
+    list.scrolls.insert(id, [20., 0.]);
+    let scrolled = encoder.encode(ack(&next), Some(&Glyphs), false).unwrap();
+    assert!(scrolled.hits.is_some() && !scrolled.tiles.is_empty());
+    let view = decoder.decode(wire(&scrolled)).unwrap();
+    let list = view.display_list.unwrap();
+    assert_eq!(list.resolved_hitboxes(&|_| None)[0].bounds.x, 220.);
+    let image = render_with(&list, &view.images, (520, 270), None, &|_| None).unwrap();
+    for (x, expected) in [(220, [75, 25, 80, 255]), (240, [255; 4])] {
+        let offset = (20 * 520 + x) * 4;
+        assert_eq!(&image.data()[offset..offset + 4], &expected);
+    }
+    encoder.set_scale(2.);
+    let resized = encoder.encode(next, Some(&Glyphs), false).unwrap();
+    assert!(resized.full && resized.hits.is_some());
+    assert_eq!(resized.tiles.len(), 15);
+}
+
+#[test]
+fn unchanged_visible_hits_skip_replacement_but_keep_cursor_order_and_removals() {
+    use verve_layout::{Cursor, ResolvedHitbox};
+
+    let window = Rect::new(0., 0., 200., 100.);
+    let hit = |node, x| ResolvedHitbox {
+        node,
+        bounds: Rect::new(x, 5., 60., 20.),
+        cursor: Cursor::Pointer,
+        app_region: None,
+    };
+    let mut found = [hit(1, 10.), hit(2, 40.), hit(3, 250.)];
+    let first = Hit::capture(&found, &[], None, window, None).unwrap();
+    assert_eq!(first.len(), 2);
+    found[2].bounds.x += 15.;
+    assert!(Hit::capture(&found, &[], None, window, Some(&first)).is_none());
+    found[0].cursor = Cursor::Text;
+    let changed = Hit::capture(&found, &[], None, window, Some(&first)).unwrap();
+    assert!(matches!(
+        changed[0].item(),
+        PaintItem::Hitbox {
+            cursor: Cursor::Text,
+            ..
+        }
+    ));
+    found.swap(0, 1);
+    let reordered = Hit::capture(&found, &[], None, window, Some(&changed)).unwrap();
+    assert_eq!(reordered[1].node, 1);
+    assert!(Hit::capture(&found, &[], None, window, Some(&reordered)).is_none());
+    assert!(
+        Hit::capture(&[], &[], None, window, Some(&reordered))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        Hit::capture(&[], &[], None, window, None)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn input_only_update_keeps_the_visual_segment_and_old_hitboxes() {
     let mut encoder = Encoder::default();
     let mut decoder = Decoder::default();
@@ -315,20 +552,21 @@ fn large_frame_stream_preserves_tiles_and_stops_at_frame_boundary() {
     stamps.rgba = true;
     frame.tiles = stamps.diff_region(grid, &data, true, damage::Region::full(grid));
     let count = frame.tiles.len();
-    let message = ToHost::Frame(Box::new(frame));
+    let message = ToHost::Frame(frame.into_packet());
     let expected = super::super::wire::encode(&message).unwrap();
     let mut rgba = Vec::new();
     tiles::PACKS.set(0);
     write_pixels(&mut rgba, message).unwrap();
     assert_eq!(tiles::PACKS.get(), count);
     assert!(expected == rgba);
-    let ToHost::Frame(mut frame) = read::<ToHost>(&mut &rgba[..]).unwrap() else {
+    let ToHost::Frame(FramePacket::Update(mut frame)) = read::<ToHost>(&mut &rgba[..]).unwrap()
+    else {
         panic!("expected RGBA frame")
     };
     frame.tiles =
         Fingerprints::default().diff_region(grid, &data, true, damage::Region::full(grid));
     let count = frame.tiles.len();
-    let message = ToHost::Frame(frame);
+    let message = ToHost::Frame(FramePacket::Update(frame));
     let expected = super::super::wire::encode(&message).unwrap();
     let mut bytes = Vec::new();
     tiles::PACKS.set(0);
@@ -344,7 +582,7 @@ fn large_frame_stream_preserves_tiles_and_stops_at_frame_boundary() {
         panic!("expected frame")
     };
     assert_eq!(stream, [7, 9]);
-    let view = Decoder::default().decode(*frame).unwrap();
+    let view = Decoder::default().receive(frame).unwrap();
     let rendered = render_with(
         &view.display_list.unwrap(),
         &view.images,
@@ -369,6 +607,87 @@ fn oversized_lists_and_invalid_caret_do_not_reach_ui() {
     frame.gliding = vec![0; 65_537];
     let data = postcard::to_allocvec(&frame).unwrap();
     assert!(postcard::from_bytes::<Frame>(&data).is_err());
+}
+
+#[test]
+fn complex_frames_refresh_hits_and_pixels_independently_and_only_keep_small_unit_scale_baselines() {
+    use verve_layout::{Cursor, ImageFrames, ImageKey, ObjectFit, TransformItem};
+
+    let mut source = page();
+    let node = source.open_select.take().unwrap();
+    let key = ImageKey(123);
+    let bounds = Rect::new(20., 20., 4., 4.);
+    let list = |x| {
+        Arc::new(DisplayList {
+            revision: x,
+            items: vec![
+                PaintItem::PushTransform(Box::new(TransformItem {
+                    matrix: [1., 0., 0., 1., 5., 0.],
+                    scrolls: vec![],
+                    sticky: None,
+                })),
+                PaintItem::Image {
+                    node,
+                    bounds,
+                    clip: bounds,
+                    image: key,
+                    fit: ObjectFit::Fill,
+                    frame: 0,
+                },
+                PaintItem::PopTransform,
+                PaintItem::Hitbox {
+                    node,
+                    bounds: Rect::new(x as f32, 10., 20., 20.),
+                    cursor: Cursor::Pointer,
+                    app_region: None,
+                },
+            ]
+            .into(),
+            ..Default::default()
+        })
+    };
+    source.display_list = Some(list(1));
+    let mut next = ack(&source);
+    let mut encoder = Encoder::default();
+    let first = encoder.encode(source, Some(&Glyphs), false).unwrap();
+    assert!(first.full && encoder.scene.is_some() && encoder.damage.commands().is_none());
+    encoder.trim_paint_caches(Some(&Glyphs));
+    assert!(encoder.scene.is_some() && encoder.underlay.is_none());
+
+    next.display_list = Some(list(2));
+    let same = encoder.encode(ack(&next), Some(&Glyphs), false).unwrap();
+    assert!(same.tiles.is_empty() && same.hits.is_some());
+    assert_eq!(same.applied, next.applied + 1);
+    let pixels = Arc::new(ImageFrames {
+        width: 4,
+        height: 4,
+        frames: vec![(
+            Arc::from([0, 0, 255, 255].repeat(16)),
+            std::time::Duration::ZERO,
+        )],
+        loops: 1,
+    });
+    next.images = Arc::new(ImageTable::new([(key, pixels)].into()));
+    let decoded = encoder.encode(ack(&next), Some(&Glyphs), false).unwrap();
+    assert!(!decoded.tiles.is_empty());
+    // 图片表换代而命令未变时借用原基线。缺图、恢复和再次换代都要正确提交。
+    let loaded = next.images.clone();
+    next.images = Arc::new(ImageTable::default());
+    let removed = encoder.encode(ack(&next), Some(&Glyphs), false).unwrap();
+    assert!(!removed.tiles.is_empty());
+    next.images = loaded;
+    let restored = encoder.encode(ack(&next), Some(&Glyphs), false).unwrap();
+    assert!(!restored.tiles.is_empty());
+    let dark = encoder.encode(ack(&next), Some(&Glyphs), true).unwrap();
+    assert!(!dark.tiles.is_empty());
+    encoder.set_scale(1.5);
+    let scaled = encoder.encode(ack(&next), Some(&Glyphs), true).unwrap();
+    assert!(scaled.full && !scaled.tiles.is_empty());
+    encoder.trim_paint_caches(None);
+    assert!(encoder.scene.is_none());
+    next.display_list = Some(list(3));
+    let resumed = encoder.encode(next, Some(&Glyphs), true).unwrap();
+    assert!(resumed.hits.is_some() && resumed.tiles.is_empty() && encoder.scene.is_some());
 }
 
 #[test]

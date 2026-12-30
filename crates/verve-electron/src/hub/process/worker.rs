@@ -5,9 +5,9 @@ use std::fs::File;
 use std::io::{self, BufReader};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use verve_browser::page_guest::process::frame::Encoder;
+use verve_browser::page_guest::process::frame::{Encoder, FramePacket};
 use verve_browser::paint::screenshot::GlyphRaster;
 use verve_layout::TextMeasurer;
 
@@ -17,6 +17,7 @@ use super::{
 };
 use crate::hub::{Hub, lock};
 use crate::msg::{ContentsId, FromRenderer, RendererView, SyncReply, ToRenderer, ToRendererInput};
+use crate::renderer_guest::{TRACE_RESUME, trace_resume};
 
 type Fonts = (Arc<dyn TextMeasurer>, Arc<dyn GlyphRaster>);
 
@@ -29,13 +30,15 @@ pub fn worker_entry(fonts: impl FnOnce() -> Fonts) -> Option<ExitCode> {
     if args.next().is_some() {
         return Some(ExitCode::FAILURE);
     }
-    Some(match run(fonts) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            crate::log::stderr!("electron renderer: {error}");
-            ExitCode::FAILURE
-        }
-    })
+    Some(
+        match verve_page::memory::limit_renderer_process().and_then(|()| run(fonts)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                crate::log::stderr!("electron renderer: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    )
 }
 
 #[derive(Clone)]
@@ -43,7 +46,14 @@ struct Output(Arc<Mutex<File>>);
 
 impl Output {
     fn send(&self, event: Event) {
-        if let Err(error) = pipe::write(&mut *lock(&self.0), &event) {
+        let mut writer = lock(&self.0);
+        let sent = match &event {
+            Event::InputDone | Event::Hidden(_) | Event::Frame(FramePacket::Repeat { .. }) => {
+                pipe::write_short(&mut *writer, &event)
+            }
+            _ => pipe::write(&mut *writer, &event),
+        };
+        if let Err(error) = sent {
             // 宿主可能已经先退出。此时控制线程会从 EOF 开始收尾。
             if error.kind() == io::ErrorKind::BrokenPipe {
                 return;
@@ -61,13 +71,22 @@ struct Display {
     scale: f32,
 }
 
+struct Pending {
+    view: Option<RendererView>,
+    published: Option<Instant>,
+    display: Display,
+    trim: bool,
+}
+
 pub(in crate::hub) struct Worker {
     pub(in crate::hub) generation: u64,
     output: Output,
     ports: Ports,
     sync: Mutex<Option<SyncReply>>,
     display: Mutex<Display>,
-    pending: Mutex<(Option<RendererView>, Display)>,
+    pending: Mutex<Pending>,
+    trace_frames: bool,
+    background_throttling: bool,
     retired: Mutex<Option<mpsc::Sender<()>>>,
     wake: mpsc::SyncSender<()>,
 }
@@ -83,12 +102,14 @@ impl Worker {
     }
 
     pub(in crate::hub) fn publish(&self, mut view: RendererView) {
+        let published = self.trace_frames.then(Instant::now);
         // 缩放、主题和输入编号都取文档生成此帧时的值。
         let display = *lock(&self.display);
         view.applied = display.applied;
         let mut pending = lock(&self.pending);
-        pending.1 = display;
-        crate::hub::renderers::store_view(&mut pending.0, view);
+        pending.display = display;
+        pending.published = published;
+        crate::hub::renderers::store_view(&mut pending.view, view);
     }
 
     pub(in crate::hub) fn events(&self, events: Vec<FromRenderer>) {
@@ -156,6 +177,11 @@ impl Worker {
                     } else if !ports.is_empty() {
                         return Err(invalid("unexpected application ports"));
                     }
+                    if let ToRenderer::ExecuteJavaScript { call, .. } = &value
+                        && *TRACE_RESUME
+                    {
+                        trace_resume(contents, format_args!("stage=script_received call={call}"));
+                    }
                     // 保留同步 XHR 的 Lane 分流。子进程永不负责导航换代。
                     if hub.to_renderer(contents, value) {
                         return Err(invalid("multiple documents on one renderer connection"));
@@ -166,6 +192,16 @@ impl Worker {
                     person,
                     input,
                 } => {
+                    if let ToRendererInput::Visibility(visible) = &*input
+                        && *TRACE_RESUME
+                    {
+                        trace_resume(
+                            contents,
+                            format_args!(
+                                "stage=visibility_received visible={visible} serial={serial}"
+                            ),
+                        );
+                    }
                     let app = Arc::clone(hub);
                     hub.on_renderer(contents, move |guest| {
                         let worker = app.worker().expect("worker role");
@@ -179,6 +215,14 @@ impl Worker {
                             }
                             ToRendererInput::ColorScheme { dark } => {
                                 lock(&worker.display).dark = *dark
+                            }
+                            ToRendererInput::Visibility(drawn) if worker.background_throttling => {
+                                // 静态文档隐藏时可能不发布任何帧。单独唤醒绘制线程，
+                                // 若在消费前又显示则撤销清理，不改变原有发布与确认时序。
+                                lock(&worker.pending).trim = !*drawn;
+                                if !*drawn {
+                                    worker.wake();
+                                }
                             }
                             _ => {}
                         }
@@ -232,7 +276,14 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
         output: output.clone(),
         sync: Mutex::default(),
         display: Mutex::new(display),
-        pending: Mutex::new((None, display)),
+        pending: Mutex::new(Pending {
+            view: None,
+            published: None,
+            display,
+            trim: false,
+        }),
+        trace_frames: pipe::frame_trace(),
+        background_throttling: prefs.background_throttling,
         retired: Mutex::new(Some(retired)),
         wake,
     };
@@ -276,19 +327,46 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
 
     let mut encoder = Encoder::transparent();
     let worker = hub.worker().expect("worker role");
+    let mut seq = 0_u64;
     while signal.recv().is_ok() {
-        let (view, display) = {
+        let (view, display, trim, published) = {
             let mut pending = lock(&worker.pending);
-            (pending.0.take(), pending.1)
+            (
+                pending.view.take(),
+                pending.display,
+                std::mem::take(&mut pending.trim),
+                pending.published.take(),
+            )
         };
         if let Some(view) = view {
             if view.display_list.is_none() {
                 output.send(Event::Hidden(view.applied));
-                continue;
+            } else {
+                let started = published.map(|_| Instant::now());
+                encoder.set_scale(display.scale);
+                let frame = encoder.encode(view, glyphs.as_deref(), display.dark)?;
+                let event = Event::Frame(frame.into_packet());
+                let repeat = matches!(&event, Event::Frame(FramePacket::Repeat { .. }));
+                if let (Some(published), Some(started)) = (published, started) {
+                    seq += 1;
+                    let send_us = pipe::wall_us();
+                    let sending = Instant::now();
+                    output.send(event);
+                    let write_us = sending.elapsed().as_micros();
+                    pipe::trace_line(format_args!(
+                        "verve_electron_worker pid={} seq={seq} applied={} queue_us={} encode_us={} send_us={send_us} write_us={write_us} repeat={repeat}",
+                        std::process::id(),
+                        display.applied,
+                        (started - published).as_micros(),
+                        (sending - started).as_micros()
+                    ));
+                } else {
+                    output.send(event);
+                }
             }
-            encoder.set_scale(display.scale);
-            let frame = encoder.encode(view, glyphs.as_deref(), display.dark)?;
-            output.send(Event::Frame(Box::new(frame)));
+        }
+        if trim {
+            encoder.trim_paint_caches(glyphs.as_deref());
         }
     }
     Ok(())

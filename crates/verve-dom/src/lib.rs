@@ -91,6 +91,7 @@ use std::rc::Rc;
 use crate::fxhash::FxHashSet;
 
 use boa_engine::{Context, JsValue};
+use verve::browser_net::RequestSource;
 
 pub use clipboard::ClipboardData;
 pub use controls::file_input::FileRequest;
@@ -229,30 +230,37 @@ impl Document {
 
     /// What scripts asked of the window since this was last asked.
     pub fn take_requests(&self) -> Vec<Request> {
-        let mut state = self.state.borrow_mut();
-        let mut requests = std::mem::take(&mut state.requests);
-        if state.load.active {
-            // The pictures and fonts of a page that loads are the loader's: the next pump asks
-            // for them. Handed to the embedder here they would never be fetched.
-            let (loads, rest): (Vec<_>, Vec<_>) =
-                requests.into_iter().partition(load::is_load_request);
-            state.requests = loads;
-            requests = rest;
-        }
-        requests.retain(|request| {
-            if let Request::Submit(form) = request {
+        self.take_requests_as(|(request, _)| request)
+    }
+
+    /// 取出与 [`Self::take_requests`] 相同的一批请求，并附带发起时的来源。
+    /// 未提供来源的请求使用 [`RequestSource::default`]。两个接口消费同一队列。
+    pub fn take_requests_with_sources(&self) -> Vec<(Request, RequestSource)> {
+        self.take_requests_as(std::convert::identity)
+    }
+
+    fn take_requests_as<T>(&self, project: impl FnMut((Request, RequestSource)) -> T) -> Vec<T> {
+        let state = &mut *self.state.borrow_mut();
+        let loading = state.load.active;
+        // 加载器接手的图片和字体留在原队列中，等下一次 pump_loads。
+        state
+            .requests
+            .extract_if(|request| !loading || !load::is_load_request(request))
+            .filter(|(request, _)| {
+                let Request::Submit(form) = request else {
+                    return true;
+                };
                 if !state.dom.exists(*form) {
                     return false;
                 }
                 let action = state.dom.get_attr(*form, "action").unwrap_or_default();
-                return state
+                state
                     .url
                     .join(&action)
-                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
-            }
-            true
-        });
-        requests
+                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            })
+            .map(project)
+            .collect()
     }
 
     /// Whether `node` has a listener for any of `kinds` (`click`, `pointerdown`…): what makes a
@@ -435,13 +443,39 @@ impl Document {
     /// that reports boxes does it with them; a page whose layout is the provider's does it
     /// itself, after each turn.
     pub fn deliver_layout(&self, runtime: &mut verve::Runtime) {
+        self.deliver_layout_with_marks(runtime, || ());
+    }
+
+    /// 冷恢复诊断。返回延迟图片、布局观察者和微任务三段耗时（微秒）。
+    /// 第一段可包含图片可见性查询触发的同步布局。
+    #[doc(hidden)]
+    pub fn trace_resume_layout(&self, runtime: &mut verve::Runtime) -> [u128; 3] {
+        let start = web_time::Instant::now();
+        let (images, observers) = self.deliver_layout_with_marks(runtime, web_time::Instant::now);
+        [
+            (images - start).as_micros(),
+            (observers - images).as_micros(),
+            observers.elapsed().as_micros(),
+        ]
+    }
+
+    // 正常调用的空标记在单态化后消除，诊断与日常布局遵守同一交付顺序。
+    fn deliver_layout_with_marks<T>(
+        &self,
+        runtime: &mut verve::Runtime,
+        mark: impl Fn() -> T,
+    ) -> (T, T) {
+        self.resume_lazy_images();
+        let images = mark();
         let context = runtime.context();
         if bind::observers::watching_layout(context)
             && let Err(error) = bind::observers::deliver_layout(context)
         {
             verve::report(context, &error);
         }
+        let observers = mark();
         runtime.run_microtasks();
+        (images, observers)
     }
 
     /// The scrolling the drawer did (by the person, or for a [`Request::Scroll`]): each box's
@@ -502,16 +536,44 @@ impl Document {
     /// with `now`, and the resize and intersection observers hear what moved. Answers how many
     /// callbacks ran.
     pub fn frame(&self, runtime: &mut verve::Runtime, now: f64) -> usize {
+        self.frame_with_marks(runtime, now, || ()).0
+    }
+
+    /// 可见帧诊断。按事件与动画、帧回调、延迟图片、观察者及后续微任务分段。
+    #[doc(hidden)]
+    pub fn trace_frame(&self, runtime: &mut verve::Runtime, now: f64) -> (usize, [u128; 4]) {
+        let start = web_time::Instant::now();
+        let (ran, animations, callbacks, images) =
+            self.frame_with_marks(runtime, now, web_time::Instant::now);
+        (
+            ran,
+            [
+                (animations - start).as_micros(),
+                (callbacks - animations).as_micros(),
+                (images - callbacks).as_micros(),
+                images.elapsed().as_micros(),
+            ],
+        )
+    }
+
+    fn frame_with_marks<T>(
+        &self,
+        runtime: &mut verve::Runtime,
+        now: f64,
+        mark: impl Fn() -> T,
+    ) -> (usize, T, T, T) {
         let context = runtime.context();
         canvas::flush_events(context);
         // Animations are brought to the frame, and tell what happened, before the callbacks of
         // the frame run: a callback reads the values it will be drawn with.
-        animation::advance(context, now);
+        animation::advance::<false>(context, now);
         runtime.run_microtasks();
+        let animations = mark();
         let ran = bind::window::run_frame(runtime.context(), now);
         runtime.run_microtasks();
-        self.deliver_layout(runtime);
-        ran
+        let callbacks = mark();
+        let (images, _) = self.deliver_layout_with_marks(runtime, mark);
+        (ran, animations, callbacks, images)
     }
 
     /// Whether `requestAnimationFrame` callbacks are waiting, or something is still moving in
@@ -526,6 +588,11 @@ impl Document {
     pub fn sweep(&self, runtime: &mut verve::Runtime) -> usize {
         runtime.run_microtasks();
         runtime.collect_garbage();
+        self.sweep_after_gc(runtime)
+    }
+
+    /// 先由 Boa 更新弱引用，随后只检查 DOM 可达性，不再重复遍历整个 JS 堆。
+    fn sweep_after_gc(&self, runtime: &mut verve::Runtime) -> usize {
         {
             let mut state = self.state.borrow_mut();
             state.mse.prune_dead();
@@ -673,9 +740,16 @@ impl Document {
             view.cached_snapshot = None;
             view.computed.release_scratch_memo();
         }
-        let _ = self.sweep(runtime);
-        dom::release_selector_cache();
+        runtime.run_microtasks();
+        // Boa 在空闲完整 GC 标记时解除 JIT 和反馈缓存引用。若仍有脚本帧，
+        // Boa 会跳过空闲清理，此时按常规路径回收后才能检查脱离文档的节点。
+        let before = runtime.context().heap().stats().full_collections;
         runtime.release_idle_caches();
+        if runtime.context().heap().stats().full_collections == before {
+            runtime.collect_garbage();
+        }
+        self.sweep_after_gc(runtime);
+        dom::release_selector_cache();
     }
 }
 
@@ -709,6 +783,39 @@ mod tests {
     }
 
     #[test]
+    fn hibernation_keeps_detached_nodes_until_the_last_strong_reference_is_gone() {
+        on_big_stack(|| {
+            let mut runtime = verve::Runtime::new();
+            let doc = crate::install(&mut runtime, crate::Options::default()).expect("install dom");
+            runtime
+                .eval(
+                    r#"
+                    document.body.innerHTML = '<div><span>a</span><span>b</span></div>';
+                    globalThis.list = document.querySelectorAll('span');
+                    globalThis.kept = list[0];
+                    kept.draft = '未保存';
+                    globalThis.weak = new WeakRef(kept);
+                    kept.parentNode.remove();
+                    "#,
+                )
+                .expect("detach draft");
+            doc.release_transient_caches(&mut runtime);
+            let live = runtime
+                .eval("weak.deref() === kept && kept.draft === '未保存' && list[1].textContent === 'b'")
+                .expect("read detached draft");
+            assert_eq!(verve::print(&live), "true");
+            runtime
+                .eval("delete globalThis.kept; delete globalThis.list;")
+                .expect("drop strong references");
+            doc.release_transient_caches(&mut runtime);
+            let dead = runtime
+                .eval("weak.deref() === undefined")
+                .expect("read weak");
+            assert_eq!(verve::print(&dead), "true");
+        });
+    }
+
+    #[test]
     fn idle_release_preserves_selectors_styles_and_live_nodes() {
         on_big_stack(|| {
             let mut runtime = verve::Runtime::new();
@@ -729,7 +836,10 @@ mod tests {
             let held = crate::dom::parse_selector_cached(selector).expect("parse selector");
             assert_eq!(old.styles.get(node, "width"), Some("17px"));
 
+            let before = runtime.context().heap().stats().full_collections;
             doc.release_transient_caches(&mut runtime);
+            let delta = runtime.context().heap().stats().full_collections - before;
+            assert!((1..=2).contains(&delta), "休眠时完整 GC 次数为 {delta}");
             doc.release_transient_caches(&mut runtime);
             let rebuilt = crate::dom::parse_selector_cached(selector).expect("reparse selector");
             assert!(!std::sync::Arc::ptr_eq(&held, &rebuilt));
@@ -745,6 +855,77 @@ mod tests {
                 .expect("reuse node and update style");
             assert_eq!(verve::print(&result), "true/23px");
             assert_eq!(old.styles.get(node, "width"), Some("17px"));
+        });
+    }
+
+    #[test]
+    fn clean_layout_after_hibernation_does_not_rebuild_the_selector_index() {
+        on_big_stack(|| {
+            let mut runtime = verve::Runtime::new();
+            let doc = crate::install(&mut runtime, crate::Options::default()).expect("install dom");
+            runtime
+                .eval("document.head.innerHTML = '<style>body {width:17px}</style>'")
+                .expect("stylesheet");
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+            let measured = calls.clone();
+            doc.set_layout_provider(Some(Box::new(move |_| {
+                measured.set(measured.get() + 1);
+                crate::Layout::default()
+            })));
+            doc.ensure_layout();
+            let before = doc.update().snapshot;
+            let body = before.dom.query(before.dom.document, "body").expect("body");
+            assert_eq!(before.styles.get(body, "width"), Some("17px"));
+            assert!(doc.state.borrow().styler.is_some());
+
+            doc.set_visibility(&mut runtime, true);
+            doc.forget_layout();
+            doc.release_transient_caches(&mut runtime);
+            assert!(doc.state.borrow().styler.is_none());
+            doc.set_visibility(&mut runtime, false);
+            doc.ensure_layout();
+            doc.ensure_layout();
+            assert_eq!(calls.get(), 2, "initial layout and one rebuild");
+            assert_eq!(
+                doc.update().snapshot.styles.get(body, "width"),
+                Some("17px")
+            );
+            assert!(doc.state.borrow().styler.is_none());
+        });
+    }
+
+    #[test]
+    fn stylesheet_and_dom_edits_after_hibernation_rebuild_the_selector_index() {
+        on_big_stack(|| {
+            let mut runtime = verve::Runtime::new();
+            let doc = crate::install(&mut runtime, crate::Options::default()).expect("install dom");
+            runtime
+                .eval("document.head.innerHTML = '<style>body {width:17px} .wide {width:45px}</style>'")
+                .expect("stylesheet");
+            let before = doc.update().snapshot;
+            let body = before.dom.query(before.dom.document, "body").expect("body");
+            doc.set_visibility(&mut runtime, true);
+            doc.release_transient_caches(&mut runtime);
+            // CSSOM 的修改没有替换 <style> 文本，仍必须在判断级联是否过期前读取。
+            runtime
+                .eval("document.head.firstChild.sheet.insertRule('body {width:32px}', 2)")
+                .expect("insert rule");
+            let changed = doc.update().snapshot;
+            assert_eq!(changed.styles.get(body, "width"), Some("32px"));
+            assert!(doc.state.borrow().styler.is_some());
+            assert!(doc.restyle_disagreements().is_empty());
+
+            doc.release_transient_caches(&mut runtime);
+            runtime
+                .eval("document.body.className = 'wide'")
+                .expect("change class");
+            doc.set_visibility(&mut runtime, false);
+            assert_eq!(
+                doc.update().snapshot.styles.get(body, "width"),
+                Some("45px")
+            );
+            assert!(doc.restyle_disagreements().is_empty());
+            assert_eq!(before.styles.get(body, "width"), Some("17px"));
         });
     }
 

@@ -351,6 +351,36 @@ impl GraphCtx {
                 self.set_reg(dst, v, ty);
             }
             Instruction::This { dst } => self.emit_this_load(dst),
+            Instruction::ValueNotNullOrUndefined { src } => {
+                // 解构允许字符串、数字等原始值。仅空值在检查指令处退出，
+                // 让解释器抛出原始异常，不重放此前的 getter 或默认表达式。
+                let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+                let input = self.reg_val(src);
+                let check_null = self.b.create_block();
+                let pass = self.b.create_block();
+                let failed = self.b.create_block();
+                for (constant, next) in [(ConstVal::Undefined, check_null), (ConstVal::Null, pass)]
+                {
+                    let sentinel = self.c_val(constant);
+                    let is_nullish = self
+                        .b
+                        .emit_val(Op::CmpTaggedIdentity(input, sentinel), None);
+                    self.b.terminate(Terminator::Branch {
+                        cond: is_nullish,
+                        then_target: failed,
+                        then_args: Vec::new(),
+                        else_target: next,
+                        else_args: Vec::new(),
+                    });
+                    self.b.switch_to_block(next);
+                }
+                self.b.switch_to_block(failed);
+                self.b.terminate(Terminator::Deopt {
+                    fs,
+                    reason: DeoptReason::GuardFail,
+                });
+                self.b.switch_to_block(pass);
+            }
             Instruction::GetFunctionObject { function_object } => {
                 if self.frame.inline_is_ctor {
                     self.emit_inlined_ctor_get_fn_obj(function_object)?;

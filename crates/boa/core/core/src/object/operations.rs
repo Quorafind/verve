@@ -10,6 +10,7 @@ use crate::{
     },
     context::intrinsics::{StandardConstructor, StandardConstructors},
     error::JsNativeError,
+    heap::TracedValue,
     native_function::{
         NativeFunctionObject, call_native_direct, construct_native_direct, is_native_function_call,
         is_native_function_construct,
@@ -491,8 +492,14 @@ impl JsObject {
             return res;
         }
 
-        context.vm.stack.push(this.clone()); // this
-        context.vm.stack.push(self.clone()); // func
+        context
+            .vm
+            .stack
+            .push_raw(TracedValue::from_js_value_ref(this));
+        context
+            .vm
+            .stack
+            .push_raw(TracedValue::from_cell_ptr(self.cell_ptr()));
         let argument_count = args.len();
         context.vm.stack.calling_convention_push_arguments(args);
 

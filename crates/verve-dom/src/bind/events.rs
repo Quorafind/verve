@@ -7,7 +7,10 @@
 //! length of its dispatch it is `window.event`, as React reads it to tell how urgent an update
 //! is.
 
-use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
+use boa_engine::{
+    Context, JsObject, JsResult, JsStr, JsString, JsValue, js_string,
+    native_function::NativeFunctionPointer, string::StaticString,
+};
 use verve::dom_events::FieldDefault as F;
 use verve::native::{self, arg, arg_text, js_text, type_error};
 
@@ -1106,14 +1109,18 @@ fn follow_link(
     let parsed = shared(context).borrow().parse_url_for(link, &href);
     let target = read_dom(context, |dom| dom.get_attr(link, "target")).unwrap_or_default();
     // A link in a frame's document takes that frame (or its parent's, for `_parent`) along.
-    let frame = read_dom(context, |dom| {
-        let own = dom.iframe_host(dom.node_document(link));
-        match target.trim().to_ascii_lowercase().as_str() {
+    let (doc, frame) = read_dom(context, |dom| {
+        let doc = dom.node_document(link);
+        let own = dom.iframe_host(doc);
+        let frame = match target.trim().to_ascii_lowercase().as_str() {
             "" | "_self" => own,
             "_parent" => own.and_then(|host| dom.iframe_host(dom.node_document(host))),
             _ => None,
-        }
+        };
+        (doc, frame)
     });
+    // 跳至父窗口、顶层窗口或新窗口时，来源仍是链接所在文档。
+    let source = super::window::navigation_source(context, doc, input.is_some());
     let download = read_dom(context, |dom| dom.get_attr(link, "download"));
     if download.is_none()
         && let Ok(url) = &parsed
@@ -1129,14 +1136,15 @@ fn follow_link(
                 .as_ref()
                 .is_some_and(|filter| filter(&state.url, url, modifiers))
             {
-                state.requests.push(crate::Request::Preview {
+                let preview = crate::Request::Preview {
                     url: url.to_string(),
-                });
+                };
+                state.requests.push_from(preview, source);
                 return Ok(());
             }
         }
         if let Some(iframe) = frame {
-            crate::load::frame_go(context, iframe, url.clone());
+            crate::load::frame_go_from(context, iframe, url.clone(), link, input.is_some());
             return Ok(());
         }
     }
@@ -1149,9 +1157,9 @@ fn follow_link(
         };
         shared(context).borrow_mut().requests.push(request);
     } else if super::window::opens_elsewhere(&target) {
-        super::window::open_window(context, &resolved, &target)?;
+        super::window::open_window(context, &resolved, &target, source);
     } else {
-        super::window::navigate(context, &resolved, false)?;
+        super::window::navigate_from(context, &resolved, false, source)?;
     }
     Ok(())
 }
@@ -1207,20 +1215,32 @@ pub fn submit(context: &mut Context, form: NodeId, submitter: Option<NodeId>) ->
     Ok(())
 }
 
-// 编译期固定事件名，省去每个访问器捕获的字符串和闭包对象。
-// 每个原型仍由 extend_prototype 创建各自的 JS getter 和 setter。
+// 多个原型、世界与进程共用只读名称。JS 函数和属性描述符仍逐个原型创建。
+struct Handler {
+    key: StaticString,
+    get: (StaticString, NativeFunctionPointer),
+    set: (StaticString, NativeFunctionPointer),
+}
+
+const fn event_key(name: &'static str) -> StaticString {
+    assert!(name.is_ascii());
+    StaticString::new(JsStr::latin1(name.as_bytes()))
+}
+
 macro_rules! handler_events {
     ($($kind:literal),+ $(,)?) => {
-        &[$((
-            concat!("on", $kind),
-            Some(|this, _, cx| verve::dom_events::handler_getter(this, $kind, cx)),
-            Some(|this, args, cx| verve::dom_events::handler_setter(this, args, $kind, cx)),
-        )),+]
+        &[$(Handler {
+            key: event_key(concat!("on", $kind)),
+            get: (event_key(concat!("get on", $kind)),
+                |this, _, cx| verve::dom_events::handler_getter(this, $kind, cx)),
+            set: (event_key(concat!("set on", $kind)),
+                |this, args, cx| verve::dom_events::handler_setter(this, args, $kind, cx)),
+        }),+]
     };
 }
 
 /// The events with an `on…` property on elements, the document and the window.
-const HANDLER_EVENTS: &[super::Accessor] = handler_events![
+static HANDLER_EVENTS: &[Handler] = handler_events![
     "abort",
     "animationcancel",
     "animationend",
@@ -1325,7 +1345,7 @@ const HANDLER_EVENTS: &[super::Accessor] = handler_events![
 ];
 
 /// What the window has beyond the elements' handlers.
-const WINDOW_EVENTS: &[super::Accessor] = handler_events![
+static WINDOW_EVENTS: &[Handler] = handler_events![
     "afterprint",
     "beforeprint",
     "beforeunload",
@@ -1344,17 +1364,38 @@ const WINDOW_EVENTS: &[super::Accessor] = handler_events![
     "unload",
 ];
 
+static DOCUMENT_EVENTS: &[Handler] = handler_events!["freeze", "resume"];
+
+fn install_on(
+    context: &mut Context,
+    prototype: &JsObject,
+    handlers: &'static [Handler],
+) -> JsResult<()> {
+    for Handler { key, get, set } in handlers {
+        let getter = native::function_with_name(context, JsString::from_static(&get.0), 0, get.1);
+        let setter = native::function_with_name(context, JsString::from_static(&set.0), 1, set.1);
+        super::define_accessor(
+            context,
+            prototype,
+            JsString::from_static(key),
+            Some(getter),
+            Some(setter),
+        )?;
+    }
+    Ok(())
+}
+
 /// Puts the handler properties on the element and document prototypes and the window.
 pub fn install_handlers(context: &mut Context) -> JsResult<()> {
     for owner in ["HTMLElement", "SVGElement", "MathMLElement", "Document"] {
         let prototype = crate::state::class_prototype(context, owner);
-        super::extend_prototype(context, &prototype, &[], HANDLER_EVENTS)?;
+        install_on(context, &prototype, HANDLER_EVENTS)?;
     }
     let document = crate::state::class_prototype(context, "Document");
-    super::extend_prototype(context, &document, &[], handler_events!["freeze", "resume"])?;
+    install_on(context, &document, DOCUMENT_EVENTS)?;
     let window = crate::state::class_prototype(context, "Window");
-    super::extend_prototype(context, &window, &[], HANDLER_EVENTS)?;
-    super::extend_prototype(context, &window, &[], WINDOW_EVENTS)?;
+    install_on(context, &window, HANDLER_EVENTS)?;
+    install_on(context, &window, WINDOW_EVENTS)?;
     let _ = MODIFIERS;
     let _ = NodeKind::Fragment;
     Ok(())

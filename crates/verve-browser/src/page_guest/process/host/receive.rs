@@ -1,5 +1,5 @@
 //! 按文档代次独占一个收件箱，所有服务和解码状态随连接一起销毁。
-use std::io::{self, Read};
+use std::io::{self, BufRead};
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 
@@ -110,7 +110,7 @@ impl Inbox {
         }
     }
 
-    pub(super) fn read(&mut self, link: &Connection, mut output: impl Read) -> io::Result<()> {
+    pub(super) fn read(&mut self, link: &Connection, mut output: impl BufRead) -> io::Result<()> {
         while !link.stopped.load(Ordering::Acquire) {
             let message = wire::read::<ToHost>(&mut output)?;
             if link.stopped.load(Ordering::Acquire) {
@@ -144,7 +144,7 @@ impl Inbox {
                     if matches!(self.mode, Mode::Check { .. }) {
                         return Err(invalid("unexpected renderer frame"));
                     }
-                    let view = self.decoder.decode(*frame)?;
+                    let view = self.decoder.receive(frame)?;
                     link.publish(|incoming| incoming.push_frame(view))?;
                 }
                 ToHost::Hidden => self.decoder.reset(),

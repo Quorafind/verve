@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use verve_layout::{HeadlessMeasurer, TextMeasurer};
+use verve_layout::{
+    FaceDescriptors, FontKey, FontMetrics, FontRequest, HeadlessMeasurer, ShapedRun, TextMeasurer,
+};
 
 use std::sync::atomic::Ordering;
 
@@ -32,6 +34,35 @@ impl Hub {
         self.measurer_taken.store(true, Ordering::Release);
         lock(&self.measurer)
             .clone()
-            .unwrap_or_else(|| Arc::new(HeadlessMeasurer))
+            .unwrap_or_else(|| Arc::new(ElectronHeadless))
+    }
+}
+
+/// Electron 无窗口时沿用等宽字形，按默认 Arial 的 13⅓px 字号、15px 行框
+/// 估算垂直度量，让表单控件和同字体的行内文本使用同一条基线。
+struct ElectronHeadless;
+
+impl TextMeasurer for ElectronHeadless {
+    fn for_page(self: Arc<Self>) -> Arc<dyn TextMeasurer> {
+        self
+    }
+
+    fn resolve(&self, families: &[String], request: FontRequest) -> FontKey {
+        HeadlessMeasurer.resolve(families, request)
+    }
+
+    fn metrics(&self, font: FontKey, size: f32) -> FontMetrics {
+        let mut metrics = HeadlessMeasurer.metrics(font, size);
+        metrics.ascent *= 1.125;
+        metrics.descent *= 1.125;
+        metrics
+    }
+
+    fn shape(&self, text: &str, font: FontKey, size: f32) -> Arc<ShapedRun> {
+        HeadlessMeasurer.shape(text, font, size)
+    }
+
+    fn add_face(&self, family: &str, face: &FaceDescriptors, bytes: Arc<[u8]>) -> bool {
+        HeadlessMeasurer.add_face(family, face, bytes)
     }
 }

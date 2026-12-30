@@ -23,7 +23,18 @@ use crate::{
 use boa_interner::{Interner, Sym, ToInternedString};
 use num_bigint::BigInt;
 
-use super::Expression;
+use super::{Expression, Identifier, RESERVED_IDENTIFIERS_STRICT};
+
+/// 只检查解构写入的标识符。属性名、计算键和成员访问不受此限制。
+fn pattern_identifier(ident: Identifier, strict: bool) -> Option<Identifier> {
+    if strict
+        && (matches!(ident.sym(), Sym::EVAL | Sym::ARGUMENTS)
+            || RESERVED_IDENTIFIERS_STRICT.contains(&ident.sym()))
+    {
+        return None;
+    }
+    Some(ident)
+}
 
 /// Literals represent values in ECMAScript.
 ///
@@ -324,6 +335,67 @@ impl ToInternedString for LiteralKind {
             Self::Bool(v) => v.to_string(),
             Self::Null => "null".to_owned(),
             Self::Undefined => "undefined".to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod pattern_tests {
+    use super::{ArrayLiteral, Interner, ObjectLiteral, PropertyDefinition, Span, Sym};
+    use crate::{
+        Position,
+        expression::{
+            Identifier, Spread,
+            operator::assign::{Assign, AssignOp, AssignTarget},
+        },
+        pattern::ObjectPatternElement,
+        property::PropertyName,
+    };
+
+    #[test]
+    fn computed_key_with_default_checks_the_target_only() {
+        let span = Span::from(Position::new(1, 1));
+        let target = Identifier::new(Interner::default().get_or_intern("value"), span);
+        let key = PropertyName::Computed(Identifier::new(Sym::EVAL, span).into());
+        let init = Assign::new(
+            AssignOp::Assign,
+            AssignTarget::Identifier(target),
+            target.into(),
+        );
+        let object = ObjectLiteral::new(
+            [PropertyDefinition::Property(key.clone(), init.into())],
+            span,
+        );
+        let pattern = object.to_pattern(true).expect("valid computed key");
+        assert!(matches!(
+            pattern.bindings(),
+            [ObjectPatternElement::SingleName { ident, name, default_init: Some(_) }]
+                if *ident == target && *name == key
+        ));
+    }
+
+    #[test]
+    fn strict_pattern_targets_include_aliases_and_rest() {
+        let span = Span::from(Position::new(1, 1));
+        let key = PropertyName::Literal(Identifier::new(Sym::STATIC, span));
+        for symbol in [Sym::EVAL, Sym::ARGUMENTS, Sym::LET] {
+            let id = Identifier::new(symbol, span);
+            for property in [
+                PropertyDefinition::Property(key.clone(), id.into()),
+                PropertyDefinition::SpreadObject(id.into()),
+            ] {
+                let object = ObjectLiteral::new([property], span);
+                assert!(object.to_pattern(false).is_some());
+                assert!(object.to_pattern(true).is_none());
+            }
+            for item in [
+                crate::Expression::Identifier(id),
+                Spread::new(id.into(), span).into(),
+            ] {
+                let array = ArrayLiteral::new([Some(item)], false, span);
+                assert!(array.to_pattern(false).is_some());
+                assert!(array.to_pattern(true).is_none());
+            }
         }
     }
 }

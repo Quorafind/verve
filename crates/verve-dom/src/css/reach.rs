@@ -146,6 +146,8 @@ pub(super) enum RootMode {
 /// What a change reaches: the roots to work out again.
 #[derive(Default)]
 struct Reached {
+    previous_misses: [Option<NodeId>; 2],
+    misses: [Option<NodeId>; 2],
     /// Worked out with everything below.
     whole: Vec<NodeId>,
     /// Worked out alone, and below only if the style came out different.
@@ -370,14 +372,31 @@ impl Reached {
 
     fn has_subject(&mut self, dom: &Dom, features: &Features, id: NodeId) {
         if !self.seen_whole.contains(&id) && features.is_has_subject(dom, id) {
-            self.reach_subject(dom, features, id, features.is_has_anchor(dom, id));
+            self.reach_has(dom, features, id);
         }
     }
 
     fn has_before_subject(&mut self, dom: &Dom, features: &Features, id: NodeId) {
         if !self.seen_whole.contains(&id) && features.is_has_before_subject(dom, id) {
-            self.reach_subject(dom, features, id, features.is_has_anchor(dom, id));
+            self.reach_has(dom, features, id);
         }
+    }
+
+    fn reach_has(&mut self, dom: &Dom, features: &Features, id: NodeId) {
+        if self.misses.contains(&Some(id)) {
+            return;
+        }
+        let mut anchor = features.is_has_anchor(dom, id);
+        if anchor && (id == dom.html || id == dom.body) && dom.shadow_root(id).is_none() {
+            let slot = usize::from(id == dom.body);
+            if features.has_anchor_misses(dom, id) {
+                self.misses[slot] = Some(id);
+                // 连续两轮均未命中才可剪枝。最后一次移除仍需让原本命中的后代
+                // 恢复样式。只缩小本次 :has() 传播，不覆盖同批其他变更。
+                anchor = self.previous_misses[slot] != Some(id);
+            }
+        }
+        self.reach_subject(dom, features, id, anchor);
     }
 
     fn subject(&mut self, dom: &Dom, features: &Features, id: NodeId) {
@@ -461,15 +480,18 @@ fn select_of(dom: &Dom, id: NodeId) -> Option<NodeId> {
 pub(super) fn roots(
     dom: &Dom,
     features: &Features,
-    uses_sibling_fn: bool,
+    computed: &Computed,
     changed: &[NodeId],
     touched: &HashMap<NodeId, Touch>,
     child_from: &HashMap<NodeId, usize>,
-    viewport: Option<(&Computed, &ViewportChange)>,
-) -> Vec<(NodeId, RootMode)> {
+    viewport: Option<&ViewportChange>,
+) -> (Vec<(NodeId, RootMode)>, [Option<NodeId>; 2]) {
+    let uses_sibling_fn = computed.uses_sibling_fn;
     let mut out = Reached::default();
-    if let Some((viewport, change)) = viewport {
-        out.viewport(dom, viewport, change, changed.is_empty());
+    if let Some(change) = viewport {
+        out.viewport(dom, computed, change, changed.is_empty());
+    } else {
+        out.previous_misses = computed.has_misses;
     }
     for &id in changed {
         if !dom.exists(id) || !dom.is_connected(id) {
@@ -571,7 +593,8 @@ pub(super) fn roots(
         }
     }
     out.resolve_siblings(dom, features, uses_sibling_fn);
-    order(dom, out)
+    let misses = out.misses;
+    (order(dom, out), misses)
 }
 
 fn order(dom: &Dom, reached: Reached) -> Vec<(NodeId, RootMode)> {

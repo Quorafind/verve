@@ -1,15 +1,16 @@
 //! 只在一对父子之间使用的协议。版本不符、截断或越界均结束本连接。
-use std::io::{self, Read, Write};
+use std::borrow::Cow;
+use std::io::{self, BufRead, Read, Write};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::super::job::{Job, Reply};
 use super::super::{TabEvent, tab_session::Load};
-use super::{frame::Frame, invalid};
+use super::{frame::FramePacket, invalid};
 use crate::{cookies::renderer as profile, net::renderer as network};
 
 // 版本变动只涉及同一产物的两种角色。为后续能力单独留出版本，未知操作一律拒绝。
-const MAGIC: [u8; 4] = *b"VRP\x09";
+const MAGIC: [u8; 4] = *b"VRP\x0b";
 pub(super) const MAX_EVENTS: usize = 4096;
 const MAX_CONTROL: usize = 40 * 1024 * 1024;
 const MAX_FRAME: usize = 80 * 1024 * 1024;
@@ -18,6 +19,13 @@ const TILED: u32 = 1 << 30;
 const KIND: u32 = PIXELS | TILED;
 const INLINE: usize = 256 * 1024;
 const STACK_PAYLOAD: usize = 128;
+// Observed 最长 55 字节（含报头）。只把字段长度有上界的小报文放在栈上。
+pub(super) const SHORT_OUTPUT: usize = 64;
+// 热缓存分块上限 64 KiB。块和 End 各有一个 8 字节报头、两个标签、
+// 最长 10 字节的请求号。分块另有最多 3 字节的长度。
+const CACHE_CHUNK: usize = 64 * 1024;
+const END_PACKET: usize = 8 + 2 + 10;
+pub(super) const CACHE_BATCH: usize = CACHE_CHUNK + 2 * END_PACKET + 3;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Start {
@@ -58,7 +66,7 @@ pub(super) enum ToHost {
     },
     Trace(super::trace::Event),
     Events(#[serde(deserialize_with = "verve_dom::bounded_vec::<_, _, MAX_EVENTS>")] Vec<TabEvent>),
-    Frame(Box<Frame>),
+    Frame(FramePacket),
     Observed(super::Observation),
     Screenshot(#[serde(with = "serde_bytes")] Vec<u8>),
     Hidden,
@@ -80,14 +88,28 @@ pub(super) trait Message: Serialize + DeserializeOwned {
     fn accepts_pixels() -> bool {
         false
     }
+    fn read_bytes(
+        reader: &mut impl BufRead,
+        length: usize,
+        prefix: &[u8],
+    ) -> io::Result<Option<Self>>;
 }
 
-impl Message for ToPage {}
+impl Message for ToPage {
+    fn read_bytes(
+        reader: &mut impl BufRead,
+        length: usize,
+        prefix: &[u8],
+    ) -> io::Result<Option<Self>> {
+        Ok(read_body::<u64>(reader, length, prefix, NETWORK_CHUNK)?
+            .map(|(id, bytes)| Self::Network(network::Response::Chunk(id, bytes))))
+    }
+}
 
 impl Message for ToHost {
     fn flags(&self) -> u32 {
         match self {
-            Self::Frame(_) => TILED,
+            Self::Frame(FramePacket::Update(_)) => TILED,
             Self::Screenshot(_) => PIXELS,
             _ => 0,
         }
@@ -95,6 +117,53 @@ impl Message for ToHost {
     fn accepts_pixels() -> bool {
         true
     }
+    fn read_bytes(
+        reader: &mut impl BufRead,
+        length: usize,
+        prefix: &[u8],
+    ) -> io::Result<Option<Self>> {
+        Ok(read_body::<()>(reader, length, prefix, SCREENSHOT)?
+            .map(|((), bytes)| Self::Screenshot(bytes)))
+    }
+}
+
+// VRP11 的 postcard 枚举标签。测试用真正的序列化器核对，改动枚举顺序时须同步。
+const NETWORK_CHUNK: &[u8] = &[5, 1]; // ToPage::Network(Response::Chunk)
+const SCREENSHOT: &[u8] = &[5]; // ToHost::Screenshot
+
+// 两个枚举标签、u64 请求号和 usize 长度，两个变长整数至多各占 10 字节。
+// 大包只提前读固定前缀，管道分片时也不必为同一份正文分配两次。
+const BYTE_PREFIX: usize = 2 + 10 + 10;
+const _: () = assert!(BYTE_PREFIX <= STACK_PAYLOAD);
+
+fn read_owned(reader: &mut impl BufRead, length: usize, prefix: &[u8]) -> io::Result<Vec<u8>> {
+    let remaining = length
+        .checked_sub(prefix.len())
+        .ok_or_else(|| invalid("unexpected renderer prefix length"))?;
+    let mut bytes = Vec::with_capacity(length);
+    bytes.extend_from_slice(prefix);
+    // 仅让标准库写入余下容量。Take 将本条正文末尾视作 EOF，不能吞掉下一包。
+    if reader.take(remaining as u64).read_to_end(&mut bytes)? != remaining {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    Ok(bytes)
+}
+
+fn read_body<T: DeserializeOwned>(
+    reader: &mut impl BufRead,
+    length: usize,
+    prefix: &[u8],
+    tag: &[u8],
+) -> io::Result<Option<(T, Vec<u8>)>> {
+    let Some(fields) = prefix.strip_prefix(tag) else {
+        return Ok(None);
+    };
+    let ((key, count), rest) = postcard::take_from_bytes::<(T, usize)>(fields)
+        .map_err(|_| invalid("invalid renderer byte prefix"))?;
+    if length.checked_sub(prefix.len() - rest.len()) != Some(count) {
+        return Err(invalid("unexpected renderer byte length"));
+    }
+    Ok(Some((key, read_owned(reader, count, rest)?)))
 }
 
 fn checked_size(message: &impl Message, limit: usize) -> io::Result<usize> {
@@ -108,13 +177,75 @@ fn checked_size(message: &impl Message, limit: usize) -> io::Result<usize> {
 }
 
 pub(super) fn encode(message: &impl Message) -> io::Result<Vec<u8>> {
+    encode_reserved(message, &[], 0)
+}
+
+pub(super) fn encode_output<'a>(
+    message: &ToHost,
+    scratch: &'a mut [u8; SHORT_OUTPUT],
+) -> io::Result<Cow<'a, [u8]>> {
+    // 每帧回执和网络拉取直接编码一次。字符串、事件和其他可变长载荷
+    // 仍在分配前核对原有协议上限，不尝试先序列化一部分再回退。
+    if !matches!(
+        message,
+        ToHost::Ready { .. }
+            | ToHost::Hidden
+            | ToHost::Frame(FramePacket::Repeat { .. })
+            | ToHost::Observed(_)
+            | ToHost::Reply(_, Reply::Done)
+            | ToHost::Network(network::Request::Pull(_) | network::Request::Cancel(_))
+    ) {
+        return encode(message).map(Cow::Owned);
+    }
+    let size = postcard::to_slice(message, &mut scratch[8..])
+        .map_err(|_| invalid("cannot encode short renderer message"))?
+        .len();
+    let data = &mut scratch[..8 + size];
+    fill_header(data, 0, MAX_CONTROL)?;
+    Ok(Cow::Borrowed(data))
+}
+
+pub(super) fn encode_queued(message: &ToPage) -> io::Result<Vec<u8>> {
+    // 写线程可直接接上已入队的 End，避免扩容时搬动整个正文。
+    let tail = match message {
+        ToPage::Network(network::Response::Chunk(_, bytes)) if bytes.len() <= CACHE_CHUNK => {
+            END_PACKET
+        }
+        _ => 0,
+    };
+    encode_reserved(message, &[], tail)
+}
+
+// 只拼接已经排队的完整额度包。输入长度和上限校验不包含前缀。
+pub(super) fn encode_input(
+    serial: u64,
+    input: verve_page::PageInput,
+    credit: &[u8],
+) -> io::Result<Vec<u8>> {
+    encode_reserved(
+        &ToPage::Job {
+            serial,
+            job: Job::Input(input),
+        },
+        credit,
+        0,
+    )
+}
+
+fn encode_reserved(message: &impl Message, prefix: &[u8], tail: usize) -> io::Result<Vec<u8>> {
     let flags = message.flags();
     let limit = if flags != 0 { MAX_FRAME } else { MAX_CONTROL };
     let size = checked_size(message, limit)?;
-    let mut data = Vec::with_capacity(size + 8);
-    data.resize(8, 0);
+    let mut data = Vec::with_capacity(prefix.len() + size + 8 + tail);
+    data.extend_from_slice(prefix);
+    data.resize(prefix.len() + 8, 0);
     data = postcard::to_extend(message, data)
         .map_err(|_| invalid("cannot encode renderer message"))?;
+    fill_header(&mut data[prefix.len()..], flags, limit)?;
+    Ok(data)
+}
+
+fn fill_header(data: &mut [u8], flags: u32, limit: usize) -> io::Result<()> {
     let length = data.len() - 8;
     if length == 0 || length > limit {
         return Err(invalid("renderer message too large"));
@@ -122,7 +253,7 @@ pub(super) fn encode(message: &impl Message) -> io::Result<Vec<u8>> {
     data[..4].copy_from_slice(&MAGIC);
     let header = length as u32 | flags;
     data[4..8].copy_from_slice(&header.to_le_bytes());
-    Ok(data)
+    Ok(())
 }
 
 pub(super) fn write(writer: &mut impl Write, message: &impl Message) -> io::Result<()> {
@@ -169,11 +300,11 @@ pub(super) fn write_pixels(writer: &mut impl Write, mut message: ToHost) -> io::
         return Err(invalid("expected renderer pixels"));
     }
     // 报文所有权留在这里。量长度时没有输出端，失败直接丢弃报文。
-    if let ToHost::Frame(frame) = &mut message {
+    if let ToHost::Frame(FramePacket::Update(frame)) = &mut message {
         frame.measure_rows(true);
     }
     let size = checked_size(&message, MAX_FRAME)?;
-    if let ToHost::Frame(frame) = &mut message {
+    if let ToHost::Frame(FramePacket::Update(frame)) = &mut message {
         frame.measure_rows(false);
     }
     let mut output = io::BufWriter::with_capacity((size + 8).min(16 * 1024), writer);
@@ -193,7 +324,7 @@ pub(super) fn write_pixels(writer: &mut impl Write, mut message: ToHost) -> io::
     result
 }
 
-pub(super) fn read<M: Message>(reader: &mut impl Read) -> io::Result<M> {
+pub(super) fn read<M: Message>(reader: &mut impl BufRead) -> io::Result<M> {
     let mut magic = [0; 4];
     reader.read_exact(&mut magic)?;
     if magic != MAGIC {
@@ -211,31 +342,69 @@ pub(super) fn read<M: Message>(reader: &mut impl Read) -> io::Result<M> {
     {
         return Err(invalid("invalid renderer message length"));
     }
-    let message: M = if flags == TILED && length > INLINE {
-        tiled::read(reader, length)?
-    } else {
-        // 常见的输入、作业回执和帧额度通知只需临时借用一小段栈空间。
-        let mut small;
-        let mut large;
-        let data = if length <= STACK_PAYLOAD {
-            small = [0; STACK_PAYLOAD];
-            &mut small[..length]
-        } else {
-            large = vec![0; length];
-            large.as_mut_slice()
-        };
-        reader.read_exact(data)?;
-        let (message, rest) =
-            postcard::take_from_bytes(data).map_err(|_| invalid("invalid renderer message"))?;
-        if !rest.is_empty() {
-            return Err(invalid("unexpected renderer trailing data"));
-        }
-        message
-    };
+    let message: M = read_payload(reader, length, flags)?;
     if flags != message.flags() {
         return Err(invalid("unexpected renderer payload"));
     }
     Ok(message)
+}
+
+fn decode<M: Message>(data: &[u8]) -> io::Result<M> {
+    let (message, rest) =
+        postcard::take_from_bytes(data).map_err(|_| invalid("invalid renderer message"))?;
+    if !rest.is_empty() {
+        return Err(invalid("unexpected renderer trailing data"));
+    }
+    Ok(message)
+}
+
+fn read_payload<M: Message>(reader: &mut impl BufRead, length: usize, flags: u32) -> io::Result<M> {
+    // 请求和响应头通常已随报头读入。直接借用完整控制包，避免临时 Vec。
+    // 不等待分片凑齐，网络正文仍走专用长度校验和所有权转移路径。
+    if flags == 0 && length > STACK_PAYLOAD {
+        loop {
+            let buffered = match reader.fill_buf() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Ok([]) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                result => result?,
+            };
+            if let Some(data) = buffered.get(..length)
+                && (M::accepts_pixels() || !data.starts_with(NETWORK_CHUNK))
+            {
+                let result = decode(data);
+                reader.consume(length);
+                return result;
+            }
+            break;
+        }
+    }
+    let mut prefix = [0; BYTE_PREFIX];
+    let prefix = if length > STACK_PAYLOAD && (!M::accepts_pixels() || flags == PIXELS) {
+        reader.read_exact(&mut prefix)?;
+        prefix.as_slice()
+    } else {
+        &[]
+    };
+    if !prefix.is_empty()
+        && let Some(message) = M::read_bytes(reader, length, prefix)?
+    {
+        Ok(message)
+    } else if flags == TILED && length > INLINE {
+        tiled::read(reader, length)
+    } else {
+        // 常见的输入、作业回执和帧额度通知只需临时借用一小段栈空间。
+        let mut small;
+        let large;
+        let data = if length <= STACK_PAYLOAD {
+            small = [0; STACK_PAYLOAD];
+            reader.read_exact(&mut small[..length])?;
+            &small[..length]
+        } else {
+            large = read_owned(reader, length, prefix)?;
+            large.as_slice()
+        };
+        decode(data)
+    }
 }
 
 mod tiled;
@@ -243,6 +412,191 @@ mod tiled;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_outputs_match_vrp10_at_maximum_field_widths() {
+        let mut scratch = [0xff; SHORT_OUTPUT];
+        for message in [
+            ToHost::Ready {
+                id: u64::MAX,
+                generation: u64::MAX,
+                pid: u32::MAX,
+            },
+            ToHost::Observed(super::super::Observation {
+                token: u64::MAX,
+                applied: u64::MAX,
+                wants_frame: true,
+                revision: u64::MAX,
+                items: usize::MAX,
+                text: true,
+                heading: 1.,
+            }),
+            ToHost::Hidden,
+            ToHost::Reply(u64::MAX, Reply::Done),
+            ToHost::Network(network::Request::Pull(u64::MAX)),
+            ToHost::Network(network::Request::Cancel(u64::MAX)),
+        ] {
+            let bytes = encode_output(&message, &mut scratch).unwrap();
+            assert!(matches!(bytes, Cow::Borrowed(_)));
+            assert_eq!(bytes.as_ref(), encode(&message).unwrap());
+        }
+        let message = ToHost::Reply(1, Reply::Value(Ok("x".repeat(4096))));
+        let bytes = encode_output(&message, &mut scratch).unwrap();
+        assert!(matches!(bytes, Cow::Owned(_)));
+        assert_eq!(bytes.as_ref(), encode(&message).unwrap());
+    }
+
+    #[test]
+    fn cached_response_and_screenshot_read_directly_into_owned_bytes() {
+        let data = vec![0xb5; 64 * 1024];
+        let packet = encode(&ToPage::Network(network::Response::Chunk(
+            u64::MAX,
+            data.clone(),
+        )))
+        .unwrap();
+        let length = packet.len() - 8;
+        let (prefix, mut body) = packet[8..].split_at(BYTE_PREFIX);
+        assert!(matches!(
+            ToPage::read_bytes(&mut body, length, prefix).unwrap(),
+            Some(ToPage::Network(network::Response::Chunk(u64::MAX, bytes))) if bytes == data
+        ));
+        assert!(body.is_empty());
+
+        let mut shot = Vec::new();
+        write_pixels(&mut shot, ToHost::Screenshot(data.clone())).unwrap();
+        let length = shot.len() - 8;
+        let (prefix, mut body) = shot[8..].split_at(BYTE_PREFIX);
+        assert!(matches!(
+            ToHost::read_bytes(&mut body, length, prefix).unwrap(),
+            Some(ToHost::Screenshot(bytes)) if bytes == data
+        ));
+        assert!(body.is_empty());
+    }
+
+    #[test]
+    fn fragmented_response_prefix_and_next_packet_stay_in_sync() {
+        let data = vec![0x57; 4096];
+        let mut packet = encode(&ToPage::Network(network::Response::Chunk(
+            128,
+            data.clone(),
+        )))
+        .unwrap();
+        packet.extend(encode(&ToPage::FrameConsumed).unwrap());
+        // 8 字节外层头之后分别留下不完整的标签、请求号、长度，或完整前缀。
+        for capacity in [1, 8, 9, 11, 13, 14, packet.len()] {
+            let mut input = io::BufReader::with_capacity(capacity, packet.as_slice());
+            assert!(matches!(
+                read::<ToPage>(&mut input).unwrap(),
+                ToPage::Network(network::Response::Chunk(128, bytes)) if bytes == data
+            ));
+            assert!(matches!(
+                read::<ToPage>(&mut input).unwrap(),
+                ToPage::FrameConsumed
+            ));
+        }
+    }
+
+    #[test]
+    fn buffered_control_borrows_body_and_consumes_exactly_one_packet() {
+        struct Buffered<'a> {
+            bytes: &'a [u8],
+            header_left: usize,
+            interrupt: bool,
+        }
+        impl Read for Buffered<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                assert!(out.len() <= self.header_left, "控制包正文不应再次复制");
+                let n = self.bytes.read(out)?;
+                self.header_left -= n;
+                Ok(n)
+            }
+        }
+        impl BufRead for Buffered<'_> {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                if std::mem::take(&mut self.interrupt) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(self.bytes)
+            }
+            fn consume(&mut self, n: usize) {
+                self.bytes = &self.bytes[n..];
+            }
+        }
+        let text = "a".repeat(2048);
+        let mut packet = encode(&ToPage::Network(network::Response::Fail(
+            42,
+            "code".into(),
+            text.clone(),
+        )))
+        .unwrap();
+        let next = encode(&ToPage::FrameConsumed).unwrap();
+        packet.extend_from_slice(&next);
+        let mut input = Buffered {
+            bytes: &packet,
+            header_left: 8,
+            interrupt: true,
+        };
+        assert!(matches!(read::<ToPage>(&mut input).unwrap(),
+            ToPage::Network(network::Response::Fail(42, code, value)) if code == "code" && value == text));
+        assert_eq!(input.bytes, next.as_slice());
+
+        // 即使下一包的首字节可借用，也不能把它当成合法的正文尾部。
+        let length = (packet.len() - next.len() - 8 + 1) as u32;
+        packet[4..8].copy_from_slice(&length.to_le_bytes());
+        assert_eq!(
+            read::<ToPage>(&mut packet.as_slice()).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn buffered_control_rejects_disguised_screenshot() {
+        let mut packet = encode(&ToHost::Screenshot(vec![0x30; 256])).unwrap();
+        let length = (packet.len() - 8) as u32;
+        packet[4..8].copy_from_slice(&length.to_le_bytes());
+        assert_eq!(
+            read::<ToHost>(&mut packet.as_slice()).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn fragmented_non_chunk_keeps_prefix_and_exact_boundary() {
+        let data = "x".repeat(65_536);
+        let mut packet = encode(&ToPage::Network(network::Response::Fail(
+            42,
+            "code".into(),
+            data.clone(),
+        )))
+        .unwrap();
+        packet.extend(encode(&ToPage::FrameConsumed).unwrap());
+        let mut input = io::BufReader::with_capacity(9, packet.as_slice());
+        assert!(matches!(read::<ToPage>(&mut input).unwrap(),
+            ToPage::Network(network::Response::Fail(42, code, text)) if code == "code" && text == data));
+        assert!(matches!(
+            read::<ToPage>(&mut input).unwrap(),
+            ToPage::FrameConsumed
+        ));
+    }
+
+    #[test]
+    fn direct_bytes_reject_truncation_and_inconsistent_lengths() {
+        let mut packet =
+            encode(&ToPage::Network(network::Response::Chunk(1, vec![0; 512]))).unwrap();
+        let mut short = &packet[..packet.len() - 1];
+        assert_eq!(
+            read::<ToPage>(&mut short).err().unwrap().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let length = (packet.len() - 8) as u32;
+        for declared in [length - 1, length + 1] {
+            packet[4..8].copy_from_slice(&declared.to_le_bytes());
+            assert_eq!(
+                read::<ToPage>(&mut packet.as_slice()).err().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
 
     #[test]
     fn stack_payload_boundary_reads_exactly_one_message() {

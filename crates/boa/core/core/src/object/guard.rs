@@ -118,7 +118,7 @@ impl PackedWriteVal {
     #[inline]
     fn to_traced(&self) -> TracedValue {
         match self {
-            Self::Value(v) => TracedValue::from_js_value(v.clone()),
+            Self::Value(v) => TracedValue::from_js_value_ref(v),
             Self::Cell(root) => TracedValue::from_cell_ptr(root.cell_ptr()),
         }
     }

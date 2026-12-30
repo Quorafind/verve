@@ -444,6 +444,23 @@ fn natural_origin(
     }
 }
 
+/// 单个动画使整页进入变换路径时，普通分支仍只需相加坐标。
+/// 不用带误差的 is_pure_translation_2d，微小的缩放或透视可能在后代处放大。
+#[inline]
+fn box_world_matrix(parent: Mat4, offset: [f32; 2], local: Mat4) -> Mat4 {
+    let (px, py) = (parent.m[12], parent.m[13]);
+    let (dx, dy) = (local.m[12], local.m[13]);
+    if parent.m == Mat4::translate3d(px, py, 0.).m && local.m == Mat4::translate3d(dx, dy, 0.).m {
+        // 保持 (parent * offset) * local 的舍入次序。
+        let x = (px + offset[0]) + dx;
+        let y = (py + offset[1]) + dy;
+        if x.is_finite() && y.is_finite() {
+            return Mat4::translate3d(x, y, 0.);
+        }
+    }
+    compose_3d_child(parent, offset, local, false)
+}
+
 /// Places the boxes with the scroll offsets `wanted` (by node, clamped to what each box can
 /// scroll to).
 #[allow(clippy::too_many_lines)]
@@ -623,11 +640,10 @@ pub(crate) fn place(
                 .transform()
                 .map(|t| t.resolve_mat4(size[0], size[1]))
                 .unwrap_or(Mat4::IDENTITY);
-            let box_world = compose_3d_child(
+            let box_world = box_world_matrix(
                 parent_world,
                 [rel_offset[0] + shift[0], rel_offset[1] + shift[1]],
                 local_mat4,
-                false,
             );
             world.push(box_world);
             let pure_trans = local_mat4.is_pure_translation_2d();
@@ -1099,4 +1115,30 @@ fn overflow_clip_box(tree: &BoxTree, laid: &Laid, rect: Rect, index: usize) -> (
         }
     });
     (bounds, radii)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mat4, box_world_matrix, compose_3d_child};
+
+    #[test]
+    fn world_translation_matches_full_composition_even_near_the_identity() {
+        // 大平移与相对偏移抵消时，先合并子项会丢掉最后的小数。
+        let parent = Mat4::translate3d(16_777_216., -16_777_216., 0.);
+        let offset = [-16_777_216., 16_777_216.];
+        let local = Mat4::translate3d(0.25, -0.125, 0.);
+        assert_eq!(box_world_matrix(parent, offset, local), local);
+
+        let tiny = Mat4::scale3d(1. + f32::EPSILON, 1., 1.);
+        let mut perspective = Mat4::IDENTITY;
+        perspective.m[3] = 1e-7;
+        for outer in [parent, tiny, perspective, Mat4::IDENTITY] {
+            for inner in [local, tiny, perspective, Mat4::IDENTITY] {
+                assert_eq!(
+                    box_world_matrix(outer, offset, inner),
+                    compose_3d_child(outer, offset, inner, false)
+                );
+            }
+        }
+    }
 }

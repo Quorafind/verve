@@ -17,7 +17,7 @@ impl Browser {
             return;
         }
         if self.model().peek_parent().is_some() {
-            self.navigate(Navigation::Address(&url));
+            self.navigate(Navigation::Link(&url));
             return;
         }
         self.cancel_pane_drag();

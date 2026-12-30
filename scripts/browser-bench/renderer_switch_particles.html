@@ -1,0 +1,30 @@
+<style>
+@keyframes verveParticleDrift {
+  from { opacity: .3; transform: translate(-14px, 18px) rotate(0deg) }
+  to { opacity: .95; transform: translate(17px, -22px) rotate(90deg) }
+}
+#verve-particles {
+  position: fixed; left: 394px; top: 84px; width: 318px; height: 222px;
+  z-index: 100000; border: 1px solid #608ebe; border-radius: 32px;
+  overflow: hidden; background: linear-gradient(135deg, #0c2145, #27726b);
+  box-shadow: 0 8px 28px rgba(0, 24, 58, .4); pointer-events: none;
+}
+#verve-particles > div {
+  position: absolute; left: 10px; top: 10px; width: 298px; height: 202px;
+  overflow: hidden; border-radius: 24px; opacity: .94;
+  transform: rotate(2deg); background: radial-gradient(#2c506c, #172141);
+}
+#verve-particles span {
+  position: absolute; display: block; width: 11px; height: 11px;
+  background: #7df8ca; opacity: .65;
+  animation: verveParticleDrift 1500ms linear infinite alternate !important;
+}
+</style>
+<div id="verve-particles" aria-hidden="true"><div>
+  <span style="left:46px;top:55px;animation-delay:-110ms!important"></span>
+  <span style="left:133px;top:43px;animation-delay:-360ms!important;background:#ffc966"></span>
+  <span style="left:233px;top:58px;animation-delay:-610ms!important"></span>
+  <span style="left:59px;top:136px;animation-delay:-860ms!important;background:#ffc966"></span>
+  <span style="left:157px;top:145px;animation-delay:-1110ms!important"></span>
+  <span style="left:220px;top:128px;animation-delay:-1360ms!important;background:#ffc966"></span>
+</div></div>

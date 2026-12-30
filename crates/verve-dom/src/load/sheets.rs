@@ -21,9 +21,71 @@ enum LinkIntent {
     ModulePreload(Url),
 }
 
+/// 首次发现时不阻塞的表不会因属性变化升级。原来阻塞的表暂时不匹配时，
+/// 保留在途请求与 load 事件，重新匹配仍可等待同一份响应。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SheetBlock {
+    Never,
+    Active,
+    Suspended,
+    Superseded,
+}
+
 impl super::Load {
+    /// 等待者既可能独占请求，也可能附在预加载或合并的请求上。
+    /// 只改目标元素的等待状态，不能取消兄弟元素共用的传输。
+    fn update_sheet_blocks(&mut self, mut update: impl FnMut(NodeId, SheetBlock) -> SheetBlock) {
+        use super::preload::PreloadEntry;
+        let shared = self.preloads.values_mut().flat_map(|entry| match entry {
+            PreloadEntry::Fetching(waiters) | PreloadEntry::Sheets { waiters, .. } => {
+                waiters.as_mut_slice()
+            }
+            PreloadEntry::Done(_) => &mut [],
+        });
+        for wait in self.waiting.values_mut().chain(shared) {
+            let Wait::Sheet { node, blocking, .. } = wait else {
+                continue;
+            };
+            let next = update(*node, *blocking);
+            if next != *blocking {
+                self.blocking_sheets -= usize::from(*blocking == SheetBlock::Active);
+                self.blocking_sheets += usize::from(next == SheetBlock::Active);
+                *blocking = next;
+            }
+        }
+    }
+
+    fn set_sheet_block(&mut self, node: NodeId, active: bool) {
+        self.update_sheet_blocks(|owner, old| match old {
+            SheetBlock::Active if owner == node && !active => SheetBlock::Suspended,
+            SheetBlock::Suspended if owner == node && active => SheetBlock::Active,
+            _ => old,
+        });
+    }
+
+    pub(crate) fn suspend_detached_sheets(&mut self, dom: &crate::dom::Dom) {
+        self.update_sheet_blocks(|node, old| {
+            if old == SheetBlock::Active
+                && (dom.parent(node) != Some(dom.head) || !dom.is_connected(node))
+            {
+                SheetBlock::Suspended
+            } else {
+                old
+            }
+        });
+    }
+
     pub(crate) fn unlink_sheet(&mut self, node: NodeId) {
-        self.linked.remove(&node);
+        if self.linked.remove(&node).is_some() {
+            // A → B → A 时，第一份 A 即使和最新 URL 相同也不能再次交付。
+            self.update_sheet_blocks(|owner, old| {
+                if owner == node {
+                    SheetBlock::Superseded
+                } else {
+                    old
+                }
+            });
+        }
         self.style_preloads.remove(&node);
         self.link_events.remove(&node);
         self.notices.retain(|(owner, _)| *owner != node);
@@ -36,20 +98,20 @@ impl super::Load {
     }
 }
 
-fn rel_tokens(state: &State, node: NodeId) -> Vec<String> {
-    state
-        .dom
-        .get_attr(node, "rel")
+// 这里只读小写的普通属性。直接借用节点上的原文，避免每次分类都复制 href、
+// 转换整段 rel 并为各个令牌分配字符串。
+fn link_attr<'a>(state: &'a State, node: NodeId, name: &str) -> Option<&'a str> {
+    state.dom.get(node)?.attr(name)
+}
+
+fn rel_tokens(state: &State, node: NodeId) -> std::str::SplitWhitespace<'_> {
+    link_attr(state, node, "rel")
         .unwrap_or_default()
-        .to_ascii_lowercase()
         .split_whitespace()
-        .map(str::to_owned)
-        .collect()
 }
 
 fn link_url(state: &State, node: NodeId) -> Option<Url> {
-    let href = state.dom.get_attr(node, "href").unwrap_or_default();
-    let trimmed = href.trim_ascii();
+    let trimmed = link_attr(state, node, "href")?.trim_ascii();
     if trimmed.is_empty() {
         return None;
     }
@@ -58,14 +120,12 @@ fn link_url(state: &State, node: NodeId) -> Option<Url> {
 
 fn alternate(state: &State, node: NodeId) -> bool {
     !state.load.explicitly_enabled.contains(&node)
-        && rel_tokens(state, node)
-            .iter()
-            .any(|token| token == "alternate")
+        && rel_tokens(state, node).any(|token| token.eq_ignore_ascii_case("alternate"))
 }
 
 fn matches_media(state: &State, node: NodeId) -> bool {
-    let media = state.dom.get_attr(node, "media").unwrap_or_default();
-    MediaQuery::new(&media).matches(&state.env)
+    link_attr(state, node, "media")
+        .is_none_or(|media| media.trim().is_empty() || MediaQuery::new(media).matches(&state.env))
 }
 
 /// 首选集合取决于表的加入顺序；树序只决定级联顺序，移除表不重选集合。
@@ -77,10 +137,8 @@ fn select_sheet(state: &mut State, node: NodeId) {
     let Some(document) = state.dom.document_of(node) else {
         return;
     };
-    let is_alternate = linked
-        && rel_tokens(state, node)
-            .iter()
-            .any(|token| token == "alternate");
+    let is_alternate =
+        linked && rel_tokens(state, node).any(|token| token.eq_ignore_ascii_case("alternate"));
     let title = state.dom.get_attr(node, "title").unwrap_or_default();
     if !is_alternate && !title.is_empty() && !state.load.preferred_styles.contains_key(&document) {
         state.load.preferred_styles.insert(document, title.clone());
@@ -120,24 +178,29 @@ fn select_sheet(state: &mut State, node: NodeId) {
 pub(crate) fn link_has_sheet(state: &State, node: NodeId) -> bool {
     state.dom.is_connected(node)
         && state.dom.get(node).and_then(|n| n.tag()) == Some("link")
-        && rel_tokens(state, node).iter().any(|t| t == "stylesheet")
-        && state.dom.get_attr(node, "disabled").is_none()
+        && rel_tokens(state, node).any(|t| t.eq_ignore_ascii_case("stylesheet"))
+        && link_attr(state, node, "disabled").is_none()
 }
 
 fn classify_link(state: &State, node: NodeId) -> LinkIntent {
-    let tokens = rel_tokens(state, node);
+    let mut tokens = rel_tokens(state, node);
     let Some(url) = link_url(state, node) else {
         return LinkIntent::None;
     };
-    if tokens.iter().any(|t| t == "modulepreload") {
+    if tokens
+        .clone()
+        .any(|t| t.eq_ignore_ascii_case("modulepreload"))
+    {
         return LinkIntent::ModulePreload(url);
     }
-    if tokens.iter().any(|t| t == "stylesheet") && state.dom.get_attr(node, "disabled").is_none() {
+    if tokens.clone().any(|t| t.eq_ignore_ascii_case("stylesheet"))
+        && link_attr(state, node, "disabled").is_none()
+    {
         let blocking = blocks(state, node) && !alternate(state, node) && matches_media(state, node);
         return LinkIntent::Stylesheet { url, blocking };
     }
-    if tokens.iter().any(|t| t == "preload") {
-        let dest = state.dom.get_attr(node, "as").unwrap_or_default();
+    if tokens.any(|t| t.eq_ignore_ascii_case("preload")) {
+        let dest = link_attr(state, node, "as").unwrap_or_default();
         if dest.trim_ascii().eq_ignore_ascii_case("style") {
             return LinkIntent::PreloadStyle(url);
         }
@@ -157,31 +220,44 @@ fn cached_data_sheet(state: &State, node: NodeId, url: &Url) -> Option<LinkSourc
     })
 }
 
+// 离树期间修改 href 不会触发已连接元素的属性回调。重挂时先撤销旧等待者，
+// 避免 A → B → A 重新激活首个 A，或让旧响应抢先触发新链接的 load。
+fn reuse_link(state: &mut State, node: NodeId, key: &str) -> bool {
+    let Some(previous) = state.load.linked.get(&node) else {
+        return false;
+    };
+    if previous == key {
+        return true;
+    }
+    clear_link_cached(state, node);
+    false
+}
+
 /// A `<link>` joined the document: a stylesheet, style preload, or modulepreload is asked for,
 /// and any icon or `preconnect`/`dns-prefetch` hint is noted.
 pub(super) fn discover(context: &mut Context, node: NodeId) {
     let (wanted, preconnect) = {
         let state = shared(context);
         let mut state = state.borrow_mut();
-        let tokens = rel_tokens(&state, node);
-        if tokens.iter().any(|t| t.ends_with("icon"))
-            && let Some(url) = link_url(&state, node)
+        let mut tokens = rel_tokens(&state, node);
+        let is_preconnect = tokens.clone().any(|t| t.eq_ignore_ascii_case("preconnect"));
+        let is_dns_prefetch = tokens
+            .clone()
+            .any(|t| t.eq_ignore_ascii_case("dns-prefetch"));
+        if tokens.any(|t| {
+            t.as_bytes()
+                .last_chunk::<4>()
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b"icon"))
+        }) && let Some(url) = link_url(&state, node)
         {
             state.load.icons.push(url.to_string());
         }
-        let is_preconnect = tokens.iter().any(|t| t == "preconnect");
-        let is_dns_prefetch = tokens.iter().any(|t| t == "dns-prefetch");
         let preconnect = if is_preconnect || is_dns_prefetch {
             link_url(&state, node).map(|url| {
                 let origin = (!state.universal_access)
                     .then(|| state.document_origin(state.dom.node_document(node)));
-                let attr = state.dom.get_attr(node, "crossorigin");
-                super::preload::PreconnectHint::new(
-                    url,
-                    is_preconnect,
-                    attr.as_deref(),
-                    origin.as_deref(),
-                )
+                let attr = link_attr(&state, node, "crossorigin");
+                super::preload::PreconnectHint::new(url, is_preconnect, attr, origin.as_deref())
             })
         } else {
             None
@@ -189,7 +265,7 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
         let wanted = match classify_link(&state, node) {
             LinkIntent::ModulePreload(url) => {
                 let key = format!("modulepreload:{url}");
-                if state.load.linked.get(&node).map(String::as_str) != Some(key.as_str()) {
+                if !reuse_link(&mut state, node, &key) {
                     state.load.style_preloads.remove(&node);
                     state.load.linked.insert(node, key);
                     state.load.module_preloads.push((node, url));
@@ -200,7 +276,10 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
                 // 离树期间的属性修改不走已连接节点的激活路径，重新接入时也要核对凭证。
                 invalidate_mismatched_preload(&mut state, node);
                 let key = url.to_string();
-                if state.load.linked.get(&node).map(String::as_str) == Some(key.as_str()) {
+                if reuse_link(&mut state, node, &key) {
+                    if !state.link_sources.contains_key(&node) {
+                        state.load.set_sheet_block(node, blocking);
+                    }
                     sync_link_sheet(&mut state, node, false);
                     None
                 } else if let Some(source) = cached_data_sheet(&state, node, &url) {
@@ -218,14 +297,22 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
             }
             LinkIntent::PreloadStyle(url) => {
                 let key = url.to_string();
-                if state.load.linked.get(&node).map(String::as_str) == Some(key.as_str()) {
+                if reuse_link(&mut state, node, &key) {
                     None
                 } else {
                     state.load.linked.insert(node, key.clone());
                     Some((url, false, false, key))
                 }
             }
-            LinkIntent::None => None,
+            LinkIntent::None => {
+                // 以 disabled 状态重挂时不会发请求。仅同址的旧表可以在启用时恢复。
+                if let Some(previous) = state.load.linked.get(&node)
+                    && link_url(&state, node).as_ref().map(Url::as_str) != Some(previous.as_str())
+                {
+                    clear_link_cached(&mut state, node);
+                }
+                None
+            }
         };
         (wanted, preconnect)
     };
@@ -249,7 +336,11 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
             (cors, Some(node)),
             Wait::Sheet {
                 node,
-                blocking,
+                blocking: if blocking {
+                    SheetBlock::Active
+                } else {
+                    SheetBlock::Never
+                },
                 blocks_load,
                 url: key,
                 cors,
@@ -291,6 +382,17 @@ pub(super) fn attribute_changed(context: &mut Context, node: NodeId, name: &str)
         // 只在样式表真正启用时检查预加载，单改 crossorigin 不触发请求。
         if matches!(name, "rel" | "disabled") {
             invalidate_mismatched_preload(&mut state, node);
+        }
+        if matches!(name, "media" | "disabled" | "rel")
+            && state.load.linked.contains_key(&node)
+            && !state.link_sources.contains_key(&node)
+            && state.dom.is_parser_made(node)
+        {
+            let active = matches!(
+                classify_link(&state, node),
+                LinkIntent::Stylesheet { blocking: true, .. }
+            );
+            state.load.set_sheet_block(node, active);
         }
         match name {
             "title" | "media" => {
@@ -570,12 +672,17 @@ fn supports_css(state: &State, node: NodeId, result: &super::LoadResult, clean: 
 pub(super) fn fetched(
     doc: &Document,
     node: NodeId,
-    blocking: bool,
+    blocking: SheetBlock,
     was_preload: bool,
     requested_url: &str,
     cors: CorsMode,
     received: net::Received,
 ) {
+    if blocking == SheetBlock::Superseded {
+        return;
+    }
+    let suspended = blocking == SheetBlock::Suspended;
+    let blocking = blocking == SheetBlock::Active;
     let mut state = doc.state.borrow_mut();
     release(&mut state, blocking);
     // 换凭证后 URL 可能完全相同，原预加载的迟到响应不能覆盖新表或触发事件。
@@ -596,9 +703,11 @@ pub(super) fn fetched(
     let cors_ok = cors == CorsMode::NoCors || clean;
     let http_ok = (200..300).contains(&result.status);
     let ok = result.body.is_ok() && http_ok && mime_ok && cors_ok;
-    let preload = matches!(classify_link(&state, node), LinkIntent::PreloadStyle(_));
+    // 普通样式表不需要再解析一次 href。仍以响应到达时的 rel 判断预加载是否已启用。
+    let preload = rel_tokens(&state, node).any(|t| t.eq_ignore_ascii_case("preload"))
+        && matches!(classify_link(&state, node), LinkIntent::PreloadStyle(_));
     let associate = (result.status == 0 || result.body.is_ok()) && link_has_sheet(&state, node);
-    if preload && ok || associate {
+    if (preload || suspended) && ok || associate {
         // 网络拒绝与 HTTP 错误都不解析正文。后者仍保留真实响应的来源标志。
         let text = match &result.body {
             Ok(bytes) if ok => {

@@ -425,7 +425,7 @@ impl DirectT2CallbackImpl {
             self.disabled = true;
             return None;
         };
-        let cur_global = context.vm.frame().realm.global_object().cell_ptr();
+        let cur_global = context.vm.frame().realm.global_object_cell_ptr();
         if fn_global != cur_global
             || ((meta.uses_env_chain || meta.global_env_len.is_some()) && !env_clean)
         {
@@ -650,7 +650,7 @@ fn resolve_stateful_t2_meta(
             }
             let sfi = cell_function_sfi(callee_cell)?;
             let base = SharedFunctionInfo::from_cell(sfi).baseline_code_cell()?;
-            let cur_global = context.vm.frame().realm.global_object().cell_ptr();
+            let cur_global = context.vm.frame().realm.global_object_cell_ptr();
             let shared = super::try_reuse_shared_opt_code(base, cur_global)?;
             FeedbackVector::set_optimized_code(fb, Some(shared));
             shared
@@ -723,7 +723,7 @@ fn resolve_stateful_t2_meta(
     if uses_this && !is_strict && !this_is_object {
         return None;
     }
-    let cur_global = context.vm.frame().realm.global_object().cell_ptr();
+    let cur_global = context.vm.frame().realm.global_object_cell_ptr();
     let env_bits = if env_idx.is_none() && !uses_env_chain && global_env_len.is_none() {
         if realm_global_raw.as_pointer_addr() != Some(cur_global.addr()) {
             return None;
@@ -875,8 +875,7 @@ pub(crate) fn try_for_each_dense_t2(
         .vm
         .frame()
         .realm
-        .global_object()
-        .cell_ptr()
+        .global_object_cell_ptr()
         .to_raw_value()
         .unwrap_or(RawValue::UNDEFINED);
     let prot_mask_ptr = context.protectors().intact_mask_ptr();
@@ -1214,8 +1213,7 @@ pub(crate) fn try_call_js_fast(
         .vm
         .frame()
         .realm
-        .global_object()
-        .cell_ptr()
+        .global_object_cell_ptr()
         .to_raw_value()
         .unwrap_or(RawValue::UNDEFINED);
     let prot_mask_ptr = context.protectors().intact_mask_ptr();
@@ -1441,8 +1439,7 @@ pub(crate) fn try_regexp_replace_latin1_t2(
         .vm
         .frame()
         .realm
-        .global_object()
-        .cell_ptr()
+        .global_object_cell_ptr()
         .to_raw_value()
         .unwrap_or(RawValue::UNDEFINED);
     let prot_mask_ptr = context.protectors().intact_mask_ptr();

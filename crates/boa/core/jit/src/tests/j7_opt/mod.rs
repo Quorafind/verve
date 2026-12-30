@@ -7,6 +7,7 @@ use boa_core::{Context, vm::TierMode};
 mod arith;
 mod collections;
 mod deopt;
+mod destructure;
 mod diff;
 mod gc;
 mod ic;

@@ -22,6 +22,7 @@ import threading
 from time import perf_counter, sleep
 
 import renderer_gallery as gallery
+from renderer_background import background_windows
 from github_home import JobAccounting, JobLimits, WindowsJob
 from renderer_process import (
     TARGET, Handler, ThreadingHTTPServer, Windows, check, digest, handshake, phase_cpu, pixel, png_rows, sample_pixels,
@@ -58,16 +59,18 @@ def image_metrics(key="idle", label="静置"):
 class BrowserJob:
     """创建时加入匿名 Job，保留进程句柄供 Rune 握手和各阶段测量使用。"""
 
-    def __init__(self, stack, folder, cmd, out, err):
+    def __init__(self, stack, folder, cmd, out, err, *, detached=False):
         self.api = WindowsJob()
         self.job = check(self.api.create_job(None, None))
         stack.callback(self.api.close, self.job)
         self.args = cmd
         self.started = perf_counter()
-        main = self.api.spawn(self.job, folder, cmd, out, err)
+        main = self.api.spawn(self.job, folder, cmd, out, err, detached=detached)
         self.spawn_ms = round((perf_counter() - self.started) * 1000, 3)
         self.pid, self.handle = main.pid, main.process
         stack.callback(self.api.close, self.handle)
+        if not detached and "--headless" not in cmd and "--check" not in cmd:
+            stack.enter_context(background_windows(self.pid))
         self.returncode = None
 
     def poll(self):

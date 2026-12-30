@@ -15,7 +15,9 @@ use boa_core::{
     Context, JsArgs, JsResult, JsString, JsValue,
     builtins::{
         BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject,
-        array_buffer::ArrayBuffer, dataview::DataView, typed_array::TypedArray,
+        array_buffer::{ArrayBuffer, check_buffer_reservation},
+        dataview::DataView,
+        typed_array::TypedArray,
     },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
@@ -510,6 +512,11 @@ impl ArrayBufferBuiltin {
             return Err(JsNativeError::range()
                 .with_message("`length` cannot be bigger than `maxByteLength`")
                 .into());
+        }
+        // transfer 复用旧向量，绕过普通分配入口。拒绝扩容时源缓冲区必须仍可读取。
+        if let Err(error) = check_buffer_reservation(new_max_len.unwrap_or(new_len), context) {
+            buf.borrow_mut().data_mut().restore_raw_data(taken);
+            return Err(error);
         }
         let mut bytes = taken.into_owned();
         if new_max_len.is_some() {

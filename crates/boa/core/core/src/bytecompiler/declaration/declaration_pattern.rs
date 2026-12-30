@@ -8,7 +8,72 @@ use boa_ast::{
 };
 use thin_vec::ThinVec;
 
+enum ObjectPatternKey {
+    Literal(boa_interner::Sym),
+    Computed(Register),
+}
+
 impl ByteCompiler<'_> {
+    fn compile_object_pattern_key(&mut self, name: &PropertyName) -> ObjectPatternKey {
+        match name {
+            PropertyName::Literal(ident) => ObjectPatternKey::Literal(ident.sym()),
+            PropertyName::Computed(expr) => {
+                let key = self.register_allocator.alloc();
+                self.compile_expr(expr, &key);
+                ObjectPatternKey::Computed(key)
+            }
+        }
+    }
+
+    // 绑定、嵌套解构和属性赋值共用同一条读取路径。仅在需要复制剩余属性时
+    // 保留排除键，计算属性须复用本次读取已转换的键，以免重复求值。
+    fn emit_object_pattern_get(
+        &mut self,
+        dst: &Register,
+        object: &Register,
+        key: ObjectPatternKey,
+        excluded: Option<&mut Vec<Register>>,
+    ) {
+        match key {
+            ObjectPatternKey::Literal(name) => {
+                self.emit_get_property_by_name(dst, None, object, name);
+                if let Some(excluded) = excluded {
+                    let reg = self.register_allocator.alloc();
+                    let text = self.interner().resolve_expect(name).into_common(false);
+                    self.emit_store_literal(Literal::String(text), &reg);
+                    excluded.push(reg);
+                }
+            }
+            ObjectPatternKey::Computed(reg) => {
+                if let Some(excluded) = excluded {
+                    self.emit_get_property_by_value_push(dst, &reg, object, object);
+                    excluded.push(reg);
+                } else {
+                    self.emit_get_property_by_value(dst, &reg, object, object);
+                    self.register_allocator.dealloc(reg);
+                }
+            }
+        }
+    }
+
+    fn emit_object_pattern_rest(
+        &mut self,
+        dst: &Register,
+        object: &Register,
+        excluded: &mut Vec<Register>,
+    ) {
+        self.bytecode.emit_store_empty_object(dst.variable());
+        let mut keys = ThinVec::with_capacity(excluded.len());
+        for reg in excluded.iter() {
+            keys.push(reg.variable());
+        }
+        self.bytecode
+            .emit_copy_data_properties(dst.variable(), object.variable(), keys);
+        while let Some(reg) = excluded.pop() {
+            self.register_allocator.dealloc(reg);
+        }
+    }
+
     pub(crate) fn compile_declaration_pattern_impl(
         &mut self,
         pattern: &Pattern,
@@ -21,7 +86,7 @@ impl ByteCompiler<'_> {
                     .emit_value_not_null_or_undefined(object.variable());
 
                 let mut excluded_keys_registers = Vec::new();
-                let rest_exits = pattern.has_rest();
+                let has_rest = pattern.has_rest();
 
                 for binding in pattern.bindings() {
                     use ObjectPatternElement::{
@@ -37,35 +102,13 @@ impl ByteCompiler<'_> {
                             default_init,
                         } => {
                             let dst = self.register_allocator.alloc();
-
-                            match name {
-                                PropertyName::Literal(ident) => {
-                                    self.emit_get_property_by_name(&dst, None, object, ident.sym());
-                                    let key = self.register_allocator.alloc();
-                                    self.emit_store_literal(
-                                        Literal::String(
-                                            self.interner()
-                                                .resolve_expect(ident.sym())
-                                                .into_common(false),
-                                        ),
-                                        &key,
-                                    );
-                                    excluded_keys_registers.push(key);
-                                }
-                                PropertyName::Computed(node) => {
-                                    let key = self.register_allocator.alloc();
-                                    self.compile_expr(node, &key);
-                                    if rest_exits {
-                                        self.emit_get_property_by_value_push(
-                                            &dst, &key, object, object,
-                                        );
-                                        excluded_keys_registers.push(key);
-                                    } else {
-                                        self.emit_get_property_by_value(&dst, &key, object, object);
-                                        self.register_allocator.dealloc(key);
-                                    }
-                                }
-                            }
+                            let key = self.compile_object_pattern_key(name);
+                            self.emit_object_pattern_get(
+                                &dst,
+                                object,
+                                key,
+                                has_rest.then_some(&mut excluded_keys_registers),
+                            );
 
                             if let Some(init) = default_init {
                                 let skip = self.jump_if_not_undefined(&dst);
@@ -79,40 +122,25 @@ impl ByteCompiler<'_> {
                         //  BindingRestProperty : ... BindingIdentifier
                         RestProperty { ident } => {
                             let value = self.register_allocator.alloc();
-                            self.bytecode.emit_store_empty_object(value.variable());
-                            let mut excluded_keys =
-                                ThinVec::with_capacity(excluded_keys_registers.len());
-                            for r in &excluded_keys_registers {
-                                excluded_keys.push(r.variable());
-                            }
-                            self.bytecode.emit_copy_data_properties(
-                                value.variable(),
-                                object.variable(),
-                                excluded_keys,
+                            self.emit_object_pattern_rest(
+                                &value,
+                                object,
+                                &mut excluded_keys_registers,
                             );
-                            while let Some(r) = excluded_keys_registers.pop() {
-                                self.register_allocator.dealloc(r);
-                            }
                             self.emit_binding(def, ident.to_js_string(self.interner()), &value);
                             self.register_allocator.dealloc(value);
                         }
                         AssignmentRestPropertyAccess { access } => {
                             let value = self.register_allocator.alloc();
-                            self.bytecode.emit_store_empty_object(value.variable());
-                            let mut excluded_keys =
-                                ThinVec::with_capacity(excluded_keys_registers.len());
-                            for r in &excluded_keys_registers {
-                                excluded_keys.push(r.variable());
-                            }
-                            self.bytecode.emit_copy_data_properties(
-                                value.variable(),
-                                object.variable(),
-                                excluded_keys,
-                            );
-                            while let Some(r) = excluded_keys_registers.pop() {
-                                self.register_allocator.dealloc(r);
-                            }
-                            self.access_set(Access::Property { access }, |_| &value);
+                            // 目标引用若抛错，不能先触发剩余属性的 getter。
+                            self.access_set(Access::Property { access }, |compiler| {
+                                compiler.emit_object_pattern_rest(
+                                    &value,
+                                    object,
+                                    &mut excluded_keys_registers,
+                                );
+                                &value
+                            });
                             self.register_allocator.dealloc(value);
                         }
                         AssignmentPropertyAccess {
@@ -120,55 +148,22 @@ impl ByteCompiler<'_> {
                             access,
                             default_init,
                         } => {
-                            let key = self.register_allocator.alloc();
-                            match &name {
-                                PropertyName::Literal(ident) => {
-                                    let key = self.register_allocator.alloc();
-                                    self.emit_store_literal(
-                                        Literal::String(
-                                            self.interner()
-                                                .resolve_expect(ident.sym())
-                                                .into_common(false),
-                                        ),
-                                        &key,
-                                    );
-                                    excluded_keys_registers.push(key);
-                                }
-                                PropertyName::Computed(node) => {
-                                    self.compile_expr(node, &key);
-                                    self.bytecode
-                                        .emit_to_property_key(key.variable(), key.variable());
-                                }
+                            let key = self.compile_object_pattern_key(name);
+                            // 先转换计算键，再求赋值目标的引用，最后才从源对象读取。
+                            if let ObjectPatternKey::Computed(reg) = &key {
+                                self.bytecode
+                                    .emit_to_property_key(reg.variable(), reg.variable());
                             }
-
                             let dst = self.register_allocator.alloc();
                             self.access_set(
                                 Access::Property { access },
                                 |compiler: &mut ByteCompiler<'_>| {
-                                    match name {
-                                        PropertyName::Literal(ident) => {
-                                            compiler.emit_get_property_by_name(
-                                                &dst,
-                                                None,
-                                                object,
-                                                ident.sym(),
-                                            );
-                                            compiler.register_allocator.dealloc(key);
-                                        }
-                                        PropertyName::Computed(_) => {
-                                            if rest_exits {
-                                                compiler.emit_get_property_by_value_push(
-                                                    &dst, &key, object, object,
-                                                );
-                                                excluded_keys_registers.push(key);
-                                            } else {
-                                                compiler.emit_get_property_by_value(
-                                                    &dst, &key, object, object,
-                                                );
-                                                compiler.register_allocator.dealloc(key);
-                                            }
-                                        }
-                                    }
+                                    compiler.emit_object_pattern_get(
+                                        &dst,
+                                        object,
+                                        key,
+                                        has_rest.then_some(&mut excluded_keys_registers),
+                                    );
 
                                     if let Some(init) = default_init {
                                         let skip = compiler.jump_if_not_undefined(&dst);
@@ -187,18 +182,13 @@ impl ByteCompiler<'_> {
                             default_init,
                         } => {
                             let dst = self.register_allocator.alloc();
-
-                            match name {
-                                PropertyName::Literal(ident) => {
-                                    self.emit_get_property_by_name(&dst, None, object, ident.sym());
-                                }
-                                PropertyName::Computed(node) => {
-                                    let key = self.register_allocator.alloc();
-                                    self.compile_expr(node, &key);
-                                    self.emit_get_property_by_value(&dst, &key, object, object);
-                                    self.register_allocator.dealloc(key);
-                                }
-                            }
+                            let key = self.compile_object_pattern_key(name);
+                            self.emit_object_pattern_get(
+                                &dst,
+                                object,
+                                key,
+                                has_rest.then_some(&mut excluded_keys_registers),
+                            );
 
                             if let Some(init) = default_init {
                                 let skip = self.jump_if_not_undefined(&dst);
@@ -356,5 +346,152 @@ impl ByteCompiler<'_> {
                 self.register_allocator.dealloc(value);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Context, Script, Source, vm::opcode::Instruction};
+
+    #[test]
+    fn object_pattern_exclusion_keys_only_for_rest() {
+        for (source, stores, excluded) in [
+            ("const { x, y: alias } = obj;", 0, 0),
+            ("({ x: dst.value } = obj);", 0, 0),
+            ("const { x: { y } } = obj;", 0, 0),
+            ("const { x, y: alias, ...rest } = obj;", 2, 2),
+            ("({ x: dst.value, ...rest } = obj);", 1, 1),
+            ("const { [key]: value, ...rest } = obj;", 0, 1),
+            ("const { x: { y }, ...rest } = obj;", 1, 1),
+            ("const { [key]: { y }, ...rest } = obj;", 0, 1),
+            ("({ x: a, ...dst.rest } = obj);", 1, 1),
+            ("({ [key]: dst.value, ...dst.rest } = obj);", 0, 1),
+        ] {
+            let mut ctx = Context::default();
+            let script = Script::parse(Source::from_bytes(source), None, &mut ctx).expect("parse");
+            let code = script.codeblock(&mut ctx).expect("compile");
+            let mut counts = (0, 0);
+            let mut pc = 0;
+            while pc < code.bytecode.bytes.len() {
+                let (op, next) = code.bytecode.next_instruction(pc);
+                match op {
+                    Instruction::StoreLiteral { .. } => counts.0 += 1,
+                    Instruction::CopyDataProperties { excluded_keys, .. } => {
+                        counts.1 += excluded_keys.len();
+                    }
+                    _ => {}
+                }
+                pc = next;
+            }
+            assert_eq!(counts, (stores, excluded), "{source}");
+        }
+    }
+
+    #[test]
+    fn object_pattern_exclusion_keys_keep_evaluation_order() {
+        let mut ctx = Context::default();
+        let result = ctx
+            .eval(Source::from_bytes(
+                r#"
+            let log = "";
+            const src = { get x() { log += "x"; }, get y() { log += "y"; return 2; }, z: 3 };
+            const { x = (log += "d", 1), [(log += "k", "y")]: v, ...rest } = src;
+            log === "xdky" && x === 1 && v === 2 &&
+                !("x" in rest) && !("y" in rest) && rest.z === 3
+        "#,
+            ))
+            .expect("destructure");
+        assert_eq!(result.as_boolean(), Some(true));
+    }
+
+    #[test]
+    fn object_pattern_exclusion_keys_with_rest_assignment_target() {
+        let mut ctx = Context::default();
+        let result = ctx
+            .eval(Source::from_bytes(
+                r#"
+            let log = "", a;
+            const key = { toString() { log += "k"; return "y"; } };
+            const dst = {};
+            const src = {
+                get x() { log += "x"; return 1; },
+                get y() { log += "y"; return 2; },
+                z: 3
+            };
+            ({ x: a, [key]: dst[(log += "d", "value")], ...dst.rest } = src);
+            log === "xkdy" && a === 1 && dst.value === 2 &&
+                !("x" in dst.rest) && !("y" in dst.rest) && dst.rest.z === 3
+        "#,
+            ))
+            .expect("assignment rest property");
+        assert_eq!(result.as_boolean(), Some(true));
+    }
+
+    #[test]
+    fn object_pattern_exclusion_keys_nested_getters_run_once() {
+        let mut ctx = Context::default();
+        let result = ctx
+            .eval(Source::from_bytes(
+                r#"
+            let log = "";
+            const key = "nested";
+            const src = {
+                get x() { log += "x"; return { a: 1 }; },
+                get nested() { log += "s"; return { b: 2 }; },
+                get z() { log += "z"; return 3; }
+            };
+            const { x: { a }, [(log += "k", key)]: { b }, ...rest } = src;
+            log === "xksz" && a === 1 && b === 2 &&
+                !("x" in rest) && !(key in rest) && rest.z === 3
+        "#,
+            ))
+            .expect("nested destructure");
+        assert_eq!(result.as_boolean(), Some(true));
+    }
+
+    #[test]
+    fn object_rest_target_precedes_property_copy() {
+        let mut ctx = Context::default();
+        let result = ctx
+            .eval(Source::from_bytes(
+                r#"
+            let log = "", x;
+            const dst = {};
+            const key = { toString() { log += "k"; return "a"; } };
+            const src = {
+                get a() { log += "a"; },
+                get b() { log += "b"; return 2; }
+            };
+            ({ [key]: x = (log += "d", 3), ...dst[(log += "t", "rest")] } = src);
+            function fail() { log += "f"; throw 1; }
+            try { ({ ...dst[fail()] } = src); } catch (e) { log += e; }
+            log === "kadtbf1" && x === 3 && !("a" in dst.rest) && dst.rest.b === 2
+            "#,
+            ))
+            .expect("rest assignment order");
+        assert_eq!(result.as_boolean(), Some(true));
+    }
+
+    #[test]
+    fn object_pattern_strict_assignment_checks_the_target() {
+        for source in [
+            "({ [k]: { x: eval } } = obj);",
+            "({ [k]: [eval] } = obj);",
+            "({ [k]: { ...arguments } } = obj);",
+            "({ [k]: [...eval] } = obj);",
+            "({ [k]: arguments = 1 } = obj);",
+        ] {
+            let mut ctx = Context::default();
+            let strict = format!("'use strict'; {source}");
+            assert!(
+                Script::parse(Source::from_bytes(&strict), None, &mut ctx).is_err(),
+                "{source}"
+            );
+            Script::parse(Source::from_bytes(source), None, &mut ctx)
+                .expect("non-strict assignment");
+        }
+        let mut ctx = Context::default();
+        let legal = "'use strict'; ({ [k]: { eval: dst.eval, arguments: dst.arguments } } = obj);";
+        Script::parse(Source::from_bytes(legal), None, &mut ctx).expect("legal property names");
     }
 }

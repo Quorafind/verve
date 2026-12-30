@@ -263,6 +263,21 @@ impl DisplayList {
         (walk.placed, walk.masks)
     }
 
+    /// 图片解码所需的绘制项及全部遮罩。遍历仍处理滚动、裁剪和变换等作用域，
+    /// 只省去文字、纯色框等无图片项的定位与临时存储。
+    pub fn placed_for_images(
+        &self,
+        window: Option<Rect>,
+    ) -> (Vec<Placed<'_>>, Vec<PlacedMask<'_>>) {
+        let keep = |item: &PaintItem| match item {
+            PaintItem::Image { .. } => true,
+            PaintItem::Box(item) => !item.extra_fills().is_empty(),
+            _ => false,
+        };
+        let walk = self.walk(&|_| None, window.map(CullWindow::Exact), &keep);
+        (walk.placed, walk.masks)
+    }
+
     /// 保留与视口相交的小圆角组的完整绘制内容，便于滚动时复用整层像素。
     pub fn placed_for_paint(
         &self,
@@ -271,6 +286,23 @@ impl DisplayList {
     ) -> (Vec<Placed<'_>>, Vec<PlacedMask<'_>>) {
         let walk = self.walk(offset_of, Some(CullWindow::Paint(window)), &|_| true);
         (walk.placed, walk.masks)
+    }
+
+    /// 只需绘制命令时，命中框不参与文字光标定位。按绘制顺序直接解析
+    /// 或略过它们，不为每个框存储整套效果状态。完整交互计划仍用 placed_for_paint。
+    pub fn placed_for_draw(
+        &self,
+        offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+        window: Rect,
+        include_hits: bool,
+    ) -> (Vec<Placed<'_>>, Vec<PlacedMask<'_>>, Vec<ResolvedHitbox>) {
+        let walk = self.walk_with_hits(
+            offset_of,
+            Some(CullWindow::Paint(window)),
+            &|item| !matches!(item, PaintItem::Hitbox { .. }),
+            include_hits,
+        );
+        (walk.placed, walk.masks, walk.hits.unwrap_or_default())
     }
 
     /// [`DisplayList::placed`] without the chunks that lie wholly outside `window` (in window
@@ -322,10 +354,21 @@ impl DisplayList {
         window: Option<CullWindow>,
         keep: &dyn Fn(&PaintItem) -> bool,
     ) -> Walk<'_> {
+        self.walk_with_hits(offset_of, window, keep, false)
+    }
+
+    fn walk_with_hits(
+        &self,
+        offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+        window: Option<CullWindow>,
+        keep: &dyn Fn(&PaintItem) -> bool,
+        collect_hits: bool,
+    ) -> Walk<'_> {
         let mut walk = Walk {
             placed: Vec::new(),
             frames: Vec::new(),
             masks: Vec::new(),
+            hits: collect_hits.then(Vec::new),
         };
         // What each open effect had before it.
         let mut open: Vec<Under> = Vec::new();
@@ -421,8 +464,17 @@ impl DisplayList {
             | PaintItem::PopTextClip => {
                 *now = open.pop().unwrap_or(Under::OUTSIDE);
             }
-            item if !keep(item) => {}
-            item => walk.placed.push(self.place_item(item, now)),
+            item => {
+                if matches!(item, PaintItem::Hitbox { .. })
+                    && let Some(hits) = &mut walk.hits
+                {
+                    if let Some(hit) = resolve_hitbox(item, now.shift, now.clip) {
+                        hits.push(hit);
+                    }
+                } else if keep(item) {
+                    walk.placed.push(self.place_item(item, now));
+                }
+            }
         }
     }
 
@@ -844,6 +896,7 @@ struct Walk<'a> {
     placed: Vec<Placed<'a>>,
     frames: Vec<Frame>,
     masks: Vec<PlacedMask<'a>>,
+    hits: Option<Vec<ResolvedHitbox>>,
 }
 
 /// A mask of a walk, placed: where it is in the window is `item.bounds` minus `shift`.
@@ -900,23 +953,7 @@ impl Placed<'_> {
     /// The hitbox this item is, placed in the window and cut to its clips; `None` for any other
     /// item, and for a hitbox nothing of which shows.
     pub fn hitbox(&self) -> Option<ResolvedHitbox> {
-        let PaintItem::Hitbox {
-            node,
-            bounds,
-            cursor,
-            app_region,
-        } = self.item
-        else {
-            return None;
-        };
-        let seen = self.in_window(*bounds);
-        let seen = self.clip.map_or(seen, |clip| meet(clip, seen));
-        (seen.width > 0. && seen.height > 0.).then_some(ResolvedHitbox {
-            node: *node,
-            bounds: seen,
-            cursor: *cursor,
-            app_region: *app_region,
-        })
+        resolve_hitbox(self.item, self.shift, self.clip)
     }
 
     /// The scroll container this item is, with its viewport in the window; `None` for any other
@@ -974,13 +1011,37 @@ impl Placed<'_> {
 
     /// `rect`, a rectangle in the item's frame, in the window.
     pub fn in_window(&self, rect: Rect) -> Rect {
-        Rect::new(
-            rect.x - self.shift[0],
-            rect.y - self.shift[1],
-            rect.width,
-            rect.height,
-        )
+        shifted_rect(rect, self.shift)
     }
+}
+
+fn shifted_rect(rect: Rect, shift: [f32; 2]) -> Rect {
+    Rect::new(
+        rect.x - shift[0],
+        rect.y - shift[1],
+        rect.width,
+        rect.height,
+    )
+}
+
+fn resolve_hitbox(item: &PaintItem, shift: [f32; 2], clip: Option<Rect>) -> Option<ResolvedHitbox> {
+    let PaintItem::Hitbox {
+        node,
+        bounds,
+        cursor,
+        app_region,
+    } = item
+    else {
+        return None;
+    };
+    let seen = shifted_rect(*bounds, shift);
+    let seen = clip.map_or(seen, |clip| meet(clip, seen));
+    (seen.width > 0. && seen.height > 0.).then_some(ResolvedHitbox {
+        node: *node,
+        bounds: seen,
+        cursor: *cursor,
+        app_region: *app_region,
+    })
 }
 
 /// A scroll container placed in the window: see [`DisplayList::resolved_scrollers`].

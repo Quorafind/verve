@@ -1,6 +1,6 @@
 [package]
 name = "verve-browser"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "A GPU-accelerated web browser built from scratch in Rust, with GPUI and Rune frontends."
@@ -110,7 +110,7 @@ embed-resource = { version = "3", optional = true }
 [features]
 default = ["gpui", "web", "gpu-video", "devtools", "renderer-process"]
 web = ["net-service", "wasm", "gpu", "media"]
-js = ["dep:verve"]
+js = ["dep:verve", "verve/oxc-direct"]
 dom = ["js", "dep:verve-dom"]
 layout = ["dom", "dep:verve-layout", "dep:verve-page"]
 canvas = ["dom", "verve-dom/canvas"]

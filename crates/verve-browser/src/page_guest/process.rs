@@ -71,7 +71,8 @@ pub fn worker_entry(fonts: impl FnOnce() -> Result<Fonts, String>) -> Option<Exi
     if args.next().is_some() {
         return Some(ExitCode::FAILURE);
     }
-    let result = worker::run(id, generation, fonts);
+    let result = verve_page::memory::limit_renderer_process()
+        .and_then(|()| worker::run(id, generation, fonts));
     Some(match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

@@ -2,6 +2,8 @@
 //! 收包线程同时负责等待与回收子进程，无轮询、无 UI 线程 wait。
 mod queue;
 mod receive;
+#[cfg(windows)]
+mod writer;
 
 use std::io::{self, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -271,14 +273,15 @@ impl Connection {
         if self.stopped.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let mut child = Command::new(&settings.executable)
-            .arg(ROLE)
-            .arg(format!("--tab-id={id}"))
-            .arg(format!("--generation={generation}"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
+        let mut child = verve_page::memory::spawn_renderer(
+            Command::new(&settings.executable)
+                .arg(ROLE)
+                .arg(format!("--tab-id={id}"))
+                .arg(format!("--generation={generation}"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit()),
+        )?;
         let pid = child.id();
         let input = child.stdin.take().expect("piped stdin");
         let output = BufReader::new(child.stdout.take().expect("piped stdout"));
@@ -360,18 +363,23 @@ impl Connection {
             &format!("pid={pid} generation={generation}"),
         );
         let tx = Arc::clone(self);
+        #[cfg(windows)]
+        writer::start(tx, input)?;
+        #[cfg(not(windows))]
         thread::Builder::new()
             .name(format!("tab-{id}-writer"))
             .stack_size(2 * 1024 * 1024)
-            .spawn(move || {
-                while let Some(bytes) = tx.outgoing.next() {
-                    if let Err(error) = input.write_all(&bytes) {
-                        tx.fail(error);
-                        break;
-                    }
-                }
-            })?;
+            .spawn(move || tx.write_packets(input))?;
         receive::Inbox::new(id, pid, settings.mode, url, partition, net, profile).read(self, output)
+    }
+
+    fn write_packets(self: Arc<Self>, mut input: ChildStdin) {
+        while let Some(bytes) = self.outgoing.next() {
+            if let Err(error) = input.write_all(&bytes) {
+                self.fail(error);
+                break;
+            }
+        }
     }
 
     #[cfg(feature = "devtools")]

@@ -57,6 +57,7 @@ mod coding;
 mod cookies;
 pub(crate) mod flight;
 mod local;
+mod metadata;
 /// 仅在本构建允许自带 HTTP 客户端时编译；否则 `fetch` 只走 `Transport`。
 #[allow(unexpected_cfgs)]
 #[cfg(any(feature = "node", feature = "native-http"))]
@@ -65,6 +66,8 @@ mod policy;
 mod referrer;
 mod source;
 
+use crate::browser_net::HostOptions;
+use crate::fetch::RequestSender;
 use coding::{Decoder, content_encodings};
 use policy::{blocked, cors_redirect, preflight_of, preflighted};
 use source::Source;
@@ -75,8 +78,8 @@ const MAX_REDIRECTS: u32 = 20;
 /// The global `fetch`.
 pub(crate) fn create(context: &mut Context) -> JsObject {
     crate::native::function(context, "fetch", 1, |_, args, cx| {
-        let how = InternalFetch::of_realm(cx);
-        Ok(fetch_internal(cx, &arg(args, 0), &arg(args, 1), how).into())
+        let request = crate::browser_net::realm_fetch(cx);
+        Ok(fetch_request(cx, &arg(args, 0), &arg(args, 1), request).into())
     })
 }
 
@@ -112,7 +115,7 @@ pub struct PageClient {
 impl InternalFetch {
     /// What the realm's own `fetch` is: asked of the realm's hook, as an `xhr`.
     pub fn of_realm(cx: &Context) -> Self {
-        crate::browser_net::realm_fetch(cx)
+        crate::browser_net::realm_fetch(cx).0
     }
 }
 
@@ -125,8 +128,17 @@ pub fn fetch_internal(
     init: &JsValue,
     how: InternalFetch,
 ) -> JsObject {
+    fetch_request(context, input, init, (how, None))
+}
+
+fn fetch_request(
+    context: &mut Context,
+    input: &JsValue,
+    init: &JsValue,
+    request: (InternalFetch, Option<HostOptions>),
+) -> JsObject {
     let (promise, resolvers) = pending(context);
-    if let Err(error) = begin(input, init, &resolvers, how, context) {
+    if let Err(error) = begin(input, init, &resolvers, request, context) {
         let reason = error_value(error, context);
         reject(&resolvers, reason, context);
     }
@@ -145,6 +157,7 @@ enum Redirect {
 struct Hop {
     url: url::Url,
     resource_type: ResourceType,
+    metadata: Option<metadata::Metadata>,
     initial_origin: url::Origin,
     cross_origin_redirect: bool,
     method: String,
@@ -244,14 +257,21 @@ fn begin(
     input: &JsValue,
     init: &JsValue,
     resolvers: &ResolvingFunctions,
-    how: InternalFetch,
+    (how, host): (InternalFetch, Option<HostOptions>),
     cx: &mut Context,
 ) -> JsResult<()> {
-    let allow_credentials = how
+    let sender = if host.is_some() {
+        RequestSender::Host
+    } else if how
         .client
         .as_ref()
-        .is_some_and(|c| c.what == "XMLHttpRequest");
-    let outgoing = crate::fetch::outgoing(input, init, allow_credentials, cx)?;
+        .is_some_and(|c| c.what == "XMLHttpRequest")
+    {
+        RequestSender::XmlHttpRequest
+    } else {
+        RequestSender::Fetch
+    };
+    let outgoing = crate::fetch::outgoing(input, init, sender, cx)?;
     let signal = outgoing.signal.clone();
     if get(&signal, "aborted", cx)?.to_boolean() {
         let reason = get(&signal, "reason", cx)?;
@@ -273,6 +293,8 @@ fn begin(
         return Ok(());
     }
     let credentials = auth::of_url(&mut url);
+    let metadata = crate::browser_net::web_page(cx)
+        .then(|| metadata::Metadata::new(&how, &outgoing.mode, host));
     let referrer = how.client.as_ref().and_then(|client| {
         referrer::Referrer::of(
             &outgoing.referrer,
@@ -354,6 +376,7 @@ fn begin(
             stream: None,
             hop: Hop {
                 resource_type: how.resource_type,
+                metadata,
                 initial_origin: url.origin(),
                 cross_origin_redirect: false,
                 url,
@@ -528,41 +551,15 @@ fn start(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
         put(&refusal, "resource", js_text(&resource), cx)?;
         return Err(JsError::from_opaque(refusal));
     }
-    // A page's request goes as `navigator.userAgent` says, as a browser's does.
-    let web_page = crate::browser_net::web_page(cx);
-    let agent = with(fetch, |f| f.gate.as_ref().and_then(|g| g.net.user_agent()))
-        .or_else(|| web_page.then(|| crate::navigator::agent_of(cx)));
-    let meta = web_page.then(|| {
-        let (resource_type, gate_initiator) = with(fetch, |f| {
-            (
-                f.hop.resource_type,
-                f.gate.as_ref().and_then(|g| g.head.initiator.clone()),
-            )
-        });
-        let referer_hdr = headers
-            .iter()
-            .find(|(n, _)| n == "referer")
-            .map(|(_, v)| v.clone());
-        let initiator = referer_hdr.or(gate_initiator).or_else(|| {
-            (resource_type != crate::browser_net::ResourceType::MainFrame)
-                .then(|| crate::origin::current_origin(cx).map(|o| o.serialize()))
-                .flatten()
-        });
-        let accept_lang = crate::navigator::accept_language(cx);
-        agent::FetchMetadata::for_request(
-            &url,
-            resource_type,
-            cors.is_some(),
-            initiator.as_deref(),
-            accept_lang,
-        )
-    });
+    let agent = with(fetch, |f| f.gate.as_ref().and_then(|g| g.net.user_agent()));
     if let Some(mut asked) = preflight_of(fetch, cx) {
         // The network's own request: the host is not asked about it. It is referred as the
         // request it asks for is.
         asked.extend(headers.iter().filter(|(n, _)| n == "referer").cloned());
-        with(fetch, |f| f.hop.preflight = true);
-        let wire = wire_list(&asked, "OPTIONS", None, agent.as_deref(), meta.as_ref());
+        let wire = with(fetch, |f| {
+            f.hop.preflight = true;
+            f.hop.wire_list(asked, agent.as_deref(), cx)
+        });
         return dispatch(fetch, wire, cx);
     }
     let credentials = with(fetch, |f| f.hop.credentials());
@@ -570,13 +567,7 @@ fn start(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
         cookies::attach(&url, &mut headers, cx);
     }
     auth::attach(fetch, &url, &mut headers, cx);
-    let wire = wire_list(
-        &headers,
-        &method,
-        body.as_deref(),
-        agent.as_deref(),
-        meta.as_ref(),
-    );
+    let wire = with(fetch, |f| f.hop.wire_list(headers, agent.as_deref(), cx));
     // A request the host watches waits for its say before it is sent.
     let watch = with(fetch, |f| {
         let gate = f.gate.as_mut()?;
@@ -718,66 +709,6 @@ fn chosen_route(fetch: &JsObject, url: &url::Url) -> Route {
 }
 
 type BodyListener = fn(&JsValue, &[JsValue], &HeapObj, &mut Context) -> JsResult<JsValue>;
-
-/// The request's headers as `http.request` takes them, with what undici adds when they are not
-/// there: `accept`, `accept-language`, `accept-encoding` (what this module decodes),
-/// `user-agent` (the host's, else `Verve`), and the body's `content-length`. A name sent twice
-/// is joined.
-fn wire_list(
-    list: &[(String, String)],
-    method: &str,
-    body: Option<&[u8]>,
-    agent: Option<&str>,
-    meta: Option<&agent::FetchMetadata>,
-) -> Vec<(String, String)> {
-    let mut joined: Vec<(String, String)> = Vec::new();
-    for (name, value) in list {
-        match joined.iter_mut().find(|(n, _)| n == name) {
-            Some((_, old)) => {
-                old.push_str(", ");
-                old.push_str(value);
-            }
-            None => joined.push((name.clone(), value.clone())),
-        }
-    }
-    let length = match body {
-        Some(bytes) => Some(bytes.len()),
-        None if matches!(method, "POST" | "PUT" | "PATCH") => Some(0),
-        None => None,
-    };
-    let mut defaults: Vec<(&'static str, Option<String>)> = match meta {
-        Some(meta) => {
-            let mut list = vec![
-                ("accept", Some(meta.accept.to_owned())),
-                ("accept-language", Some(meta.accept_language.clone())),
-                ("sec-fetch-dest", Some(meta.dest.to_owned())),
-                ("sec-fetch-mode", Some(meta.mode.to_owned())),
-                ("sec-fetch-site", Some(meta.site.to_owned())),
-            ];
-            if meta.navigation_user {
-                list.push(("sec-fetch-user", Some("?1".to_owned())));
-                list.push(("upgrade-insecure-requests", Some("1".to_owned())));
-            }
-            list
-        }
-        None => vec![
-            ("accept", Some("*/*".to_owned())),
-            ("accept-language", Some("*".to_owned())),
-            ("sec-fetch-mode", Some("cors".to_owned())),
-        ],
-    };
-    defaults.push(("user-agent", Some(agent.unwrap_or("Verve").to_owned())));
-    defaults.push(("accept-encoding", Some("gzip, deflate, br".to_owned())));
-    defaults.push(("content-length", length.map(|n| n.to_string())));
-    for (name, value) in defaults {
-        if let Some(value) = value
-            && !joined.iter().any(|(n, _)| n == name)
-        {
-            joined.push((name.to_owned(), value));
-        }
-    }
-    joined
-}
 
 /// A `Location` value, a byte string, read as UTF-8 when its bytes are, as undici and Chromium
 /// read one.

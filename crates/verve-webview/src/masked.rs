@@ -80,32 +80,29 @@ pub(crate) fn bake(
     for layer in mask.layers.iter().rev() {
         let mut painter = Painter::over(Pixmap::new(width, height)?, list, images, videos);
         painter.run(&moved_all(&layer.commands, (x, y), scale));
-        let coverage = coverage(&painter.picture, layer.luminance);
-        under = Some(match under {
-            None => coverage,
-            Some(below) => coverage
-                .into_iter()
-                .zip(below)
-                .map(|(above, below)| combine(layer.composite, above, below))
-                .collect(),
-        });
+        let values = coverage(&painter.picture, layer.luminance);
+        // 单层遮罩直接逐像素应用。只有后续还要合成时才保留浮点覆盖值。
+        if mask.layers.len() == 1 && mask.clip_shape.is_none() {
+            apply_coverage(&mut covered.picture, values);
+        } else if let Some(below) = &mut under {
+            for (dst, above) in below.iter_mut().zip(values) {
+                *dst = combine(layer.composite, above, *dst);
+            }
+        } else {
+            under = Some(values.collect());
+        }
     }
     if let Some(shape) = &mask.clip_shape {
-        let shape_cov = rasterize_clip_shape(shape, mask.bounds, (x, y, width, height), scale)?;
-        under = Some(match under {
-            None => shape_cov,
-            Some(below) => shape_cov
-                .into_iter()
-                .zip(below)
-                .map(|(a, b)| a * b)
-                .collect(),
-        });
-    }
-    let coverage = under?;
-    for (pixel, shown) in covered.picture.data_mut().chunks_exact_mut(4).zip(coverage) {
-        for byte in pixel {
-            *byte = (f32::from(*byte) * shown).round() as u8;
+        let mut shape_cov = rasterize_clip_shape(shape, mask.bounds, (x, y, width, height), scale)?;
+        if let Some(below) = under {
+            for (dst, value) in shape_cov.iter_mut().zip(below) {
+                *dst *= value;
+            }
         }
+        under = Some(shape_cov);
+    }
+    if let Some(values) = under {
+        apply_coverage(&mut covered.picture, values);
     }
     Some(Baked {
         pixmap: covered.picture,
@@ -114,21 +111,35 @@ pub(crate) fn bake(
     })
 }
 
-/// How much of each pixel a layer's picture lets through.
-fn coverage(picture: &Pixmap, luminance: bool) -> Vec<f32> {
-    picture
-        .data()
-        .chunks_exact(4)
-        .map(|pixel| {
-            let [r, g, b, a] = [0, 1, 2, 3].map(|at| f32::from(pixel[at]) / 255.);
-            // The colour is premultiplied, which is what the alpha scales a luminance by.
-            if luminance {
-                0.2125 * r + 0.7154 * g + 0.0721 * b
-            } else {
-                a
+fn apply_coverage(picture: &mut Pixmap, values: impl IntoIterator<Item = f32>) {
+    for (pixel, shown) in picture
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(values)
+    {
+        if shown == 0. {
+            *pixel = [0; 4];
+        } else if shown != 1. {
+            for byte in pixel {
+                *byte = (f32::from(*byte) * shown).round() as u8;
             }
-        })
-        .collect()
+        }
+    }
+}
+
+/// How much of each pixel a layer's picture lets through.
+fn coverage(picture: &Pixmap, luminance: bool) -> impl Iterator<Item = f32> + '_ {
+    picture.data().chunks_exact(4).map(move |pixel| {
+        let [r, g, b, a] = [0, 1, 2, 3].map(|at| f32::from(pixel[at]) / 255.);
+        // The colour is premultiplied, which is what the alpha scales a luminance by.
+        if luminance {
+            0.2125 * r + 0.7154 * g + 0.0721 * b
+        } else {
+            a
+        }
+    })
 }
 
 /// A layer's coverage `above` over what the layers `below` come to.
@@ -452,7 +463,7 @@ fn rasterize_clip_shape(
     let transform = Transform::from_scale(scale, scale)
         .post_translate(bounds.x * scale - x as f32, bounds.y * scale - y as f32);
     pixmap.fill_path(&path, &paint, rule, transform, None);
-    Some(coverage(&pixmap, false))
+    Some(coverage(&pixmap, false).collect())
 }
 
 fn skip_svg_sep(bytes: &[u8], idx: &mut usize) {

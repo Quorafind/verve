@@ -932,7 +932,7 @@ impl JsStack {
         unsafe {
             let dst = self.base.as_ptr().add(len);
             for (i, v) in values.iter().enumerate() {
-                dst.add(i).write(TracedValue::from_js_value(v.clone()));
+                dst.add(i).write(TracedValue::from_js_value_ref(v));
             }
         }
         self.set_len(new_len);
@@ -1079,7 +1079,7 @@ impl JsStack {
             }
             for (i, arg) in arguments.iter().enumerate() {
                 base.add(index + i)
-                    .write(TracedValue::from_js_value(arg.clone()));
+                    .write(TracedValue::from_js_value_ref(arg));
             }
         }
         self.set_len(new_len);
@@ -1257,4 +1257,36 @@ impl<'f> FrameView<'f> {
     pub fn set_reg(self, r: Reg, value: TracedValue) {
         drop(self.reg_slot(r).replace(value));
     }
+}
+
+#[test]
+fn borrowed_call_arguments_keep_identity_and_own_external_leaves() {
+    use crate::{Context, JsBigInt, JsString, JsSymbol};
+
+    let ctx = Context::default();
+    let object = ctx.global_object();
+    let symbol = JsSymbol::new(None).expect("symbol");
+    let mut stack = JsStack::new();
+    stack.calling_convention_push_arguments(&[
+        symbol.clone().into(),
+        JsBigInt::from(123_456_789_012_345_678_i64).into(),
+    ]);
+    stack.calling_convention_insert_arguments(
+        2,
+        &[
+            object.clone().into(),
+            JsString::from("borrowed argument").into(),
+        ],
+    );
+
+    assert_eq!(
+        stack.pop().as_bigint(),
+        Some(JsBigInt::from(123_456_789_012_345_678_i64))
+    );
+    assert_eq!(stack.pop().as_symbol(), Some(symbol));
+    assert_eq!(
+        stack.pop().as_string(),
+        Some(JsString::from("borrowed argument"))
+    );
+    assert_eq!(stack.pop_raw().as_cell_ptr(), Some(object.cell_ptr()));
 }

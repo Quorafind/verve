@@ -195,23 +195,26 @@ impl NativeShadowSyncGuard {
         head: *const NativeT2Link,
         prev_synced: *const NativeT2Link,
     ) -> Self {
-        let mut infos: Vec<*const SourceInfo> = Vec::new();
         let mut cur = head;
-        while !cur.is_null() && !ptr::eq(cur, prev_synced) {
-            // SAFETY: Every node in `exec.native_sp_head` is live on an active trampoline frame.
-            let link = unsafe { &*cur };
-            if link.source_info_ptr != 0 {
-                infos.push(link.source_info_ptr as *const SourceInfo);
+        let frames = std::iter::from_fn(|| {
+            while !cur.is_null() && !ptr::eq(cur, prev_synced) {
+                // SAFETY: 每个链接都位于仍在执行的原生跳板帧上。
+                let link = unsafe { &*cur };
+                cur = link.prev;
+                if link.source_info_ptr != 0 {
+                    let info = link.source_info_ptr as *const SourceInfo;
+                    // SAFETY: NativeT2Link 固定了 OptCode 中的源信息，
+                    // 此借用只保留到本次同步的守卫弹出对应帧为止。
+                    return Some(unsafe { Lent::lend(&*info) });
+                }
             }
-            cur = link.prev;
+            None
+        });
+        let pushed = context.vm.shadow_stack.push_native_chain(frames);
+        // 空链不会在 Drop 中弹栈，也不能留下已失效的原生帧地址。
+        if pushed != 0 {
+            exec.shadow_synced_head = head;
         }
-        let pushed = infos.len();
-        for &info_ptr in infos.iter().rev() {
-            // SAFETY: `info_ptr` points to heap-boxed `OptCode::source_info` pinned by `NativeT2Link`.
-            let lent = unsafe { Lent::lend(&*info_ptr) };
-            context.vm.shadow_stack.push_bytecode(0, lent);
-        }
-        exec.shadow_synced_head = head;
         Self {
             exec: ptr::from_mut(exec),
             context: ptr::from_mut(context),
@@ -435,4 +438,79 @@ pub(super) extern "C" fn rt_t2_native_call_deopt(
             UNDEFINED_BITS
         }
     }
+}
+
+#[test]
+fn native_shadow_sync_skips_missing_sources_and_restores_nested_heads() {
+    use boa_core::vm::shadow_stack::ShadowEntry;
+    use core::cell::Cell;
+    // 仅测试影子栈链，不运行机器码。栈上链接和源信息均比守卫活得长。
+    fn link(prev: *const NativeT2Link, source: Option<&SourceInfo>) -> NativeT2Link {
+        NativeT2Link {
+            prev,
+            opt_cell: 0,
+            ret_pc: 0,
+            caller_sp: 0,
+            callee_bits: UNDEFINED_BITS,
+            this_bits: UNDEFINED_BITS,
+            orig_args_ptr: ptr::null(),
+            orig_argc: 0,
+            needed_args: 0,
+            args_buf_ptr: ptr::null(),
+            source_info_ptr: source.map_or(0, |s| ptr::from_ref(s) as usize),
+        }
+    }
+    let mut cx = Context::default();
+    let initial = cx.vm.shadow_stack.entries().len();
+    let mut exec = T2ExecCtx {
+        jcx: Default::default(),
+        context: ptr::from_mut(&mut cx),
+        opt_cell: 0,
+        bump_start: 0,
+        safepoint_ret_pc: 0,
+        safepoint_caller_sp: 0,
+        last_deopt_id: 0,
+        rc_pin_spill: false,
+        rc_pin_base: 0,
+        active_generic_iters: 0,
+        native_sp_head: ptr::null(),
+        shadow_synced_head: ptr::null(),
+        cur_global_bits: Cell::new(RawValue::UNDEFINED),
+        protectors_mask_ptr: ptr::null(),
+        global_env_poisoned_ptr: ptr::null(),
+        fast_call_depth: 0,
+        fast_call_limit: 0,
+        iter_entry_val: Cell::new(RawValue::UNDEFINED),
+        rc_pin_bytes: 0,
+        direct_args_ptr: ptr::null(),
+        direct_argc: 0,
+    };
+    let sources = [SourceInfo::default(), SourceInfo::default()];
+    let empty = link(ptr::null(), None);
+    let outer = link(&empty, Some(&sources[0]));
+    let gap = link(&outer, None);
+    let inner = link(&gap, Some(&sources[1]));
+    {
+        let _no_frames = NativeShadowSyncGuard::sync_from(&mut exec, &mut cx, &empty);
+        assert!(exec.shadow_synced_head.is_null());
+    }
+    {
+        let _outer = NativeShadowSyncGuard::sync_from(&mut exec, &mut cx, &outer);
+        assert!(ptr::eq(exec.shadow_synced_head, &outer));
+        {
+            let _inner = NativeShadowSyncGuard::sync_from(&mut exec, &mut cx, &inner);
+            let _again = NativeShadowSyncGuard::sync_from(&mut exec, &mut cx, &inner);
+            let entries = &cx.vm.shadow_stack.entries()[initial..];
+            assert_eq!(entries.len(), 2);
+            for (entry, info) in entries.iter().zip(&sources) {
+                assert!(
+                    matches!(entry, ShadowEntry::Bytecode { source_info, .. } if source_info.ptr_eq(info))
+                );
+            }
+        }
+        assert!(ptr::eq(exec.shadow_synced_head, &outer));
+        assert_eq!(cx.vm.shadow_stack.entries().len(), initial + 1);
+    }
+    assert!(exec.shadow_synced_head.is_null());
+    assert_eq!(cx.vm.shadow_stack.entries().len(), initial);
 }

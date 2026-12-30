@@ -24,6 +24,8 @@ verve-browser --check verve://start --web-fonts --screenshot start.png
 
 也可以直接在[在线实验室](https://verve.rs/#sandbox) 修改 HTML、CSS 和 JavaScript，查看实时渲染结果。实验室通过 WebAssembly 在当前浏览器中本地运行 Verve 引擎。
 
+Browser 0.2.2 新增 Windows 在线和离线安装程序。浏览器和 Electron 39.2.0-verve.7 的改动见[更新日志](CHANGELOG.md)。
+
 ## 从源码构建
 
 浏览器（GPUI 与 Rune 前端）和 Electron 发布流程均使用 Rust 1.99.1。Linux 用户需先安装 [CI 使用的系统开发库](.github/workflows/browser-release.yml)。在仓库根目录运行以下命令。
@@ -80,6 +82,8 @@ verve install
 
 `electron` 默认已启用 [`renderer-process`](docs/electron/README.md)，每份文档通过同一可执行文件启动独立子进程实现崩溃隔离，并保留原进程内渲染线程作为显式回退选项（`--no-default-features --features jit`）。每个隔离环境拥有独立堆，通过结构化克隆传递消息。Electron 39 API 的支持情况和已知差异见[兼容性矩阵](docs/electron/compat.md)。
 
+浏览器通过 Oxc 将网页脚本和模块直接编译为 Boa 字节码。Electron 可单独启用 `oxc-direct`，仅对关闭 Node 集成且没有窗口或会话预加载脚本的网页生效。
+
 单文件轻量可执行程序（含 JIT v2 与 N-API v10），对齐 Electron 39.2.0 API（`app`、`BrowserWindow`、`webContents`、`webFrameMain`、`ipcMain`/`ipcRenderer`、`contextBridge`、`preload`、`protocol`、`session`、`net`、`dialog`、`Menu`、`Tray`、`clipboard`、`shell`、`screen`、`nativeTheme`、`nativeImage`、`safeStorage`、`globalShortcut`、`Notification`、`utilityProcess`、Electron Fuses 与 `.asar` 完整性校验）。
 
 1. **直接运行 `.asar`（最快体验方式）**：
@@ -128,11 +132,14 @@ Rust 程序可通过 `verve::Runtime` 直接执行 JavaScript，也可以通过 
 # 构建独立 Node.js / TypeScript CLI（含 JIT v2）
 cargo build --locked --release -p verve --bin verve --features jit
 
-# 构建单文件 Electron 39 替代运行时（默认启用 JIT v2 + 独立文档渲染进程）
+# 构建单文件 Electron 39 替代运行时（默认独立文档渲染进程，命令显式启用 JIT v2）
 cargo build --locked --release -p verve-gpui --bin electron --features jit
 
 # 回退选项：进程内单进程线程版 Electron
 cargo build --locked --release -p verve-gpui --bin electron --no-default-features --features jit
+
+# 为独立渲染进程额外启用网页直编
+cargo build --locked --release -p verve-gpui --bin electron --features jit,oxc-direct
 
 # 运行测试套件
 cargo test --locked
@@ -163,6 +170,8 @@ docs/                      用户指南、兼容矩阵、JIT 与架构文档
 ```
 
 ## 浏览器、桌面应用与命令行工具基准
+
+> 以下为各表所列版本的历史数据。Browser 0.2.2 和 Electron 39.2.0-verve.7 的性能需单独复测。
 
 下方依次列出 **Verve Browser v0.2.0**（默认独立渲染进程 + JIT v2）、**Verve Electron** 桌面应用与 **Verve CLI** 对比 Node.js 的实测数据。完整采样口径、单进程对照与跨进程成本分析见[浏览器基准指南](scripts/browser-bench/README.md)与[独立渲染进程资源实测](docs/renderer-process-performance.zh-CN.md)。
 

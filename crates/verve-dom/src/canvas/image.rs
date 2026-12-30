@@ -6,7 +6,7 @@
 //! `decode()`, premultiplied as tiny-skia draws them and kept up to a budget — a page that
 //! scrolls past a hundred thumbnails must not keep them all.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -260,6 +260,8 @@ impl ImageBytes {
 pub struct ElementImage {
     pub url: Option<String>,
     pub status: Status,
+    /// 此节点是否作为普通图片等待当前请求。
+    pub blocks_load: bool,
     /// `decode()`'s promises, held weakly: only JavaScript keeps them alive.
     pub waiting: Vec<WeakJsObject>,
     /// The pixel density of the source `srcset` chose (`0` until one was chosen: read it with
@@ -307,6 +309,13 @@ pub enum Keep {
     Always,
 }
 
+/// 同一请求可能同时供样式、普通图片和已进入预取范围的图片使用。
+#[derive(Default)]
+pub struct ImageLoad {
+    pub blocking: usize,
+    pub resumed: bool,
+}
+
 /// The images the page has bytes for, and what each `<img>` names.
 #[derive(Default)]
 pub struct ImageStore {
@@ -325,9 +334,13 @@ pub struct ImageStore {
     pub failed: HashSet<String>,
     /// The addresses a stylesheet or a `poster` asked the embedder for: asked once.
     pub asked: HashSet<String>,
-    /// The addresses asked of the embedder whose answer has not come. Asked once, however many
-    /// elements name one: a page with a spacer image in every row named it a thousand times.
-    pub loading: HashSet<String>,
+    /// 在途地址及其普通图片和样式的等待数。计数为零时仍可有懒加载消费者。
+    pub loading: HashMap<String, ImageLoad>,
+    /// 等待进入视口附近的图片。按节点编号保持稳定顺序，不占用网络请求。
+    pub deferred: BTreeSet<NodeId>,
+    pub deferred_layout: Option<crate::state::ObserverLayoutMark>,
+    /// 换源后原地址的 decode 承诺应在可以执行脚本时拒绝。
+    pub cancelled: Vec<(NodeId, WeakJsObject)>,
     /// The addresses whose pixels taint a canvas.
     #[cfg(feature = "canvas")]
     tainted: HashSet<String>,
@@ -347,6 +360,35 @@ pub struct ImageStore {
 }
 
 impl ImageStore {
+    pub fn blocks_load(&self, url: &str) -> bool {
+        self.loading
+            .get(url)
+            .is_some_and(|request| request.blocking > 0)
+    }
+
+    pub fn defer(&mut self, node: NodeId) {
+        self.kept.remove(&node);
+        self.deferred.insert(node);
+        self.deferred_layout = None;
+    }
+
+    /// 换源或销毁时撤回此节点的等待，不取消别的节点共享的下载。
+    pub fn stop_waiting(&mut self, node: NodeId) {
+        self.deferred.remove(&node);
+        self.kept.remove(&node);
+        if let Some(old) = self.nodes.remove(&node) {
+            if old.status == Status::Loading
+                && old.blocks_load
+                && let Some(url) = old.url
+                && let Some(request) = self.loading.get_mut(&url)
+            {
+                request.blocking -= 1;
+            }
+            self.cancelled
+                .extend(old.waiting.into_iter().map(|p| (node, p)));
+        }
+    }
+
     /// Current mutation generation of the stored image byte entries.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -516,8 +558,7 @@ impl ImageStore {
             .collect()
     }
 
-    /// What the drawer is handed: every image's bytes and size.
-    pub fn snapshot(&self) -> HashMap<String, ImageBytes> {
+    pub(super) fn loaded(&self) -> impl Iterator<Item = (&str, ImageBytes)> {
         let image = |entry: &Entry| {
             Some(ImageBytes {
                 mime: entry.mime.clone(),
@@ -527,7 +568,13 @@ impl ImageStore {
         };
         self.entries
             .iter()
-            .filter_map(|(url, entry)| Some((url.clone(), image(entry)?)))
+            .filter_map(move |(url, entry)| Some((url.as_str(), image(entry)?)))
+    }
+
+    /// What the drawer is handed: every image's bytes and size.
+    pub fn snapshot(&self) -> HashMap<String, ImageBytes> {
+        self.loaded()
+            .map(|(url, image)| (url.to_owned(), image))
             .collect()
     }
 }

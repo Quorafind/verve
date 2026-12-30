@@ -3,7 +3,7 @@
 use crate::{
     LinearPosition, LinearSpan, LinearSpanIgnoreEq, Span, Spanned, block_to_string,
     expression::{
-        Expression, Identifier, RESERVED_IDENTIFIERS_STRICT,
+        Expression, Identifier,
         operator::assign::{AssignOp, AssignTarget},
     },
     function::{FormalParameterList, FunctionBody},
@@ -14,8 +14,10 @@ use crate::{
     scope::FunctionScopes,
     visitor::{VisitWith, Visitor, VisitorMut},
 };
-use boa_interner::{Interner, Sym, ToIndentedString, ToInternedString};
+use boa_interner::{Interner, ToIndentedString, ToInternedString};
 use core::{fmt::Write as _, ops::ControlFlow};
+
+use super::pattern_identifier;
 
 /// Objects in ECMAScript may be defined as an unordered collection of related data, of
 /// primitive or reference types, in the form of “key: value” pairs.
@@ -71,56 +73,34 @@ impl ObjectLiteral {
         let mut bindings = Vec::new();
         for (i, property) in self.properties.iter().enumerate() {
             match property {
-                PropertyDefinition::IdentifierReference(ident) if strict && *ident == Sym::EVAL => {
-                    return None;
-                }
                 PropertyDefinition::IdentifierReference(ident) => {
-                    if strict && RESERVED_IDENTIFIERS_STRICT.contains(&ident.sym()) {
-                        return None;
-                    }
-
                     bindings.push(ObjectPatternElement::SingleName {
-                        ident: *ident,
+                        ident: pattern_identifier(*ident, strict)?,
                         name: PropertyName::Literal(*ident),
                         default_init: None,
                     });
                 }
                 PropertyDefinition::Property(name, expr) => match (name, expr) {
-                    (PropertyName::Literal(name), Expression::Identifier(ident))
-                        if name.sym() == ident.sym() =>
-                    {
-                        if strict && *name == Sym::EVAL {
-                            return None;
-                        }
-                        if strict && RESERVED_IDENTIFIERS_STRICT.contains(&name.sym()) {
-                            return None;
-                        }
-
+                    (name, Expression::Identifier(ident)) => {
                         bindings.push(ObjectPatternElement::SingleName {
-                            ident: *ident,
-                            name: PropertyName::Literal(*name),
+                            ident: pattern_identifier(*ident, strict)?,
+                            name: name.clone(),
                             default_init: None,
                         });
                     }
-                    (PropertyName::Literal(name), Expression::Identifier(ident)) => {
-                        bindings.push(ObjectPatternElement::SingleName {
-                            ident: *ident,
-                            name: PropertyName::Literal(*name),
-                            default_init: None,
-                        });
-                    }
-                    (PropertyName::Literal(name), Expression::ObjectLiteral(object)) => {
+                    // 嵌套赋值也允许计算键。保留表达式，由字节码在读取时求值一次。
+                    (name, Expression::ObjectLiteral(object)) => {
                         let pattern = object.to_pattern(strict)?.into();
                         bindings.push(ObjectPatternElement::Pattern {
-                            name: PropertyName::Literal(*name),
+                            name: name.clone(),
                             pattern,
                             default_init: None,
                         });
                     }
-                    (PropertyName::Literal(name), Expression::ArrayLiteral(array)) => {
+                    (name, Expression::ArrayLiteral(array)) => {
                         let pattern = array.to_pattern(strict)?.into();
                         bindings.push(ObjectPatternElement::Pattern {
-                            name: PropertyName::Literal(*name),
+                            name: name.clone(),
                             pattern,
                             default_init: None,
                         });
@@ -131,20 +111,12 @@ impl ObjectLiteral {
                         }
                         match assign.lhs() {
                             AssignTarget::Identifier(ident) => {
-                                let name = name.literal()?;
-                                if name.sym() == ident.sym() {
-                                    if strict && name == Sym::EVAL {
-                                        return None;
-                                    }
-                                    if strict && RESERVED_IDENTIFIERS_STRICT.contains(&name.sym()) {
-                                        return None;
-                                    }
-                                }
+                                let ident = pattern_identifier(*ident, strict)?;
                                 let mut init = assign.rhs().clone();
-                                init.set_anonymous_function_definition_name(ident);
+                                init.set_anonymous_function_definition_name(&ident);
                                 bindings.push(ObjectPatternElement::SingleName {
-                                    ident: *ident,
-                                    name: PropertyName::Literal(name),
+                                    ident,
+                                    name: name.clone(),
                                     default_init: Some(init),
                                 });
                             }
@@ -171,19 +143,14 @@ impl ObjectLiteral {
                             default_init: None,
                         });
                     }
-                    (PropertyName::Computed(name), Expression::Identifier(ident)) => {
-                        bindings.push(ObjectPatternElement::SingleName {
-                            ident: *ident,
-                            name: PropertyName::Computed(name.clone()),
-                            default_init: None,
-                        });
-                    }
                     _ => return None,
                 },
                 PropertyDefinition::SpreadObject(spread) => {
                     match spread {
                         Expression::Identifier(ident) => {
-                            bindings.push(ObjectPatternElement::RestProperty { ident: *ident });
+                            bindings.push(ObjectPatternElement::RestProperty {
+                                ident: pattern_identifier(*ident, strict)?,
+                            });
                         }
                         Expression::PropertyAccess(access) => {
                             bindings.push(ObjectPatternElement::AssignmentRestPropertyAccess {
@@ -198,14 +165,12 @@ impl ObjectLiteral {
                 }
                 PropertyDefinition::MethodDefinition(_) => return None,
                 PropertyDefinition::CoverInitializedName(ident, expr) => {
-                    if strict && [Sym::EVAL, Sym::ARGUMENTS].contains(&ident.sym()) {
-                        return None;
-                    }
+                    let ident = pattern_identifier(*ident, strict)?;
                     let mut expr = expr.clone();
-                    expr.set_anonymous_function_definition_name(ident);
+                    expr.set_anonymous_function_definition_name(&ident);
                     bindings.push(ObjectPatternElement::SingleName {
-                        ident: *ident,
-                        name: PropertyName::Literal(*ident),
+                        ident,
+                        name: PropertyName::Literal(ident),
                         default_init: Some(expr),
                     });
                 }

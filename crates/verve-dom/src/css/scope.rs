@@ -16,7 +16,7 @@ use super::selector::{
     SelectorError, SelectorList,
 };
 use super::sheet::{Declaration, RegisteredProperty, ScopeBound};
-use super::styler::{BucketEntry, Styler, viewport::Hit};
+use super::styler::{BucketEntry, DeclarationFeatures, Styler, viewport::Hit};
 use super::values::ROOT_FONT_SIZE;
 use crate::dom::{Dom, NodeId};
 use crate::fxhash::FxHashMap;
@@ -333,6 +333,7 @@ fn known_foreign(name: &str) -> bool {
 /// whether the pointer being on it would make another rule match.
 #[derive(Default)]
 pub(super) struct Matched<'a> {
+    pub(super) element_features: DeclarationFeatures,
     /// The declarations that apply to the element itself, each with its rank.
     pub(super) element: Vec<(Rank, &'a Declaration)>,
     /// The declarations of the rules written for a part of it, by part.
@@ -344,6 +345,7 @@ pub(super) struct Matched<'a> {
 impl<'a> Matched<'a> {
     pub(super) fn clear(&mut self, part_pool: &mut Vec<Vec<(Rank, &'a Declaration)>>) {
         self.element.clear();
+        self.element_features = DeclarationFeatures::default();
         for (_, mut vec) in self.parts.drain(..) {
             vec.clear();
             part_pool.push(vec);
@@ -848,7 +850,7 @@ pub(super) fn matched_rules_into<'a>(
         let k = cand.selector as usize;
         if let Some(bloom) = bloom
             && cand.has_multi_req()
-            && !entry.rule.required[k][1..]
+            && !entry.rule.hints()[k].required[1..]
                 .iter()
                 .all(|token| bloom.may_have(*token))
         {
@@ -985,7 +987,13 @@ fn push_matched_declarations<'a>(
         matches!(selector.subject().reach, Reach::Host | Reach::Slotted) && entry.tree != tree;
     let declarations = match selector.pseudo_element() {
         Some(part) => matched.part(part, part_pool),
-        None => &mut matched.element,
+        None => {
+            // 仅汇总实际参与级联的元素声明。伪元素、悬停探测和未命中的容器不参与。
+            matched.element_features.attr |= entry.declarations.attr;
+            matched.element_features.sibling |= entry.declarations.sibling;
+            matched.element_features.revert |= entry.declarations.revert;
+            &mut matched.element
+        }
     };
     for declaration in &entry.rule.declarations {
         let rank = Rank {

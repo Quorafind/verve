@@ -1,32 +1,34 @@
-//! `navigator`, as Obsidian's desktop app has it: Electron's Chromium, saying so in its user
-//! agent, on the machine it runs on.
-//!
-//! What plugins read of it is mostly what kind of browser and machine they are in —
-//! `userAgent`, `platform`, `maxTouchPoints`, `language`, `hardwareConcurrency` — and that is
-//! what is here, made the first time it is read. What a page's `navigator` does beyond that
-//! (`clipboard`, `geolocation`, `share`…) belongs to the host's window, which may put its own
-//! `navigator` in place of this one.
+//! 页面、Worker、HTTP 共用宿主指定的 UA 和语言。未指定时保留 Electron 兼容环境。
 
+use boa_engine::heap::HeapObj;
+use boa_engine::object::IntegrityLevel;
+use boa_engine::property::PropertyDescriptor;
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
 
-use crate::native::{array, exports, js_text, object};
+use crate::native::{self, array, exports, js_text, object};
 
-/// `process.versions.electron`: the Electron release this runtime answers as.
+mod identity;
+mod platform;
+
+pub(crate) use identity::Identity;
+use identity::{Agent, LANGUAGES, Languages, Product, machine};
+
+/// The Electron release reported by process.versions.electron.
 pub const ELECTRON_VERSION: &str = "39.2.0";
-/// `process.versions.chrome`: the Chromium that Electron release is built on.
+/// The Chromium compatibility version shared with process.versions.chrome.
 pub const CHROME_VERSION: &str = "142.0.7444.59";
 
-/// What the user agent says the machine is, and what `navigator.platform` answers.
-fn machine() -> (&'static str, &'static str) {
-    match std::env::consts::OS {
-        "windows" => ("Windows NT 10.0; Win64; x64", "Win32"),
-        "macos" => ("Macintosh; Intel Mac OS X 10_15_7", "MacIntel"),
-        _ => ("X11; Linux x86_64", "Linux x86_64"),
+/// 由宿主按正在执行的文档判断，不能信任脚本可覆盖的 isSecureContext。
+struct SecureContextCheck(fn(&Context) -> bool);
+
+pub(crate) fn is_secure_context(cx: &Context) -> bool {
+    match cx.get_data::<SecureContextCheck>() {
+        Some(SecureContextCheck(check)) => check(cx),
+        None => !crate::browser_net::web_page(cx),
     }
 }
 
-/// What the user agent Electron's renderer sends. An app that has a name and a version puts them
-/// in front of Chrome's (`MyApp/1.0 Chrome/…`), as `app.userAgentFallback` does.
+/// The Electron renderer's user agent, including an optional application name and version.
 pub fn electron_user_agent(app: Option<(&str, &str)>) -> String {
     let app = app.map_or(String::new(), |(name, version)| {
         format!("{name}/{version} ")
@@ -37,190 +39,219 @@ pub fn electron_user_agent(app: Option<(&str, &str)>) -> String {
     )
 }
 
-pub(crate) fn user_agent() -> String {
-    electron_user_agent(None)
+impl crate::Runtime {
+    /// 安装按当前执行环境判断的安全上下文检查。页面导航后仍会重新判断。
+    pub fn set_secure_context_check(&mut self, check: fn(&Context) -> bool) {
+        self.context().insert_data(SecureContextCheck(check));
+    }
+
+    /// 选择 Verve 浏览器身份。版本由浏览器包提供，不能使用 JS 运行时的包版本。
+    pub fn set_browser_identity(&mut self, version: &'static str) {
+        use_agent(self.context(), Agent::browser(version));
+    }
+
+    /// 设置网页和其 Worker 使用的首选语言。仅接受一个语言标签，避免注入 HTTP 字段。
+    pub fn set_navigator_language(&mut self, language: &str) {
+        self.use_languages(Languages::new(language, false));
+    }
+
+    /// 页面配置包含首选语言，并按基础语言和英语回退。直接设置语言时不添加回退。
+    pub fn set_page_language(&mut self, language: &str) {
+        self.use_languages(Languages::new(&language.replace('_', "-"), true));
+    }
+
+    fn use_languages(&mut self, languages: Option<Languages>) {
+        let Some(languages) = languages else { return };
+        let cx = self.context();
+        crate::shared(cx).navigator.borrow_mut().language = Some(languages);
+        if let Some(navigator) = existing(cx) {
+            let _ = set_languages(&navigator, cx);
+        }
+    }
 }
 
-/// `navigator.appVersion`, from the whole user agent: what follows `Mozilla/`, as browsers
-/// answer it.
-fn app_version(agent: &str) -> &str {
-    agent.trim_start_matches("Mozilla/")
+pub(crate) fn set_user_agent(cx: &mut Context, agent: String) {
+    use_agent(cx, Agent::new(agent, Product::Custom));
 }
 
-/// The user agent `navigator` answers: the embedder's when it set one, else Electron's.
-pub(crate) fn agent_of(context: &Context) -> String {
-    let set = crate::shared(context).user_agent.borrow().clone();
-    set.unwrap_or_else(user_agent)
+fn existing(cx: &Context) -> Option<JsObject> {
+    native::lazy_value(cx, "navigator")?.as_object()
 }
 
-/// Puts `agent`, its `appVersion`, and consistent `userAgentData` on `navigator`.
-fn set_agent(navigator: &JsObject, agent: &str, context: &mut Context) -> JsResult<()> {
-    navigator.set(js_string!("userAgent"), js_text(agent), false, context)?;
+fn use_agent(cx: &mut Context, agent: Agent) {
+    crate::shared(cx).navigator.borrow_mut().agent = Some(agent);
+    // 已经读取过的 navigator 原地更新。脚本冻结它时，网络仍使用宿主的记录。
+    if let Some(navigator) = existing(cx) {
+        let _ = set_agent(&navigator, cx);
+    }
+}
+
+fn set_agent(navigator: &JsObject, cx: &mut Context) -> JsResult<()> {
+    let (value, product) = {
+        let shared = crate::shared(cx);
+        let identity = shared.navigator.borrow();
+        let agent = identity.agent();
+        (agent.value.clone(), agent.product.clone())
+    };
+    navigator.set(js_string!("userAgent"), js_text(&value), false, cx)?;
     navigator.set(
         js_string!("appVersion"),
-        js_text(app_version(agent)),
+        js_text(value.trim_start_matches("Mozilla/")),
         false,
-        context,
+        cx,
     )?;
-    let data = client_hints(context, agent)?;
-    navigator.set(js_string!("userAgentData"), data, false, context)?;
+    // 仅向 JS 传递宿主自定义的产品版本，不给自定义 UA 增加网络请求头。
+    let product = if matches!(product, Product::Custom) {
+        Product::from_override(&value)
+    } else {
+        product
+    };
+    let vendor = match product {
+        Product::Electron => "Google Inc.",
+        Product::Browser(_) | Product::Declared { .. } => "Verve",
+        Product::Custom => "",
+    };
+    navigator.set(js_string!("vendor"), js_text(vendor), false, cx)?;
+    let data = client_hints(product, cx)?;
+    let getter = native::closure(
+        cx,
+        "get userAgentData",
+        0,
+        |_, _, data, cx| {
+            Ok(if is_secure_context(cx) {
+                data.to_js_object().into()
+            } else {
+                JsValue::undefined()
+            })
+        },
+        HeapObj::from(data),
+    );
+    navigator.define_property_or_throw(
+        js_string!("userAgentData"),
+        PropertyDescriptor::builder()
+            .get(getter)
+            .enumerable(true)
+            .configurable(true),
+        cx,
+    )?;
     Ok(())
 }
 
-/// Parses brand entries `(brand, major_version)` and full Chromium version from `agent` so
-/// `navigator.userAgentData` stays strictly consistent with `navigator.userAgent`.
-fn parse_ua_hints(agent: &str) -> (Vec<(String, String)>, Vec<(String, String)>, String) {
-    let token_ver = |prefix: &str| -> Option<String> {
-        agent.split_whitespace().find_map(|tok| {
-            tok.strip_prefix(prefix)
-                .filter(|v| !v.is_empty())
-                .map(str::to_owned)
-        })
+fn set_languages(navigator: &JsObject, cx: &mut Context) -> JsResult<()> {
+    let languages = match &crate::shared(cx).navigator.borrow().language {
+        Some(languages) => languages.values.iter().map(|v| js_text(v)).collect(),
+        None => LANGUAGES.map(js_text).to_vec(),
     };
-    let chrome_full = token_ver("Chrome/").unwrap_or_else(|| CHROME_VERSION.to_owned());
-    let chrome_major = chrome_full
-        .split('.')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("142")
-        .to_owned();
-    let mut brands = vec![
-        ("Not)A;Brand".to_owned(), "8".to_owned()),
-        ("Chromium".to_owned(), chrome_major),
-    ];
-    let mut full_list = vec![
-        ("Not)A;Brand".to_owned(), "8.0.0.0".to_owned()),
-        ("Chromium".to_owned(), chrome_full.clone()),
-    ];
-    if let Some(verve_full) = token_ver("Verve/") {
-        let verve_major = verve_full
-            .split('.')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("0")
-            .to_owned();
-        brands.push(("Verve".to_owned(), verve_major));
-        full_list.push(("Verve".to_owned(), verve_full));
+    navigator.set(js_string!("language"), languages[0].clone(), false, cx)?;
+    let languages = array(cx, languages);
+    navigator.set(js_string!("languages"), languages, false, cx)?;
+    Ok(())
+}
+
+fn brands(product: &Product, full: bool, cx: &mut Context) -> JsResult<JsValue> {
+    let mut entries = Vec::new();
+    for (brand, version) in product.brands(full) {
+        let entry = object(cx);
+        entry.set(js_string!("brand"), js_text(brand), false, cx)?;
+        entry.set(js_string!("version"), js_text(version), false, cx)?;
+        entry.set_integrity_level(IntegrityLevel::Frozen, cx)?;
+        entries.push(entry.into());
     }
-    (brands, full_list, chrome_full)
-}
-
-/// Formats an RFC 9110 `Accept-Language` header value from the realm's `navigator.language`.
-pub(crate) fn accept_language(context: &mut Context) -> String {
-    let lang = crate::native::lazy_value(context, "navigator")
-        .and_then(|nav| nav.as_object())
-        .and_then(|nav| nav.get(js_string!("language"), context).ok())
-        .and_then(|val| val.as_string())
-        .map(|s| s.to_std_string_escaped())
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 35
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
-        .unwrap_or_else(|| "en-US".to_owned());
-    let primary = lang.replace('_', "-");
-    if let Some((base, _)) = primary.split_once('-') {
-        if base.eq_ignore_ascii_case("en") {
-            format!("{primary},{base};q=0.9")
-        } else {
-            format!("{primary},{base};q=0.9,en;q=0.8")
-        }
-    } else if primary.eq_ignore_ascii_case("en") {
-        "en-US,en;q=0.9".to_owned()
-    } else {
-        format!("{primary},en;q=0.8")
+    let list = array(cx, entries);
+    if let Some(list) = list.as_object() {
+        list.set_integrity_level(IntegrityLevel::Frozen, cx)?;
     }
+    Ok(list)
 }
 
-/// The user agent `navigator` answers from now on, whole. The realm's own record is replaced,
-/// and a `navigator` the scripts already read is mended in place; one they never read is made
-/// from the record when they do, so this makes nothing they do not ask for.
-pub(crate) fn set_user_agent(context: &mut Context, agent: String) {
-    crate::shared(context)
-        .user_agent
-        .borrow_mut()
-        .replace(agent);
-    let Some(navigator) = crate::native::lazy_value(context, "navigator") else {
-        return;
-    };
-    let Some(navigator) = navigator.as_object() else {
-        return;
-    };
-    let agent = agent_of(context);
-    // The scripts' own `navigator` can have been frozen; it then keeps the agent it had, and the
-    // record above is what a `navigator` made later answers.
-    let _ = set_agent(&navigator, &agent, context);
+#[derive(boa_heap::Trace, boa_engine::JsData)]
+struct ClientHints {
+    #[boa_heap(ignore)]
+    product: Product,
+    brands: HeapObj,
 }
 
-/// `navigator.userAgentData`: W3C User-Agent Client Hints derived from `agent`.
-fn client_hints(context: &mut Context, agent: &str) -> JsResult<JsObject> {
-    let (brand_pairs, full_pairs, ua_full) = parse_ua_hints(agent);
-    let data = object(context);
-    let make_brands = |pairs: &[(String, String)], cx: &mut Context| -> JsResult<JsValue> {
-        let mut out = Vec::with_capacity(pairs.len());
-        for (brand, version) in pairs {
-            let entry = object(cx);
-            entry.set(js_string!("brand"), js_text(brand), false, cx)?;
-            entry.set(js_string!("version"), js_text(version), false, cx)?;
-            out.push(entry.into());
-        }
-        Ok(array(cx, out))
+fn low_entropy(this: &JsValue, cx: &mut Context) -> JsResult<(JsObject, Product)> {
+    let data = this
+        .as_object()
+        .ok_or_else(|| native::type_error("Expected NavigatorUAData"))?;
+    let (brands, product) = {
+        let hints = data
+            .downcast_ref::<ClientHints>()
+            .ok_or_else(|| native::type_error("Expected NavigatorUAData"))?;
+        (hints.brands.to_js_object(), hints.product.clone())
     };
-    let brands = make_brands(&brand_pairs, context)?;
-    let full_list = make_brands(&full_pairs, context)?;
-    data.set(js_string!("brands"), brands, false, context)?;
-    data.set(js_string!("mobile"), false, false, context)?;
-    let hint_platform = match std::env::consts::OS {
-        "windows" => "Windows",
-        "macos" => "macOS",
-        _ => "Linux",
+    let values = object(cx);
+    values.set(js_string!("brands"), brands, false, cx)?;
+    values.set(js_string!("mobile"), false, false, cx)?;
+    values.set(js_string!("platform"), js_text(machine().2), false, cx)?;
+    Ok((values, product))
+}
+
+fn high_entropy(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let hints = native::iterate_sequence(&native::arg(args, 0), cx)?;
+    let (values, product) = low_entropy(this, cx)?;
+    // 旧文档持有的引用、没有提示资料的自定义 UA 都不能探测实际平台版本。
+    let Some(chromium) = product.chromium() else {
+        return Ok(values.into());
     };
-    data.set(
-        js_string!("platform"),
-        js_text(hint_platform),
-        false,
-        context,
-    )?;
-    crate::native::hidden(
-        &data,
-        js_string!("__uaFullVersion"),
-        js_text(&ua_full),
-        context,
-    )?;
-    crate::native::hidden(&data, js_string!("__fullVersionList"), full_list, context)?;
+    if !is_secure_context(cx) {
+        return Ok(values.into());
+    }
+    // 未请求的高熵字段不能返回，尤其不能为了常规导航去查询系统版本。
+    for hint in hints {
+        let key = native::text_of(&hint, cx)?;
+        let value = match key.as_str() {
+            "fullVersionList" => brands(&product, true, cx)?,
+            "uaFullVersion" => js_text(chromium),
+            _ if matches!(product, Product::Declared { .. }) => continue,
+            "architecture" => js_text(match std::env::consts::ARCH {
+                "aarch64" | "arm" => "arm",
+                "x86_64" | "x86" => "x86",
+                other => other,
+            }),
+            "bitness" => js_text(&usize::BITS.to_string()),
+            "platformVersion" => js_text(platform::version()),
+            "model" => js_text(""),
+            _ => continue,
+        };
+        values.set(JsString::from(key.as_str()), value, false, cx)?;
+    }
+    Ok(values.into())
+}
+
+fn client_hints(product: Product, cx: &mut Context) -> JsResult<JsObject> {
+    let brands = brands(&product, false, cx)?;
+    let prototype = cx.intrinsics().constructors().object().prototype();
+    let data = native::native_object(
+        cx,
+        prototype,
+        ClientHints {
+            product,
+            brands: HeapObj::from(brands.as_object().expect("brands is an array")),
+        },
+    );
+    for (key, value) in [
+        ("brands", brands),
+        ("mobile", false.into()),
+        ("platform", js_text(machine().2)),
+    ] {
+        data.define_property_or_throw(
+            JsString::from(key),
+            PropertyDescriptor::builder().value(value).enumerable(true),
+            cx,
+        )?;
+    }
     exports(
-        context,
+        cx,
         &data,
         &[
-            ("getHighEntropyValues", 1, |this, _, cx| {
-                let values = object(cx);
-                for key in ["brands", "mobile", "platform"] {
-                    let value = crate::native::get(this, key, cx)?;
-                    values.set(JsString::from(key), value, false, cx)?;
-                }
-                let arch = if std::env::consts::ARCH == "aarch64" {
-                    "arm"
-                } else {
-                    "x86"
-                };
-                values.set(js_string!("architecture"), js_text(arch), false, cx)?;
-                values.set(js_string!("bitness"), js_text("64"), false, cx)?;
-                let full_ver = crate::native::get(this, "__uaFullVersion", cx)?;
-                values.set(js_string!("uaFullVersion"), full_ver, false, cx)?;
-                let full_list = crate::native::get(this, "__fullVersionList", cx)?;
-                values.set(js_string!("fullVersionList"), full_list, false, cx)?;
-                values.set(js_string!("platformVersion"), js_text(""), false, cx)?;
-                values.set(js_string!("model"), js_text(""), false, cx)?;
-                crate::native::settled(Ok(values.into()), cx)
+            ("getHighEntropyValues", 1, |this, args, cx| {
+                let result = high_entropy(this, args, cx);
+                native::settled(result, cx)
             }),
             ("toJSON", 0, |this, _, cx| {
-                let values = object(cx);
-                for key in ["brands", "mobile", "platform"] {
-                    let value = crate::native::get(this, key, cx)?;
-                    values.set(JsString::from(key), value, false, cx)?;
-                }
-                Ok(values.into())
+                Ok(low_entropy(this, cx)?.0.into())
             }),
         ],
     )?;
@@ -229,20 +260,16 @@ fn client_hints(context: &mut Context, agent: &str) -> JsResult<JsObject> {
 
 fn make(context: &mut Context) -> JsResult<JsValue> {
     let navigator = object(context);
-    let agent = agent_of(context);
+    set_agent(&navigator, context)?;
+    set_languages(&navigator, context)?;
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let platform = machine().1;
-    let values: [(&str, JsValue); 18] = [
-        ("userAgent", js_text(&agent)),
-        ("appVersion", js_text(app_version(&agent))),
+    let values: [(&str, JsValue); 14] = [
         ("appName", js_text("Netscape")),
         ("appCodeName", js_text("Mozilla")),
         ("product", js_text("Gecko")),
         ("productSub", js_text("20030107")),
-        ("vendor", js_text("Google Inc.")),
         ("vendorSub", js_text("")),
-        ("platform", js_text(platform)),
-        ("language", js_text("en-US")),
+        ("platform", js_text(machine().1)),
         ("hardwareConcurrency", cores.into()),
         ("deviceMemory", 8.into()),
         ("maxTouchPoints", 0.into()),
@@ -255,11 +282,6 @@ fn make(context: &mut Context) -> JsResult<JsValue> {
     for (key, value) in values {
         navigator.set(JsString::from(key), value, false, context)?;
     }
-    let languages = array(context, vec![js_text("en-US"), js_text("en")]);
-    navigator.set(js_string!("languages"), languages, false, context)?;
-
-    let data = client_hints(context, &agent)?;
-    navigator.set(js_string!("userAgentData"), data, false, context)?;
     exports(
         context,
         &navigator,
@@ -273,5 +295,5 @@ fn make(context: &mut Context) -> JsResult<JsValue> {
 }
 
 pub(crate) fn install(context: &mut Context) -> JsResult<()> {
-    crate::native::lazy_global(context, "navigator", make)
+    native::lazy_global(context, "navigator", make)
 }

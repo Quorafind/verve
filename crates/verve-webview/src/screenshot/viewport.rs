@@ -83,6 +83,47 @@ impl LayerRaster<'_> {
         self.paint(commands, origin, Pixmap::new(width, height)?, background)
     }
 
+    /// 在同一张设备画布继续重放完整的顶层绘制步骤，保留底图预乘通道。
+    #[cfg(feature = "renderer-process")]
+    pub fn paint_over(&self, commands: &[Command], picture: Pixmap) -> Option<Pixmap> {
+        self.paint(commands, (0, 0), picture, None)
+    }
+
+    /// 在预乘 RGBA 底图上重放独立合成组。子图层使用全局设备坐标，
+    /// 仅最后一次整数贴回减去局部原点，不能用于直接绘制的普通图元。
+    #[cfg(feature = "renderer-process")]
+    pub fn composite_patch(
+        &self,
+        groups: &[&[Command]],
+        origin: (i32, i32),
+        size: (u32, u32),
+        background: &[u8],
+    ) -> Option<Pixmap> {
+        use crate::plan::Shape;
+        if self.scale != 1.
+            || !groups.iter().all(|group| {
+                let mut steps = plan::paint_steps(group);
+                steps.next().is_some_and(|s| {
+                    matches!(
+                        s.commands[0].shape,
+                        Shape::RoundedClipBegin { .. } | Shape::OpacityBegin(_)
+                    )
+                }) && steps.next().is_none()
+            })
+        {
+            return None;
+        }
+        let size = tiny_skia::IntSize::from_wh(size.0, size.1)?;
+        let picture = Pixmap::from_vec(background.to_vec(), size)?;
+        let mut painter = super::Painter::over(picture, self.list, self.images, self.videos);
+        painter.glyphs = Some((self.glyphs, 1.));
+        painter.patch_origin = origin;
+        for group in groups {
+            painter.run(group);
+        }
+        Some(painter.picture)
+    }
+
     /// 局部刷新不透明视口，命令由渲染进程的损伤分析筛选。
     /// 只接受普通图元、横排文字和圆角裁剪组。其他组合需用整帧绘制。
     #[cfg(feature = "renderer-process")]

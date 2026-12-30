@@ -162,6 +162,16 @@ impl TracedValue {
     #[doc(hidden)]
     #[allow(missing_docs)]
     pub fn from_js_value(value: JsValue) -> Self {
+        Self::from_js_value_ref(&value)
+    }
+
+    /// 输入仍持有对象根，读取单元地址时不再克隆根。字符串、符号和大整数
+    /// 仍由 variant() 为目标槽保留独立的引用计数。
+    #[inline]
+    pub(crate) fn from_js_value_ref(value: &JsValue) -> Self {
+        if let Some(cell) = value.with_object(|object| object.cell_ptr()) {
+            return Self::from_cell_ptr(cell);
+        }
         match value.variant() {
             JsVariant::Undefined => Self::undefined(),
             JsVariant::Null => Self::null(),

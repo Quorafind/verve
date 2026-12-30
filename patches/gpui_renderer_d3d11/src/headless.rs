@@ -304,7 +304,7 @@ mod profiler {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use gpui::PlatformHeadlessRenderer;
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
@@ -317,8 +317,14 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "bench-support")]
-    fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: gpui::Hsla) -> gpui::Quad {
+    #[cfg(any(feature = "bench-support", feature = "test-support"))]
+    pub(crate) fn solid_quad(
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: gpui::Hsla,
+    ) -> gpui::Quad {
         use gpui::{BorderStyle, Bounds, ContentMask, Corners, Edges, Point, Quad};
 
         let bounds = Bounds {

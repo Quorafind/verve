@@ -945,6 +945,75 @@ fn class_token_preserves_reverse_sibling_has_and_mixed_changes() {
 }
 
 #[test]
+fn inline_style_keeps_ordinary_selector_reach_without_expanding_unrelated_has() {
+    let mut dom = Dom::new();
+    let row = dom.create_element("section");
+    let child = dom.create_element("span");
+    let next = dom.create_element("aside");
+    dom.set_attr(row, "class", "row");
+    dom.append(dom.body, row);
+    dom.append(row, child);
+    dom.append(dom.body, next);
+    for _ in 0..64 {
+        let other = dom.create_element("div");
+        dom.append(dom.body, other);
+    }
+    let styler = rules(
+        &dom,
+        "html:has(.flag) aside { height: 12px }
+         section[STYLE*='width'] > span { height: 21px }
+         section[style] + aside { width: 31px }",
+    );
+    let mut computed = Computed::default();
+    update_pending(&mut dom, &styler, &mut computed);
+    dom.set_style(row, "width", "9px");
+    assert_eq!(dom.touch_of(row), Some(Touch::Style));
+    let visits = update_pending(&mut dom, &styler, &mut computed);
+    assert_eq!(computed.get(child, "height"), Some("21px"));
+    assert_eq!(computed.get(next, "width"), Some("31px"));
+    assert_eq!(visits, 3, "only the row, its child and the adjacent aside");
+
+    // 同批 class 变化仍可能改变祖先的 :has()，不能按纯 style 写入剪枝。
+    dom.set_attr(row, "class", "row flag");
+    dom.set_style(row, "width", "10px");
+    assert!(matches!(dom.touch_of(row), Some(Touch::ClassAndStyle(_))));
+    update_pending(&mut dom, &styler, &mut computed);
+    assert_eq!(computed.get(next, "height"), Some("12px"));
+    dom.remove_attr(row, "style");
+    update_pending(&mut dom, &styler, &mut computed);
+    assert_eq!(computed.get(child, "height"), None);
+    assert_eq!(computed.get(next, "width"), None);
+    assert_eq!(computed.get(next, "height"), Some("12px"));
+}
+
+#[test]
+fn inline_style_reaches_direct_nested_and_sibling_has_attribute_readers() {
+    let mut dom = Dom::new();
+    let previous = dom.create_element("section");
+    let row = dom.create_element("div");
+    let target = dom.create_element("aside");
+    dom.append(dom.body, previous);
+    dom.append(dom.body, row);
+    dom.append(dom.body, target);
+    for selector in [
+        "html:has([style]) aside",
+        "html:has(:is(:where([StYlE]))) aside",
+        "body:has(:nth-child(1 of [*|style])) aside",
+        "section:has(+ [STYLE]) ~ aside",
+    ] {
+        let styler = rules(&dom, &format!("{selector} {{ height: 17px }}"));
+        let mut computed = Computed::default();
+        update_pending(&mut dom, &styler, &mut computed);
+        dom.set_attr(row, "style", "width: 9px");
+        update_pending(&mut dom, &styler, &mut computed);
+        assert_eq!(computed.get(target, "height"), Some("17px"), "{selector}");
+        dom.remove_attr(row, "style");
+        update_pending(&mut dom, &styler, &mut computed);
+        assert_eq!(computed.get(target, "height"), None, "{selector}");
+    }
+}
+
+#[test]
 fn unrelated_hover_anchor_does_not_expand_has_to_the_whole_document() {
     let mut dom = Dom::new();
     let leaf = dom.create_element("span");
@@ -1090,10 +1159,10 @@ fn simultaneous_state_change_can_promote_a_has_subject_to_whole() {
     );
     let touched = HashMap::from([(dom.body, Touch::Subject)]);
     for changed in [[leaf, dom.body], [dom.body, leaf]] {
-        let reached = roots(
+        let (reached, _) = roots(
             &dom,
             styler.features(),
-            false,
+            &Computed::default(),
             &changed,
             &touched,
             &HashMap::new(),
@@ -1123,4 +1192,165 @@ fn root_has_shape_uses_the_owning_document_not_shadow_or_top_level_only() {
     assert!(features.is_has_subject(&dom, html));
     assert!(!features.is_has_subject(&dom, dom.body));
     assert!(!features.is_has_subject(&dom, child));
+}
+
+#[test]
+fn replacing_sheet_tracks_inline_style_in_has_on_later_updates() {
+    let mut dom = Dom::new();
+    let section = dom.create_element("section");
+    let row = dom.create_element("div");
+    let target = dom.create_element("aside");
+    dom.set_attr(row, "class", "row");
+    dom.append(dom.body, section);
+    dom.append(section, row);
+    dom.append(section, target);
+    for _ in 0..16 {
+        let other = dom.create_element("div");
+        dom.append(dom.body, other);
+    }
+
+    let initial = rules(&dom, "section:has(.row) aside { height: 9px }");
+    let mut computed = Computed::default();
+    computed.refresh(&dom, &initial, 0, &[], &HashMap::new(), &HashMap::new());
+    assert_eq!(computed.get(target, "height"), Some("9px"));
+
+    // 单独完成换表的全量级联，后续两次更新只依赖 style 变更传播。
+    let replacement = rules(
+        &dom,
+        "section:has(.row:is([style*='width'])) aside { height: 17px }",
+    );
+    update_pending(&mut dom, &replacement, &mut computed);
+    assert_eq!(computed.get(target, "height"), None);
+    for expected in [Some("17px"), None] {
+        if expected.is_some() {
+            dom.set_style(row, "width", "9px");
+        } else {
+            dom.remove_attr(row, "style");
+        }
+        assert_eq!(dom.touch_of(row), Some(Touch::Style));
+        let visits = update_pending(&mut dom, &replacement, &mut computed);
+        assert_eq!(computed.get(target, "height"), expected);
+        assert!((1..=3).contains(&visits), "visited {visits} nodes");
+    }
+}
+
+#[test]
+fn absent_html_and_body_has_keep_other_dirty_roots_and_local_child_changes() {
+    for root in ["html:has(.a)", ":root:has(.a)", ":has(.a):root"] {
+        check_absent_anchors(root);
+    }
+}
+
+fn check_absent_anchors(root: &str) {
+    let mut dom = Dom::new();
+    let row = dom.create_element("section");
+    let old = dom.create_element("span");
+    let target = dom.create_element("aside");
+    dom.append(dom.body, row);
+    dom.append(row, old);
+    dom.append(dom.body, target);
+    for _ in 0..64 {
+        let other = dom.create_element("div");
+        dom.append(dom.body, other);
+    }
+    let styler = rules(
+        &dom,
+        &format!(
+            "{root} aside {{ width: 11px }}
+         body:has(.b) aside {{ height: 12px }}
+         aside[data-step='2'] {{ left: 13px }}
+         section[title='2'] span {{ top: 14px }}
+         body[title] aside {{ right: 15px }}"
+        ),
+    );
+    let mut computed = Computed::default();
+    update_pending(&mut dom, &styler, &mut computed);
+    // 首轮允许保守回溯，第二轮两个脏根都要更新，但无关分支不应被访问。
+    for step in ["1", "2"] {
+        dom.set_attr(target, "data-step", step);
+        dom.set_attr(row, "title", step);
+        assert!(matches!(dom.touch_of(target), Some(Touch::DataOrAria(_))));
+        assert_eq!(dom.touch_of(row), None);
+        let visits = update_pending(&mut dom, &styler, &mut computed);
+        if step == "2" {
+            assert!(visits <= 6, "mixed attributes visited {visits} nodes");
+            assert_eq!(computed.get(target, "left"), Some("13px"));
+            assert_eq!(computed.get(old, "top"), Some("14px"));
+        }
+    }
+    let new = dom.create_element("span");
+    dom.detach(old);
+    dom.append(row, new);
+    let visits = update_pending(&mut dom, &styler, &mut computed);
+    assert!(visits <= 6, "child replacement visited {visits} nodes");
+    assert_eq!(computed.get(new, "top"), Some("14px"));
+
+    // 普通祖先属性仍能独立要求整棵子树更新。
+    dom.set_attr(dom.body, "title", "on");
+    update_pending(&mut dom, &styler, &mut computed);
+    assert_eq!(computed.get(target, "right"), Some("15px"));
+    for (class, property, value) in [("a", "width", "11px"), ("b", "height", "12px")] {
+        dom.set_attr(new, "class", class);
+        update_pending(&mut dom, &styler, &mut computed);
+        assert_eq!(computed.get(target, property), Some(value));
+        dom.remove_attr(new, "class");
+        update_pending(&mut dom, &styler, &mut computed);
+        assert_eq!(computed.get(target, property), None);
+        dom.set_attr(row, "title", class);
+        let visits = update_pending(&mut dom, &styler, &mut computed);
+        assert!(visits <= 6, "after removing {class} visited {visits} nodes");
+    }
+}
+
+#[test]
+fn replacing_absent_root_has_with_complex_branches_keeps_reverse_reach() {
+    let mut dom = Dom::new();
+    let row = dom.create_element("section");
+    let target = dom.create_element("aside");
+    dom.append(dom.body, row);
+    dom.append(dom.body, target);
+    let initial = rules(&dom, "html:has(.a) aside { height: 9px }");
+    let mut computed = Computed::default();
+    for value in ["1", "2", "3"] {
+        dom.set_attr(row, "title", value);
+        let c = dom.take_changes();
+        computed.refresh(&dom, &initial, 0, &c.nodes, &c.touched, &c.child_from);
+        assert!(computed.compare_fresh(&dom, &initial).is_empty());
+    }
+    let replacement = rules(
+        &dom,
+        "html:has(.a, body > section:is([title='on'])) aside { height: 17px }",
+    );
+    update_pending(&mut dom, &replacement, &mut computed);
+    for (value, expected) in [("off", None), ("on", Some("17px")), ("off", None)] {
+        dom.set_attr(row, "title", value);
+        update_pending(&mut dom, &replacement, &mut computed);
+        assert_eq!(computed.get(target, "height"), expected);
+    }
+}
+
+#[test]
+fn distinct_has_conditions_for_the_same_anchor_cannot_hide_each_other() {
+    let mut dom = Dom::new();
+    let trigger = dom.create_element("section");
+    let target = dom.create_element("aside");
+    dom.append(dom.body, trigger);
+    dom.append(dom.body, target);
+    let styler = rules(
+        &dom,
+        "body:has(.a) aside { width: 10px } body:has(.b) aside { height: 20px }",
+    );
+    let mut computed = Computed::default();
+    for class in ["x", "y", "z", "b", "a", "x", "b"] {
+        dom.set_attr(trigger, "class", class);
+        update_pending(&mut dom, &styler, &mut computed);
+        assert_eq!(
+            computed.get(target, "width"),
+            (class == "a").then_some("10px")
+        );
+        assert_eq!(
+            computed.get(target, "height"),
+            (class == "b").then_some("20px")
+        );
+    }
 }

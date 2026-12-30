@@ -302,19 +302,25 @@ impl Dom {
     /// computed styles stay cached and inherit ancestor animations even though no boxes are laid
     /// out for them.
     pub fn style_children(&self, id: NodeId) -> Vec<NodeId> {
+        self.style_children_view(id).into_owned()
+    }
+
+    /// 动画继承每帧重复访问同一批子树。只在插槽确有分配节点时构造新列表。
+    pub(crate) fn style_children_view(&self, id: NodeId) -> std::borrow::Cow<'_, [NodeId]> {
+        use std::borrow::Cow;
         if let Some(root) = self.shadow_root(id) {
-            return self.children(root).to_vec();
+            return Cow::Borrowed(self.children(root));
         }
         if let Some(doc) = self.iframe_document(id) {
-            return self.children(doc).to_vec();
+            return Cow::Borrowed(self.children(doc));
         }
         if self.is_slot(id) {
             let assigned = self.slottables(id);
             if !assigned.is_empty() {
-                return assigned;
+                return Cow::Owned(assigned);
             }
         }
-        self.children(id).to_vec()
+        Cow::Borrowed(self.children(id))
     }
 
     /// The parent in the flat tree: what an assigned node is drawn inside, the host for a

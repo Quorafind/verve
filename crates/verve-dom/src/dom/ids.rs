@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::{Node, NodeId};
+use super::{Dom, Node, NodeId};
 
 /// One place in the arena: the node living there, and how many nodes have lived there before
 /// it — so an id kept past its node's life names nothing rather than its successor.
@@ -146,6 +146,46 @@ pub fn is_pseudo_node(id: NodeId) -> bool {
 /// How many nodes an arena holds at most, unless told otherwise
 /// ([`Dom::max_nodes`](super::Dom::max_nodes)).
 pub const DEFAULT_MAX_NODES: usize = 1 << 24;
+
+impl Dom {
+    /// The id of the node that holds the arena place `index` now.
+    pub(crate) fn id_at(&self, index: usize) -> Option<NodeId> {
+        let slot = self.slots.get(index)?;
+        slot.node.as_ref().map(|_| join(index, slot.generation))
+    }
+
+    pub fn get(&self, id: NodeId) -> Option<&Node> {
+        let (index, generation) = split(id);
+        let slot = self.slots.get(index)?;
+        (slot.generation == generation)
+            .then_some(slot.node.as_deref())
+            .flatten()
+    }
+
+    /// The node, to change; it is marked changed.
+    pub fn get_mut(&mut self, id: NodeId) -> Option<&mut Node> {
+        if !self.exists(id) {
+            return None;
+        }
+        self.mark(id);
+        // 调用方可以整体替换节点，无法提前知道它最终有哪些类名。
+        self.class_hint.invalidate();
+        self.node_mut(id)
+    }
+
+    pub(super) fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
+        let (index, generation) = split(id);
+        let slot = self.slots.get_mut(index)?;
+        if slot.generation != generation {
+            return None;
+        }
+        slot.node.as_mut().map(Arc::make_mut)
+    }
+
+    pub fn exists(&self, id: NodeId) -> bool {
+        self.get(id).is_some()
+    }
+}
 
 #[cfg(test)]
 mod tests {

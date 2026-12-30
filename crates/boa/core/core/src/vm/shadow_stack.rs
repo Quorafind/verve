@@ -191,6 +191,22 @@ impl ShadowStack {
             .push(ShadowEntry::Bytecode { pc: 0, source_info });
     }
 
+    /// 原生调用链从当前帧向外读取，影子栈从外向内保存。新帧的 PC 都为零，
+    /// 只反转这次追加的后缀即可，避免为每次同步分配临时指针列表。
+    #[cfg(any(feature = "jit", test))]
+    #[doc(hidden)]
+    pub fn push_native_chain(
+        &mut self,
+        newest_first: impl Iterator<Item = Lent<SourceInfo>>,
+    ) -> usize {
+        let start = self.stack.len();
+        for info in newest_first {
+            self.push_bytecode(0, info);
+        }
+        self.stack[start..].reverse();
+        self.stack.len() - start
+    }
+
     /// Pops the newest entry. It is not handed back: a lent entry must not leave the stack.
     pub fn pop(&mut self) {
         self.stack.pop();
@@ -276,5 +292,31 @@ impl ShadowStack {
             return;
         };
         *source_info = new_source_info;
+    }
+}
+
+#[test]
+fn native_shadow_chain_preserves_prefix_and_source_order() {
+    let mut stack = ShadowStack::default();
+    let roots = [SourceInfo::default(), SourceInfo::default()];
+    stack.push_bytecode(0, Lent::owned(roots[0].clone()));
+    stack.push_bytecode(12, Lent::owned(roots[1].clone()));
+    for length in [0, 1, 3, 8, 9, 16, 48] {
+        let frames = (0..length)
+            .map(|_| SourceInfo::default())
+            .collect::<Vec<_>>();
+        let count = stack.push_native_chain(frames.iter().rev().cloned().map(Lent::owned));
+        assert_eq!(count, length);
+        assert_eq!(stack.entries().len(), roots.len() + length);
+        for (i, expected) in roots.iter().chain(&frames).enumerate() {
+            let ShadowEntry::Bytecode { pc, source_info } = &stack.entries()[i] else {
+                panic!("expected bytecode frame");
+            };
+            assert!(source_info.ptr_eq(expected));
+            assert_eq!(*pc, if i == 0 { 11 } else { 0 });
+        }
+        for _ in 0..count {
+            stack.pop();
+        }
     }
 }

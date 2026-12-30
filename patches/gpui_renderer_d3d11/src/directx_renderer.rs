@@ -1,7 +1,8 @@
 // Modified by Verve: draw shared video SRVs in the polychrome sprite pipeline.
 use std::{
+    cell::RefCell,
     ops::Range,
-    rc::Rc,
+    rc::{Rc, Weak},
     slice,
     sync::{
         Arc,
@@ -105,8 +106,7 @@ pub struct D3D11Renderer {
     target: RenderTargetKind,
     atlas: Rc<DirectXAtlas>,
     resources: Option<DirectXResources>,
-    globals: DirectXGlobalElements,
-    pipelines: DirectXRenderPipelines,
+    draw_buffers: Option<Rc<RefCell<DrawBuffers>>>,
     direct_composition: Option<DirectComposition>,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
@@ -168,6 +168,53 @@ struct DirectXGlobalElements {
     global_params_buffer: Option<ID3D11Buffer>,
     batch_params_buffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
+}
+
+// 每次提交都用 WRITE_DISCARD 重写当前批次的常量和实例。已提交的帧由驱动保留，
+// 窗口只需独占各自的目标和图集，不必各养一套可扩容的上传缓冲。
+struct DrawBuffers {
+    device: ID3D11Device,
+    globals: DirectXGlobalElements,
+    pipelines: DirectXRenderPipelines,
+}
+
+thread_local! {
+    // GPUI 每个 UI 线程使用一个立即上下文。只缓存最近一个设备的弱引用，
+    // 最后一个可绘制窗口隐藏或关闭时，线程自身不会留住设备或大缓冲。
+    static WINDOW_UPLOADS: RefCell<Weak<RefCell<DrawBuffers>>> = const { RefCell::new(Weak::new()) };
+}
+
+impl DrawBuffers {
+    fn new(devices: &DirectXRendererDevices) -> Result<Rc<RefCell<Self>>> {
+        Ok(Rc::new(RefCell::new(Self {
+            device: devices.device.clone(),
+            globals: DirectXGlobalElements::new(&devices.device)
+                .context("Creating DirectX global elements")?,
+            pipelines: DirectXRenderPipelines::new(&devices.device, &devices.shaders)
+                .context("Creating DirectX render pipelines")?,
+        })))
+    }
+
+    fn for_window(devices: &DirectXRendererDevices) -> Result<Rc<RefCell<Self>>> {
+        WINDOW_UPLOADS.with(|slot| {
+            if let Some(buffers) = slot.borrow().upgrade() {
+                let same_device = buffers.try_borrow()?.device == devices.device;
+                if same_device {
+                    return Ok(buffers);
+                }
+            }
+            let buffers = Self::new(devices)?;
+            slot.replace(Rc::downgrade(&buffers));
+            Ok(buffers)
+        })
+    }
+}
+
+// 从首个常量写入到最后一批绘制，独占当前设备的上传缓冲。
+struct Frame<'a> {
+    renderer: &'a D3D11Renderer,
+    globals: &'a DirectXGlobalElements,
+    pipelines: &'a mut DirectXRenderPipelines,
 }
 
 struct Annotation<'a>(&'a ID3DUserDefinedAnnotation);
@@ -287,10 +334,11 @@ impl D3D11Renderer {
 
         let resources =
             DirectXResources::new(&devices, 1, 1, target).context("Creating DirectX resources")?;
-        let globals = DirectXGlobalElements::new(&devices.device)
-            .context("Creating DirectX global elements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device, &devices.shaders)
-            .context("Creating DirectX render pipelines")?;
+        let draw_buffers = match target {
+            RenderTargetKind::Window { .. } => None,
+            #[cfg(any(test, feature = "headless-renderer"))]
+            RenderTargetKind::Offscreen => Some(DrawBuffers::new(&devices)?),
+        };
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
 
         Ok(Self {
@@ -298,8 +346,7 @@ impl D3D11Renderer {
             atlas,
             devices: Some(devices),
             resources: Some(resources),
-            globals,
-            pipelines,
+            draw_buffers,
             direct_composition,
             font_rendering_params,
             invalidate_devices,
@@ -343,9 +390,28 @@ impl D3D11Renderer {
         self.resources.as_ref()?.render_target.clone()
     }
 
+    pub(crate) fn release_draw_buffers(&mut self) {
+        if let Some(buffers) = self.draw_buffers.take()
+            && Rc::strong_count(&buffers) == 1
+            && let Some(devices) = &self.devices
+        {
+            // SAFETY: 与 DirectXRendererDevices::drop 相同，下一次绘制会完整重绑。
+            // 隐藏时解除立即上下文的最后一份引用，调用方随后提交释放。
+            unsafe { devices.device_context.ClearState() };
+        }
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn uploads(&self) -> Option<*const ()> {
+        self.draw_buffers.as_ref().map(|b| Rc::as_ptr(b).cast())
+    }
+}
+
+impl Frame<'_> {
     fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
-        let resources = self.resources.as_ref().expect("resources missing");
+        let resources = self.renderer.resources.as_ref().expect("resources missing");
         let device_context = &self
+            .renderer
             .devices
             .as_ref()
             .expect("devices missing")
@@ -355,7 +421,7 @@ impl D3D11Renderer {
             grayscale_enhanced_contrast,
             subpixel_enhanced_contrast,
             is_bgr,
-        } = self.font_rendering_params;
+        } = self.renderer.font_rendering_params;
         update_buffer(
             device_context,
             self.globals.global_params_buffer.as_ref().unwrap(),
@@ -401,7 +467,9 @@ impl D3D11Renderer {
         }
         Ok(())
     }
+}
 
+impl D3D11Renderer {
     fn discard_depth_buffer(&self) -> Option<()> {
         let context1 = self.devices.as_ref()?.device_context1.as_ref()?;
         let depth_stencil_view = self.resources.as_ref()?.depth_stencil_view.as_ref()?;
@@ -441,6 +509,7 @@ impl D3D11Renderer {
                 .log_err();
         }
 
+        self.draw_buffers.take();
         self.resources.take();
         self.direct_composition.take();
         self.devices.take();
@@ -457,10 +526,6 @@ impl D3D11Renderer {
                 .context("Recreating DirectX devices")?;
         let resources = DirectXResources::new(&devices, self.width, self.height, target)
             .context("Creating DirectX resources")?;
-        let globals = DirectXGlobalElements::new(&devices.device)
-            .context("Creating DirectXGlobalElements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device, &devices.shaders)
-            .context("Creating DirectXRenderPipelines")?;
 
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
 
@@ -475,8 +540,6 @@ impl D3D11Renderer {
         }
         self.devices = Some(devices);
         self.resources = Some(resources);
-        self.globals = globals;
-        self.pipelines = pipelines;
         self.direct_composition = direct_composition;
         self.skip_draws = true;
         Ok(())
@@ -503,11 +566,35 @@ impl D3D11Renderer {
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        if self.draw_buffers.is_none() {
+            let devices = self.devices.as_ref().context("devices missing")?;
+            self.draw_buffers = Some(DrawBuffers::for_window(devices)?);
+        }
+        let mut buffers = self
+            .draw_buffers
+            .as_ref()
+            .context("draw buffers missing")?
+            .try_borrow_mut()?;
+        let DrawBuffers {
+            globals, pipelines, ..
+        } = &mut *buffers;
+        Frame {
+            renderer: self,
+            globals,
+            pipelines,
+        }
+        .render(scene, clear_color)
+    }
+}
+
+impl Frame<'_> {
+    fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.pre_draw(&clear_color, depth_scale)?;
         self.upload_scene_buffers(scene)?;
 
         let annotation = self
+            .renderer
             .devices
             .as_ref()
             .and_then(|devices| devices.annotation.clone())
@@ -533,10 +620,10 @@ impl D3D11Renderer {
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
             if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                self.set_viewport_depth_range(0.0, 1.0)?;
+                self.renderer.set_viewport_depth_range(0.0, 1.0)?;
             } else {
                 let depth = quad_depth(quad_cursor, depth_scale);
-                self.set_viewport_depth_range(depth, depth)?;
+                self.renderer.set_viewport_depth_range(depth, depth)?;
             }
 
             match batch {
@@ -582,10 +669,12 @@ impl D3D11Renderer {
                 )
             })?;
         }
-        self.discard_depth_buffer();
+        self.renderer.discard_depth_buffer();
         Ok(())
     }
+}
 
+impl D3D11Renderer {
     /// Render `scene` to an offscreen CPU image **without presenting** so
     /// the window need never be shown or visible (the macOS headless path
     /// goes through MetalRenderer; this is the Windows analogue). Draws into
@@ -687,9 +776,11 @@ impl D3D11Renderer {
         };
         Ok(())
     }
+}
 
+impl Frame<'_> {
     fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
-        let devices = self.devices.as_ref().context("devices missing")?;
+        let devices = self.renderer.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
             &self.pipelines.quad_pipeline,
@@ -700,7 +791,9 @@ impl D3D11Renderer {
             quad_count as u32,
         )
     }
+}
 
+impl D3D11Renderer {
     /// Resizes the render target, requesting device recovery if the resize fails.
     pub(crate) fn resize_window(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         self.try_resize(new_size).inspect_err(|error| {
@@ -761,9 +854,11 @@ impl D3D11Renderer {
 
         Ok(())
     }
+}
 
+impl Frame<'_> {
     fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
-        let devices = self.devices.as_ref().context("devices missing")?;
+        let devices = self.renderer.devices.as_ref().context("devices missing")?;
 
         if !scene.shadows.is_empty() {
             self.pipelines.shadow_pipeline.update_buffer(
@@ -853,7 +948,7 @@ impl D3D11Renderer {
         if len == 0 {
             return Ok(());
         }
-        let devices = self.devices.as_ref().context("devices missing")?;
+        let devices = self.renderer.devices.as_ref().context("devices missing")?;
         self.pipelines.shadow_pipeline.draw_range(
             &devices.device_context,
             self.globals
@@ -869,7 +964,7 @@ impl D3D11Renderer {
         if len == 0 {
             return Ok(());
         }
-        let devices = self.devices.as_ref().context("devices missing")?;
+        let devices = self.renderer.devices.as_ref().context("devices missing")?;
         self.pipelines.quad_pipeline.draw_range(
             &devices.device_context,
             self.globals
@@ -885,7 +980,7 @@ impl D3D11Renderer {
         if tile_range.is_empty() {
             return Ok(());
         }
-        let devices = self.devices.as_ref().context("devices missing")?;
+        let devices = self.renderer.devices.as_ref().context("devices missing")?;
         self.pipelines.path_tile_pipeline.draw_range(
             &devices.device_context,
             self.globals
@@ -901,7 +996,7 @@ impl D3D11Renderer {
         if len == 0 {
             return Ok(());
         }
-        let devices = self.devices.as_ref().context("devices missing")?;
+        let devices = self.renderer.devices.as_ref().context("devices missing")?;
         self.pipelines.underline_pipeline.draw_range(
             &devices.device_context,
             self.globals
@@ -922,8 +1017,8 @@ impl D3D11Renderer {
         if len == 0 {
             return Ok(());
         }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
+        let devices = self.renderer.devices.as_ref().context("devices missing")?;
+        let Some(texture_view) = self.renderer.atlas.get_texture_view(texture_id) else {
             return Ok(());
         };
         self.pipelines.mono_sprites.draw_range_with_texture(
@@ -948,8 +1043,8 @@ impl D3D11Renderer {
         if len == 0 {
             return Ok(());
         }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
+        let devices = self.renderer.devices.as_ref().context("devices missing")?;
+        let Some(texture_view) = self.renderer.atlas.get_texture_view(texture_id) else {
             return Ok(());
         };
         self.pipelines.subpixel_sprites.draw_range_with_texture(
@@ -974,15 +1069,15 @@ impl D3D11Renderer {
         if len == 0 {
             return Ok(());
         }
-        let devices = self.devices.as_ref().context("devices missing")?;
+        let devices = self.renderer.devices.as_ref().context("devices missing")?;
         let video = if crate::video::is_external(texture_id) {
-            self.atlas.videos.borrow().get(texture_id)
+            self.renderer.atlas.videos.borrow().get(texture_id)
         } else {
             None
         };
         let texture_view = if let Some(video) = &video {
             [Some(video.view.clone())]
-        } else if let Some(view) = self.atlas.get_texture_view(texture_id) {
+        } else if let Some(view) = self.renderer.atlas.get_texture_view(texture_id) {
             view
         } else {
             return Ok(());
@@ -1029,7 +1124,9 @@ impl D3D11Renderer {
         }
         Ok(())
     }
+}
 
+impl D3D11Renderer {
     /// Returns the specifications of the GPU used by this renderer.
     pub fn gpu_specs(&self) -> Result<GpuSpecs> {
         let devices = self.devices.as_ref().context("devices missing")?;

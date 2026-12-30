@@ -336,7 +336,7 @@ mod winhttp {
             return Err("cancelled".to_owned());
         }
         let parsed = crack_url(url)?;
-        let agent = wide("VerveBrowserSetup/0.2.1");
+        let agent = wide(concat!("VerveBrowserSetup/", env!("CARGO_PKG_VERSION")));
         // SAFETY: Null-terminated UTF-16 user-agent string; default proxy configuration.
         let session = Handle(unsafe {
             WinHttpOpen(

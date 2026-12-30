@@ -298,6 +298,8 @@ impl Element for DomElement {
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
                 crate::img_diag::with_mut(|d| d.end_frame_ms = ms);
             }
+            // 本帧也会淘汰旧纹理。静态窗口未必有下一帧，请 GPUI 在场景不再引用时归还。
+            self.give_back_pictures(window);
             self.blink(&plan, window, cx);
         }
         if !self.preview {

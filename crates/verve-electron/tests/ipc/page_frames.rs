@@ -100,6 +100,36 @@ fn let_pass(app: &App, ms: u64) {
     app.run_until(|_| false, Duration::from_millis(ms));
 }
 
+#[test]
+fn a_quiet_hidden_editor_can_answer_without_being_shown() {
+    let (app, page) = window_on(
+        r#"<input id="draft"><script>window.n = 0</script>"#,
+        ", paintWhenInitiallyHidden: false",
+    );
+    assert_eq!(
+        app.eval_renderer(
+            page,
+            r#"(() => {
+                const field = document.getElementById('draft');
+                field.value = '未保存';
+                field.setSelectionRange(1, 2);
+                const bytes = new Uint8Array(2097152);
+                bytes.fill(41);
+                window.readDraft = () => document.hidden && field.value === '未保存'
+                    && field.selectionStart === 1 && field.selectionEnd === 2
+                    && bytes[1048576] === 41 && ++window.n;
+                return document.hidden;
+            })()"#,
+        ),
+        "true"
+    );
+    for expected in ["1", "2"] {
+        // 没有可见性事件，唯一的唤醒来源是宿主发来的执行请求。
+        let_pass(&app, 1800);
+        assert_eq!(app.eval_renderer(page, "readDraft()"), expected);
+    }
+}
+
 /// Electron 39.8.10: a window made with `show: false` has a visible page that runs frames; one
 /// with `paintWhenInitiallyHidden: false` is hidden, with no frames, until it is shown; a window
 /// that is hidden again stops its frames.

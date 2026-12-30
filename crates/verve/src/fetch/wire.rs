@@ -95,15 +95,15 @@ pub(crate) enum OutgoingBody {
 }
 
 /// `fetch(input, init)`'s request, checked as `new Request(input, init)` checks it.
-/// `allow_credentials` is true only for `XMLHttpRequest`, whose URL may carry credentials.
+/// 仅 XHR 的 URL 可含凭据。仅宿主自己的加载保留浏览器专用请求头。
 pub(crate) fn outgoing(
     input: &JsValue,
     init: &JsValue,
-    allow_credentials: bool,
+    sender: super::RequestSender,
     context: &mut Context,
 ) -> JsResult<Outgoing> {
-    let request = if allow_credentials {
-        super::make_request_object(context, input, init, true)?
+    let request = if sender != super::RequestSender::Fetch {
+        super::make_request_object(context, input, init, sender)?
     } else {
         let class = classes(context)?.request.to_js_object();
         class.construct(&[input.clone(), init.clone()], None, context)?

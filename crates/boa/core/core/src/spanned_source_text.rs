@@ -179,7 +179,7 @@ const SOURCE_COMPRESS_MIN_BYTES: usize = 16 * 1024;
 
 enum Utf8Backing {
     Empty,
-    Raw(Box<str>),
+    Raw(Rc<str>),
     Compressed { data: Box<[u8]>, raw_len: usize },
 }
 
@@ -213,7 +213,7 @@ impl Inner {
 
     fn from_utf8(source: &str) -> Self {
         Self {
-            utf8: RefCell::new(Utf8Backing::Raw(Box::from(source))),
+            utf8: RefCell::new(Utf8Backing::Raw(Rc::from(source))),
             utf16: OnceCell::new(),
             seek: OnceCell::new(),
             digest: OnceCell::new(),
@@ -230,13 +230,13 @@ impl Inner {
             let inflated = miniz_oxide::inflate::decompress_to_vec_with_limit(data, *raw_len)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
-                .map_or_else(|| Box::<str>::from(""), String::into_boxed_str);
+                .map_or_else(|| Rc::<str>::from(""), Rc::<str>::from);
             *backing = Utf8Backing::Raw(inflated);
         }
     }
 
     /// Compresses a large idle UTF-8 source buffer in place using fast deflate (level 1),
-    /// releasing the raw text immediately. Deduplicated per GC epoch across shared `Rc<Inner>`.
+    /// releasing its raw text handle. Deduplicated per GC epoch across shared `Rc<Inner>`.
     fn compress_if_idle(&self, gc_epoch: u64, force: bool) {
         if !force && gc_epoch != 0 && self.last_gc_epoch.get() == gc_epoch {
             return;
@@ -300,6 +300,20 @@ impl SourceText {
     pub(crate) fn from_utf8(source: &str) -> Self {
         Self {
             source_text: Some(Rc::new(Inner::from_utf8(source))),
+        }
+    }
+
+    /// 仅在补解析期间共享源文件，用原始字节范围取切片。延迟函数持有 `SourceText`
+    /// 即可，长期保存返回值会让空闲压缩无法释放原始缓冲区。
+    /// 缺少源码或只剩 UTF-16 时返回 `None`，由调用方单独转换所需片段。
+    #[cfg(feature = "oxc-direct")]
+    #[must_use]
+    pub(crate) fn shared_utf8(&self) -> Option<Rc<str>> {
+        let inner = self.source_text.as_deref()?;
+        inner.ensure_raw();
+        match &*inner.utf8.borrow() {
+            Utf8Backing::Raw(source) => Some(Rc::clone(source)),
+            Utf8Backing::Empty | Utf8Backing::Compressed { .. } => None,
         }
     }
 
@@ -665,6 +679,33 @@ mod tests {
     use boa_ast::{LinearPosition, LinearSpan};
 
     use super::{SourceText, SpannedSourceText};
+
+    #[cfg(feature = "oxc-direct")]
+    #[test]
+    fn shared_utf8_reuses_bytes_and_releases_them_for_idle_compression() {
+        use std::rc::Rc;
+
+        let src = "function greet() { return '你好😀'; }".repeat(1024);
+        let source = SourceText::from_utf8(&src);
+        let first = source.shared_utf8().expect("UTF-8");
+        let weak = Rc::downgrade(&first);
+        assert!(Rc::ptr_eq(&first, &source.shared_utf8().unwrap()));
+        drop(first);
+        source.compress_if_idle(1, false);
+        assert!(weak.upgrade().is_some());
+        source.compress_if_idle(2, false);
+        assert!(weak.upgrade().is_none());
+
+        let inflated = source.shared_utf8().expect("inflated UTF-8");
+        assert_eq!(&*inflated, src.as_str());
+        assert!(Rc::ptr_eq(&inflated, &source.shared_utf8().unwrap()));
+        let (_, raw, utf16, compressed, seek) = source.memory_info().unwrap();
+        assert_eq!((raw, utf16, compressed, seek), (src.len(), 0, 0, 0));
+        drop(inflated);
+        assert!(source.code_points().is_some());
+        assert!(source.shared_utf8().is_none());
+        assert!(SourceText::new_empty().shared_utf8().is_none());
+    }
 
     #[test]
     fn to_js_string_slices_utf8_without_materializing_utf16() {

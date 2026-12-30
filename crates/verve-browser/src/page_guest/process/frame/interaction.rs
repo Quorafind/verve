@@ -9,6 +9,7 @@ use verve_layout::{
     ControlItem, ControlKind, ControlLook, Cursor, DisplayList, PaintItem, ResolvedHitbox,
     SelectOption,
 };
+
 use verve_webview::plan::TextBox;
 
 use super::invalid;
@@ -64,7 +65,7 @@ enum WireCursor {
     ZoomOut,
 }
 
-#[derive(PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) struct Hit {
     pub node: NodeId,
     bounds: Rect,
@@ -88,56 +89,52 @@ pub(super) fn finite(rect: Rect) -> bool {
 }
 
 impl Hit {
-    /// Captures box hitboxes and inline text runs in paint order so host hover cursors, link
-    /// previews, and element geometry match in-process rendering for inline `<a>`/`<span>` nodes.
     pub fn capture(
-        found: Vec<ResolvedHitbox>,
-        texts: Vec<TextBox>,
+        found: &[ResolvedHitbox],
+        texts: &[TextBox],
         snapshot: Option<&Snapshot>,
         window: Rect,
-    ) -> Vec<Self> {
-        let mut combined = Vec::with_capacity(found.len() + texts.len());
-        let mut texts = texts.into_iter().peekable();
-        let push_text = |text: TextBox, out: &mut Vec<Self>| {
-            let Some(snapshot) = snapshot else { return };
-            let Some((node, cursor)) = verve_webview::cursor::text_hit(snapshot, text.node) else {
-                return;
-            };
-            let Some(bounds) = text.bounds.intersection(&window) else {
-                return;
-            };
-            if finite(bounds) && bounds.width > 0. && bounds.height > 0. {
-                out.push(Self {
-                    node,
-                    bounds,
-                    cursor,
-                });
-            }
-        };
-        for (index, hit) in found.into_iter().enumerate() {
-            while let Some(text) = texts.next_if(|text| text.after <= index) {
-                push_text(text, &mut combined);
-            }
-            if let Some(bounds) = hit.bounds.intersection(&window)
-                && finite(bounds)
-                && bounds.width > 0.
-                && bounds.height > 0.
-            {
-                combined.push(Self {
-                    node: hit.node,
-                    bounds,
-                    cursor: hit.cursor,
-                });
-            }
-        }
-        for text in texts {
-            push_text(text, &mut combined);
-        }
+        previous: Option<&[Self]>,
+    ) -> Option<Vec<Self>> {
         // 极端重叠页面只保留绘制顺序最靠上的提示框，不能改变实际点中的节点。
-        if combined.len() > MAX_HITS {
-            combined.drain(..combined.len() - MAX_HITS);
+        let mut boxes = found.iter().rev();
+        let mut runs = texts.iter().rev().peekable();
+        let visible = std::iter::from_fn(move || {
+            loop {
+                let (node, bounds, cursor) =
+                    if let Some(text) = runs.next_if(|text| text.after >= boxes.len()) {
+                        let Some((node, cursor)) = snapshot.and_then(|snapshot| {
+                            verve_webview::cursor::text_hit(snapshot, text.node)
+                        }) else {
+                            continue;
+                        };
+                        (node, text.bounds, cursor)
+                    } else {
+                        let hit = boxes.next()?;
+                        (hit.node, hit.bounds, hit.cursor)
+                    };
+                if let Some(bounds) = bounds.intersection(&window)
+                    && finite(bounds)
+                    && bounds.width > 0.
+                    && bounds.height > 0.
+                {
+                    return Some(Self {
+                        node,
+                        bounds,
+                        cursor,
+                    });
+                }
+            }
+        })
+        .take(MAX_HITS);
+        // 先按宿主实际接收的顺序反向比较，纯动画帧免去分配、搬移和反转。
+        // 克隆的只是借用切片的迭代器，命中区域改变时才构造新表。
+        if previous.is_some_and(|old| visible.clone().eq(old.iter().rev().copied())) {
+            return None;
         }
-        combined
+        let mut hits: Vec<_> = visible.collect();
+        hits.reverse();
+        Some(hits)
     }
 
     pub fn validate(hits: &[Self]) -> io::Result<()> {

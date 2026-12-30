@@ -354,13 +354,11 @@ pub fn paint_plan_within(
     window: Rect,
     include_hits: bool,
 ) -> Plan {
-    let (items, masks) = list.placed_for_paint(offset_of, window);
-    let interaction = if include_hits {
-        Interaction::Full
-    } else {
-        Interaction::None
-    };
-    lower(items, &masks, offset_of, interaction)
+    if include_hits {
+        return plan_within(list, offset_of, window);
+    }
+    let (items, masks, _) = list.placed_for_draw(offset_of, window, false);
+    lower(items, &masks, offset_of, Interaction::None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -683,11 +681,7 @@ fn lower_border_image(placed: &Placed, out: &mut Vec<Command>) {
         },
         Fill::Linear { angle, stops } => match stops.as_slice() {
             [(only, _)] => Paint::Solid(fade(*only, opacity)),
-            [(from, a), .., (to, b)] => Paint::Linear {
-                angle: *angle,
-                from: (fade(*from, opacity), *a),
-                to: (fade(*to, opacity), *b),
-            },
+            [from, .., to] => linear_segment(*angle, *from, *to, opacity),
             [] => return,
         },
         Fill::Picture { image, .. } => Paint::Raster {
@@ -979,6 +973,26 @@ fn filled(bounds: Rect, radii: [f32; 4], paint: Paint) -> Shape {
     }
 }
 
+/// GPUI 和 tiny-skia 分别插值 RGB 和透明度。单端全透明时沿用可见端的 RGB，
+/// 使结果与预乘插值一致。透明中间色标两侧的颜色可能不同，须按段处理。
+fn linear_segment(
+    angle: f32,
+    (mut from, at): (Rgba, f32),
+    (mut to, then): (Rgba, f32),
+    opacity: f32,
+) -> Paint {
+    if from[3] == 0. && to[3] > 0. {
+        from[..3].copy_from_slice(&to[..3]);
+    } else if to[3] == 0. && from[3] > 0. {
+        to[..3].copy_from_slice(&from[..3]);
+    }
+    Paint::Linear {
+        angle,
+        from: (fade(from, opacity), at),
+        to: (fade(to, opacity), then),
+    }
+}
+
 /// The fills a background layer comes to: one, or the strips of a gradient of more than two stops
 /// (which the layout only makes along an axis).
 fn lower_fill(
@@ -1002,14 +1016,10 @@ fn lower_fill(
         Fill::Linear { angle, stops } => match stops.as_slice() {
             [] => {}
             [(only, _)] => push(filled(bounds, radii, Paint::Solid(fade(*only, opacity)))),
-            [(from, at), (to, then)] => push(filled(
+            [from, to] => push(filled(
                 bounds,
                 radii,
-                Paint::Linear {
-                    angle: *angle,
-                    from: (fade(*from, opacity), *at),
-                    to: (fade(*to, opacity), *then),
-                },
+                linear_segment(*angle, *from, *to, opacity),
             )),
             many => lower_strips(*angle, many, bounds, opacity, push),
         },
@@ -1058,11 +1068,7 @@ fn lower_strips(
         let ((from, at), (to, then)) = (pair[0], pair[1]);
         let (at, then) = (clamp(at), clamp(then));
         if then > at {
-            let paint = Paint::Linear {
-                angle,
-                from: (color(from), 0.),
-                to: (color(to), 1.),
-            };
+            let paint = linear_segment(angle, (from, 0.), (to, 1.), opacity);
             push(filled(band(at, then), [0.; 4], paint));
         }
     }

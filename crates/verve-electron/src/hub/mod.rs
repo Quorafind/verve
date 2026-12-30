@@ -46,8 +46,11 @@ pub use records::ConsoleLine;
 pub use renderers::RendererHandle;
 use renderers::{RendererSlot, stop};
 pub use sessions::{PreloadScript, Privileged, Privileges, Session, scheme_names};
-pub use shell::{CaptureRect, ShellPort};
+pub use shell::{CaptureRect, CaptureReply, ShellPort};
 use shell::{ShellObserver, Theme};
+
+/// 全部窗口共享的异步截图并发上限。等待中的请求只保留参数。
+pub const MAX_CAPTURES: usize = 8;
 
 /// The stack each JS thread starts with: Boa's interpreter recurses deeply, and a page's bundle
 /// is parsed on the thread that runs it.

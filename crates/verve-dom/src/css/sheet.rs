@@ -17,11 +17,15 @@ use crate::dom::NodeId;
 
 /// Whether an address of `declaration`'s value is relative to its sheet's.
 fn names_address(declaration: &Declaration) -> bool {
-    !declaration.name.starts_with("--")
-        && (declaration.value.contains('(') && {
-            let lower = declaration.value.to_ascii_lowercase();
-            lower.contains("url(") || lower.contains("image-set(")
-        })
+    if declaration.name.starts_with("--") {
+        return false;
+    }
+    // 只比较左括号之前的 ASCII 后缀，避免为渐变、颜色和 var() 复制整段值。
+    let bytes = declaration.value.as_bytes();
+    declaration.value.match_indices('(').any(|(at, _)| {
+        (at >= 3 && bytes[at - 3..at].eq_ignore_ascii_case(b"url"))
+            || (at >= 9 && bytes[at - 9..at].eq_ignore_ascii_case(b"image-set"))
+    })
 }
 
 /// Makes the addresses in `declarations` whole, `base` being their sheet's.
@@ -46,18 +50,18 @@ pub struct Declaration {
 /// (`url(data:…;base64,…)`, `content: ";"`) left alone. Invalid declarations rejected by CSS
 /// syntax/color grammars are dropped so earlier fallback declarations survive.
 pub fn declarations(text: &str) -> Vec<Declaration> {
-    split_outside(text, ';')
+    split_slices(text, |c| c == ';')
         .into_iter()
-        .filter_map(|declaration| parse_declaration(&declaration, true))
+        .filter_map(|declaration| parse_declaration(declaration, true))
         .collect()
 }
 
 /// Unchecked declaration parser for at-rule descriptors (`@font-face`, `@property`) whose syntax
 /// differs from ordinary style properties.
 fn raw_declarations(text: &str) -> Vec<Declaration> {
-    split_outside(text, ';')
+    split_slices(text, |c| c == ';')
         .into_iter()
-        .filter_map(|declaration| parse_declaration(&declaration, false))
+        .filter_map(|declaration| parse_declaration(declaration, false))
         .collect()
 }
 
@@ -150,10 +154,38 @@ pub(super) struct Rule {
     /// The `@layer` it is in, as a place in its sheet's [`Sheet::layers`]; [`LAYERLESS`] when it
     /// is in none.
     pub(super) layer: u32,
-    /// For each selector of the rule, whether that selector says `:hover` or `:active`.
-    pub(super) selector_pointer: Vec<bool>,
-    /// For each selector of the rule, what the elements above its subject must have.
-    pub(super) required: Vec<Vec<u64>>,
+    hints: SelectorHints,
+    pub(super) declaration_hints: super::styler::DeclarationHints,
+}
+
+// 单选择器的规则直接保存匹配提示，避免每条规则为两个平行数组分别分配内存。
+#[derive(Clone, Debug)]
+enum SelectorHints {
+    One(SelectorHint),
+    Group(Box<[SelectorHint]>),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SelectorHint {
+    pub(super) pointer: bool,
+    pub(super) local_key_only: bool,
+    pub(super) required: Vec<u64>,
+}
+
+// 选择器和声明的标记仅占用原有对齐空隙，避免增加每条解析规则的常驻内存。
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<SelectorHint>() <= 32);
+    assert!(size_of::<Rule>() <= 160);
+};
+
+impl Rule {
+    pub(super) fn hints(&self) -> &[SelectorHint] {
+        match &self.hints {
+            SelectorHints::One(hint) => std::slice::from_ref(hint),
+            SelectorHints::Group(hints) => hints,
+        }
+    }
 }
 
 /// A CSS `@property` (CSS Properties and Values API 1) registration.
@@ -222,7 +254,8 @@ pub struct Sheet {
     base: Option<url::Url>,
     /// Its `@font-face` rules, in order.
     font_faces: Vec<Arc<FontFaceRule>>,
-    pub(super) rules: Vec<Arc<Rule>>,
+    // 同一份外链表及其缓存副本共用目录；修改 URL 时才分离，规则仍各自写时复制。
+    pub(super) rules: Arc<Vec<Arc<Rule>>>,
     /// Every layer it declares, by its full name (`a`, then `a.b`), in the order it declares
     /// them. A layer written without a name is `<n>`, `n` being its number in the sheet.
     pub(super) layers: Vec<String>,
@@ -263,7 +296,7 @@ impl CachedLink {
         // 展开后的短选择器也会为类名、伪类及其参数分配独立对象，按更高密度计费。
         let mut units =
             expanded_bytes.div_ceil(8) + sheet.rules.len() + layers + sheet.properties.len();
-        for rule in &sheet.rules {
+        for rule in sheet.rules.iter() {
             // 作用域边界会深拷贝根与限制选择器，无法仅凭条件数量估算。
             if !rule.scopes.is_empty() || units > LinkSheetCache::MAX_UNITS {
                 return LinkSheetCache::MAX_UNITS + 1;
@@ -440,7 +473,14 @@ impl Sheet {
                 parser.scopes.push(bound);
             }
         }
-        parser.block(&strip_comments(unwrapped), &scope.media, &scope.path);
+        let cleaned;
+        let text = if unwrapped.contains("/*") {
+            cleaned = strip_comments(unwrapped);
+            &cleaned
+        } else {
+            unwrapped
+        };
+        parser.block(text, &scope.media, &scope.path);
         // 命名空间 URI 会复制到匹配的属性选择器中，未计量时不跨文档保留。
         let bytes = parser
             .namespaces
@@ -450,7 +490,7 @@ impl Sheet {
             id: NEXT_SHEET_ID.fetch_add(1, Ordering::Relaxed),
             base: None,
             font_faces: parser.font_faces,
-            rules: parser.rules,
+            rules: Arc::new(parser.rules),
             layers: parser.layers,
             keyframes: parser.keyframes,
             properties: parser.properties,
@@ -475,9 +515,12 @@ impl Sheet {
     /// (CSS Values 4 §4.5.1). A custom property's stay as written, being only text until it is
     /// used.
     pub(crate) fn with_base(mut self, url: url::Url) -> Self {
-        for rule in &mut self.rules {
+        for rule in Arc::make_mut(&mut self.rules) {
             if rule.declarations.iter().any(names_address) {
-                resolve_addresses(&mut Arc::make_mut(rule).declarations, &url);
+                let rule = Arc::make_mut(rule);
+                resolve_addresses(&mut rule.declarations, &url);
+                // URL 改写也会改变声明文本，旧标记不能跨改写复用。
+                rule.declaration_hints = Default::default();
             }
         }
         for frames in self.keyframes.values_mut() {
@@ -544,7 +587,7 @@ impl Sheet {
         }
         let mut targets = SheetTargets::default();
         let mut remaining = 64usize;
-        for rule in &self.rules {
+        for rule in self.rules.iter() {
             remaining = remaining.checked_sub(rule.selectors.0.len())?;
             collect_targeted_rule(rule, &mut targets)?;
         }
@@ -867,16 +910,15 @@ impl SheetParser {
         media: &[MediaQuery],
         path: &str,
     ) {
-        let selector_pointer = selectors
-            .0
-            .iter()
-            .map(|selector| selector.says(&|p| matches!(p, Pseudo::Hover | Pseudo::Active)))
-            .collect();
-        let required = selectors
-            .0
-            .iter()
-            .map(super::selector::Selector::ancestor_tokens)
-            .collect();
+        let hint = |selector: &super::selector::Selector| SelectorHint {
+            pointer: selector.says(&|p| matches!(p, Pseudo::Hover | Pseudo::Active)),
+            required: selector.ancestor_tokens(),
+            local_key_only: selector.local_key_only(),
+        };
+        let hints = match selectors.0.as_slice() {
+            [only] => SelectorHints::One(hint(only)),
+            group => SelectorHints::Group(group.iter().map(hint).collect()),
+        };
         let layer = match path.strip_suffix('.') {
             Some(name) => self.declare(name),
             None => LAYERLESS,
@@ -889,8 +931,8 @@ impl SheetParser {
             scopes: self.scopes.clone(),
             starting: self.starting_depth > 0,
             layer,
-            selector_pointer,
-            required,
+            hints,
+            declaration_hints: Default::default(),
         }));
     }
 
@@ -1492,6 +1534,53 @@ mod link_cache_tests {
     const CSS: &str = ".a { background-image: url(logo.png) }";
 
     #[test]
+    fn rule_hints_preserve_selector_order_and_ancestor_tokens() {
+        let sheet = Sheet::parse(
+            ".only:hover { color: red } .parent .child, .other:active, #p.tag > span { color: blue }",
+        );
+        assert!(matches!(sheet.rules[0].hints, SelectorHints::One(_)));
+        assert!(sheet.rules[0].hints()[0].pointer);
+        let hints = sheet.rules[1].hints();
+        assert_eq!(hints.len(), 3);
+        assert_eq!(
+            hints.iter().map(|h| h.pointer).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        assert_eq!(
+            hints.iter().map(|h| h.required.len()).collect::<Vec<_>>(),
+            [1, 0, 2]
+        );
+    }
+
+    #[test]
+    fn linked_declarations_keep_utf8_and_embedded_semicolons() {
+        let text = r#"a { content: "汉字;😀"; --x: uRl(raw); background-image: URL(icon.png); }"#;
+        let sheet = Sheet::from_link(
+            text.into(),
+            url::Url::parse("https://cdn.test/a/main.css").unwrap(),
+        );
+        let fields = &sheet.rules[0].declarations;
+        assert_eq!(fields[0].value, r#""汉字;😀""#);
+        assert!(!names_address(&fields[1]));
+        assert!(fields[2].value.contains("https://cdn.test/a/icon.png"));
+        for (value, expected) in [
+            ("中文(😀)", false),
+            ("var(--a, ImAge-SeT('a.png' 1x))", true),
+            ("linear-gradient(red,blue)", false),
+            ("x(漢字) UrL(icon.png)", true),
+        ] {
+            assert_eq!(
+                names_address(&Declaration {
+                    name: "background-image".into(),
+                    value: value.into(),
+                    important: false,
+                }),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn link_cache_shares_rules_but_not_document_versions_or_mutations() {
         fn shared<T: Send + Sync + Clone>() {}
         shared::<LinkSheetCache>();
@@ -1500,11 +1589,15 @@ mod link_cache_tests {
         let mut first = cache.parse(ORIGIN, &url, CSS.into());
         let next = cache.clone().parse(ORIGIN, &url, CSS.into());
         assert_ne!(first.id(), next.id());
+        assert!(Arc::ptr_eq(&first.rules, &next.rules));
         assert!(Arc::ptr_eq(&first.rules[0], &next.rules[0]));
         assert!(Arc::ptr_eq(&first.source, &next.source));
 
         first.set_scope_root(Some(12));
-        Arc::make_mut(&mut first.rules[0]).declarations.clear();
+        Arc::make_mut(&mut Arc::make_mut(&mut first.rules)[0])
+            .declarations
+            .clear();
+        assert!(!Arc::ptr_eq(&first.rules, &next.rules));
         let third = cache.parse(ORIGIN, &url, CSS.into());
         assert_eq!(third.scope_root(), None);
         assert!(

@@ -25,6 +25,54 @@ fn count_children(page: &Page, asked: &Rc<Cell<u32>>) {
 }
 
 #[test]
+fn detached_lazy_image_skips_cold_layout_until_reattach_or_geometry_read() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval("document.body.innerHTML = '<div></div><img loading=lazy src=https://example.org/off.png>'");
+        let image = page.find("img");
+        let div = page.find("div");
+        let calls = Rc::new(Cell::new(0));
+        let y = Rc::new(Cell::new(100_000.));
+        let count = calls.clone();
+        let top = y.clone();
+        page.document.set_layout_provider(Some(Box::new(move |_| {
+            count.set(count.get() + 1);
+            Layout {
+                rects: vec![
+                    (div, Rect::new(0., 0., 42., 20.)),
+                    (image, Rect::new(0., top.get(), 10., 10.)),
+                ],
+                ..Layout::default()
+            }
+        })));
+        page.document.ensure_layout();
+        assert!(page.image_requests().is_empty());
+        page.eval("window.photo = document.querySelector('img'); photo.remove()");
+        page.document.ensure_layout();
+        let before = calls.get();
+        page.document.forget_layout();
+        page.document.deliver_layout(&mut page.runtime);
+        assert_eq!(calls.get(), before);
+        assert_eq!(
+            page.eval("document.querySelector('div').getBoundingClientRect().width"),
+            "42"
+        );
+        assert_eq!(calls.get(), before + 1);
+
+        page.eval("document.body.appendChild(photo)");
+        page.document.deliver_layout(&mut page.runtime);
+        assert!(calls.get() > before + 1);
+        assert!(page.image_requests().is_empty());
+        y.set(20.);
+        page.document.invalidate_layout();
+        page.document.deliver_layout(&mut page.runtime);
+        assert_eq!(page.image_requests(), ["https://example.org/off.png"]);
+        page.document.deliver_layout(&mut page.runtime);
+        assert!(page.image_requests().is_empty());
+    });
+}
+
+#[test]
 fn viewport_resize_measured_container_reaches_through_unchanged_children() {
     on_page(|| {
         let mut page = Page::new(Options {

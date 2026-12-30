@@ -172,6 +172,26 @@ fn a_script_builds_queries_and_writes_out_the_document() {
 }
 
 #[test]
+fn event_accessors_share_only_static_names_across_worlds() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let inspect = "Object.getOwnPropertyDescriptor(Document.prototype, 'onclick').get.name";
+        let name = page.runtime.eval(inspect).unwrap().as_string().unwrap();
+        assert_eq!(name.refcount(), None);
+        let world = page.document.create_world(&mut page.runtime).unwrap();
+        let main = page.runtime.enter_world(world);
+        let other = page.runtime.eval(inspect).unwrap().as_string().unwrap();
+        assert!(name.ptr_eq(&other));
+        page.eval(
+            "Object.defineProperty(Object.getOwnPropertyDescriptor(Document.prototype, 'onclick').get, 'name', { value: 'local' })",
+        );
+        assert_eq!(page.eval(inspect), "local");
+        page.runtime.enter_world(main);
+        assert_eq!(page.eval(inspect), "get onclick");
+    });
+}
+
+#[test]
 fn event_accessors_keep_their_receiver_name_and_function_identity() {
     on_page(|| {
         let mut page = Page::new(Options::default());
@@ -376,6 +396,30 @@ fn element_attributes_is_a_live_same_object_named_node_map() {
             "#,
         );
         assert_eq!(out, "true|3|0|1:v|false");
+    });
+}
+
+#[test]
+fn webidl_install_keeps_distinct_names_for_accessors_and_classes() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                const descriptor = Object.getOwnPropertyDescriptor;
+                const long = descriptor(HTMLElement.prototype, 'onwebkitfullscreenchange');
+                const short = descriptor(HTMLElement.prototype, 'oncut');
+                const readOnly = descriptor(Node.prototype, 'nodeType');
+                const tag = descriptor(Node.prototype, Symbol.toStringTag);
+                [long.get.name, long.set.name, short.get.name, short.set.name,
+                 readOnly.get.name, readOnly.set === undefined,
+                 tag.value, tag.writable, tag.enumerable, tag.configurable,
+                 window[tag.value] === Node].join('|')
+                "#,
+            ),
+            "get onwebkitfullscreenchange|set onwebkitfullscreenchange|get oncut|set oncut|\
+             get nodeType|true|Node|false|false|true|true"
+        );
     });
 }
 

@@ -17,8 +17,9 @@ const MAX_ATTR_DEPTH: usize = 8;
 pub(super) fn has_attr_call(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() >= 5
-        && bytes.contains(&b'(')
-        && bytes.windows(5).any(|w| w.eq_ignore_ascii_case(b"attr("))
+        && value
+            .match_indices('(')
+            .any(|(at, _)| at >= 4 && bytes[at - 4..at].eq_ignore_ascii_case(b"attr"))
 }
 
 /// Tracks `attr()`-tainted properties across variable substitution for CSS Values 5

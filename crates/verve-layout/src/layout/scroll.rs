@@ -349,8 +349,9 @@ pub(super) fn scroll_extent(
         |axis: usize, [near, far]: [f32; 2]| if back[axis] { [far, near] } else { [near, far] };
     let pads = [ends(0, [pl, pr]), ends(1, [pt, pb])];
     let reach = [width - bl - br - bars[0], height - bt - bb - bars[1]];
-    // The one line of a field is scrolled by the field itself, which does not reveal its padding.
-    let padded = node.props.is_scroll_container() && node.props.centre.is_none();
+    // 单行控件沿行内轴滚动到光标时，末端仍须留出内边距。居中方向保持原有裁剪。
+    let padded = node.props.is_scroll_container();
+    let inline_axis = usize::from(node.props.writing_mode.is_vertical());
     let lines = tree.inline[index].as_ref().map(|lines| {
         crate::inline::axes::along_and_across(node.props.writing_mode, [lines.width, lines.height])
     });
@@ -359,7 +360,11 @@ pub(super) fn scroll_extent(
     let mut extent = [0.; 2];
     for axis in 0..2 {
         let [start, end] = pads[axis];
-        let after = if padded { end } else { 0. };
+        let after = if padded && (node.props.centre.is_none() || axis == inline_axis) {
+            end
+        } else {
+            0.
+        };
         // A control's own content size is how big it is made to look, not what is in it.
         let held = if node.props.draws_itself {
             0.

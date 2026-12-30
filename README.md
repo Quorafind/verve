@@ -24,6 +24,8 @@ verve-browser --check verve://start --web-fonts --screenshot start.png
 
 To try the engine without installing anything, [edit HTML, CSS, and JavaScript in the playground](https://verve.rs/#sandbox). It runs a WebAssembly build locally in your current browser.
 
+Browser 0.2.2 adds online and offline Windows installers. See the [changelog](CHANGELOG.md) for browser and Electron 39.2.0-verve.7 updates.
+
 ## Building from source
 
 Browser and Electron release builds use Rust 1.99.1 for GPUI and Rune frontends. On Linux, install the [system packages used by CI](.github/workflows/browser-release.yml). Run these commands from the repository root.
@@ -77,6 +79,8 @@ See the full flag and API reference in [docs/verve-cli.md](docs/verve-cli.md).
 ### Desktop apps with `@verve/electron`
 
 The `electron` executable runs each document in its own child process of the same binary by default ([`renderer-process`](docs/electron/README.md)), isolating document crashes while keeping the in-process thread model available via `--no-default-features --features jit` as an explicit fallback. Each isolate has its own heap and exchanges messages via structured-clone IPC. See the [compatibility matrix](docs/electron/compat.md) for supported Electron 39 APIs and known gaps.
+
+The browser uses Oxc to compile web scripts and modules directly to Boa bytecode. Electron offers this separately via `oxc-direct` for pages with Node integration disabled and no window or session preload scripts.
 
 A single lightweight executable (including JIT v2 and N-API v10) implementing Electron 39.2.0's APIs (`app`, `BrowserWindow`, `webContents`, `webFrameMain`, `ipcMain`/`ipcRenderer`, `contextBridge`, `preload`, `protocol`, `session`, `net`, `dialog`, `Menu`, `Tray`, `clipboard`, `shell`, `screen`, `nativeTheme`, `nativeImage`, `safeStorage`, `globalShortcut`, `Notification`, `utilityProcess`, Electron fuses, and `.asar` integrity validation).
 
@@ -139,11 +143,14 @@ boa_string = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
 # Build the standalone Node.js/TypeScript CLI (with JIT v2)
 cargo build --locked --release -p verve --bin verve --features jit
 
-# Build the drop-in Electron 39 binary (JIT v2 + per-document renderer processes by default)
+# Build the drop-in Electron 39 binary (per-document renderer processes by default, JIT v2 enabled here)
 cargo build --locked --release -p verve-gpui --bin electron --features jit
 
 # Fallback Electron build with in-process renderer threads
 cargo build --locked --release -p verve-gpui --bin electron --no-default-features --features jit
+
+# Enable direct compilation for eligible web pages in renderer processes
+cargo build --locked --release -p verve-gpui --bin electron --features jit,oxc-direct
 
 # Run tests
 cargo test --locked
@@ -174,6 +181,8 @@ docs/                      User guides, compatibility matrix, JIT & architecture
 ```
 
 ## Browser, desktop app, and CLI benchmarks
+
+> These measurements apply to the versions shown. Browser 0.2.2 and Electron 39.2.0-verve.7 require separate benchmarks.
 
 The tables below report **Verve Browser v0.2.0** (per-document `renderer-process` + JIT v2), **Verve Electron** desktop apps, and the **Verve CLI** vs Node.js. See the [browser benchmark guide](scripts/browser-bench/README.md) and [renderer-process measurements](docs/renderer-process-performance.zh-CN.md) for methodology, single-process comparisons, and trade-offs.
 

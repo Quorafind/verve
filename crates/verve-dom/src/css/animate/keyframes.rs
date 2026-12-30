@@ -386,56 +386,50 @@ impl Keyframes {
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("allow-keywords"));
         let mut out = Style::new();
         for property in properties {
-            let current_color = base.get("color").map_or("rgb(0, 0, 0)", String::as_str);
-            let under_resolved = value_of(base, property).map(|raw| {
-                let len = computed_length_value(property, raw, font_size, || ROOT_FONT_SIZE);
-                computed_shadows(property, &len, current_color).unwrap_or_else(|| len.into_owned())
-            });
-            let mut stops: Vec<(f32, Cow<'_, str>, &Easing)> = self
-                .frames
-                .iter()
-                .filter_map(|frame| {
-                    let found = frame.declarations.iter().rfind(|d| d.name == property)?;
-                    let easing = frame.easing.as_ref().unwrap_or(interval);
-                    let comp = frame.composite.unwrap_or(effect_composite);
-                    let resolved =
-                        computed_length_value(property, found.value.as_str(), font_size, || {
-                            ROOT_FONT_SIZE
-                        });
-                    let value = if comp != Composite::Replace
-                        && let Some(under) = under_resolved.as_deref()
-                    {
-                        Cow::Owned(composite_property_ex(
-                            property,
-                            under,
-                            &resolved,
-                            comp,
-                            allow_keywords,
-                        ))
-                    } else {
-                        resolved
-                    };
-                    Some((frame.offset, value, easing))
+            let stops = self.frames.iter().filter_map(|frame| {
+                let found = frame.declarations.iter().rfind(|d| d.name == property)?;
+                Some(Stop {
+                    offset: frame.offset,
+                    value: Some(&found.value),
+                    easing: frame.easing.as_ref().unwrap_or(interval),
+                    composite: frame.composite.unwrap_or(effect_composite),
                 })
-                .collect();
-            // Under the frames there is the element's own value, held at both ends.
-            if let Some(under) = under_resolved.as_deref() {
-                if stops.first().is_none_or(|(offset, ..)| *offset > 0.) {
-                    stops.insert(0, (0., Cow::Borrowed(under), interval));
-                }
-                if stops.last().is_none_or(|(offset, ..)| *offset < 1.) {
-                    stops.push((1., Cow::Borrowed(under), interval));
-                }
-            }
-            let stop_refs: Vec<(f32, &str, &Easing)> =
-                stops.iter().map(|(o, v, e)| (*o, v.as_ref(), *e)).collect();
+            });
+            let under = value_of(base, property);
+            let (start, end) = segment(stops, t, under.is_some(), interval);
+            // 只有缺省端点或叠加合成需要解析底值。中间关键帧不影响当前区间。
+            let under_resolved = if start.needs_base() || end.is_some_and(|s| s.needs_base()) {
+                under.map(|raw| {
+                    let len = computed_length_value(property, raw, font_size, || ROOT_FONT_SIZE);
+                    let color = base.get("color").map_or("rgb(0, 0, 0)", String::as_str);
+                    computed_shadows(property, &len, color)
+                        .map(Cow::Owned)
+                        .unwrap_or(len)
+                })
+            } else {
+                None
+            };
+            let under = under_resolved.as_deref();
+            let from = start.resolve(property, font_size, under, allow_keywords);
+            let Some(end) = end else {
+                out.insert(property.to_owned(), from.into_owned());
+                continue;
+            };
+            let to = end.resolve(property, font_size, under, allow_keywords);
             let syntax = property
                 .starts_with("--")
                 .then(|| registered.get(property).map(String::as_str))
                 .flatten();
             out.insert(
                 property.to_owned(),
-                sample(property, syntax, &stop_refs, t, allow_keywords),
+                sample(
+                    property,
+                    syntax,
+                    &from,
+                    &to,
+                    start.progress(end.offset, t),
+                    allow_keywords,
+                ),
             );
         }
         out
@@ -665,38 +659,99 @@ fn interpolate_angle(from: &str, to: &str, t: f32) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Stop<'a> {
+    offset: f32,
+    // None 表示用元素的底值补齐首尾。
+    value: Option<&'a str>,
+    easing: &'a Easing,
+    composite: Composite,
+}
+
+impl Stop<'_> {
+    fn needs_base(self) -> bool {
+        self.value.is_none() || self.composite != Composite::Replace
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        property: &str,
+        font_size: f32,
+        under: Option<&'a str>,
+        allow_keywords: bool,
+    ) -> Cow<'a, str> {
+        let Some(raw) = self.value else {
+            return Cow::Borrowed(under.expect("implicit stop requires a base"));
+        };
+        let value = computed_length_value(property, raw, font_size, || ROOT_FONT_SIZE);
+        if self.composite != Composite::Replace
+            && let Some(under) = under
+        {
+            Cow::Owned(composite_property_ex(
+                property,
+                under,
+                &value,
+                self.composite,
+                allow_keywords,
+            ))
+        } else {
+            value
+        }
+    }
+
+    fn progress(self, end: f32, t: f32) -> f32 {
+        let span = end - self.offset;
+        if span <= f32::EPSILON {
+            if t < self.offset { 0. } else { 1. }
+        } else {
+            self.easing.at((t - self.offset) / span)
+        }
+    }
+}
+
+/// 声明按偏移排序。只保留当前区间，恰好命中重复偏移时仍选最先到达的终点，
+/// 越过两端时沿首段或末段外推。某个属性可能只出现在部分关键帧中。
+fn segment<'a>(
+    mut stops: impl Iterator<Item = Stop<'a>>,
+    t: f32,
+    has_base: bool,
+    interval: &'a Easing,
+) -> (Stop<'a>, Option<Stop<'a>>) {
+    let implicit = |offset| Stop {
+        offset,
+        value: None,
+        easing: interval,
+        composite: Composite::Replace,
+    };
+    let mut last = stops.next().expect("property came from these keyframes");
+    let mut previous = (last.offset > 0. && has_base).then(|| implicit(0.));
+    for next in stops {
+        if let Some(start) = previous
+            && t <= last.offset
+        {
+            return (start, Some(last));
+        }
+        previous = Some(last);
+        last = next;
+    }
+    if last.offset < 1. && has_base && (previous.is_none() || t > last.offset || t.is_nan()) {
+        previous = Some(last);
+        last = implicit(1.);
+    }
+    match previous {
+        Some(start) if !t.is_nan() => (start, Some(last)),
+        _ => (last, None),
+    }
+}
+
 fn sample(
     property: &str,
     syntax: Option<&str>,
-    stops: &[(f32, &str, &Easing)],
-    t: f32,
+    from: &str,
+    to: &str,
+    along: f32,
     allow_keywords: bool,
 ) -> String {
-    if stops.is_empty() {
-        return String::new();
-    }
-    if stops.len() == 1 {
-        return stops[0].1.to_owned();
-    }
-    // Select the enclosing segment; outside `[first, last]` extrapolate along the first or last
-    // non-degenerate segment per Web Animations 1 §5.2.3 so overshooting easings move past ends.
-    let (from_offset, from, easing, to_offset, to) = if t < stops[0].0 {
-        let (a, b) = (stops[0], stops[1]);
-        (a.0, a.1, a.2, b.0, b.1)
-    } else if t > stops[stops.len() - 1].0 {
-        let (a, b) = (stops[stops.len() - 2], stops[stops.len() - 1]);
-        (a.0, a.1, a.2, b.0, b.1)
-    } else if let Some(pair) = stops.windows(2).find(|p| t <= p[1].0) {
-        (pair[0].0, pair[0].1, pair[0].2, pair[1].0, pair[1].1)
-    } else {
-        return stops[stops.len() - 1].1.to_owned();
-    };
-    let span = to_offset - from_offset;
-    let along = if span <= f32::EPSILON {
-        if t < from_offset { 0. } else { 1. }
-    } else {
-        easing.at((t - from_offset) / span)
-    };
     if property.starts_with("--") {
         if let Some(syn) = syntax {
             return interpolate_registered_custom(syn, from, to, along);

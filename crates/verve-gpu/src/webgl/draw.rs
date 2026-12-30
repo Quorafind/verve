@@ -2,6 +2,8 @@
 //! pooling, and `readPixels`.
 
 mod bind_groups;
+#[cfg(test)]
+mod tests;
 
 use std::sync::{Arc, mpsc};
 
@@ -391,16 +393,18 @@ impl WebGlContext {
             ) => Some(wgpu::IndexFormat::Uint32),
             _ => None,
         };
+        let (viewport, scissor) = self.snapshot_viewport_scissor(&meta);
+        let is_fbo = meta.is_fbo;
         let key = self.build_pipeline_key(
             prog_id,
             prog_gen,
             topology,
             strip_index_format,
             slot_keys,
-            &meta,
+            meta,
         );
         let t_pipe = t_draw.map(|_| std::time::Instant::now());
-        let Some(pipeline) = self.get_or_create_pipeline(&key, &refl) else {
+        let Some(pipeline) = self.get_or_create_pipeline(key, &refl) else {
             return;
         };
         if let Some(t0) = t_draw {
@@ -413,7 +417,8 @@ impl WebGlContext {
             }
         }
 
-        let Some(bg0) = self.get_or_create_bg0(prog_id, prog_gen, binding_size, &refl) else {
+        let Some((bg0, sampled)) = self.get_or_create_bg0(prog_id, prog_gen, binding_size, &refl)
+        else {
             return;
         };
         let bg1 = self.get_or_create_bg1(prog_id, prog_gen, &refl);
@@ -448,7 +453,6 @@ impl WebGlContext {
             },
         };
 
-        let (viewport, scissor) = self.snapshot_viewport_scissor(&meta);
         let draw = RecordedDraw {
             pipeline,
             bg0,
@@ -464,9 +468,10 @@ impl WebGlContext {
         };
         let pending = self
             .pending
-            .get_or_insert_with(|| PendingPass::new(target_fbo, meta.is_fbo));
+            .get_or_insert_with(|| PendingPass::new(target_fbo, is_fbo));
+        pending.include_samples(sampled);
         pending.draws.push(draw);
-        if !meta.is_fbo {
+        if !is_fbo {
             self.surface.mark_dirty();
         }
     }
@@ -562,20 +567,9 @@ impl WebGlContext {
         &mut self,
         refl: &ProgramReflection,
     ) -> (Vec<AttribSlotKey>, Vec<(wgpu::Buffer, u64)>) {
-        let Some(gpu) = self.ensure_gpu() else {
-            return (Vec::new(), Vec::new());
-        };
-        let generic_attrib_buf = self
-            .backend
-            .as_ref()
-            .expect("backend initialized")
-            .generic_attrib_buf
-            .clone();
-        let vao_attribs = self
-            .vaos
-            .get(&self.state.current_vao)
-            .map(|v| v.attribs)
-            .unwrap_or([VertexAttribState::default(); MAX_VERTEX_ATTRIBS]);
+        let backend = self.backend.as_ref().expect("backend initialized");
+        let gpu = &backend.gpu;
+        let vao = self.vaos.get(&self.state.current_vao);
         let mut keys = Vec::with_capacity(refl.attribs.len());
         let mut bindings = Vec::with_capacity(refl.attribs.len());
         for attrib in &refl.attribs {
@@ -585,7 +579,7 @@ impl WebGlContext {
                 if (loc as usize) >= MAX_VERTEX_ATTRIBS {
                     continue;
                 }
-                let st = vao_attribs[loc as usize];
+                let st = vao.map(|v| v.attribs[loc as usize]).unwrap_or_default();
                 let step_mode = if st.divisor > 0 {
                     wgpu::VertexStepMode::Instance
                 } else {
@@ -617,7 +611,7 @@ impl WebGlContext {
                 // Reuse the persistent generic attribute buffer for disabled/unbacked attributes.
                 if self.generic_attribs_dirty {
                     gpu.queue.write_buffer(
-                        &generic_attrib_buf,
+                        &backend.generic_attrib_buf,
                         0,
                         bytemuck::cast_slice(&self.state.generic_attribs),
                     );
@@ -635,7 +629,7 @@ impl WebGlContext {
                     stride: 0,
                     step_mode: wgpu::VertexStepMode::Instance,
                 });
-                bindings.push((generic_attrib_buf.clone(), u64::from(loc) * 16));
+                bindings.push((backend.generic_attrib_buf.clone(), u64::from(loc) * 16));
             }
         }
         (keys, bindings)
@@ -648,7 +642,7 @@ impl WebGlContext {
         topology: wgpu::PrimitiveTopology,
         strip_index_format: Option<wgpu::IndexFormat>,
         attribs: Vec<AttribSlotKey>,
-        meta: &TargetMeta,
+        meta: TargetMeta,
     ) -> PipelineKey {
         let blend = self.state.blend.then_some((
             self.state.blend_eq_rgb,
@@ -683,7 +677,7 @@ impl WebGlContext {
             topology,
             strip_index_format,
             attribs,
-            color_formats: meta.color_formats.clone(),
+            color_formats: meta.color_formats,
             depth_format: meta.depth_format,
             blend,
             color_mask,
@@ -700,10 +694,10 @@ impl WebGlContext {
     #[allow(clippy::too_many_lines)]
     fn get_or_create_pipeline(
         &mut self,
-        key: &PipelineKey,
+        key: PipelineKey,
         refl: &ProgramReflection,
     ) -> Option<Arc<wgpu::RenderPipeline>> {
-        if let Some(cached) = self.pipelines.get(key) {
+        if let Some(cached) = self.pipelines.get(&key) {
             return Some(Arc::clone(cached));
         }
         if !self.ensure_program_gpu(key.program_id) {
@@ -850,7 +844,7 @@ impl WebGlContext {
         if self.pipelines.len() > 256 {
             self.pipelines.clear();
         }
-        self.pipelines.insert(key.clone(), Arc::clone(&arc));
+        self.pipelines.insert(key, Arc::clone(&arc));
         Some(arc)
     }
 
@@ -1058,24 +1052,29 @@ impl WebGlContext {
         let Some(gpu) = self.ensure_gpu() else {
             return out;
         };
-        let (tex, tw, th, is_fbo) = if self.state.read_fbo == 0 {
+        let is_fbo = self.state.read_fbo != 0;
+        let (tex, level, layer) = if !is_fbo {
             let Some(tex) = self.surface.ensure_texture(&gpu.device).cloned() else {
                 return out;
             };
-            (tex, self.surface.width(), self.surface.height(), false)
+            (tex, 0, 0)
         } else {
             let Some(att) = self.fbos.get(&self.state.read_fbo).and_then(|f| f.color[0]) else {
                 return out;
             };
             match att {
-                FboAttachment::Texture { tex_id, .. } => {
+                FboAttachment::Texture {
+                    tex_id,
+                    level,
+                    layer,
+                } => {
                     let Some(rec) = self.textures.get(&tex_id) else {
                         return out;
                     };
                     let Some(tex) = rec.texture.clone() else {
                         return out;
                     };
-                    (tex, rec.width, rec.height, true)
+                    (tex, level, layer)
                 }
                 FboAttachment::Renderbuffer(rbo_id) => {
                     let Some(rec) = self.rbos.get(&rbo_id) else {
@@ -1084,15 +1083,32 @@ impl WebGlContext {
                     let Some(tex) = rec.texture.clone() else {
                         return out;
                     };
-                    (tex, rec.width, rec.height, true)
+                    (tex, 0, 0)
                 }
             }
         };
-        if tw == 0 || th == 0 {
+        // 读回实际附着的层，包含 mipmap 的小尺寸层和非对齐行。
+        if level >= tex.mip_level_count() || layer >= tex.depth_or_array_layers() {
             return out;
         }
-        let padded_row = align_row_bytes(tw * 4);
-        let total = u64::from(padded_row) * u64::from(th);
+        let tw = (tex.width() >> level).max(1);
+        let th = (tex.height() >> level).max(1);
+        // 小范围 readPixels 无需分配和映射整张纹理。只拷贝与目标相交的区域，
+        // 越界部分保留透明黑。非四字节格式继续沿用原有整面读回布局。
+        let x0 = x.max(0) as u32;
+        let y0 = y.max(0) as u32;
+        let x1 = (x.saturating_add(width).max(0) as u32).min(tw);
+        let y1 = (y.saturating_add(height).max(0) as u32).min(th);
+        if x0 >= x1 || y0 >= y1 {
+            return out;
+        }
+        let (left, bottom, right, top) = if tex.format().block_copy_size(None) == Some(4) {
+            (x0, y0, x1, y1)
+        } else {
+            (0, 0, tw, th)
+        };
+        let padded_row = align_row_bytes((right - left) * 4);
+        let total = u64::from(padded_row) * u64::from(top - bottom);
         let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("webgl-readpixels"),
             size: total,
@@ -1107,8 +1123,12 @@ impl WebGlContext {
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                mip_level: level,
+                origin: wgpu::Origin3d {
+                    x: left,
+                    y: if is_fbo { bottom } else { th - top },
+                    z: layer,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
@@ -1116,12 +1136,12 @@ impl WebGlContext {
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_row),
-                    rows_per_image: Some(th),
+                    rows_per_image: Some(top - bottom),
                 },
             },
             wgpu::Extent3d {
-                width: tw,
-                height: th,
+                width: right - left,
+                height: top - bottom,
                 depth_or_array_layers: 1,
             },
         );
@@ -1136,26 +1156,18 @@ impl WebGlContext {
             return out;
         }
         let mapped = slice.get_mapped_range();
-        for row in 0..height {
-            let gl_y = y + row;
-            if gl_y < 0 || gl_y >= th as i32 {
-                continue;
-            }
-            // Default canvas stores top row at y=0; FBO stores bottom row at y=0.
-            let tex_y = if is_fbo {
-                gl_y as usize
+        let row_bytes = (x1 - x0) as usize * 4;
+        let dst_x = (x0 as i32 - x) as usize;
+        for gl_y in y0..y1 {
+            let src_y = if is_fbo {
+                gl_y - bottom
             } else {
-                (th as i32 - 1 - gl_y) as usize
+                top - 1 - gl_y
             };
-            for col in 0..width {
-                let gl_x = x + col;
-                if gl_x < 0 || gl_x >= tw as i32 {
-                    continue;
-                }
-                let src_off = tex_y * padded_row as usize + (gl_x as usize) * 4;
-                let dst_off = ((row * width + col) * 4) as usize;
-                out[dst_off..dst_off + 4].copy_from_slice(&mapped[src_off..src_off + 4]);
-            }
+            let dst_y = (gl_y as i32 - y) as usize;
+            let src = src_y as usize * padded_row as usize + (x0 - left) as usize * 4;
+            let dst = (dst_y * w as usize + dst_x) * 4;
+            out[dst..dst + row_bytes].copy_from_slice(&mapped[src..src + row_bytes]);
         }
         drop(mapped);
         staging.unmap();

@@ -12,7 +12,7 @@ pub const MAX_BATCHED_DRAWS: usize = 1024;
 
 /// Persistent CPU-staged + GPU-backed dynamic uniform buffer shared across all WebGL draws.
 ///
-/// Each draw appends its uniform snapshot at an alignment-padded dynamic offset; a single
+/// Each distinct consecutive snapshot starts at an aligned dynamic offset; a single
 /// `queue.write_buffer` uploads the entire batch right before submitting the frame's command
 /// encoder.
 pub struct UniformRingPool {
@@ -21,6 +21,7 @@ pub struct UniformRingPool {
     pub generation: u64,
     pub alignment: usize,
     pub cpu_bytes: Vec<u8>,
+    last_offset: usize,
 }
 
 impl UniformRingPool {
@@ -34,6 +35,7 @@ impl UniformRingPool {
             generation: 1,
             alignment,
             cpu_bytes: Vec::with_capacity(16 * 1024),
+            last_offset: 0,
         }
     }
 
@@ -48,6 +50,16 @@ impl UniformRingPool {
         binding_size: u64,
     ) -> Option<u32> {
         let bind_len = (binding_size as usize).max(16);
+        // 只复用本批最后一个完整快照，提交时失效。系统头含目标高度、翻转和深度，
+        // 必须与实际 uniform 字节一起比较。截短、补零路径继续单独分配。
+        let last = &self.cpu_bytes[self.last_offset..];
+        if last.len() == bind_len
+            && program_uniforms.len() == bind_len
+            && last[..16] == sys_hdr[..]
+            && last[16..] == program_uniforms[16..]
+        {
+            return Some(self.last_offset as u32);
+        }
         let aligned = align_up(self.cpu_bytes.len(), self.alignment);
         if (aligned + bind_len) as u64 > self.capacity {
             return None;
@@ -62,6 +74,7 @@ impl UniformRingPool {
         };
         self.cpu_bytes.extend_from_slice(body);
         self.cpu_bytes.resize(aligned + bind_len, 0);
+        self.last_offset = aligned;
         Some(aligned as u32)
     }
 
@@ -92,6 +105,7 @@ impl UniformRingPool {
         }
         queue.write_buffer(&self.gpu_buffer, 0, &self.cpu_bytes);
         self.cpu_bytes.clear();
+        self.last_offset = 0;
     }
 }
 
@@ -117,6 +131,13 @@ pub struct Bg0Key {
     pub pool_gen: u64,
     /// `(tex_id, tex_gen, sampler_id, sampler_gen)` per shader sampler slot.
     pub samplers: Vec<(u32, u64, u32, u64)>,
+}
+
+impl Bg0Key {
+    /// 旧的绑定组会强引用整张纹理。替换存储时只淘汰引用它的项。
+    pub(super) fn uses_texture(&self, id: u32) -> bool {
+        self.samplers.iter().any(|slot| slot.0 == id)
+    }
 }
 
 /// Cache key for WebGL bind group 1 (uniform buffer objects).
@@ -157,6 +178,19 @@ pub struct RecordedDraw {
     pub stencil_ref: u32,
 }
 
+/// 记录整批已引用的采样纹理。不同编号可以撞位，只会多做一次保守提交。
+/// 绑定组缓存会淘汰，不能事后通过缓存判断待提交命令的依赖。
+#[derive(Default, Clone, Copy)]
+pub(super) struct SampledTextures(u64);
+
+impl SampledTextures {
+    pub(super) fn insert(&mut self, id: u32) {
+        if id != 0 {
+            self.0 |= 1_u64.wrapping_shl(id);
+        }
+    }
+}
+
 /// Deferred render pass accumulating an optional initial clear plus consecutive draws targeting
 /// the same framebuffer.
 pub struct PendingPass {
@@ -166,6 +200,7 @@ pub struct PendingPass {
     pub clear_depth: Option<f32>,
     pub clear_stencil: Option<u32>,
     pub draws: Vec<RecordedDraw>,
+    sampled: SampledTextures,
 }
 
 impl PendingPass {
@@ -177,7 +212,16 @@ impl PendingPass {
             clear_depth: None,
             clear_stencil: None,
             draws: Vec::new(),
+            sampled: SampledTextures::default(),
         }
+    }
+
+    pub(super) fn include_samples(&mut self, sampled: SampledTextures) {
+        self.sampled.0 |= sampled.0;
+    }
+
+    pub(super) fn may_sample_texture(&self, id: u32) -> bool {
+        self.sampled.0 & 1_u64.wrapping_shl(id) != 0
     }
 
     pub fn is_empty(&self) -> bool {
@@ -197,12 +241,14 @@ pub fn replay_recorded_draws(pass: &mut wgpu::RenderPass<'_>, draws: &[RecordedD
     let mut last_scissor: Option<[u32; 4]> = None;
     let mut last_blend: Option<[f32; 4]> = None;
     let mut last_stencil: Option<u32> = None;
+    let mut previous: Option<&RecordedDraw> = None;
 
     for draw in draws {
         let pipe_ptr = Arc::as_ptr(&draw.pipeline);
         if last_pipeline != Some(pipe_ptr) {
             pass.set_pipeline(&draw.pipeline);
             last_pipeline = Some(pipe_ptr);
+            previous = None;
         }
         if let Some(vp) = draw.viewport
             && last_vp != Some(vp)
@@ -232,7 +278,11 @@ pub fn replay_recorded_draws(pass: &mut wgpu::RenderPass<'_>, draws: &[RecordedD
             pass.set_stencil_reference(draw.stencil_ref);
             last_stencil = Some(draw.stencil_ref);
         }
-        pass.set_bind_group(0, draw.bg0.as_ref(), &[draw.uniform_offset]);
+        if previous.is_none_or(|old| {
+            old.uniform_offset != draw.uniform_offset || !Arc::ptr_eq(&old.bg0, &draw.bg0)
+        }) {
+            pass.set_bind_group(0, draw.bg0.as_ref(), &[draw.uniform_offset]);
+        }
         if let Some(bg1) = &draw.bg1 {
             let bg1_ptr = Arc::as_ptr(bg1);
             if last_bg1 != Some(bg1_ptr) {
@@ -240,8 +290,11 @@ pub fn replay_recorded_draws(pass: &mut wgpu::RenderPass<'_>, draws: &[RecordedD
                 last_bg1 = Some(bg1_ptr);
             }
         }
-        for (slot, (buf, offset)) in draw.vbufs.iter().enumerate() {
-            pass.set_vertex_buffer(slot as u32, buf.slice(*offset..));
+        // 只省略同一管线相邻命令中完全相同的绑定，绘制命令本身仍逐次提交。
+        for (slot, binding) in draw.vbufs.iter().enumerate() {
+            if previous.and_then(|old| old.vbufs.get(slot)) != Some(binding) {
+                pass.set_vertex_buffer(slot as u32, binding.0.slice(binding.1..));
+            }
         }
         match &draw.cmd {
             RecordedDrawCmd::Arrays { first, count } => {
@@ -253,9 +306,16 @@ pub fn replay_recorded_draws(pass: &mut wgpu::RenderPass<'_>, draws: &[RecordedD
                 byte_offset,
                 count,
             } => {
-                pass.set_index_buffer(buffer.slice(*byte_offset..), *format);
+                if !matches!(previous.map(|old| &old.cmd),
+                    Some(RecordedDrawCmd::Indexed {
+                        buffer: old_buf, format: old_fmt, byte_offset: old_offset, ..
+                    }) if old_buf == buffer && old_fmt == format && old_offset == byte_offset)
+                {
+                    pass.set_index_buffer(buffer.slice(*byte_offset..), *format);
+                }
                 pass.draw_indexed(0..*count, 0, 0..draw.instance_count);
             }
         }
+        previous = Some(draw);
     }
 }

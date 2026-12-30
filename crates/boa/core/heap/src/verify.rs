@@ -424,6 +424,20 @@ impl Heap {
         }
     }
 
+    /// Visits only individual LargeSpace allocations above a size threshold. Returning
+    /// `false` stops the walk. The visitor may not allocate in this heap or trigger GC.
+    pub fn visit_large_cells(
+        &self,
+        min_size: usize,
+        mut visit: impl FnMut(CellPtr, &'static crate::CellKind) -> bool,
+    ) {
+        for entry in self.large.cells.values() {
+            if entry.byte_size >= min_size && !visit(entry.cell, entry.cell.as_cell_ref().kind()) {
+                break;
+            }
+        }
+    }
+
     /// Returns live cell counts and aligned byte totals grouped by `CellKind::name`, sorted by
     /// descending byte total.
     #[must_use]

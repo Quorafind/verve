@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use verve::Runtime;
+use verve::browser_net::RequestSource;
 #[cfg(test)]
 use verve::isolate::Guest;
 use verve_dom::{AutoplayPolicy, Document, FrameClock, Options as DomOptions};
@@ -44,6 +45,8 @@ pub(crate) use self::lifecycle::mem_dump_enabled;
 use crate::cookies::BrowserCookies;
 use crate::url_bar::{START_URL, error_page_html, is_allowed_navigation, start_page_html};
 
+#[cfg(feature = "devtools")]
+pub use self::tab_session::ConsoleEval;
 pub use self::tab_session::{LoadStage, MenuEdit, TabInit, TabSession};
 
 // 两个窗口各自是独立的可执行程序。在第一个页面线程启动前选择输出，
@@ -56,14 +59,6 @@ static WINDOW_VIDEO: std::sync::OnceLock<verve_page::media::VideoOutput> =
 pub fn use_window_video() {
     let _ = WINDOW_VIDEO.set(verve_page::media::VideoOutput::Nv12);
 }
-
-/// Standard desktop browser User-Agent sent to web servers, aligned with `verve::navigator`'s
-/// Chromium major version and this package's real `Verve/<version>` brand token.
-pub const USER_AGENT: &str = concat!(
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ",
-    "Chrome/142.0.0.0 Safari/537.36 Verve/",
-    env!("CARGO_PKG_VERSION")
-);
 
 /// Configuration passed when spawning a fresh [`WebPageGuest`].
 #[derive(Clone)]
@@ -112,10 +107,10 @@ pub enum TabEvent {
     NavigateRequest {
         url: String,
         replace: bool,
-        user_activated: bool,
+        source: RequestSource,
     },
     ReloadRequest {
-        user_activated: bool,
+        source: RequestSource,
     },
     OpenTab {
         url: String,
@@ -142,6 +137,9 @@ pub enum TabEvent {
     ManualFreezeResult {
         epoch: u64,
         accepted: bool,
+    },
+    FormDraft {
+        epoch: u64,
     },
 }
 
@@ -204,14 +202,32 @@ impl MediaState {
     }
 }
 
+/// 重显时优先发布一帧。只有从冻结恢复时，才将同批到达的动画帧留到下次。
+#[derive(Default, PartialEq, Eq)]
+enum ResumeTurn {
+    #[default]
+    Normal,
+    Shown,
+    Thawed,
+}
+
+/// 只跟踪本次前台导航。自动堆回收不清理文档，不能充当一次周期清理。
+#[derive(Default, PartialEq, Eq)]
+enum LoadingSweep {
+    #[default]
+    Initial,
+    AfterPublish,
+    Collected,
+}
+
 /// Timer throttling, idle/periodic GC sweeps, background hibernation, and trace dump state.
 struct LifecycleState {
     timers_ran: Instant,
-    last_activity: Instant,
-    last_wheel: Option<Instant>,
+    idle: verve_page::IdleSweep,
+    last_scroll_input: Option<Instant>,
     last_heavy_turn: Option<Instant>,
     last_sweep: Instant,
-    idle_swept: bool,
+    loading_sweep: LoadingSweep,
     hidden_since: Option<Instant>,
     #[cfg(feature = "renderer-process")]
     release_hidden_early: bool,
@@ -222,7 +238,7 @@ struct LifecycleState {
     freeze_retry_after: Option<Instant>,
     automatic_freeze_disabled: bool,
     manual_freeze: Option<(bool, u64)>,
-    resume_first_frame: bool,
+    resume_turn: ResumeTurn,
     deferred_inputs: Vec<PageInput>,
     deferred_color_scheme: Option<bool>,
     /// The layout's use count when this guest last looked, and when it last saw it move.
@@ -231,7 +247,7 @@ struct LifecycleState {
     last_mem_dump: Instant,
     last_webgl_check: Instant,
     load_finished_at: Option<Instant>,
-    /// Post-load progressive cleanup stage (`0`: pending, `1`: +3s sweep done, `2`: +8s sweep done).
+    /// 已经完成的加载后分段清理次数。
     post_load_stage: u8,
     trace_dumped: bool,
 }
@@ -241,11 +257,11 @@ impl LifecycleState {
         let now = Instant::now();
         Self {
             timers_ran: now,
-            last_activity: now,
-            last_wheel: None,
+            idle: verve_page::IdleSweep::new(now),
+            last_scroll_input: None,
             last_heavy_turn: None,
             last_sweep: now,
-            idle_swept: false,
+            loading_sweep: LoadingSweep::Initial,
             hidden_since: (!visible).then_some(now),
             #[cfg(feature = "renderer-process")]
             release_hidden_early: false,
@@ -256,7 +272,7 @@ impl LifecycleState {
             freeze_retry_after: None,
             automatic_freeze_disabled: false,
             manual_freeze: None,
-            resume_first_frame: false,
+            resume_turn: ResumeTurn::Normal,
             deferred_inputs: Vec::new(),
             deferred_color_scheme: None,
             layout_uses: 0,
@@ -365,7 +381,6 @@ impl WebPageGuest {
             &mut runtime,
             DomOptions {
                 url: "about:blank".into(),
-                user_agent: Some(USER_AGENT.into()),
                 viewport: config.viewport,
                 device_pixel_ratio: config.scale,
                 dark: config.dark,
@@ -473,7 +488,12 @@ impl WebPageGuest {
 
     /// Starts loading `url` (built-in `verve://start`, `about:blank`, or HTTP/HTTPS/data).
     pub fn load_url(&mut self, url: &str) {
+        self.load_url_from(url, Default::default());
+    }
+
+    fn load_url_from(&mut self, url: &str, source: RequestSource) {
         self.note_activity();
+        self.lifecycle.loading_sweep = LoadingSweep::Initial;
         self.lifecycle.load_finished_at = None;
         self.lifecycle.post_load_stage = 0;
         self.stopped = false;
@@ -504,7 +524,8 @@ impl WebPageGuest {
         }
         self.partition.set(url);
         let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::JsLoad);
-        self.document.navigate_initial(&mut self.runtime, url);
+        self.document
+            .navigate_initial_from(&mut self.runtime, url, source);
         self.collect_load_events();
     }
 
@@ -596,6 +617,14 @@ impl WebPageGuest {
                 heap.allocated_bytes / (1024 * 1024),
                 heap.live_bytes / (1024 * 1024),
                 heap.moved_objects,
+            ));
+            // 收集器暂停包含在页面各阶段的墙钟内，单列以免和脚本时间重复相加。
+            crate::shell::frame::write_timing(format_args!(
+                "[trace] heap_pause: total_us={} last_us={} reclaimed_bytes={} moved_bytes={}",
+                heap.total_pause.as_micros(),
+                heap.last_pause.as_micros(),
+                heap.reclaimed_bytes,
+                heap.moved_bytes,
             ));
             crate::shell::frame::write_timing(format_args!(
                 "[trace] accounts: {}",

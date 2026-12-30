@@ -166,3 +166,52 @@ fn define_refuses_reserved_names_and_a_constructor_used_twice() {
         );
     });
 }
+
+#[test]
+fn repeated_class_writes_keep_dom_observers_and_element_reactions() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            globalThis.ord = [];
+            globalThis.mo = [];
+            class ClassWatch extends HTMLElement {
+                static observedAttributes = ["class"];
+                attributeChangedCallback(name, prev, value) {
+                    ord.push(prev + ">" + value);
+                }
+            }
+            customElements.define("x-class-watch", ClassWatch);
+            const el = document.createElement("x-class-watch");
+            el.classList.add("ready");
+            el.classList.add("ready");
+            "#,
+        );
+        assert_eq!(page.eval("ord.join('|')"), "null>ready|ready>ready");
+        page.eval(
+            r#"
+            el.removeAttribute("class");
+            ord.length = 0;
+            const observer = new MutationObserver(records => {
+                for (const m of records) mo.push(String(m.oldValue));
+            });
+            observer.observe(el, {attributes: true, attributeOldValue: true});
+            el.classList.remove("absent");
+            el.classList.add("a");
+            el.classList.add("a");
+            el.classList.remove("absent");
+            el.classList.add("a", "b");
+            el.classList.add("a", "b");
+            el.classList.remove("a", "b");
+            el.classList.remove("b");
+            el.setAttribute("class", "");
+            "#,
+        );
+        assert_eq!(
+            page.eval("ord.join('|')"),
+            "null>a|a>a|a>a|a>a b|a b>a b|a b>|>|>"
+        );
+        page.runtime.run_microtasks();
+        assert_eq!(page.eval("mo.join('|')"), "null|a|a|a|a b|a b||");
+    });
+}

@@ -202,12 +202,14 @@ fn an_image_has_its_size_when_it_loads_and_load_waits_for_it() {
     page.document
         .navigate_initial(&mut page.runtime, "app://page/image.html");
     page.finish_loading();
-    // The image events are tasks of their own; Chromium fires them before `load`, here they follow.
-    page.settle_for(10.);
+    // 成功和失败都应在文档 load 之前可见，后续泵定时器也不能重发。
     let log = page.log();
-    assert!(log.contains(&"load:true".to_owned()), "{log:?}");
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert_eq!(log.last().unwrap(), "load:true");
     assert!(log.contains(&"img-load:3x2:true".to_owned()), "{log:?}");
     assert!(log.contains(&"img-error".to_owned()), "{log:?}");
+    page.settle_for(10.);
+    assert_eq!(page.log(), log);
 }
 
 #[test]
@@ -1468,3 +1470,6 @@ fn awaiting_commit_holds_initial_blank_paint_until_document_arrives() {
     page.finish_loading();
     assert!(!page.document.awaiting_commit());
 }
+
+#[path = "load/images.rs"]
+mod images;

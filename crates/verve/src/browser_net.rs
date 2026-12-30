@@ -37,6 +37,21 @@ pub use crate::network::fetch::{InternalFetch, PageClient, fetch_internal};
 pub(crate) use custom::begin as begin_custom;
 pub(crate) use gate::Gate;
 
+/// 请求发起方的安全源和该次导航的用户激活，独立于 CORS 授权和媒体播放许可。
+/// 不透明来源用 "null"。只有明确来自浏览器 UI 的导航才同时没有源且有激活。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RequestSource {
+    pub origin: Option<String>,
+    pub user_activated: bool,
+}
+
+/// 宿主创建的单次请求。资源的请求模式与是否执行同源检查相互独立。
+#[derive(Clone, Copy)]
+pub(crate) struct HostOptions {
+    pub user_activated: bool,
+    pub cors: bool,
+}
+
 /// What a request is for, by the names of Electron's `webRequest` `resourceType`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceType {
@@ -536,7 +551,7 @@ pub(crate) struct State {
     /// ([`crate::Runtime::set_web_page`]).
     web_page: bool,
     /// The host's own request is being made ([`as_host_resource`]).
-    host: Option<ResourceType>,
+    host: Option<(ResourceType, RequestSource, bool)>,
     pub filter: Option<Arc<dyn RequestFilter>>,
     /// The HTTP credentials that worked for the realm's pages.
     pub auth: crate::network::fetch::auth::Cache,
@@ -609,13 +624,28 @@ pub fn as_host<R>(cx: &mut Context, f: impl FnOnce(&mut Context) -> R) -> R {
     as_host_resource(cx, ResourceType::Xhr, f)
 }
 
-/// Like [`as_host`], retaining the DOM destination for the realm's network filter.
+/// Like [`as_host`], retaining the DOM destination even without a network filter.
 pub fn as_host_resource<R>(
     cx: &mut Context,
     kind: ResourceType,
     f: impl FnOnce(&mut Context) -> R,
 ) -> R {
-    let before = crate::shared(cx).browser.borrow_mut().host.replace(kind);
+    as_host_resource_from(cx, kind, RequestSource::default(), false, f)
+}
+
+/// 提供受宿主控制的请求来源。它不授予网页设置浏览器保留头的权限。
+pub fn as_host_resource_from<R>(
+    cx: &mut Context,
+    kind: ResourceType,
+    source: RequestSource,
+    cors: bool,
+    f: impl FnOnce(&mut Context) -> R,
+) -> R {
+    let before = crate::shared(cx)
+        .browser
+        .borrow_mut()
+        .host
+        .replace((kind, source, cors));
     let result = f(cx);
     crate::shared(cx).browser.borrow_mut().host = before;
     result
@@ -636,19 +666,27 @@ pub(crate) fn web_page(cx: &Context) -> bool {
 }
 
 /// Take the request context once. A nested fetch from an init getter cannot inherit MainFrame.
-pub(crate) fn realm_fetch(cx: &Context) -> InternalFetch {
+pub(crate) fn realm_fetch(cx: &Context) -> (InternalFetch, Option<HostOptions>) {
     let shared = crate::shared(cx);
     let mut state = shared.browser.borrow_mut();
-    let kind = state
-        .host
-        .as_mut()
-        .map(|kind| std::mem::replace(kind, ResourceType::Xhr));
-    InternalFetch {
+    let (resource_type, initiator, host) = match state.host.take() {
+        Some((kind, source, cors)) => (
+            kind,
+            source.origin,
+            Some(HostOptions {
+                user_activated: source.user_activated,
+                cors,
+            }),
+        ),
+        None => (ResourceType::Xhr, None, None),
+    };
+    let how = InternalFetch {
         net: state.net.clone(),
-        resource_type: kind.unwrap_or(ResourceType::Xhr),
-        initiator: None,
+        resource_type,
+        initiator,
         client: state.page.take(),
-    }
+    };
+    (how, host)
 }
 
 /// The realm's cookie jar.

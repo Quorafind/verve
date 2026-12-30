@@ -4,6 +4,7 @@ mod draw;
 mod resources;
 mod shaders;
 mod state_ops;
+pub(super) mod trace;
 
 use boa_engine::property::PropertyDescriptor;
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue};

@@ -1163,7 +1163,7 @@ fn try_direct_t2_call(
             }
             let sfi = cell_function_sfi(callee_cell)?;
             let base = SharedFunctionInfo::from_cell(sfi).baseline_code_cell()?;
-            let cur_global = context.vm.frame().realm.global_object().cell_ptr();
+            let cur_global = context.vm.frame().realm.global_object_cell_ptr();
             let shared = super::try_reuse_shared_opt_code(base, cur_global)?;
             FeedbackVector::set_optimized_code(fb, Some(shared));
             shared
@@ -1248,7 +1248,7 @@ fn try_direct_t2_call(
     if uses_this && !is_strict && !RawValue::from_bits(this_bits).is_object() {
         return None;
     }
-    let cur_global = context.vm.frame().realm.global_object().cell_ptr();
+    let cur_global = context.vm.frame().realm.global_object_cell_ptr();
     let env_bits = if env_idx.is_none() && !uses_env_chain && global_env_len.is_none() {
         if realm_global_raw.as_pointer_addr() != Some(cur_global.addr()) {
             return None;
@@ -1830,13 +1830,7 @@ fn validate_opt_launch(context: &Context, opt_cell: CellPtr) -> Option<OptLaunch
             return None;
         }
         if let Some(exp_fn) = boa_heap::cell_ptr_from_raw_value(opt.expected_fn.get()) {
-            let cur_fn = context
-                .vm
-                .frames
-                .last()
-                .filter(|f| f.function_index() < context.vm.stack.len())
-                .and_then(|f| context.vm.stack.get_function(f))
-                .map(|o| o.cell_ptr());
+            let cur_fn = super::active_function_cell(context);
             if cur_fn != Some(exp_fn) {
                 return None;
             }
@@ -1944,8 +1938,7 @@ fn invoke_opt_code(
         .vm
         .frame()
         .realm
-        .global_object()
-        .cell_ptr()
+        .global_object_cell_ptr()
         .to_raw_value()
         .unwrap_or(RawValue::UNDEFINED);
     let prot_mask_ptr = context.protectors().intact_mask_ptr();

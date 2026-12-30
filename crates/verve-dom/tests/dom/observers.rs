@@ -232,6 +232,50 @@ fn resize_observer_keeps_registration_order_across_sparse_changes_and_reobserve(
 }
 
 #[test]
+fn document_root_tracks_the_viewport_instead_of_all_descendant_boxes() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            viewport: (800., 600.),
+            ..Options::default()
+        });
+        page.eval(
+            r#"
+            document.body.innerHTML = '<main></main><div id="end"></div>';
+            const end = document.getElementById('end');
+            const hits = [[], []];
+            const observers = [document, null].map((root, index) => {
+                const io = new IntersectionObserver(([e]) => {
+                    const b = e.rootBounds;
+                    hits[index].push([e.isIntersecting, b.y, b.width, b.height].join('/'));
+                }, { root, rootMargin: '0px 0px 600px 0px' });
+                io.observe(end);
+                return io;
+            });
+            "#,
+        );
+        let body = page.find("main");
+        let end = page.find("#end");
+        // 未滚动时不能把页尾当成可见。滚动到预取区再移出时各通知一次。
+        for offset in [0., 3801., 3802., 0.] {
+            page.document.set_layout(
+                &mut page.runtime,
+                [
+                    (body, Rect::new(0., -offset, 800., 5000.)),
+                    (end, Rect::new(0., 5000. - offset, 800., 10.)),
+                ],
+            );
+        }
+        assert_eq!(page.eval("observers[0].root === document"), "true");
+        assert_eq!(
+            page.eval("hits[0].join(',')"),
+            "false/0/800/1200,true/0/800/1200,false/0/800/1200"
+        );
+        assert_eq!(page.eval("hits[0].join() === hits[1].join()"), "true");
+        assert_eq!(page.console(), "");
+    });
+}
+
+#[test]
 fn intersection_sampling_tracks_targets_shifted_by_a_reentrant_getter() {
     on_page(|| {
         let mut page = Page::new(Options {
@@ -268,6 +312,62 @@ fn intersection_sampling_tracks_targets_shifted_by_a_reentrant_getter() {
         page.document
             .update_layout(&mut page.runtime, [(b, Rect::new(0., 0., 10., 10.))]);
         assert_eq!(page.eval("hits.join()"), "false,true");
+        assert_eq!(page.console(), "");
+    });
+}
+
+#[test]
+fn layout_sampling_survives_observer_removal_in_getter_and_callback() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(r#"document.body.innerHTML = '<div id="a"></div><div id="b"></div>';"#);
+        let a = page.find("#a");
+        let b = page.find("#b");
+        page.document.set_layout(
+            &mut page.runtime,
+            [
+                (a, Rect::new(0., 0., 10., 10.)),
+                (b, Rect::new(0., 0., 20., 20.)),
+            ],
+        );
+        page.eval(
+            r#"
+            const order = [], a = document.getElementById('a'), b = document.getElementById('b');
+            const removed = new IntersectionObserver(() => order.push('removed'));
+            removed.observe(a);
+            const first = new IntersectionObserver(entries => {
+                order.push('first:' + entries.map(e => e.target.id).join(''));
+                first.disconnect();
+                Promise.resolve().then(() => order.push('microtask'));
+            });
+            first.observe(b);
+            first.observe(a);
+            Object.defineProperty(first, 'thresholds', {
+                get() { removed.disconnect(); return [0]; }
+            });
+            new IntersectionObserver(entries => {
+                order.push('next:' + entries.map(e => e.target.id).join(''));
+            }).observe(a);
+            const size = new ResizeObserver(entries => {
+                order.push('size:' + entries.map(e => e.contentRect.width).join('/'));
+            });
+            size.observe(a);
+            size.observe(b);
+            new ResizeObserver(entries => {
+                order.push('last:' + entries.map(e => e.target.id).join(''));
+            }).observe(b);
+            "#,
+        );
+        // 采样期间移除第一个观察者，回调期间再移除第二个。写回和派发都须按 id 复核。
+        page.document.trace_resume_layout(&mut page.runtime);
+        page.document.deliver_layout(&mut page.runtime);
+        assert_eq!(
+            page.eval("order.join(',')"),
+            "first:ba,next:a,size:10/20,last:b,microtask"
+        );
+        page.document
+            .update_layout(&mut page.runtime, [(a, Rect::new(0., 0., 30., 10.))]);
+        assert_eq!(page.eval("order.slice(-1).join()"), "size:30");
         assert_eq!(page.console(), "");
     });
 }

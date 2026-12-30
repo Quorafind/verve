@@ -34,7 +34,7 @@ impl Document {
     pub(crate) fn absorb(&self) {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
-        let styler = state.styler();
+        state.prepare_stylesheets();
         let key = state.sheets_key;
         let mut view = self.view.borrow_mut();
         if let Some(previous) = state.append_from.take() {
@@ -44,6 +44,8 @@ impl Document {
         if !full && !state.dom.has_changes() && !view.computed.viewport_pending() {
             return;
         }
+        // 休眠清掉了选择器索引，但恢复布局仍可直接使用未失效的计算样式。
+        let styler = state.prepared_styler();
         refresh_focus_within(&mut view, &mut state.dom, styler.focus_within(), full);
         let changes = state.dom.take_changes();
         let _timed = verve::timing::style();

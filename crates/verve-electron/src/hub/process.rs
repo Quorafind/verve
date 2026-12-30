@@ -11,7 +11,7 @@ use std::io;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use verve_browser::page_guest::process::frame::Frame;
+use verve_browser::page_guest::process::frame::FramePacket;
 
 use super::Hub;
 use crate::msg::{Cloned, ContentsId, FromRenderer, ToRenderer, ToRendererInput, WebPreferences};
@@ -43,7 +43,8 @@ impl Hub {
             .map_err(|_| io::Error::other("renderer role already configured"))
     }
 
-    pub(super) fn is_process_host(&self) -> bool {
+    /// 图形宿主仅对独立渲染进程等待跨进程提交的重显帧。
+    pub fn is_process_host(&self) -> bool {
         matches!(self.process.get(), Some(Role::Host { .. }))
     }
 
@@ -99,7 +100,7 @@ enum Event {
     InputDone,
     Session(start::Query),
     Port(ports::Packet),
-    Frame(Box<Frame>),
+    Frame(FramePacket),
     Hidden(u64),
 }
 

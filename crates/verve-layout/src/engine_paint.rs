@@ -276,7 +276,7 @@ impl LayoutEngine {
         let list = DisplayList {
             revision: 0,
             items,
-            chunks: chunks.into(),
+            chunks,
             ..(**list_ref).clone()
         };
         let list = self.adopt(list);

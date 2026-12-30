@@ -1,7 +1,38 @@
+use verve::browser_net::RequestSource;
+
 use crate::dom::NodeId;
 use crate::{FileRequest, FontFaceId, ScrollRequest};
 
 pub(crate) type LinkPreviewFilter = Box<dyn Fn(&url::Url, &url::Url, crate::Modifiers) -> bool>;
+
+/// 来源在发起时随请求入队。分流图片、字体或丢弃失效表单时，两者始终一起移动。
+#[derive(Default)]
+pub(crate) struct Requests(Vec<(Request, RequestSource)>);
+
+impl Requests {
+    pub(crate) fn push(&mut self, request: Request) {
+        self.push_from(request, RequestSource::default());
+    }
+
+    pub(crate) fn push_from(&mut self, request: Request, source: RequestSource) {
+        self.0.push((request, source));
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Request> {
+        self.0.iter().map(|(request, _)| request)
+    }
+
+    pub(crate) fn contains(&self, request: &Request) -> bool {
+        self.iter().any(|queued| queued == request)
+    }
+
+    pub(crate) fn extract_if(
+        &mut self,
+        take: impl Fn(&Request) -> bool,
+    ) -> impl Iterator<Item = (Request, RequestSource)> {
+        self.0.extract_if(.., move |(request, _)| take(request))
+    }
+}
 
 impl crate::Document {
     /// 判定用户激活的链接是否交给宿主预览。参数依次为顶层页面、解析后的目标和修饰键。

@@ -6,23 +6,73 @@ use std::io::{self, Read, Write};
 use postcard::ser_flavors::Flavor;
 use serde::{Serialize, de::DeserializeOwned};
 
-const MAGIC: [u8; 4] = *b"VEP\x01";
+const MAGIC: [u8; 4] = *b"VEP\x02";
 const HEADER: usize = 8;
 const MAX_BODY: usize = 80 * 1024 * 1024;
 const SMALL: usize = 256;
+
+/// 只在进程启动时读取一次。两个进程借同一墙钟关联管道两端，
+/// 本地分段仍用单调时钟，诊断字段不进入协议。
+pub(super) fn frame_trace() -> bool {
+    std::env::var_os("VERVE_FRAME_TRACE").is_some_and(|v| v == "1")
+}
+
+/// 同一份 stderr 可能由多个渲染器及宿主进程共享。预先拼成一行，
+/// 避免格式化过程中的多次写入让不同窗口的字段交错。
+pub(super) fn trace_line(args: std::fmt::Arguments<'_>) {
+    let line = format!("{args}\n");
+    let _ = io::stderr().write_all(line.as_bytes());
+}
+
+pub(super) fn wall_us() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+}
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
+// 只有两条消息之间的 EOF 是宿主主动关闭输入的正常通知。
+// 半包必须报错，否则子进程控制线程会把损坏的命令当作正常退役。
+fn remainder(reader: &mut impl Read, bytes: &mut [u8], part: &'static str) -> io::Result<()> {
+    reader.read_exact(bytes).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            invalid(part)
+        } else {
+            error
+        }
+    })
+}
+
 pub(super) fn read<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T> {
     let mut magic = [0; 4];
-    reader.read_exact(&mut magic)?;
+    let n = loop {
+        match reader.read(&mut magic) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Electron renderer pipe closed between messages",
+                ));
+            }
+            result => break result?,
+        }
+    };
+    if n != magic.len() {
+        remainder(
+            reader,
+            &mut magic[n..],
+            "truncated Electron renderer header",
+        )?;
+    }
     if magic != MAGIC {
         return Err(invalid("Electron renderer protocol mismatch"));
     }
     let mut length = [0; 4];
-    reader.read_exact(&mut length)?;
+    remainder(reader, &mut length, "truncated Electron renderer length")?;
     let size = u32::from_le_bytes(length) as usize;
     if !(1..=MAX_BODY).contains(&size) {
         return Err(invalid("invalid Electron renderer message length"));
@@ -36,7 +86,7 @@ pub(super) fn read<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T>
         large = vec![0; size];
         large.as_mut_slice()
     };
-    reader.read_exact(data)?;
+    remainder(reader, data, "truncated Electron renderer payload")?;
     let (value, tail) = postcard::take_from_bytes(data)
         .map_err(|_| invalid("invalid Electron renderer message"))?;
     if !tail.is_empty() {
@@ -84,6 +134,21 @@ pub(super) fn write(writer: &mut impl Write, value: &impl Serialize) -> io::Resu
     let message = postcard::serialize_with_flavor(value, Message(buffer))
         .map_err(|_| invalid("cannot encode Electron renderer message within 80 MiB"))?;
     writer.write_all(&message)?;
+    writer.flush()
+}
+
+/// 只接受有固定大小上界的控制消息。使用与普通写入完全相同的包头。
+pub(super) fn write_short(writer: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
+    let mut data = [0; 64];
+    let len = postcard::to_slice(value, &mut data[HEADER..])
+        .map_err(|_| invalid("oversized Electron receipt"))?
+        .len();
+    if len == 0 {
+        return Err(invalid("empty Electron receipt"));
+    }
+    data[..4].copy_from_slice(&MAGIC);
+    data[4..HEADER].copy_from_slice(&(len as u32).to_le_bytes());
+    writer.write_all(&data[..HEADER + len])?;
     writer.flush()
 }
 
@@ -179,6 +244,17 @@ fn redirect(file: File, target: i32, stream: u32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn short_receipts_are_identical_and_reject_oversize_before_writing() {
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        let max = (u64::MAX, true, Some(u64::MAX), 1.25_f32);
+        super::write_short(&mut actual, &max).unwrap();
+        super::write(&mut expected, &max).unwrap();
+        assert!(super::write_short(&mut actual, &vec![1u8; 65]).is_err());
+        assert_eq!(actual, expected);
+    }
+
     use std::process::{Command, Stdio};
 
     use super::*;
@@ -199,17 +275,50 @@ mod tests {
     }
 
     #[test]
-    fn rejects_version_length_truncation_and_trailing_bytes() {
+    fn only_eof_between_messages_is_a_retirement() {
+        let mut data = Vec::new();
+        write(&mut data, &42_u32).unwrap();
+        let mut cursor = data.as_slice();
+        assert_eq!(read::<u32>(&mut cursor).unwrap(), 42);
+        assert_eq!(
+            read::<u32>(&mut cursor).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        for end in 1..data.len() {
+            let error = read::<u32>(&mut &data[..end]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            let part = match end {
+                1..=3 => "header",
+                4..=7 => "length",
+                _ => "payload",
+            };
+            assert!(error.to_string().ends_with(part));
+        }
+    }
+
+    #[test]
+    fn accepts_a_short_first_read_after_an_interruption() {
+        struct Fragments<'a>(&'a [u8], bool);
+        impl Read for Fragments<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.1) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let len = bytes.len().min(1);
+                self.0.read(&mut bytes[..len])
+            }
+        }
+        let mut data = Vec::new();
+        write(&mut data, &55_u32).unwrap();
+        assert_eq!(read::<u32>(&mut Fragments(&data, true)).unwrap(), 55);
+    }
+
+    #[test]
+    fn rejects_version_length_and_trailing_bytes() {
         let mut data = Vec::new();
         assert!(write(&mut data, &()).is_err());
         assert!(data.is_empty());
         write(&mut data, &true).unwrap();
-        for end in 0..data.len() {
-            assert_eq!(
-                read::<bool>(&mut &data[..end]).unwrap_err().kind(),
-                io::ErrorKind::UnexpectedEof
-            );
-        }
         let rejected = |mut data: &[u8]| {
             assert_eq!(
                 read::<bool>(&mut data).unwrap_err().kind(),

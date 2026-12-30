@@ -18,6 +18,28 @@ pub struct CaptureRect {
     pub height: u32,
 }
 
+type CaptureCallback = Box<dyn FnOnce(Option<NativeImage>) + Send>;
+
+/// 截图只应答一次。窗口关闭、入队失败或接收端退出时，丢弃即返回空图。
+pub struct CaptureReply(Option<CaptureCallback>);
+
+impl CaptureReply {
+    /// 将像素交回主进程线程，窗口线程不接触 JS 对象。
+    pub fn send(mut self, image: Option<NativeImage>) {
+        if let Some(done) = self.0.take() {
+            done(image);
+        }
+    }
+}
+
+impl Drop for CaptureReply {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            done(None);
+        }
+    }
+}
+
 /// How long what needs the shell waits for a starting one to be up.
 const SHELL_WAIT: Duration = Duration::from_secs(5);
 
@@ -63,6 +85,17 @@ pub trait ShellPort: Send + Sync {
     /// thread, so a shell on another one — GPUI's OS thread — sends itself what it needs.
     fn wake(&self);
 
+    /// 支持异步截图时接收应答句柄，即使入队失败也只需丢弃该句柄。
+    /// 只实现同步截图的宿主原样退回句柄，沿用原有调用路径。
+    fn capture_page_async(
+        &self,
+        _contents: ContentsId,
+        _rect: Option<CaptureRect>,
+        reply: CaptureReply,
+    ) -> Result<(), CaptureReply> {
+        Err(reply)
+    }
+
     /// Captures page `contents` as a [`NativeImage`], optionally cropped to `rect` in logical
     /// pixels. Returns `None` if the shell cannot render or has no picture for `contents`.
     fn capture_page(
@@ -78,6 +111,31 @@ pub trait ShellPort: Send + Sync {
 pub(super) type ShellObserver = Arc<dyn Fn(&FromShell) + Send + Sync>;
 
 impl Hub {
+    /// 返回 false 表示该宿主只提供同步截图，不产生异步应答。
+    pub(crate) fn capture_page_async(
+        self: &Arc<Self>,
+        contents: ContentsId,
+        rect: Option<CaptureRect>,
+        call: u64,
+    ) -> bool {
+        let Some(shell) = lock(&self.shell).clone() else {
+            return false;
+        };
+        let hub = Arc::downgrade(self);
+        let reply = CaptureReply(Some(Box::new(move |image| {
+            if let Some(hub) = hub.upgrade() {
+                hub.to_main(move |guest| guest.capture_result(contents, call, image));
+            }
+        })));
+        match shell.capture_page_async(contents, rect, reply) {
+            Ok(()) => true,
+            Err(mut unused) => {
+                unused.0.take();
+                false
+            }
+        }
+    }
+
     #[cfg(feature = "browser-components")]
     pub(crate) fn supports_browser_components(&self) -> bool {
         let shell = lock(&self.shell).clone();
@@ -207,5 +265,24 @@ impl Hub {
     ) -> Option<NativeImage> {
         let shell = lock(&self.shell).clone()?;
         shell.capture_page(contents, rect)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_reply_completes_once_even_when_the_receiver_drops_the_request() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reply = || {
+            let tx = tx.clone();
+            CaptureReply(Some(Box::new(move |image| {
+                tx.send(image.is_some()).unwrap();
+            })))
+        };
+        reply().send(Some(NativeImage::empty()));
+        drop(reply());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [true, false]);
     }
 }

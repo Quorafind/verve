@@ -99,7 +99,7 @@ pub use image::{
     DecodeError, DecodedImage, ImageBytes, decode, decode_straight_rgba, image_size,
     is_ratio_only_svg, is_svg,
 };
-pub(crate) use img::{IMAGE_ACCESSORS, IMAGE_METHODS, flush_events};
+pub(crate) use img::{IMAGE_ACCESSORS, IMAGE_METHODS, flush_events, release_image};
 #[cfg(feature = "canvas")]
 pub(crate) use install::install;
 #[cfg(feature = "canvas")]
@@ -229,8 +229,11 @@ pub(crate) fn set_dimension(
 pub(crate) fn forget(state: &mut State, gone: &HashSet<NodeId>) {
     #[cfg(feature = "canvas")]
     state.canvas.forget_elements(gone);
-    state.images.nodes.retain(|node, _| !gone.contains(node));
-    state.images.kept.retain(|node, _| !gone.contains(node));
+    for &node in gone {
+        if state.images.nodes.contains_key(&node) {
+            state.images.stop_waiting(node);
+        }
+    }
     state.images.retain_referenced();
 }
 

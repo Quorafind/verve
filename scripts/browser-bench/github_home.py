@@ -172,7 +172,7 @@ class WindowsJob:
         self.exit_code = api("GetExitCodeProcess", b, h, p)
         self.times = api("GetProcessTimes", b, h, p, p, p, p)
 
-    def spawn(self, job, folder, cmd, stdout, stderr):
+    def spawn(self, job, folder, cmd, stdout, stderr, *, detached=False):
         import msvcrt
 
         with ExitStack() as stack:
@@ -197,7 +197,8 @@ class WindowsJob:
             process = ProcessInfo()
             line = ct.create_unicode_buffer(subprocess.list2cmdline(cmd))
             extended_startupinfo_present = 0x80000
-            checked(self.create(cmd[0], line, None, None, True, WINDOW_FLAGS | extended_startupinfo_present,
+            flags = subprocess.DETACHED_PROCESS if detached else WINDOW_FLAGS
+            checked(self.create(cmd[0], line, None, None, True, flags | extended_startupinfo_present,
                                 None, str(folder), ct.byref(info), ct.byref(process)))
             self.close(process.thread)
             return process
@@ -404,8 +405,9 @@ def process_report(data: dict) -> str:
                       "标为不可比的阶段内存保留在原始数据中。只读到 CPU 的轮询不会缩短内存采样间隔。"
                       "Job 累计峰值包含启动开销，复访末仍含首访。缺页按阶段计数，收尾含后代退出。", "",
                       "| 轮次 | 阶段 | CPU ms | 用户态 ms | 内核态 ms | 专用提交 MiB | 私有工作集 MiB | 内存样本 | "
-                      "最长轮询 ms | 内存最长间隔 ms | 内存覆盖 | Job 累计峰值 MiB | Job 缺页次数 |",
-                      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |"])
+                      "最长轮询 ms | 内存最长间隔 ms | 内存覆盖 | Job 累计峰值 MiB | Job 缺页次数 | "
+                      "宿主 CPU ms | 宿主内核态 ms |",
+                      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |"])
 
         def cell(value, scale=1):
             return "不可估" if value is None else f"{value / scale:.2f}"
@@ -425,7 +427,8 @@ def process_report(data: dict) -> str:
                              f"{cell(peaks.get('peak_private_working_set_bytes'), 2**20)} | "
                              f"{row['samples']} | {cell(row['max_interval_ms'])} | "
                              f"{cell(row.get('max_memory_interval_ms'))} | {coverage} | "
-                             f"{cell(cumulative, 2**20)} | {faults(row)} |")
+                             f"{cell(cumulative, 2**20)} | {faults(row)} | "
+                             f"{cell(row.get('host_cpu_ms'))} | {cell(row.get('host_kernel_ms'))} |")
     return "\n".join(lines) + "\n"
 
 

@@ -17,18 +17,22 @@ on:
       build:
         description: "N of the version 39.2.0-verve.N (a positive whole number)"
         required: true
-        default: "6"
+        default: "7"
       renderer_process:
         description: "Build with per-document renderer processes (default); uncheck for in-process thread fallback"
         type: boolean
         default: true
+      oxc_direct:
+        description: "Enable experimental Oxc compilation for eligible web pages (manual artifacts only)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  # Hard cap on the stripped release `electron` binary (64 MiB; ~50.8 MiB on win32-x64, ~53.7 MiB on linux-x64, ~36.7 MiB on darwin-arm64 with GPUI 0.3 + JIT v2 + N-API + renderer-process), in bytes.
+  # Size limit for the release executable in bytes (64 MiB).
   MAX_BYTES: "67108864"
   API_VERSION: "39.2.0"
 
@@ -50,6 +54,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          INPUT_OXC_DIRECT: ${{ inputs.oxc_direct }}
           INPUT_BUILD: ${{ inputs.build }}
           INPUT_RENDERER_PROCESS: ${{ inputs.renderer_process }}
           API_VERSION: ${{ env.API_VERSION }}
@@ -80,6 +85,10 @@ jobs:
           else
             cargo_feature_flags="--no-default-features --features jit"
             artifact_suffix="-single-process"
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_OXC_DIRECT" = "true" ]; then
+            cargo_feature_flags="${cargo_feature_flags},oxc-direct"
+            artifact_suffix="${artifact_suffix}-oxc-direct"
           fi
           version="${API_VERSION}-verve.${build}"
           tag="electron-v${version}"
@@ -215,7 +224,15 @@ jobs:
       - name: SHASUMS256.txt
         run: |
           cd zips
-          sha256sum --binary electron-v*.zip verve-showcase-pack.zip > SHASUMS256.txt
+          archives=()
+          for platform in win32-x64 win32-arm64 linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+            archives+=("electron-v${VERSION}-${platform}.zip")
+          done
+          archives+=(verve-showcase-pack.zip)
+          for archive in "${archives[@]}"; do
+            test -s "$archive" || { echo "::error::Missing or empty $archive"; exit 1; }
+          done
+          sha256sum --binary "${archives[@]}" > SHASUMS256.txt
           cat SHASUMS256.txt
       - name: Assemble the npm packages
         run: |
@@ -266,41 +283,28 @@ jobs:
           path: release-assets
       - name: Verify release checksums
         working-directory: release-assets/zips
-        run: sha256sum --strict --check SHASUMS256.txt
-      - name: Create or update GitHub Release
+        run: |
+          test -s ../npm/electron/electron.d.ts
+          sha256sum --strict --check SHASUMS256.txt
+      - name: Create GitHub Release
         shell: bash
         run: |
-          notes=$(cat <<EOF
-          ## Verve Electron v${VERSION}
+          notes=$(cat <<'EOF'
+          ## Verve Electron
 
-          Drop-in Electron 39.2.0 replacement powered by Rust, standalone Verve JIT v2 (T0/T1/T2 Cranelift + Immix GC), N-API v10, GPUI 0.3, and per-document renderer processes — **50.89 MiB** single binary on Windows x64 (6.4× smaller than Electron 39.8.10), zero Chromium.
+          - This build targets the Electron 39.2.0 API. It uses Verve's JavaScript and rendering engines. Check your app's behavior before deploying.
+          - The shared web engine updates CSS `:has()` matching, iframe focus handling and data transfers to workers.
+          - Release builds keep JIT and per-document renderer processes enabled. Process separation does not provide an OS security sandbox.
 
-          ### What's New in v${VERSION}
-          - **Hidden-Window Commit Memory Optimization (Round 21)**: Shared GPUI \`DomView\` visibility reclamation + Windows D3D11 native 1×1 hidden-target shrinking + hidden-window frame-callback deduplication. In paired 6-window Windows x64 JIT + \`renderer-process\` measurements (\`docs/renderer-process-performance.zh-CN.md\`), 6-window process-tree private commit drops **143.25 → 114.63 MiB (−28.59 MiB)**, host commit drops **109.80 → 81.16 MiB (−28.64 MiB)**, per-added-window host commit drops **4.31 → 0.25 MiB**, and Job peak commit drops **144.49 → 115.86 MiB (−28.62 MiB)** while preserving seamless show/restore and \`capturePage\` readback.
-          - **Fixed Inline Link & Element Interaction Under \`renderer-process\`**: Restored inline text hit testing (\`<a>\`, \`<span>\`, \`document.elementFromPoint\`) and cross-process host hitbox/cursor/link projection shared between Verve Browser and Verve Electron renderer processes.
+          Choose the runtime ZIP for your platform and CPU. The showcase ZIP contains example apps. TypeScript declarations are available in `electron.d.ts`. Verify ZIP downloads with `SHASUMS256.txt`.
 
-          ### Highlights
-          - **Per-Document Renderer Processes by Default (\`renderer-process\`)**: Each loaded Electron window document now runs in its own child process of the same executable (crash isolation; not an OS permission sandbox). In-process renderer threads remain available via \`--no-default-features --features jit\` as an explicit compile-time fallback.
-          - **Shared Windows System Heap Reclamation**: On Windows with \`renderer-process\`, \`electron.exe\` now shares Verve Browser's system heap + throttled \`HeapOptimizeResources\` reclamation (\`verve_browser::system_heap::init\`), avoiding redundant per-process allocator page commits across multi-window documents while keeping single-process/macOS/Linux allocators unchanged.
-          - **Optional Native Browser Components**: Embed Verve Browser's customizable sidebar, address bar, and horizontal tab controls inside Electron windows via \`browser-components\` (\`examples/showcase/electron/06-browser-components\`).
-          - **JS Engine, GC & Framework Performance**: Boa T2 JIT now compiles \`for...in\`, strict-mode read-only \`arguments\`, and \`hasOwnProperty\` / \`Object.hasOwn\` with hardened polymorphic native-call feedback (paired offline framework updates: React **−34.5%**, Hydrate **−19.7% to −34.8%**, Vue **−7.6% to −9.1%**); merged \`collect_gc\` heap scans and added heavy-frame GC deferral.
-          - **Shared Rendering & Workspace Cleanup**: Static DOM event accessors (−108 KiB init allocations per empty document), VRP9 tile delta compression, transparent window projection, and virtual workspace migration of root \`verve\` to \`crates/verve/\`.
+          ## 更新说明
 
-          ### Benchmarks & Verification (Windows x64, Rust 1.99.0, JIT v2 + \`renderer-process\`)
-          - **Binary Size (win32-x64)**: \`electron.exe\` **50.89 MiB** (53,358,080 B) vs Electron 39.8.10's 325.63 MiB (74 files) — **6.4× smaller**.
-          - **Process Isolation Verification**: Verified \`tests/electron/apps/renderer-process/main.js\` (distinct host/renderer PID matching \`webContents.getOSProcessId()\`), dual-window crash recovery, preload + IPC, \`MessagePort\` transfer, protocol/permission hooks, and cross-navigation IndexedDB persistence.
-          - **Memory Note**: Per-document processes trade separate process heaps for crash isolation rather than claiming parity with single-process threads on every multi-window workload; prior single-process thread IPC and Obsidian baseline numbers in \`README.md\` are kept separate from per-document process measurements.
+          - 本版以 Electron 39.2.0 API 为兼容目标，使用 Verve 的 JavaScript 引擎和渲染引擎。部署前请验证应用兼容性。
+          - 共享网页引擎调整了 CSS `:has()` 匹配、iframe 焦点处理和 Worker 数据传输。
+          - 正式版继续启用 JIT，并为每个文档使用独立渲染进程。进程隔离不提供操作系统级安全沙箱。
 
-          ### Included Assets
-          - Six-platform Electron archives (\`electron-v${VERSION}-<platform>-<arch>.zip\`) compatible with \`ELECTRON_MIRROR\` / \`@electron/get\`
-          - \`SHASUMS256.txt\` and \`electron.d.ts\`
-          - \`verve-showcase-pack.zip\` — ready-to-run \`.asar\` demo apps and self-test scripts
-
-          ### Mirror Configuration
-          \`\`\`sh
-          ELECTRON_MIRROR=https://github.com/Quorafind/verve/releases/download/
-          ELECTRON_CUSTOM_DIR=electron-v{{ version }}
-          \`\`\`
+          请按平台和处理器架构选择运行时 ZIP 包。示例应用在 showcase 压缩包内，TypeScript 类型声明见 `electron.d.ts`。可用 `SHASUMS256.txt` 校验各 ZIP 包。
           EOF
           )
           tag_ref="refs/tags/$TAG"
@@ -311,9 +315,5 @@ jobs:
             echo "::error::tag $TAG no longer points at the built commit"
             exit 1
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" --clobber release-assets/zips/*.zip release-assets/zips/SHASUMS256.txt release-assets/npm/electron/electron.d.ts
-          else
-            gh release create "$TAG" --verify-tag --title "Verve Electron v${VERSION}" --notes "$notes" \
-              release-assets/zips/*.zip release-assets/zips/SHASUMS256.txt release-assets/npm/electron/electron.d.ts
-          fi
+          gh release create "$TAG" --verify-tag --title "Verve Electron v${VERSION}" --notes "$notes" \
+            release-assets/zips/*.zip release-assets/zips/SHASUMS256.txt release-assets/npm/electron/electron.d.ts

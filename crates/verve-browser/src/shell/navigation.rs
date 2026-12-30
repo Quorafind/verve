@@ -12,6 +12,8 @@ pub const APP_NAME: &str = "Verve Browser";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Navigation<'a> {
     Address(&'a str),
+    /// 在已有标签中跟随链接，保留发起页的安全源。
+    Link(&'a str),
     Back,
     Forward,
     ReloadOrStop,
@@ -25,7 +27,7 @@ pub enum NavigationOutcome {
 }
 
 impl Navigation<'_> {
-    /// 仅显式提交地址会抢回网页焦点。刷新或停止时保留正在编辑的文本。
+    /// 提交地址或跟随链接时恢复网页焦点。刷新或停止时保留正在编辑的文本。
     pub fn apply(
         self,
         session: &mut TabSession,
@@ -36,6 +38,10 @@ impl Navigation<'_> {
             Self::Address(raw) => {
                 session.navigate_with_activation(search.normalize(raw), false, true)
             }
+            Self::Link(url) if crate::url_bar::is_allowed_navigation(url) => {
+                session.navigate_link(url.to_owned())
+            }
+            Self::Link(_) => return NavigationOutcome::Unchanged,
             Self::Back if !session.back() => return NavigationOutcome::Unchanged,
             Self::Forward if !session.forward() => return NavigationOutcome::Unchanged,
             Self::Back | Self::Forward => {}
@@ -50,7 +56,7 @@ impl Navigation<'_> {
         }
         NavigationOutcome::Document {
             generation: session.generation(),
-            focus_page: matches!(self, Self::Address(_)),
+            focus_page: matches!(self, Self::Address(_) | Self::Link(_)),
         }
     }
 }

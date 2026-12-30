@@ -305,7 +305,7 @@ fn plan_of(items: Vec<PaintItem>) -> Plan {
 }
 
 #[test]
-fn paint_plan_keeps_scrolled_effects_and_optional_hits_without_cursor_text() {
+fn paint_plan_keeps_scrolled_effects_and_includes_inline_text_with_hits() {
     let hit = |node| PaintItem::Hitbox {
         node,
         bounds: Rect::new(0., 0., 200., 50.),
@@ -350,6 +350,60 @@ fn paint_plan_keeps_scrolled_effects_and_optional_hits_without_cursor_text() {
         } else {
             assert_eq!(paint.hitboxes.capacity(), 0);
             assert_eq!(paint.texts.capacity(), 0);
+        }
+    }
+}
+
+#[test]
+fn drawing_resolves_hits_in_order_without_storing_hitbox_placements() {
+    use verve_layout::{AppRegionKind, TransformItem};
+    let hit = |node, x, cursor, app_region| PaintItem::Hitbox {
+        node,
+        bounds: Rect::new(x, 5., 30., 20.),
+        cursor,
+        app_region,
+    };
+    let list = list(vec![
+        PaintItem::PushClip {
+            bounds: Rect::new(5., 0., 55., 20.),
+            radii: [4.; 4],
+        },
+        PaintItem::PushScroll { node: 9 },
+        hit(1, 10., Cursor::Pointer, Some(AppRegionKind::Drag)),
+        hit(2, 90., Cursor::Text, None),
+        PaintItem::PushTransform(Box::new(TransformItem {
+            matrix: [1., 0., 0., 1., 3., 4.],
+            scrolls: vec![9],
+            sticky: None,
+        })),
+        hit(3, 20., Cursor::Text, Some(AppRegionKind::NoDrag)),
+        PaintItem::PopTransform,
+        PaintItem::PopScroll,
+        PaintItem::PopClip,
+        hit(4, 1., Cursor::Default, None),
+    ]);
+    let window = Rect::new(0., 0., 120., 80.);
+    for x in [0., 15., 60.] {
+        let offset = |node| (node == 9).then_some([x, 3.]);
+        let full = plan_within(&list, &offset, window);
+        let draw = paint_plan_within(&list, &offset, window, true);
+        assert_eq!(draw, full);
+        if x == 15. {
+            assert_eq!(draw.hitboxes.len(), 3);
+            assert_eq!(draw.hitboxes[0].bounds, Rect::new(5., 2., 20., 18.));
+            assert_eq!(draw.hitboxes[1].node, 3);
+            assert_eq!(draw.hitboxes[1].cursor, Cursor::Text);
+            assert_eq!(draw.hitboxes[1].app_region, Some(AppRegionKind::NoDrag));
+            assert_eq!(draw.hitboxes[2].bounds, Rect::new(1., 5., 30., 20.));
+        }
+        for include_hits in [true, false] {
+            let (items, _, hits) = list.placed_for_draw(&offset, window, include_hits);
+            assert_eq!(items.capacity(), 0);
+            if include_hits {
+                assert_eq!(hits, full.hitboxes);
+            } else {
+                assert_eq!(hits.capacity(), 0);
+            }
         }
     }
 }
@@ -525,6 +579,57 @@ fn text_in_a_frame_moves_with_it_and_fades_with_its_group() {
             color: [0., 0., 1., 0.5],
             style: DecorationStyle::Wavy,
             through: false,
+        }
+    );
+}
+
+#[test]
+fn transparent_gradient_middle_stop_takes_each_segments_own_color() {
+    let fill = Fill::Linear {
+        angle: 180.,
+        stops: vec![(RED, 0.), ([0.; 4], 0.5), (BLUE, 1.)],
+    };
+    let drawn = shapes(vec![boxed(vec![fill], Border::NONE, Vec::new())]);
+    let [
+        Shape::Fill { paint: left, .. },
+        Shape::Fill { paint: right, .. },
+    ] = &drawn[..]
+    else {
+        panic!("expected two gradient strips, got {drawn:?}");
+    };
+    let segment = |from, to| Paint::Linear {
+        angle: 180.,
+        from: (from, 0.),
+        to: (to, 1.),
+    };
+    assert_eq!(*left, segment(RED, [1., 0., 0., 0.]));
+    assert_eq!(*right, segment([0., 0., 1., 0.], BLUE));
+}
+
+#[test]
+fn transparent_gradient_border_image_preserves_stop_positions_and_alpha() {
+    let item = verve_layout::BorderImageItem {
+        node: 1,
+        bounds: Rect::new(0., 0., 40., 40.),
+        widths: [4.; 4],
+        fill: Fill::Linear {
+            angle: 90.,
+            stops: vec![([0.; 4], 0.25), ([1., 0., 0., 0.5], 0.75)],
+        },
+        slice: [4.; 4],
+        fill_center: false,
+        repeat: [verve_layout::BorderImageRepeat::Stretch; 2],
+    };
+    let drawn = shapes(vec![PaintItem::BorderImage(Box::new(item))]);
+    let [Shape::BorderImage { paint, .. }] = &drawn[..] else {
+        panic!("expected a border image, got {drawn:?}");
+    };
+    assert_eq!(
+        *paint,
+        Paint::Linear {
+            angle: 90.,
+            from: ([1., 0., 0., 0.], 0.25),
+            to: ([1., 0., 0., 0.5], 0.75),
         }
     );
 }

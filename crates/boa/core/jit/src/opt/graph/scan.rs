@@ -317,6 +317,7 @@ pub(in crate::opt) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::StoreRegexp { .. }
                 | Instruction::GetArgument { .. }
                 | Instruction::This { .. }
+                | Instruction::ValueNotNullOrUndefined { .. }
                 | Instruction::GetFunctionObject { .. }
                 | Instruction::GetHomeObject { .. }
                 | Instruction::IsObject { .. }

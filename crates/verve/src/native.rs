@@ -359,9 +359,19 @@ pub fn function(
     length: usize,
     f: NativeFunctionPointer,
 ) -> JsObject {
+    function_with_name(context, intern_key(name), length, f)
+}
+
+/// 用已有的 JS 名称创建本世界的独立函数，避免复制属性名或再次查询宿主键缓存。
+pub fn function_with_name(
+    context: &mut Context,
+    name: JsString,
+    length: usize,
+    f: NativeFunctionPointer,
+) -> JsObject {
     let realm = context.realm().clone();
     FunctionObjectBuilder::new(&realm, NativeFunction::from_fn_ptr(f))
-        .name(intern_key(name))
+        .name(name)
         .length(length)
         .build_in(context.heap_mut())
         .into()

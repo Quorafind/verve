@@ -92,6 +92,8 @@ renderer-process = ["dep:verve-browser", "dep:serde", "dep:serde_bytes", "dep:po
 diagnostics = ["verve/diagnostics"]
 # Boa's JIT in every isolate (see `docs/jit.md`); `VERVE_JIT=0` switches it off at run time.
 jit = ["verve/jit"]
+# 与 Browser 共用网页直编器。Electron 的主进程和含预加载的渲染器保持原路径。
+oxc-direct = ["verve/oxc-direct"]
 # A counting global allocator for the memory trace (`alloc_<thread>`); see `alloc_trace.rs`. Only the
 # `electron` binary installs it, and only when this is on.
 alloc-trace = ["diagnostics"]

@@ -8,6 +8,19 @@
 use std::sync::OnceLock;
 
 static PURGE: OnceLock<fn()> = OnceLock::new();
+static THREAD_PURGE: OnceLock<fn()> = OnceLock::new();
+
+/// 进程级分配器可单独合并工作线程空闲时的回收请求。
+pub fn register_thread_purge(purge: fn()) {
+    let _ = THREAD_PURGE.set(purge);
+}
+
+/// 仅在当前线程结束一批工作时调用。默认仍在本线程归还分配器缓存。
+pub fn purge_thread() {
+    if let Some(purge) = THREAD_PURGE.get().or_else(|| PURGE.get()) {
+        purge();
+    }
+}
 
 /// Registers the process-wide allocator purge function. Subsequent calls are ignored.
 pub fn register_purge(purge: fn()) {

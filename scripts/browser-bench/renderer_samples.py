@@ -75,15 +75,19 @@ def memory(win, member, job, pids):
     return private, working
 
 
+def classified_delta(last, before):
+    """同一计数源的两个 100 ns 整数各自做差，最后再换成毫秒。"""
+    user, kernel = last[0] - before[0], last[1] - before[1]
+    if user < 0 or kernel < 0:
+        return None, None, None
+    return (user + kernel) / 10000, user / 10000, kernel / 10000
+
+
 def cpu_delta(rows, start, end):
-    """直接对同一次 Job 查询的两个 100 ns 整数计数做差，最后再换成毫秒。"""
     last = rows[end - 1][1]
     if isinstance(last, tuple):
         before = rows[start - 1][1] if start else (0, 0)
-        user, kernel = last[0] - before[0], last[1] - before[1]
-        if user < 0 or kernel < 0:
-            return None, None, None
-        return (user + kernel) / 10000, user / 10000, kernel / 10000
+        return classified_delta(last, before)
     # 旧的纯数值采样只有累计总毫秒数，不能反推两类 CPU。
     total = round(last - (rows[start - 1][1] if start else 0), 4)
     return (total if total >= 0 else None), None, None
@@ -136,7 +140,7 @@ def fault_count(row, counts):
         row["job_faults"] = counts[-1] - counts[0]
 
 
-def report(rows, boundaries, status, active, *, job_peaks=None, job_faults=None):
+def report(rows, boundaries, status, active, *, job_peaks=None, job_faults=None, host_cpu=None):
     # 每行是 (距上轮间隔 ms, Job 累计 (user, kernel) 计数, 同轮内存二元组或 None)。
     order = [number for number, _ in boundaries]
     # 首标记早于首样本时没有首访终点，不能以 Job 创建时的零值替代复访起点。
@@ -152,6 +156,12 @@ def report(rows, boundaries, status, active, *, job_peaks=None, job_faults=None)
     for row, start, end in ((visits[0], 0, first), (visits[1], first, second),
                             (tail, second, len(rows) if status == 0 else None)):
         fault_count(row, counts[start:end + 1] if end and end < len(counts) else [])
+        # 使用同一轮询边界。宿主与 Job 独立记账，不能把两者之差当成子进程实测。
+        cpu = user = kernel = None
+        if row["available"] and host_cpu is not None and len(host_cpu) == len(rows):
+            before = host_cpu[start - 1] if start else (0, 0)
+            cpu, user, kernel = classified_delta(host_cpu[end - 1], before)
+        row.update(host_cpu_ms=cpu, host_user_ms=user, host_kernel_ms=kernel)
     if counts and status == 0:
         tail["job_faults_at_exit"] = counts[-1]
         if second:
@@ -195,7 +205,9 @@ def observe(api, job, main, stderr, deadline, *, started=None):
     win = Windows()
     member = bind(ct.WinDLL("kernel32", use_last_error=True), "IsProcessInJob",
                   wt.BOOL, wt.HANDLE, wt.HANDLE, ct.POINTER(wt.BOOL))
-    rows, boundaries, job_peaks, job_faults = [], [], [], []
+    rows, boundaries, job_peaks, job_faults, host_cpu = [], [], [], [], []
+    times = [ct.c_uint64() for _ in range(4)]
+    pointers = [ct.byref(t) for t in times]
     usage, limits = JobAccounting(), JobLimits()
     status = WAIT_TIMEOUT
     with open(stderr.name, "rb") as reader:
@@ -204,6 +216,8 @@ def observe(api, job, main, stderr, deadline, *, started=None):
             for number in next(passes):
                 boundaries.append((number, len(rows)))
             check(api.query(job, 1, ct.byref(usage), ct.sizeof(usage), None))
+            check(api.times(main.process, *pointers))
+            host_cpu.append((times[3].value, times[2].value))
             check(api.query(job, 9, ct.byref(limits), ct.sizeof(limits), None))
             job_peaks.append(limits.peak_job)
             job_faults.append(usage.faults)
@@ -225,4 +239,4 @@ def observe(api, job, main, stderr, deadline, *, started=None):
             if status != 0 and (status != WAIT_TIMEOUT or left <= INTERVAL_MS):
                 break
     return status, report(rows, boundaries, status, usage.active, job_peaks=job_peaks,
-                          job_faults=job_faults)
+                          job_faults=job_faults, host_cpu=host_cpu)

@@ -12,6 +12,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
+oxc-direct = ["boa_core/oxc-direct"]
 default = ["float16", "xsum", "temporal"]
 
 embedded_lz4 = ["boa_core/embedded_lz4"]

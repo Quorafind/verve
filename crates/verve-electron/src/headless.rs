@@ -85,6 +85,8 @@ struct DialogDesk {
 
 #[derive(Default)]
 struct State {
+    /// 命令行没有历史查询者。嵌入式 shell 即使开启 trace 也要保留既有查询语义。
+    live_only: bool,
     received: Vec<ToShell>,
     windows: BTreeMap<WindowId, Window>,
     pages: BTreeMap<ContentsId, Page>,
@@ -177,8 +179,11 @@ impl State {
                 continue;
             };
             let page = self.pages.entry(contents).or_default();
-            page.list = view.display_list.or(page.list.take());
-            page.images = Some(view.images);
+            // 只有嵌入 API 的 display_list() 使用这两个引用。首绘和帧调度独立于它们。
+            if !self.live_only {
+                page.list = view.display_list.or(page.list.take());
+                page.images = Some(view.images);
+            }
             page.wants_frame = view.wants_frame;
             let Some(update) = view.update else {
                 continue;
@@ -260,13 +265,33 @@ impl State {
             }
             ToShell::Quit { exit_code } => {
                 self.exit = Some(*exit_code);
-                self.windows.values_mut().for_each(|window| {
-                    window.close();
-                });
+                if self.live_only {
+                    self.windows.clear();
+                    self.pages.clear();
+                    self.inspectors.clear();
+                } else {
+                    self.windows.values_mut().for_each(|window| {
+                        window.close();
+                    });
+                }
             }
         }
-        self.received.push(msg);
+        if !self.live_only {
+            self.received.push(msg);
+        }
         out
+    }
+
+    /// 同一个页面可能暂时由多个窗口引用。先更新窗口表，再判断最后一个引用是否消失。
+    fn release_unused_page(&mut self, contents: ContentsId) {
+        if !self
+            .windows
+            .values()
+            .any(|window| window.shown.contents == contents)
+        {
+            self.pages.remove(&contents);
+            self.inspectors.retain(|page| *page != contents);
+        }
     }
 
     /// A window of `options`, and the viewport, scheme and focus its page is told.
@@ -293,7 +318,13 @@ impl State {
         if created.shown.focused {
             out.inputs.push((contents, ToRendererInput::Focus(true)));
         }
-        self.windows.insert(window, created);
+        let previous = self.windows.insert(window, created);
+        if self.live_only
+            && let Some(previous) = previous
+            && previous.shown.contents != contents
+        {
+            self.release_unused_page(previous.shown.contents);
+        }
     }
 
     fn apply_op(&mut self, id: WindowId, op: &WindowOp, primary: &Display, out: &mut Outcome) {
@@ -311,13 +342,21 @@ impl State {
             }
             WindowOp::Destroy | WindowOp::CloseAnswer { prevented: false } => {
                 // The page's inspector goes with its window.
-                self.inspectors
-                    .retain(|page| *page != window.shown.contents);
+                if !self.live_only {
+                    self.inspectors
+                        .retain(|page| *page != window.shown.contents);
+                }
                 window.close()
             }
             _ => window.apply(op, primary),
         };
         out.window(window, events, primary.scale_factor);
+        if self.live_only && window.shown.closed {
+            let contents = window.shown.contents;
+            self.windows.remove(&id);
+            self.release_unused_page(contents);
+            return;
+        }
         // A window shown with its page already drawn gets its first paint now.
         let drawn = |pages: &BTreeMap<ContentsId, Page>| {
             pages
@@ -343,12 +382,17 @@ impl HeadlessShell {
     /// A shell that takes this app's messages: from now on the Hub sends them here, and keeps
     /// every console line the app writes.
     pub fn new(hub: &Arc<Hub>, options: HeadlessOptions) -> Arc<Self> {
+        Self::attach(hub, options, false)
+    }
+
+    fn attach(hub: &Arc<Hub>, options: HeadlessOptions, live_only: bool) -> Arc<Self> {
         let shell = Arc::new_cyclic(|me| Self {
             hub: Arc::downgrade(hub),
             me: me.clone(),
             displays: Mutex::new(options.displays.clone()),
             trace: options.trace,
             state: Mutex::new(State {
+                live_only,
                 dark: options.dark,
                 ..State::default()
             }),
@@ -866,7 +910,7 @@ pub fn run(hub: &Arc<Hub>, program: crate::hub::Program) -> i32 {
         trace: true,
         ..HeadlessOptions::default()
     };
-    let shell = HeadlessShell::new(hub, options);
+    let shell = HeadlessShell::attach(hub, options, true);
     hub.start(program);
     loop {
         if let Some(code) = shell.exit_code() {
@@ -1021,5 +1065,95 @@ impl ShellPort for HeadlessShell {
             Some(r) => image.crop(r.x, r.y, r.width, r.height),
             None => image,
         })
+    }
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+
+    fn open(state: &mut State, window: WindowId, contents: ContentsId) {
+        state.apply(
+            ToShell::CreateWindow {
+                window,
+                contents,
+                options: WindowOptions::default(),
+            },
+            &Display::default(),
+        );
+        state.pages.entry(contents).or_default().wants_frame = true;
+    }
+
+    fn send(state: &mut State, window: WindowId, op: WindowOp) -> Outcome {
+        state.apply(ToShell::Window { window, op }, &Display::default())
+    }
+
+    #[test]
+    fn cli_releases_a_page_only_after_the_last_confirmed_close() {
+        let mut state = State {
+            live_only: true,
+            ..State::default()
+        };
+        open(&mut state, 1, 10);
+        open(&mut state, 2, 10);
+        state.inspectors.push(10);
+        send(&mut state, 1, WindowOp::Destroy);
+        assert!(!state.windows.contains_key(&1));
+        assert_eq!(state.inspectors, [10]);
+        assert!(matches!(
+            send(&mut state, 2, WindowOp::Close).events.as_slice(),
+            [FromShell::Window {
+                event: WindowEvent::CloseRequested,
+                ..
+            }]
+        ));
+        send(&mut state, 2, WindowOp::CloseAnswer { prevented: true });
+        assert!(state.pages[&10].wants_frame);
+        assert!(matches!(
+            send(&mut state, 2, WindowOp::CloseAnswer { prevented: false })
+                .events
+                .as_slice(),
+            [FromShell::Window {
+                event: WindowEvent::Closed,
+                ..
+            }]
+        ));
+        assert!(send(&mut state, 2, WindowOp::Destroy).events.is_empty());
+        assert!(state.pages.is_empty());
+        assert!(state.windows.is_empty());
+        assert!(state.inspectors.is_empty());
+        assert!(state.received.is_empty());
+    }
+
+    #[test]
+    fn cli_releases_replaced_and_quitting_pages() {
+        let mut state = State {
+            live_only: true,
+            ..State::default()
+        };
+        open(&mut state, 1, 10);
+        open(&mut state, 1, 20);
+        assert!(!state.pages.contains_key(&10));
+        assert!(state.pages.contains_key(&20));
+        state.apply(ToShell::Quit { exit_code: 7 }, &Display::default());
+        assert_eq!(state.exit, Some(7));
+        assert!(state.pages.is_empty());
+        assert!(state.windows.is_empty());
+    }
+
+    #[test]
+    fn embedded_shell_keeps_closed_window_and_page_history() {
+        let mut state = State::default();
+        open(&mut state, 1, 10);
+        let images = Arc::new(verve_layout::ImageTable::default());
+        state.pages.get_mut(&10).unwrap().images = Some(images.clone());
+        send(&mut state, 1, WindowOp::Destroy);
+        state.apply(ToShell::Quit { exit_code: 0 }, &Display::default());
+        assert!(state.windows[&1].shown.closed);
+        assert_eq!(state.received.len(), 3);
+        assert!(Arc::ptr_eq(
+            state.pages[&10].images.as_ref().unwrap(),
+            &images
+        ));
     }
 }
