@@ -31,6 +31,8 @@ web-time = "1.1"
 serde = { version = "1", features = ["derive", "rc"], optional = true }
 
 [dev-dependencies]
+# 独立媒体测试使用回环服务，裸 Runtime 没有浏览器宿主注入的网络传输。
+verve = { path = "../verve", default-features = false, features = ["native-http"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 
 [target.'cfg(windows)'.dependencies]
