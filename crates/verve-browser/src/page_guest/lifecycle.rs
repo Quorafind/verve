@@ -457,27 +457,20 @@ impl WebPageGuest {
             self.trim_background_caches();
             return;
         }
-        if self.can_idle_sweep() {
-            if self.idle_sweep_delay() != Some(Duration::ZERO) {
-                return;
-            }
-            self.runtime.flush_code_cache();
-            self.document.sweep(&mut self.runtime);
-            verve_page::allocator::purge();
-            self.lifecycle.last_sweep = Instant::now();
-            self.lifecycle.idle_swept = true;
+        let idle = self.can_idle_sweep();
+        if idle && self.idle_sweep_delay() != Some(Duration::ZERO) {
             return;
         }
         let post_load = self.post_load_sweep_at();
-        if now >= self.periodic_sweep_at(post_load) {
-            // 前台动画持续运行时，活动页的定期清理可能撞上首次加载后清理。
-            // 已进入首次窗口的后半段就合并这一轮，不推迟定期回收或后两次清理。
+        if idle || now >= self.periodic_sweep_at(post_load) {
+            // 两条路径都会完整清理文档。登记已到期的一轮，避免定时器唤醒后立即重复回收。
+            // 前台空闲或播放动画时，首次窗口的后半段也可合并。后续截止时间保持不变。
             if post_load.is_some_and(|due| {
                 now >= due
                     || (self.lifecycle.post_load_stage == 0
                         && due.duration_since(now) <= POST_LOAD_SWEEP_1 / 2
                         && !self.document.is_hidden()
-                        && self.document.wants_frame())
+                        && (idle || self.document.wants_frame()))
             }) {
                 self.lifecycle.post_load_stage += 1;
             }
@@ -485,7 +478,11 @@ impl WebPageGuest {
             self.document.sweep(&mut self.runtime);
             verve_page::allocator::purge();
             self.lifecycle.last_sweep = Instant::now();
-            self.lifecycle.last_webgl_check = self.lifecycle.last_sweep;
+            if idle {
+                self.lifecycle.idle_swept = true;
+            } else {
+                self.lifecycle.last_webgl_check = self.lifecycle.last_sweep;
+            }
             return;
         }
         if self.lifecycle.last_webgl_check.elapsed() >= WEBGL_IDLE_CHECK_INTERVAL {

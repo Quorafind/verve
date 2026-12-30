@@ -216,10 +216,11 @@ const NAVIGATION_METHODS: &[Method] = &[
         let options = arg(args, 0);
         let info = get(&options, "info", cx)?;
         let url = shared(cx).borrow().url.to_string();
+        let source = super::window::script_source(cx);
         if fire_navigate(cx, &url, "reload", false, false, info)? {
             let shared = shared(cx);
             let mut shared = shared.borrow_mut();
-            shared.requests.push(crate::Request::Reload);
+            shared.requests.push_from(crate::Request::Reload, source);
             shared.touch();
         }
         let entry = current_entry(cx)?;

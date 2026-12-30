@@ -9,7 +9,7 @@ use super::{frame::Frame, invalid};
 use crate::{cookies::renderer as profile, net::renderer as network};
 
 // 版本变动只涉及同一产物的两种角色。为后续能力单独留出版本，未知操作一律拒绝。
-const MAGIC: [u8; 4] = *b"VRP\x09";
+const MAGIC: [u8; 4] = *b"VRP\x0a";
 pub(super) const MAX_EVENTS: usize = 4096;
 const MAX_CONTROL: usize = 40 * 1024 * 1024;
 const MAX_FRAME: usize = 80 * 1024 * 1024;

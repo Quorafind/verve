@@ -21,6 +21,12 @@ pub(crate) fn install(runtime: &mut verve::Runtime, url: Option<&url::Url>) -> R
     };
     // Its requests may not set the headers only the browser sets, nor read `Set-Cookie`.
     runtime.set_web_page(true);
+    runtime.set_secure_context_check(|context| {
+        let state = crate::state::shared(context);
+        state
+            .try_borrow()
+            .is_ok_and(|s| s.schemes.is_secure(&s.url))
+    });
     let context = runtime.context();
     let mut state = State::new(url);
     state.worker = true;

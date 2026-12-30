@@ -367,6 +367,7 @@ impl Document {
     /// does not ([`Document::invalidate_layout`]). Nothing happens without a provider.
     pub fn ensure_layout(&self) {
         refresh(&self.state);
+        self.resume_lazy_images();
     }
 
     /// The state with its rects up to date: what a read of a rect goes through.

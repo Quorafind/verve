@@ -19,7 +19,8 @@ use crate::bind::slot::Slots;
 use crate::css::{AnimationStore, Environment, MediaQuery, Origin, Sheet, Styler};
 use crate::dom::{Dom, NodeId};
 use crate::fxhash::{FxHashMap, FxHashSet};
-use crate::{Rect, Request, StorageBackend};
+use crate::request::Requests;
+use crate::{Rect, StorageBackend};
 use verve::WorldId;
 
 pub type Shared = Rc<RefCell<State>>;
@@ -196,8 +197,6 @@ pub struct State {
     pub(crate) universal_access: bool,
     /// Whether the realm is a worker's (`crate::worker`), with no document to show.
     pub(crate) worker: bool,
-    /// What the window's `navigator` was given (user agent, language), for a world made later.
-    pub navigator: (Option<String>, Option<String>),
     /// Each node's object in each world, held without keeping it alive.
     pub wrappers: FxHashMap<(WorldId, NodeId), WeakJsObject>,
     /// The parent each object was linked to (see `bind::node::relink`).
@@ -278,7 +277,7 @@ pub struct State {
     /// and what does not (`scrollTop`, `client*`, `offset*`, an engine query) is right as it is.
     pub rects_stale: bool,
     pub scroll_offsets: HashMap<NodeId, [f32; 2]>,
-    pub requests: Vec<Request>,
+    pub(crate) requests: Requests,
     pub link_preview_filter: Option<crate::request::LinkPreviewFilter>,
     /// The `FileList` each file input last answered `files` with, until its files change.
     pub file_lists: HashMap<NodeId, JsObject>,
@@ -435,7 +434,6 @@ impl State {
             framing_allowed: Vec::new(),
             universal_access: false,
             worker: false,
-            navigator: (None, None),
             wrappers: FxHashMap::default(),
             links: FxHashMap::default(),
             classes: FxHashMap::default(),
@@ -471,7 +469,7 @@ impl State {
             laid: None,
             rects_stale: false,
             scroll_offsets: HashMap::new(),
-            requests: Vec::new(),
+            requests: Requests::default(),
             link_preview_filter: None,
             file_lists: HashMap::new(),
             editing: Default::default(),

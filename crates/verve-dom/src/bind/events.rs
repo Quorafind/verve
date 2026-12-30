@@ -1059,14 +1059,18 @@ fn follow_link(
     let parsed = shared(context).borrow().parse_url_for(link, &href);
     let target = read_dom(context, |dom| dom.get_attr(link, "target")).unwrap_or_default();
     // A link in a frame's document takes that frame (or its parent's, for `_parent`) along.
-    let frame = read_dom(context, |dom| {
-        let own = dom.iframe_host(dom.node_document(link));
-        match target.trim().to_ascii_lowercase().as_str() {
+    let (doc, frame) = read_dom(context, |dom| {
+        let doc = dom.node_document(link);
+        let own = dom.iframe_host(doc);
+        let frame = match target.trim().to_ascii_lowercase().as_str() {
             "" | "_self" => own,
             "_parent" => own.and_then(|host| dom.iframe_host(dom.node_document(host))),
             _ => None,
-        }
+        };
+        (doc, frame)
     });
+    // 跳至父窗口、顶层窗口或新窗口时，来源仍是链接所在文档。
+    let source = super::window::navigation_source(context, doc, input.is_some());
     let download = read_dom(context, |dom| dom.get_attr(link, "download"));
     if download.is_none()
         && let Ok(url) = &parsed
@@ -1082,14 +1086,15 @@ fn follow_link(
                 .as_ref()
                 .is_some_and(|filter| filter(&state.url, url, modifiers))
             {
-                state.requests.push(crate::Request::Preview {
+                let preview = crate::Request::Preview {
                     url: url.to_string(),
-                });
+                };
+                state.requests.push_from(preview, source);
                 return Ok(());
             }
         }
         if let Some(iframe) = frame {
-            crate::load::frame_go(context, iframe, url.clone());
+            crate::load::frame_go_from(context, iframe, url.clone(), link, input.is_some());
             return Ok(());
         }
     }
@@ -1102,9 +1107,9 @@ fn follow_link(
         };
         shared(context).borrow_mut().requests.push(request);
     } else if super::window::opens_elsewhere(&target) {
-        super::window::open_window(context, &resolved, &target)?;
+        super::window::open_window(context, &resolved, &target, source);
     } else {
-        super::window::navigate(context, &resolved, false)?;
+        super::window::navigate_from(context, &resolved, false, source)?;
     }
     Ok(())
 }

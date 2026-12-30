@@ -329,8 +329,8 @@ struct Shared {
     /// line can copy it out before calling it: a sink that writes to this console again must not
     /// find the cell borrowed.
     console_sink: RefCell<Option<ConsoleSinkRc>>,
-    /// The user agent `navigator` answers, when the embedder set one.
-    user_agent: RefCell<Option<String>>,
+    /// 各 realm、Worker 和网络请求共享宿主选择的浏览器身份。
+    navigator: RefCell<navigator::Identity>,
     /// `console.time`'s labels and when each was started; `console.count`'s counts.
     console_timers: RefCell<HashMap<String, Millis>>,
     console_counts: RefCell<HashMap<String, u64>>,
@@ -698,7 +698,7 @@ impl Runtime {
             ),
             console: RefCell::new(Vec::new()),
             console_sink: RefCell::new(None),
-            user_agent: RefCell::new(None),
+            navigator: RefCell::default(),
             lazy: RefCell::new(HashMap::new()),
             lazy_values: RefCell::new(HashMap::new()),
             console_timers: RefCell::new(HashMap::new()),

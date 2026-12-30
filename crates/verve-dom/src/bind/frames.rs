@@ -14,8 +14,8 @@ use verve::{MAIN_WORLD, WorldId};
 use super::node::{read_dom, wrap_opt};
 use super::window_proxy::Browsing;
 use crate::dom::NodeId;
+use crate::install_classes;
 use crate::state::{State, shared};
-use crate::{Options, install_classes};
 
 /// The document of the running world's window: a frame's own, else the window's.
 pub(crate) fn window_document(context: &Context) -> NodeId {
@@ -121,18 +121,12 @@ fn make(context: &mut Context, doc: NodeId, proxy: &JsObject) -> JsResult<WorldI
     if let Some(window) = verve::world_global(context, world) {
         super::window_proxy::showed(proxy, window, doc);
     }
-    let options = {
+    {
         let state = shared(context);
         let mut state = state.borrow_mut();
         state.worlds = state.worlds.max(world + 1);
         state.load.frames.attach_world(doc, world);
-        let (user_agent, language) = state.navigator.clone();
-        Options {
-            user_agent,
-            language,
-            ..Options::default()
-        }
-    };
+    }
     let realm = verve::world_realm(context, world).expect("the world was just made");
     verve::in_realm(context, &realm, |context| {
         // A frame never has Node, whatever the window's realm has (Electron's
@@ -141,7 +135,7 @@ fn make(context: &mut Context, doc: NodeId, proxy: &JsObject) -> JsResult<WorldI
         for name in verve::NODE_GLOBALS {
             global.delete_property_or_throw(boa_engine::JsString::from(name), context)?;
         }
-        install_classes(context, &options)?;
+        install_classes(context)?;
         install_frame_window(context, proxy, doc)
     })?;
     Ok(world)

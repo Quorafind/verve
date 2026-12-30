@@ -176,11 +176,7 @@ pub(crate) fn snapshot_young_blocks(immix: &ImmixSpace) -> BlockMap<YoungBlockSn
     out
 }
 
-pub(crate) fn select_full_candidates(
-    immix: &ImmixSpace,
-    live_immix: &[CellPtr],
-    move_all: bool,
-) -> BlockSet {
+pub(crate) fn select_full_candidates(immix: &ImmixSpace, move_all: bool) -> BlockSet {
     if move_all {
         return immix
             .blocks
@@ -189,15 +185,7 @@ pub(crate) fn select_full_candidates(
             .map(|(&id, _)| id)
             .collect();
     }
-    // Count true live payload bytes per block so honeycomb fragmentation (many 256-byte lines
-    // each pinned by a single small surviving object, inflating `live_lines` past 75% while true
-    // occupancy sits around 35–55%) is still compacted during full GC.
-    let mut live_bytes_by_block: BlockMap<usize> =
-        BlockMap::with_capacity_and_hasher(immix.blocks.len(), crate::immix::BlockAddrBuildHasher);
-    for &cell in live_immix {
-        let id = BlockAddr::from_addr(cell.addr());
-        *live_bytes_by_block.entry(id).or_insert(0) += cell.as_cell_ref().byte_size();
-    }
+    // 每行都可能只有少量存活对象，仍需按标记时累计的实际字节数判断碎片。
     let usable_block_bytes = BLOCK_SIZE - IMMIX_HEADER_BYTES;
     let sparse_byte_limit = usable_block_bytes * 5 / 8;
 
@@ -212,7 +200,7 @@ pub(crate) fn select_full_candidates(
             continue;
         }
         live_blocks += 1;
-        let block_live_bytes = live_bytes_by_block.get(&id).copied().unwrap_or(0);
+        let block_live_bytes = block.side.marked_bytes();
         let sparse_lines = live_lines <= LINES_PER_BLOCK * 3 / 4
             && (holes >= 1 || live_lines <= LINES_PER_BLOCK / 2);
         let sparse_bytes = block_live_bytes > 0 && block_live_bytes <= sparse_byte_limit;
@@ -468,4 +456,61 @@ pub(crate) fn relocate_cell_list(cells: &[CellPtr], visitor: &mut Visitor) {
         (r.kind().trace)(r, visitor);
         relocate_visitor_slots(visitor);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_marked_bytes(immix: &ImmixSpace, live_immix: &[CellPtr]) {
+    // 仅在测试中重放原选块算法的逐对象汇总，同时核对迁移源和目标。
+    let mut expected = BlockMap::<usize>::default();
+    for &cell in live_immix {
+        let id = BlockAddr::from_addr(cell.addr());
+        *expected.entry(id).or_default() += cell.as_cell_ref().byte_size();
+    }
+    for (&id, block) in &immix.blocks {
+        let bytes = expected.remove(&id).unwrap_or_default();
+        assert_eq!(block.side.marked_bytes(), bytes, "block {id:?}");
+    }
+    assert!(expected.is_empty());
+}
+
+#[test]
+fn full_candidates_use_marked_bytes_for_dense_lines() {
+    use crate::immix::ImmixMarkResult;
+
+    let slab = Box::<GlobalSlab>::default();
+    let mut space = ImmixSpace::default();
+    let mut expected = BlockSet::default();
+    // 128 行各存活 160 字节，末行缩短后分别落在 20,470 字节阈值两侧。
+    for last in [144, 144, 152] {
+        let id = space.take_free_block(slab.owner_ptr());
+        for line in 0..LINES_PER_BLOCK {
+            let offset = line * LINE_SIZE + IMMIX_HEADER_BYTES;
+            let size = if line + 1 == LINES_PER_BLOCK {
+                last
+            } else {
+                160
+            };
+            space.blocks[&id].side.record_alloc(offset, size, false);
+            let addr = id.base() + offset;
+            assert_eq!(
+                space.mark_with_size_status(addr, || size),
+                ImmixMarkResult::MarkedNew(size)
+            );
+            assert_eq!(
+                space.mark_with_size_status(addr, || panic!("duplicate mark")),
+                ImmixMarkResult::AlreadyMarked
+            );
+        }
+        let side = &space.blocks[&id].side;
+        assert_eq!(side.line_fragmentation(), (LINES_PER_BLOCK, 0));
+        assert_eq!(side.marked_bytes(), 127 * 160 + last);
+        if last == 144 {
+            expected.insert(id);
+        }
+    }
+    assert_eq!(select_full_candidates(&space, false), expected);
+    assert_eq!(select_full_candidates(&space, true).len(), 3);
+    space.prepare_gc();
+    assert!(space.blocks.values().all(|b| b.side.marked_bytes() == 0));
+    assert!(select_full_candidates(&space, false).is_empty());
 }

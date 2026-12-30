@@ -529,6 +529,57 @@ fn text_in_a_frame_moves_with_it_and_fades_with_its_group() {
 }
 
 #[test]
+fn transparent_gradient_middle_stop_takes_each_segments_own_color() {
+    let fill = Fill::Linear {
+        angle: 180.,
+        stops: vec![(RED, 0.), ([0.; 4], 0.5), (BLUE, 1.)],
+    };
+    let drawn = shapes(vec![boxed(vec![fill], Border::NONE, Vec::new())]);
+    let [
+        Shape::Fill { paint: left, .. },
+        Shape::Fill { paint: right, .. },
+    ] = &drawn[..]
+    else {
+        panic!("expected two gradient strips, got {drawn:?}");
+    };
+    let segment = |from, to| Paint::Linear {
+        angle: 180.,
+        from: (from, 0.),
+        to: (to, 1.),
+    };
+    assert_eq!(*left, segment(RED, [1., 0., 0., 0.]));
+    assert_eq!(*right, segment([0., 0., 1., 0.], BLUE));
+}
+
+#[test]
+fn transparent_gradient_border_image_preserves_stop_positions_and_alpha() {
+    let item = verve_layout::BorderImageItem {
+        node: 1,
+        bounds: Rect::new(0., 0., 40., 40.),
+        widths: [4.; 4],
+        fill: Fill::Linear {
+            angle: 90.,
+            stops: vec![([0.; 4], 0.25), ([1., 0., 0., 0.5], 0.75)],
+        },
+        slice: [4.; 4],
+        fill_center: false,
+        repeat: [verve_layout::BorderImageRepeat::Stretch; 2],
+    };
+    let drawn = shapes(vec![PaintItem::BorderImage(Box::new(item))]);
+    let [Shape::BorderImage { paint, .. }] = &drawn[..] else {
+        panic!("expected a border image, got {drawn:?}");
+    };
+    assert_eq!(
+        *paint,
+        Paint::Linear {
+            angle: 90.,
+            from: ([1., 0., 0., 0.], 0.25),
+            to: ([1., 0., 0., 0.5], 0.75),
+        }
+    );
+}
+
+#[test]
 fn more_than_two_stops_along_an_axis_are_strips_of_two() {
     let fill = Fill::Linear {
         angle: 90.,

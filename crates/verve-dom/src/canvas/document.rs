@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
-use crate::Document;
 use crate::canvas::image::{Keep, Status, image_size};
 use crate::canvas::img::{self, UNDECODABLE, UNFETCHABLE};
 use crate::canvas::sources;
 use crate::css::PseudoElement;
+use crate::{BoxAnswer, BoxQuery, Document, NodeId, Rect};
 
 impl Document {
     /// Reads what the images this frame's changes name: an `<img>` whose `src` moved is a load,
@@ -80,12 +80,92 @@ impl Document {
                 state.images.keep_always(&url);
             } else if first && !state.images.failed.contains(&url) {
                 // A `data:` address is read here, the others are asked of the loader.
-                if img::start_load(&mut state, &url, Keep::Always) == Status::Loaded {
+                if img::start_load(&mut state, &url, Keep::Always, true) == Status::Loaded {
                     state.touch();
                 }
             }
         }
         state.images.retain_referenced();
+    }
+
+    /// 仅在布局或滚动位置有变化时检查尚未发出的图片。读几何可能触发布局，
+    /// 因此必须先释放状态借用，等所有目标采样结束后再统一入队。
+    pub(crate) fn resume_lazy_images(&self) {
+        {
+            let state = self.state.borrow();
+            if state.images.deferred.is_empty()
+                || (!state.rects_stale
+                    && state.images.deferred_layout
+                        == Some((state.layout_key(), state.observer_layout_gen)))
+            {
+                return;
+            }
+        }
+        let (mark, area, hook, no_provider, mut nodes) = {
+            let state = self.laid();
+            let viewport = Rect::new(0., 0., state.env.width, state.env.height);
+            (
+                (state.layout_key(), state.observer_layout_gen),
+                image_prefetch_area(viewport),
+                state.box_query_hook.clone(),
+                state.layout_hook.is_none(),
+                state
+                    .images
+                    .deferred
+                    .iter()
+                    .copied()
+                    .filter(|&node| state.dom.is_connected(node))
+                    .map(|node| (node, state.rects.get(&node).copied()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // 布局已是最新的。直接批量查询盒子，避免每张图重新进入布局提供者。
+        nodes.retain(|&(node, cached)| {
+            if no_provider && cached.is_none() {
+                return true;
+            }
+            let rect = cached.or_else(|| match hook.as_ref()?(BoxQuery::Rect(node)) {
+                BoxAnswer::Rect(found) => found,
+                _ => None,
+            });
+            let Some(rect) = rect else { return false };
+            rect.intersection(&area)
+                .is_some_and(|visible| self.near_frame(node, visible))
+        });
+        let mut state = self.state.borrow_mut();
+        state.images.deferred_layout = Some(mark);
+        for (node, ..) in nodes {
+            img::resume(&mut state, node);
+        }
+    }
+
+    fn near_frame(&self, node: NodeId, mut visible: Rect) -> bool {
+        // 所有坐标均相对顶层视口，子文档还须落在各层宿主的内容盒附近。
+        let hosts = {
+            let state = self.state.borrow();
+            let doc = state.dom.node_document(node);
+            if doc == state.dom.document {
+                return true;
+            }
+            if !state.fully_active(doc) {
+                return false;
+            }
+            state
+                .frame_ancestors(node)
+                .into_iter()
+                .filter_map(|doc| state.dom.iframe_host(doc))
+                .collect::<Vec<_>>()
+        };
+        for host in hosts {
+            let Some(rect) = self
+                .content_rect(host)
+                .and_then(|r| visible.intersection(&image_prefetch_area(r)))
+            else {
+                return false;
+            };
+            visible = rect;
+        }
+        true
     }
 
     /// Hands the drawer the canvases painted since the last frame, as changes of their nodes. A
@@ -222,6 +302,16 @@ impl Document {
             .get_or_insert_with(crate::canvas::FontStack::system);
         fonts.add_web_font(family, descriptors, bytes);
     }
+}
+
+/// 提前一屏发起请求，为滚动预留传输和解码时间。
+fn image_prefetch_area(view: Rect) -> Rect {
+    Rect::new(
+        view.x - view.width,
+        view.y - view.height,
+        3. * view.width,
+        3. * view.height,
+    )
 }
 
 fn push_picture_imgs(dom: &crate::dom::Dom, picture: crate::NodeId, out: &mut Vec<crate::NodeId>) {

@@ -7,6 +7,7 @@ use boa_engine::object::builtins::{JsArrayBuffer, JsFunction, JsPromise, JsUint8
 use boa_engine::{Context, JsError, JsObject, JsResult, JsValue};
 use boa_heap::Trace;
 use url::Url;
+use verve::browser_net::RequestSource;
 use verve::native::{self, closure, get, invoke, js_text, object};
 
 use super::{
@@ -133,18 +134,60 @@ pub(crate) fn start_with_headers(
     headers: Vec<(String, String)>,
     wait: Wait,
 ) {
-    let how = (CorsMode::NoCors, None);
+    let how = (CorsMode::NoCors, wait.node());
     start_as(context, (url, destination), headers, how, wait);
+}
+
+pub(super) fn start_document(context: &mut Context, url: Url, source: RequestSource) {
+    start_from(
+        context,
+        (url, Destination::Document),
+        Vec::new(),
+        (CorsMode::NoCors, None),
+        Wait::Document,
+        Some(source),
+    );
+}
+
+pub(super) fn start_frame(
+    context: &mut Context,
+    url: Url,
+    (iframe, navigation): (NodeId, u64),
+    client: NodeId,
+    user_activated: bool,
+) {
+    // 只携带这次导航的可信点击，不继承文档或宿主窗口的历史激活。
+    let mut source = resource_source(context, Some(client));
+    source.user_activated = user_activated;
+    start_from(
+        context,
+        (url, Destination::Frame),
+        Vec::new(),
+        (CorsMode::NoCors, Some(client)),
+        Wait::Frame(iframe, navigation),
+        Some(source),
+    );
 }
 
 /// Asks for `url` in CORS mode `cors`, for the document of `client` (the window's when
 /// `None`): a `cors` load of another origin goes only as the server allows it.
 pub(crate) fn start_as(
     context: &mut Context,
+    target: (Url, Destination),
+    headers: Vec<(String, String)>,
+    how: (CorsMode, Option<NodeId>),
+    wait: Wait,
+) {
+    start_from(context, target, headers, how, wait, None);
+}
+
+fn start_from(
+    context: &mut Context,
     (url, destination): (Url, Destination),
     headers: Vec<(String, String)>,
     (cors, client): (CorsMode, Option<NodeId>),
     mut wait: Wait,
+    navigation: Option<RequestSource>,
 ) {
     let (token, inbox, loader) = {
         let state = shared(context);
@@ -177,10 +220,7 @@ pub(crate) fn start_as(
         Destination::Document => None,
         _ => Some(shared(context).borrow().url.clone()),
     };
-    let origin = match cors {
-        CorsMode::NoCors => None,
-        CorsMode::Cors { .. } => client_origin(context, client),
-    };
+    let source = navigation.unwrap_or_else(|| resource_source(context, client));
     let request = LoadRequest {
         url,
         destination,
@@ -190,19 +230,18 @@ pub(crate) fn start_as(
         body: None,
         cors,
     };
-    send(context, (request, origin), inbox, token, loader);
+    send(context, (request, source), inbox, token, loader);
 }
 
-/// The origin a `cors` load of `client`'s document goes from; `None` without web security,
-/// where every load goes as it is.
-fn client_origin(context: &Context, client: Option<NodeId>) -> Option<String> {
+/// 按发起文档的安全源生成元数据，沙箱帧的 "null" 不能用地址栏 URL 替代。
+fn resource_source(context: &Context, client: Option<NodeId>) -> RequestSource {
     let state = shared(context);
     let state = state.borrow();
-    if state.universal_access {
-        return None;
-    }
     let doc = client.map_or(state.dom.document, |node| state.dom.node_document(node));
-    Some(state.document_origin(doc))
+    RequestSource {
+        origin: Some(state.document_origin(doc)),
+        user_activated: false,
+    }
 }
 
 /// What asks for a load of `destination`, as the console names it.
@@ -219,12 +258,19 @@ fn asker(destination: Destination) -> &'static str {
 
 fn send(
     context: &mut Context,
-    (request, origin): (LoadRequest, Option<String>),
+    (request, source): (LoadRequest, RequestSource),
     inbox: Inbox,
     token: u64,
     loader: Option<std::rc::Rc<dyn super::Loader>>,
 ) {
     let scheme = request.url.scheme().to_owned();
+    // 来源仅描述请求。导航和经典资源不能因为存在发起方就启用 CORS。
+    let origin = match request.cors {
+        CorsMode::Cors { .. } if !shared(context).borrow().universal_access => {
+            source.origin.clone()
+        }
+        _ => None,
+    };
     // The window's document is read as it arrives.
     let pieces = matches!(request.destination, Destination::Document)
         .then(|| shared(context).borrow().load.pieces.clone());
@@ -235,7 +281,6 @@ fn send(
         Some(loader) => {
             let mut request = request;
             if let Some(origin) = origin.filter(|_| loader.forwards(&scheme))
-                && matches!(request.cors, CorsMode::Cors { .. })
                 // An opaque origin (`null`) is no address's, its own scheme's included.
                 && (origin == "null"
                     || shared(context).borrow().schemes.origin_of(&request.url) != origin)
@@ -271,12 +316,7 @@ fn send(
                 }),
                 _ => None,
             };
-            through_fetch(
-                context,
-                (request.url, &request.headers, cors),
-                (inbox, token, pieces),
-                request.destination,
-            );
+            through_fetch(context, request, (inbox, token, pieces), cors, source);
         }
         None => inbox.borrow_mut().push((
             token,
@@ -371,11 +411,15 @@ struct CorsLoad {
 
 fn through_fetch(
     context: &mut Context,
-    (url, headers, cors): (Url, &[(String, String)], Option<CorsLoad>),
+    request: LoadRequest,
     (inbox, token, pieces): (Inbox, u64, Option<Pieces>),
-    destination: Destination,
+    cors: Option<CorsLoad>,
+    source: RequestSource,
 ) {
     use verve::browser_net::ResourceType;
+    let destination = request.destination;
+    let headers = &request.headers;
+    let cors_mode = matches!(request.cors, CorsMode::Cors { .. });
     let kind = match destination {
         Destination::Document => ResourceType::MainFrame,
         Destination::Frame => ResourceType::SubFrame,
@@ -389,7 +433,7 @@ fn through_fetch(
     let reply = Reply {
         inbox,
         token,
-        url,
+        url: request.url,
         response: None,
         cors: cors.is_some(),
         document: matches!(destination, Destination::Document | Destination::Frame),
@@ -446,7 +490,7 @@ fn through_fetch(
         }
         // The DOM's own load: its headers are the browser's, not a page's.
         let call = |cx: &mut Context| {
-            verve::browser_net::as_host_resource(cx, kind, |cx| {
+            verve::browser_net::as_host_resource_from(cx, kind, source, cors_mode, |cx| {
                 verve::call(cx, &fetch, &JsValue::undefined(), &call_args)
             })
         };
@@ -790,7 +834,8 @@ pub(crate) fn fetch_response(context: &mut Context, url: Url, method: &str) -> J
         body: None,
         cors: CorsMode::NoCors,
     };
-    send(context, (request, None), inbox, token, loader);
+    let source = resource_source(context, Some(crate::bind::frames::window_document(context)));
+    send(context, (request, source), inbox, token, loader);
     Ok(promise.into())
 }
 
@@ -809,7 +854,8 @@ pub(crate) fn fetch_now(context: &mut Context, url: Url, method: &str) -> JsResu
         body: None,
         cors: CorsMode::NoCors,
     };
-    send(context, (request, None), inbox.clone(), 0, loader);
+    let source = resource_source(context, Some(crate::bind::frames::window_document(context)));
+    send(context, (request, source), inbox.clone(), 0, loader);
     let result = inbox
         .borrow_mut()
         .pop()

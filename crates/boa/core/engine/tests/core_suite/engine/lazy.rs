@@ -40,6 +40,33 @@ fn same(source: &str, expected: &str) {
 }
 
 #[test]
+fn block_arrow_captures_the_nearest_ordinary_receiver() {
+    same(
+        r#"
+        "use strict";
+        function total() {
+            return [2].map(n => { return this.base + n })[0];
+        }
+        total.call({ base: 40 });
+        "#,
+        "42",
+    );
+    same(
+        r#"
+        "use strict";
+        function outer() {
+            function inner() {
+                return () => { return () => { return this.value } };
+            }
+            return inner.call({value: 17})()();
+        }
+        outer.call({value: 3});
+        "#,
+        "17",
+    );
+}
+
+#[test]
 fn function_is_compiled_on_first_call() {
     let mut context = Context::default();
     context.set_lazy_compile(true);

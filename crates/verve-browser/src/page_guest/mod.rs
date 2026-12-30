@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use verve::Runtime;
+use verve::browser_net::RequestSource;
 #[cfg(test)]
 use verve::isolate::Guest;
 use verve_dom::{AutoplayPolicy, Document, FrameClock, Options as DomOptions};
@@ -56,9 +57,6 @@ static WINDOW_VIDEO: std::sync::OnceLock<verve_page::media::VideoOutput> =
 pub fn use_window_video() {
     let _ = WINDOW_VIDEO.set(verve_page::media::VideoOutput::Nv12);
 }
-
-/// Standard desktop browser User-Agent sent to web servers.
-pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Verve/0.1.1";
 
 /// Configuration passed when spawning a fresh [`WebPageGuest`].
 #[derive(Clone)]
@@ -106,10 +104,10 @@ pub enum TabEvent {
     NavigateRequest {
         url: String,
         replace: bool,
-        user_activated: bool,
+        source: RequestSource,
     },
     ReloadRequest {
-        user_activated: bool,
+        source: RequestSource,
     },
     OpenTab {
         url: String,
@@ -359,7 +357,6 @@ impl WebPageGuest {
             &mut runtime,
             DomOptions {
                 url: "about:blank".into(),
-                user_agent: Some(USER_AGENT.into()),
                 viewport: config.viewport,
                 device_pixel_ratio: config.scale,
                 dark: config.dark,
@@ -467,6 +464,10 @@ impl WebPageGuest {
 
     /// Starts loading `url` (built-in `verve://start`, `about:blank`, or HTTP/HTTPS/data).
     pub fn load_url(&mut self, url: &str) {
+        self.load_url_from(url, Default::default());
+    }
+
+    fn load_url_from(&mut self, url: &str, source: RequestSource) {
         self.note_activity();
         self.lifecycle.load_finished_at = None;
         self.lifecycle.post_load_stage = 0;
@@ -498,7 +499,8 @@ impl WebPageGuest {
         }
         self.partition.set(url);
         let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::JsLoad);
-        self.document.navigate_initial(&mut self.runtime, url);
+        self.document
+            .navigate_initial_from(&mut self.runtime, url, source);
         self.collect_load_events();
     }
 
@@ -590,6 +592,14 @@ impl WebPageGuest {
                 heap.allocated_bytes / (1024 * 1024),
                 heap.live_bytes / (1024 * 1024),
                 heap.moved_objects,
+            ));
+            // 收集器暂停包含在页面各阶段的墙钟内，单列以免和脚本时间重复相加。
+            crate::shell::frame::write_timing(format_args!(
+                "[trace] heap_pause: total_us={} last_us={} reclaimed_bytes={} moved_bytes={}",
+                heap.total_pause.as_micros(),
+                heap.last_pause.as_micros(),
+                heap.reclaimed_bytes,
+                heap.moved_bytes,
             ));
             crate::shell::frame::write_timing(format_args!(
                 "[trace] accounts: {}",

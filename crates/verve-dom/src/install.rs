@@ -38,9 +38,13 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
     runtime.set_local_modules(false);
     // A page may not set the headers only the browser sets, nor read `Set-Cookie`.
     runtime.set_web_page(true);
-    // What `navigator.userAgent` answers is what the page's requests are sent with.
-    if let Some(agent) = &options.user_agent {
-        runtime.set_user_agent(agent.clone());
+    runtime.set_secure_context_check(bind::window::secure_context);
+    // 身份只交给运行时一次，避免新建世界时用旧选项覆盖已校验的值。
+    if let Some(agent) = options.user_agent {
+        runtime.set_user_agent(agent);
+    }
+    if let Some(language) = &options.language {
+        runtime.set_navigator_language(language);
     }
     let context = runtime.context();
     let state: Shared = Rc::new(RefCell::new(State::new(url)));
@@ -55,7 +59,6 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
         };
         s.frame_clock = options.frames;
         s.title_fallback = options.title.clone();
-        s.navigator = (options.user_agent.clone(), options.language.clone());
         s.schemes = schemes::Schemes::new(&options.standard_schemes, &options.secure_schemes);
         s.framing_allowed = options.framing_allowed.clone();
         s.universal_access = !options.web_security;
@@ -90,7 +93,7 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
         let doc = bind::frames::window_document(cx);
         crate::state::shared(cx).borrow().fully_active(doc)
     });
-    install_classes(context, &options).map_err(|error| verve::describe(context, &error))?;
+    install_classes(context).map_err(|error| verve::describe(context, &error))?;
     let storage = options.storage;
     if let Some(storage) = storage {
         let mut s = state.borrow_mut();
@@ -146,12 +149,12 @@ fn import_base(state: &Shared) -> verve::ImportBase {
     })
 }
 
-pub(crate) fn install_classes(context: &mut Context, options: &Options) -> JsResult<()> {
+pub(crate) fn install_classes(context: &mut Context) -> JsResult<()> {
     bind::events::install(context)?;
     bind::node::install(context)?;
     bind::element::install(context)?;
     bind::document::install(context)?;
-    bind::window::install(context, options)?;
+    bind::window::install(context)?;
     bind::fetch::install(context)?;
     load::install(context)?;
     bind::platform::install(context)?;

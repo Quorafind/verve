@@ -1314,6 +1314,80 @@ fn the_user_agent_is_the_embedders() {
     assert_eq!(verve::print(&app_version), "Another/2.0");
 }
 
+#[test]
+fn browser_identity_keeps_its_product_and_platform_across_navigator_apis() {
+    let mut rt = Runtime::new();
+    let default = rt.eval("navigator.userAgent").unwrap();
+    assert_eq!(verve::print(&default), verve::electron_user_agent(None));
+    rt.set_browser_identity("0.42.1");
+    let agent = verve::print(&rt.eval("navigator.userAgent").unwrap());
+    let major = verve::CHROME_VERSION.split('.').next().unwrap();
+    assert!(agent.contains(&format!("Chrome/{major}.")), "{agent}");
+    assert!(agent.contains("Verve/0.42.1"), "{agent}");
+    assert!(!agent.contains("Electron/"), "{agent}");
+    let platform = verve::print(&rt.eval("navigator.userAgentData.platform").unwrap());
+    let (token, expected) = match std::env::consts::OS {
+        "windows" => ("Windows", "Windows"),
+        "macos" => ("Macintosh", "macOS"),
+        "linux" => ("Linux", "Linux"),
+        _ => ("Unknown", "Unknown"),
+    };
+    assert!(agent.contains(token), "{agent}");
+    assert_eq!(platform, expected);
+    rt.set_user_agent("Another/2.0".to_owned());
+    let custom = rt
+        .eval("navigator.userAgent + '|' + navigator.appVersion")
+        .unwrap();
+    assert_eq!(verve::print(&custom), "Another/2.0|Another/2.0");
+}
+
+#[test]
+fn browser_client_hints_share_brands_and_only_disclose_requested_versions() {
+    let mut rt = Runtime::new();
+    rt.set_browser_identity("0.42.1");
+    let result = run_in(
+        &mut rt,
+        &std::env::temp_dir(),
+        r#"
+        const data = navigator.userAgentData;
+        const low = data.toJSON();
+        const version = (list, name) => list.find(b => b.brand === name)?.version;
+        const keys = value => Object.keys(value).sort().join(',');
+        (async () => {
+            const basic = await data.getHighEntropyValues([]);
+            const ua = await data.getHighEntropyValues(['uaFullVersion']);
+            const full = await data.getHighEntropyValues(['fullVersionList']);
+            exports.result = [
+                keys(low), keys(basic), keys(ua), keys(full),
+                [low, basic, ua, full].every(v => v.platform === data.platform && v.mobile === false
+                    && JSON.stringify(v.brands) === JSON.stringify(data.brands)),
+                [data.brands, full.fullVersionList].every(list =>
+                    !list.some(b => ['Electron', 'Google Chrome'].includes(b.brand))),
+                version(data.brands, 'Chromium'), version(data.brands, 'Verve'),
+                ua.uaFullVersion, version(full.fullVersionList, 'Chromium'),
+                version(full.fullVersionList, 'Verve')
+            ];
+        })();
+        "#,
+    );
+    assert_eq!(
+        result,
+        [
+            "brands,mobile,platform",
+            "brands,mobile,platform",
+            "brands,mobile,platform,uaFullVersion",
+            "brands,fullVersionList,mobile,platform",
+            "true",
+            "true",
+            verve::CHROME_VERSION.split('.').next().unwrap(),
+            "0",
+            verve::CHROME_VERSION,
+            verve::CHROME_VERSION,
+            "0.42.1",
+        ]
+    );
+}
+
 static MADE: AtomicUsize = AtomicUsize::new(0);
 
 fn lazy_module(context: &mut Context, name: &str) -> JsResult<JsValue> {

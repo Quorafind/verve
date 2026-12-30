@@ -11,6 +11,7 @@ use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use verve::browser_net::RequestSource;
 use verve::isolate::{Isolate, Options as IsolateOptions};
 use verve_layout::TextMeasurer;
 use verve_page::{LiveVideoFrames, PageInput, PageView, VideoFrameTable};
@@ -25,6 +26,37 @@ use crate::workspace::SpaceColor;
 
 /// Per-tab isolate thread stack size (8 MiB; native recursion limit is 4 MiB, well above 1 MiB).
 pub(super) const TAB_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+const DIRECT_NAVIGATION: RequestSource = RequestSource {
+    origin: None,
+    user_activated: true,
+};
+
+// 在替换历史前只取发起文档的源。无法解析的来源也不能被误认成地址栏直达。
+fn page_source(url: &str, user_activated: bool) -> RequestSource {
+    let origin = url::Url::parse(url)
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|_| "null".into());
+    RequestSource {
+        origin: Some(origin),
+        user_activated,
+    }
+}
+
+// 渲染进程只可报告序列化后的源，不能将缺失或异常的来源解释为宿主手势。
+fn renderer_source(source: RequestSource) -> RequestSource {
+    if let Some(origin) = source.origin.as_deref()
+        && (origin == "null"
+            || url::Url::parse(origin)
+                .is_ok_and(|url| url.origin().ascii_serialization() == origin))
+    {
+        return source;
+    }
+    RequestSource {
+        origin: Some("null".into()),
+        user_activated: false,
+    }
+}
 
 /// 同一地址的默认端口、主机名大小写、空路径等规范化不代表发生了重定向。
 fn same_address(requested: &str, committed: &str) -> bool {
@@ -239,7 +271,11 @@ impl TabInit {
         }
         if !lazy {
             session.visible = visible;
-            session.spawn_and_load(session.url().to_owned(), visible && user_activated);
+            session.spawn_and_load(
+                session.url().to_owned(),
+                visible && user_activated,
+                RequestSource::default(),
+            );
         }
         if !title.is_empty() {
             session.restored(title);
@@ -269,7 +305,11 @@ impl TabSession {
         let mut session = Self::new_discarded(init);
         session.visible = visible;
         session.set_motion_on_next_load(reduce_motion);
-        session.spawn_and_load(session.url().to_owned(), user_activated);
+        session.spawn_and_load(
+            session.url().to_owned(),
+            user_activated,
+            RequestSource::default(),
+        );
         session
     }
 
@@ -419,9 +459,21 @@ impl TabSession {
         self.navigate_with_activation(url, replace, false);
     }
 
-    /// Navigates to `url`, optionally inheriting sticky media autoplay activation for
-    /// user-initiated navigations (address bar submission or clicked links).
+    /// 宿主直接导航。网页内的链接、脚本和重载保留发起文档的源。
     pub fn navigate_with_activation(&mut self, url: String, replace: bool, user_activated: bool) {
+        let source = RequestSource {
+            origin: None,
+            user_activated,
+        };
+        self.navigate_from(url, replace, source);
+    }
+
+    /// 在当前预览页跟随用户点击的链接，保留原页的源。
+    pub(crate) fn navigate_link(&mut self, url: String) {
+        self.navigate_from(url, false, page_source(self.url(), true));
+    }
+
+    fn navigate_from(&mut self, url: String, replace: bool, source: RequestSource) {
         let url = InternalPage::canonical_url(url);
         if replace {
             self.history.replace(url.clone());
@@ -429,7 +481,7 @@ impl TabSession {
             self.history.push(url.clone());
         }
         self.visit = VisitKind::Navigate;
-        self.spawn_and_load(url, user_activated);
+        self.spawn_and_load(url, source.user_activated, source);
     }
 
     /// Navigates one step backward in history if possible.
@@ -438,7 +490,7 @@ impl TabSession {
             return false;
         };
         self.visit = VisitKind::Back;
-        self.spawn_and_load(url, true);
+        self.spawn_and_load(url, true, DIRECT_NAVIGATION);
         true
     }
 
@@ -448,19 +500,19 @@ impl TabSession {
             return false;
         };
         self.visit = VisitKind::Forward;
-        self.spawn_and_load(url, true);
+        self.spawn_and_load(url, true, DIRECT_NAVIGATION);
         true
     }
 
     /// Reloads the current URL in a fresh isolate (user-initiated browser reload).
     pub fn reload(&mut self) {
-        self.reload_with_activation(true);
+        self.reload_from(DIRECT_NAVIGATION);
     }
 
-    fn reload_with_activation(&mut self, user_activated: bool) {
+    fn reload_from(&mut self, source: RequestSource) {
         self.visit = VisitKind::Reload;
         let url = self.url().to_owned();
-        self.spawn_and_load(url, user_activated);
+        self.spawn_and_load(url, source.user_activated, source);
     }
 
     /// Stops an in-flight load and interrupts any running script.
@@ -545,7 +597,8 @@ impl TabSession {
         self.freeze.reset();
         if visible && self.discarded {
             let url = self.url().to_owned();
-            self.spawn_and_load(url, true);
+            // 恢复标签可以继承媒体权限，但未发生新的导航手势。
+            self.spawn_and_load(url, true, RequestSource::default());
             return;
         }
         if let Some(renderer) = &self.renderer {
@@ -874,18 +927,18 @@ impl TabSession {
             self.loading = false;
             meta_dirty = true;
         }
-        let mut pending_nav: Option<(String, bool, bool)> = None;
-        let mut pending_reload: Option<bool> = None;
+        let mut pending_nav = None;
+        let mut pending_reload = None;
         for event in events {
             meta_dirty |=
                 self.apply_event(event, &mut actions, &mut pending_nav, &mut pending_reload);
         }
-        if let Some((url, replace, user_activated)) = pending_nav {
-            self.navigate_with_activation(url, replace, user_activated);
+        if let Some((url, replace, source)) = pending_nav {
+            self.navigate_from(url, replace, source);
             actions.push(TabAction::DocumentChanged(self.generation));
             meta_dirty = true;
-        } else if let Some(user_activated) = pending_reload {
-            self.reload_with_activation(user_activated);
+        } else if let Some(source) = pending_reload {
+            self.reload_from(source);
             actions.push(TabAction::DocumentChanged(self.generation));
             meta_dirty = true;
         }
@@ -941,8 +994,8 @@ impl TabSession {
         &mut self,
         event: TabEvent,
         actions: &mut Vec<TabAction>,
-        pending_nav: &mut Option<(String, bool, bool)>,
-        pending_reload: &mut Option<bool>,
+        pending_nav: &mut Option<(String, bool, RequestSource)>,
+        pending_reload: &mut Option<RequestSource>,
     ) -> bool {
         match event {
             // 防止网页通过重定向、同文档变更或错误地址写入原生路由，
@@ -973,15 +1026,15 @@ impl TabSession {
             TabEvent::NavigateRequest {
                 url,
                 replace,
-                user_activated,
+                source,
             } => {
                 if is_allowed_navigation(&url) {
-                    *pending_nav = Some((url, replace, user_activated));
+                    *pending_nav = Some((url, replace, renderer_source(source)));
                 }
                 return false;
             }
-            TabEvent::ReloadRequest { user_activated } => {
-                *pending_reload = Some(user_activated);
+            TabEvent::ReloadRequest { source } => {
+                *pending_reload = Some(renderer_source(source));
                 return false;
             }
             TabEvent::OpenTab {
@@ -1040,7 +1093,7 @@ impl TabSession {
         self.last_live_video_rev = 0;
     }
 
-    fn spawn_and_load(&mut self, url: String, user_activated: bool) {
+    fn spawn_and_load(&mut self, url: String, grant_media: bool, source: RequestSource) {
         self.reset_document();
         if self.internal_page().is_some() {
             self.loading = false;
@@ -1069,7 +1122,8 @@ impl TabSession {
         let load = Load {
             tab_id: self.id,
             url,
-            grant_media: user_activated && !is_builtin,
+            source,
+            grant_media: grant_media && !is_builtin,
             pinned_links: self.pinned && self.pinned_links,
             shift_click: self.shift_click,
             reduce_motion: self.reduce_motion,
@@ -1128,6 +1182,7 @@ pub(super) fn is_builtin(url: &str) -> bool {
 pub(super) struct Load {
     pub(super) tab_id: u64,
     pub(super) url: String,
+    source: RequestSource,
     grant_media: bool,
     pinned_links: bool,
     shift_click: bool,
@@ -1158,7 +1213,7 @@ impl Load {
         if self.grant_media {
             guest.grant_media_activation();
         }
-        guest.load_url(&self.url);
+        guest.load_url_from(&self.url, self.source);
         if self.start_color != SpaceColor::Iris && self.url.eq_ignore_ascii_case(START_URL) {
             guest.apply_start_color(self.start_color);
         }
@@ -1251,6 +1306,18 @@ mod internal_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_navigation_only_carries_the_serialized_origin_and_current_activation() {
+        let source = page_source("https://user:pass@Site.test:8443/path?q=value#hash", false);
+        assert_eq!(source.origin.as_deref(), Some("https://site.test:8443"));
+        assert!(!source.user_activated);
+        for url in ["data:text/html,hello", "about:blank", "invalid"] {
+            let source = page_source(url, true);
+            assert_eq!(source.origin.as_deref(), Some("null"));
+            assert!(source.user_activated);
+        }
+    }
 
     #[test]
     fn motion_preference_applies_to_first_document_and_after_reload_only() {

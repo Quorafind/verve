@@ -26,6 +26,9 @@ mod canned;
 
 use canned::{Answer, Fake, Then};
 
+#[path = "transport/request_headers.rs"]
+mod request_headers;
+
 // ─── Running a script in a realm ────────────────────────────────────────────────────────────
 
 /// A realm whose `fetch` goes through `fake`, and which may reach any host.
@@ -100,68 +103,6 @@ fn quiet(rt: &mut Runtime, fake: &Fake) {
 }
 
 // ─── What the realm sends ───────────────────────────────────────────────────────────────────
-
-#[test]
-fn a_fetch_goes_through_the_transport_and_reads_its_answer() {
-    let fake = Fake::new(|request| match request.url.path() {
-        "/hello" => Answer::status(201)
-            .header("Content-Type", "text/x")
-            .header("X-Seen", "1")
-            .chunk("hel")
-            .chunk("lo"),
-        _ => Answer::status(404),
-    });
-    let mut rt = realm(&fake);
-    let result = run(
-        &mut rt,
-        &fake,
-        "const r = await fetch('http://api.test:8080/hello?q=1#frag', { headers: { 'X-Own': 'yes' } });
-         result = [r.status, r.statusText, r.headers.get('content-type'), r.headers.get('x-seen'), r.url, await r.text()];",
-    );
-    assert_eq!(
-        result,
-        r#"[201,"Created","text/x","1","http://api.test:8080/hello?q=1","hello"]"#
-    );
-    let requests = fake.requests();
-    assert_eq!(requests.len(), 1);
-    let request = &requests[0];
-    assert_eq!(request.method, "GET");
-    // The address as it goes on the wire: no fragment.
-    assert_eq!(request.url.as_str(), "http://api.test:8080/hello?q=1");
-    assert_eq!(header(request, "x-own"), Some("yes"));
-    // What `fetch` adds, which the transport does not.
-    assert_eq!(header(request, "accept"), Some("*/*"));
-    assert_eq!(
-        header(request, "accept-encoding"),
-        Some("gzip, deflate, br")
-    );
-    for left_to_the_transport in ["host", "connection", "transfer-encoding"] {
-        assert_eq!(header(request, left_to_the_transport), None);
-    }
-    assert_eq!(request.body, None);
-    assert_eq!(request.route, TransportRoute::Direct);
-    assert!(!request.lenient);
-    assert!(request.credentials);
-    assert_eq!(request.cache, CacheMode::Default);
-}
-
-#[test]
-fn a_request_body_goes_whole_with_its_length() {
-    let fake = Fake::new(|_| Answer::ok("posted"));
-    let mut rt = realm(&fake);
-    let result = run(
-        &mut rt,
-        &fake,
-        "const r = await fetch('http://api.test/post', { method: 'POST', body: 'payload', headers: { 'content-type': 'text/plain' } });
-         result = [r.status, await r.text()];",
-    );
-    assert_eq!(result, r#"[200,"posted"]"#);
-    let request = &fake.requests()[0];
-    assert_eq!(request.method, "POST");
-    assert_eq!(request.body.as_deref(), Some(b"payload".as_slice()));
-    assert_eq!(header(request, "content-length"), Some("7"));
-    assert_eq!(header(request, "content-type"), Some("text/plain"));
-}
 
 #[test]
 fn a_requests_cache_mode_and_credentials_go_with_it_and_a_web_page_is_lenient() {

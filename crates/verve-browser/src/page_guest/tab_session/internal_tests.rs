@@ -126,6 +126,46 @@ fn crossing_the_native_boundary_retires_and_recreates_the_web_guest() {
 }
 
 #[test]
+fn renderer_navigation_keeps_the_initiator_and_cannot_claim_a_direct_visit() {
+    let mut tab = TabSession::new_discarded(init("https://top.test/"));
+    let mut nav = None;
+    let mut reload = None;
+    let mut actions = Vec::new();
+    let source = page_source("https://frame.test/page", true);
+    tab.apply_event(
+        TabEvent::NavigateRequest {
+            url: "https://target.test/page".into(),
+            replace: true,
+            source: source.clone(),
+        },
+        &mut actions,
+        &mut nav,
+        &mut reload,
+    );
+    assert_eq!(nav.take().unwrap().2, source);
+    for origin in [
+        None,
+        Some("invalid".into()),
+        Some("https://site.test/private".into()),
+    ] {
+        tab.apply_event(
+            TabEvent::ReloadRequest {
+                source: RequestSource {
+                    origin,
+                    user_activated: true,
+                },
+            },
+            &mut actions,
+            &mut nav,
+            &mut reload,
+        );
+        let source = reload.take().unwrap();
+        assert_eq!(source.origin.as_deref(), Some("null"));
+        assert!(!source.user_activated);
+    }
+}
+
+#[test]
 fn guest_events_cannot_install_native_routes_in_the_session_or_history() {
     let mut tab = TabSession::new_discarded(init("https://site.test/"));
     let mut actions = Vec::new();
@@ -137,7 +177,7 @@ fn guest_events_cannot_install_native_routes_in_the_session_or_history() {
         TabEvent::NavigateRequest {
             url: raw.into(),
             replace: true,
-            user_activated: true,
+            source: page_source(tab.url(), true),
         },
         TabEvent::OpenTab {
             url: raw.into(),

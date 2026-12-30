@@ -21,7 +21,7 @@ use super::{
     Accessor, Kind, Method, WebIdlClass, handle_instance, handle_of, node_of, set, webidl_class,
 };
 use crate::Rect;
-use crate::dom::{Mutation, NodeId};
+use crate::dom::{Mutation, NodeId, NodeKind};
 use crate::state::{MutationOptions, ObservedTarget, ObserverRecord, Watch, shared};
 
 fn construct(
@@ -743,16 +743,27 @@ fn intersection_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>
             )
         })
         .unwrap_or_default();
-    let (bounds, thresholds) = intersection_config(context, object.as_ref())?;
+    let config = intersection_config(context, object.as_ref())?;
+    let bounds = config.bounds.unwrap_or_default();
     let mut out = Vec::new();
     for (index, (node, last_band)) in targets.into_iter().enumerate() {
         if !read_dom(context, |dom| dom.exists(node)) {
             continue;
         }
-        let rect = super::element::painted(context, node);
-        let connected = read_dom(context, |dom| dom.is_connected(node));
-        let overlap = rect.intersection(&bounds);
-        let intersecting = connected && overlap.is_some();
+        let eligible = config.bounds.is_some()
+            && read_dom(context, |dom| {
+                dom.is_connected(node)
+                    && config
+                        .document
+                        .is_none_or(|doc| dom.node_document(node) == doc)
+            });
+        let (rect, overlap) = if eligible {
+            let rect = super::element::painted(context, node);
+            (rect, rect.intersection(&bounds))
+        } else {
+            (Rect::default(), None)
+        };
+        let intersecting = overlap.is_some();
         let area = rect.width * rect.height;
         let shown = overlap.unwrap_or_default();
         let ratio = if !intersecting {
@@ -762,7 +773,7 @@ fn intersection_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>
         } else {
             1.
         };
-        let band = intersection_band(intersecting, ratio, &thresholds);
+        let band = intersection_band(intersecting, ratio, &config.thresholds);
         if last_band == Some(band) {
             continue;
         }
@@ -782,36 +793,62 @@ fn intersection_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>
     Ok(out)
 }
 
+struct IntersectionConfig {
+    document: Option<NodeId>,
+    bounds: Option<Rect>,
+    thresholds: Vec<f32>,
+}
+
+// Document 的观察范围是视口。对文档求后代盒子的并集会让屏幕外的
+// 分页标记也进入范围，导致列表在没有滚动时继续加载。
+fn document_viewport(context: &Context, document: NodeId) -> Option<Rect> {
+    let host = {
+        let state = shared(context);
+        let state = state.borrow();
+        if document == state.dom.document {
+            return Some(Rect::new(0., 0., state.env.width, state.env.height));
+        }
+        if !state.fully_active(document) {
+            return None;
+        }
+        state.dom.iframe_host(document)?
+    };
+    // 子文档与目标的布局都使用顶层视口坐标，取宿主的内容盒。
+    crate::Document::at(context)?.content_rect(host)
+}
+
 fn intersection_config(
     context: &mut Context,
     object: Option<&JsObject>,
-) -> JsResult<(Rect, Vec<f32>)> {
+) -> JsResult<IntersectionConfig> {
     let root = match object {
         Some(obj) => super::node_id(&obj.get(js_string!("root"), context)?),
         None => None,
     };
+    let document = root.filter(|&id| {
+        read_dom(context, |dom| {
+            matches!(dom.get(id).map(|n| &n.kind), Some(NodeKind::Document))
+        })
+    });
     let raw_bounds = match root {
-        Some(root) => super::element::painted(context, root),
-        None => {
-            let env = shared(context).borrow().env.clone();
-            Rect {
-                x: 0.,
-                y: 0.,
-                width: env.width,
-                height: env.height,
-            }
-        }
+        Some(id) if document.is_none() => Some(super::element::painted(context, id)),
+        Some(id) => document_viewport(context, id),
+        None => document_viewport(context, read_dom(context, |dom| dom.document)),
     };
     let margin_text = match object {
         Some(obj) => text_of(&obj.get(js_string!("rootMargin"), context)?, context)?,
         None => String::new(),
     };
-    let bounds = apply_root_margin(raw_bounds, &margin_text);
+    let bounds = raw_bounds.map(|rect| apply_root_margin(rect, &margin_text));
     let thresholds = match object {
         Some(obj) => read_thresholds(&obj.get(js_string!("thresholds"), context)?, context)?,
         None => vec![0.],
     };
-    Ok((bounds, thresholds))
+    Ok(IntersectionConfig {
+        document,
+        bounds,
+        thresholds,
+    })
 }
 
 fn apply_root_margin(bounds: Rect, margin: &str) -> Rect {

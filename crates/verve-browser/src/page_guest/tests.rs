@@ -6,6 +6,9 @@ use verve_layout::HeadlessMeasurer;
 
 use super::*;
 
+mod idle_sweep;
+mod navigation;
+
 #[cfg(feature = "jit")]
 use crate::sandbox::{
     TAB_JIT_MAX_COMPILED_FUNCS, TAB_JIT_MAX_LIVE_BYTES, TAB_JIT_MAX_TOTAL_BYTES, TAB_JIT_THRESHOLD,
@@ -668,108 +671,6 @@ fn freeze_events_hold_local_tasks_and_resume_the_document_tree() {
     assert!(log.contains("timer"));
     assert!(log.contains("message"));
     assert!(log.contains("frame"));
-}
-
-#[test]
-fn active_animation_sweep_also_handles_nearby_first_post_load_cleanup() {
-    let mut guest = headless_guest(true);
-    eval(&mut guest, "requestAnimationFrame(() => {}); 'pending'");
-    let now = Instant::now();
-    // 首次加载用了约 4.5 秒，活动页的第六秒与加载后第二秒只相隔半秒。
-    guest.lifecycle.load_finished_at = Some(now - Duration::from_millis(1500));
-    guest.lifecycle.last_sweep = now - Duration::from_secs(6);
-    let collections = guest.runtime.heap_stats().full_collections;
-    guest.maybe_idle_sweep(now);
-    assert!(guest.runtime.heap_stats().full_collections > collections);
-    assert_eq!(guest.lifecycle.post_load_stage, 1);
-    assert_eq!(
-        guest.periodic_sweep_due(now),
-        Some(Duration::from_millis(4500))
-    );
-    let collections = guest.runtime.heap_stats().full_collections;
-    guest.maybe_idle_sweep(now + Duration::from_millis(500));
-    assert_eq!(guest.runtime.heap_stats().full_collections, collections);
-    guest.maybe_idle_sweep(now + Duration::from_millis(4500));
-    assert_eq!(guest.lifecycle.post_load_stage, 2);
-    assert!(guest.runtime.heap_stats().full_collections > collections);
-}
-
-#[test]
-fn active_sweep_keeps_early_and_background_post_load_cleanup() {
-    for (visible, elapsed) in [(true, 500), (false, 1500)] {
-        let mut guest = headless_guest(true);
-        eval(&mut guest, "requestAnimationFrame(() => {}); 'pending'");
-        if !visible {
-            guest.set_tab_visibility(false, 1);
-        }
-        let now = Instant::now();
-        guest.lifecycle.load_finished_at = Some(now - Duration::from_millis(elapsed));
-        guest.lifecycle.last_sweep = now - Duration::from_secs(6);
-        let collections = guest.runtime.heap_stats().full_collections;
-        guest.maybe_idle_sweep(now);
-        assert!(guest.runtime.heap_stats().full_collections > collections);
-        assert_eq!(guest.lifecycle.post_load_stage, 0);
-        assert_eq!(
-            guest.periodic_sweep_due(now),
-            Some(Duration::from_millis(2000 - elapsed))
-        );
-    }
-}
-
-#[test]
-fn foreground_sweep_waits_for_wheel_quiet_without_starving() {
-    let mut guest = headless_guest(true);
-    eval(&mut guest, "requestAnimationFrame(() => {}); 'pending'");
-    let loaded = Instant::now();
-    let nominal = loaded + Duration::from_secs(2);
-    let maximum = nominal + Duration::from_secs(2);
-    guest.lifecycle.load_finished_at = Some(loaded);
-    guest.lifecycle.last_sweep = loaded;
-    guest.lifecycle.last_wheel = Some(nominal - Duration::from_millis(50));
-
-    let collections = guest.runtime.heap_stats().full_collections;
-    assert_eq!(
-        guest.periodic_sweep_due(nominal),
-        Some(Duration::from_millis(150))
-    );
-    guest.maybe_idle_sweep(nominal);
-    assert_eq!(guest.lifecycle.post_load_stage, 0);
-    assert_eq!(guest.runtime.heap_stats().full_collections, collections);
-    assert_eq!(
-        guest.periodic_sweep_due(nominal + Duration::from_millis(150)),
-        Some(Duration::ZERO)
-    );
-
-    let fresh_wheel = maximum - Duration::from_millis(20);
-    guest.lifecycle.last_wheel = Some(fresh_wheel);
-    assert_eq!(
-        guest.periodic_sweep_due(fresh_wheel),
-        Some(Duration::from_millis(20))
-    );
-    guest.maybe_idle_sweep(fresh_wheel);
-    assert_eq!(guest.lifecycle.post_load_stage, 0);
-    assert_eq!(guest.periodic_sweep_due(maximum), Some(Duration::ZERO));
-    guest.maybe_idle_sweep(maximum);
-    assert_eq!(guest.lifecycle.post_load_stage, 1);
-    assert!(guest.runtime.heap_stats().full_collections > collections);
-}
-
-#[test]
-fn hidden_sweeps_are_not_delayed_by_foreground_wheel_input() {
-    let mut guest = headless_guest(true);
-    eval(&mut guest, "requestAnimationFrame(() => {}); 'pending'");
-    let loaded = Instant::now();
-    let nominal = loaded + Duration::from_secs(2);
-    guest.lifecycle.load_finished_at = Some(loaded);
-    guest.lifecycle.last_sweep = loaded;
-    guest.lifecycle.last_wheel = Some(nominal);
-    assert_eq!(
-        guest.periodic_sweep_due(nominal),
-        Some(Duration::from_millis(200))
-    );
-
-    guest.set_tab_visibility(false, 1);
-    assert_eq!(guest.periodic_sweep_due(nominal), Some(Duration::ZERO));
 }
 
 #[test]

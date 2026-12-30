@@ -322,7 +322,8 @@ fn holds_load(state: &State, doc: NodeId) -> bool {
     let load = &state.load;
     let ours = |node: NodeId| state.dom.node_document(node) == doc;
     load.scripts.iter().any(|script| script.home == doc)
-        || (load.waiting.values()).any(|wait| wait.holds_load() && wait.node().is_some_and(ours))
+        || (load.waiting.values())
+            .any(|wait| wait.node().is_some_and(ours) && wait.holds_load(&state.images))
         || (load.frame_parses.values()).any(|parse| ours(parse.iframe))
 }
 

@@ -49,6 +49,78 @@ fn a_module_graph_loads_from_the_hosts_addresses() {
 }
 
 #[test]
+fn module_callback_keeps_the_receivers_this_inside_a_block_arrow() {
+    let mut rt = realm(&[(
+        "https://example.test/start.js",
+        r#"class Registry {
+               install(callback) { callback.call(this) }
+               add(key) { globalThis.out = key }
+           }
+           new Registry().install(function () {
+               ['item'].forEach(name => {
+                   const key = 'loaded-' + name;
+                   this.add(key);
+               });
+           });"#,
+    )]);
+    rt.set_web_modules(true);
+    import(&mut rt, "https://example.test/start.js");
+    assert_eq!(global(&mut rt, "out"), "loaded-item");
+}
+
+#[test]
+fn web_import_meta_resolve_never_reads_module_sources() {
+    let mut rt = Runtime::new();
+    rt.set_web_modules(true);
+    rt.set_local_modules(false);
+    let reads = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let observed = Rc::clone(&reads);
+    rt.set_module_source(Some(Rc::new(move |url| {
+        observed.borrow_mut().push(url.to_string());
+        (url.as_str() == "https://example.test/pkg/main.js").then(|| {
+            Rc::from(
+                r#"const resolve = import.meta.resolve;
+                   function test(name) {
+                     try { return resolve(name) } catch (e) { return e.name }
+                   }
+                   globalThis.out = [
+                     test('./missing.js?v=2#x'), test('asset'), test('unknown'),
+                     test('blocked'), test('file:///private.js')
+                   ].join('|');"#,
+            )
+        })
+    })));
+    let base = Url::parse("https://example.test/").unwrap();
+    rt.set_import_map(Some(
+        ImportMap::parse(
+            r#"{"imports":{"asset":"./other.js","blocked":null},
+                "scopes":{"./pkg/":{"asset":"https://static.example.test/asset.js"}}}"#,
+            &base,
+        )
+        .unwrap(),
+    ));
+    import(&mut rt, "https://example.test/pkg/main.js");
+    assert_eq!(
+        global(&mut rt, "out"),
+        "https://example.test/pkg/missing.js?v=2#x|https://static.example.test/asset.js|TypeError|TypeError|TypeError"
+    );
+    assert!(reads.borrow().iter().all(|url| url.ends_with("/main.js")));
+}
+
+#[test]
+fn web_import_meta_resolve_does_not_grant_loading_without_a_host() {
+    let mut rt = Runtime::new();
+    rt.set_web_modules(true);
+    import(
+        &mut rt,
+        "data:text/javascript,globalThis.url=import.meta.resolve('https://example.test/unused.js');\
+         import(globalThis.url).catch(e=>globalThis.failed=e.name);",
+    );
+    assert_eq!(global(&mut rt, "url"), "https://example.test/unused.js");
+    assert_eq!(global(&mut rt, "failed"), "TypeError");
+}
+
+#[test]
 fn a_dynamic_import_resolves_against_the_importing_module() {
     let mut rt = realm(&[
         (

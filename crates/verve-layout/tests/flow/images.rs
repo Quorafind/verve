@@ -370,6 +370,60 @@ fn a_use_of_a_symbol_outside_the_drawing_is_copied_in() {
 }
 
 #[test]
+fn svg_symbol_instances_inherit_current_color() {
+    on_page(|| check_symbol_colors("currentColor"));
+}
+
+#[test]
+fn svg_symbol_instances_inherit_lowercase_currentcolor() {
+    on_page(|| check_symbol_colors("currentcolor"));
+}
+
+fn check_symbol_colors(fill: &str) {
+    let page = page(&format!(
+        r##"<style>
+              span {{ display:flex }}
+              .svg-icon {{ display:flex; position:relative; fill:{fill} }}
+              use {{ display:block }}
+            </style>
+            <svg style="display:none"><symbol id="tile" viewBox="0 0 10 10">
+              <path d="M0 0H10V10H0Z"/>
+            </symbol></svg>
+            <span style="color:#32c3c3"><svg class="svg-icon" width="10" height="10"><use href="#tile" width="10" height="10"/></svg></span>
+            <span style="color:blue"><svg class="svg-icon" width="10" height="10"><use href="#tile" width="10" height="10"/></svg></span>"##
+    ));
+    let list = page.list();
+    // 按绘制顺序查找实例，避免依赖矢量资源表的存储顺序。
+    let mut pixels = Vec::new();
+    for item in list.items.iter() {
+        if let PaintItem::Image { image, .. } = item {
+            let vector = list.vectors.iter().find(|v| v.key == *image).expect("SVG");
+            pixels.push(first_pixel(std::str::from_utf8(&vector.source).unwrap()));
+        }
+    }
+    assert_eq!(pixels, [[195, 195, 50, 255], [255, 0, 0, 255]], "{fill}");
+}
+
+#[test]
+fn svg_paint_keywords_preserve_fragment_names() {
+    on_page(|| {
+        let page = page(
+            r##"<svg width="10" height="10" style="color:lime">
+                  <defs><linearGradient id="currentcolor"><stop stop-color="red"/></linearGradient></defs>
+                  <rect width="10" height="10" fill="url(#currentcolor)"/>
+                  <path d="M1 0V10" fill="CURRENTCOLOR" style="stroke:CuRrEnTcOlOr;stroke-width:2"/>
+                </svg>"##,
+        );
+        let text = vector_text(&page);
+        assert!(text.contains(r#"id="currentcolor""#), "{text}");
+        assert!(text.contains("url(#currentcolor)"), "{text}");
+        assert!(text.contains(r#"fill="currentColor""#), "{text}");
+        assert!(text.contains("stroke:currentColor;"), "{text}");
+        assert_eq!(first_pixel(&text), [0, 255, 0, 255], "{text}");
+    });
+}
+
+#[test]
 fn attributes_without_a_namespace_or_a_valid_name_do_not_blank_the_drawing() {
     on_page(|| {
         let page = page(

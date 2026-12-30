@@ -307,7 +307,7 @@ fn attributes(snapshot: &Snapshot, id: NodeId, size: Option<[f32; 2]>, out: &mut
             has_id = true;
             out.ids.insert(value.clone(), id);
         }
-        pair(&key, &value, &mut out.text);
+        pair(&key, svg_paint_value(&key_lower, &value), &mut out.text);
     }
     if let Some(matrix) = css_xform {
         match attr_xform.filter(|_| !overrides_xform) {
@@ -428,10 +428,24 @@ fn computed(snapshot: &Snapshot, id: NodeId, root: bool) -> String {
     style
 }
 
+// CSS 关键字不区分大小写，但 usvg 只识别 currentColor。保留实例绑定，
+// 仅规范完整的颜色关键字，避免改写 url(#currentcolor) 等引用。
+fn svg_paint_value<'a>(property: &str, value: &'a str) -> &'a str {
+    if matches!(
+        property,
+        "fill" | "stroke" | "color" | "stop-color" | "flood-color" | "lighting-color"
+    ) && value.trim_ascii().eq_ignore_ascii_case("currentColor")
+    {
+        "currentColor"
+    } else {
+        value
+    }
+}
+
 fn declare(style: &mut String, property: &str, value: &str) {
     style.push_str(property);
     style.push(':');
-    style.push_str(value);
+    style.push_str(svg_paint_value(property, value));
     style.push(';');
 }
 

@@ -45,10 +45,19 @@ pub(crate) enum PreloadEntry {
 }
 
 impl PreloadEntry {
-    /// Whether any real consumer waiting on this preload must delay `window.onload`.
-    pub(super) fn holds_load(&self) -> bool {
+    /// 仍须交付的预加载不能在文档完成时清空。图片请求还可能在滚动后被复用。
+    pub(super) fn keep_after_load(&self, destination: Destination) -> bool {
         match self {
-            Self::Fetching(waiters) => waiters.iter().any(Wait::holds_load),
+            Self::Fetching(waiters) => !waiters.is_empty() || destination == Destination::Image,
+            Self::Sheets { waiters, .. } => !waiters.is_empty(),
+            Self::Done(_) => false,
+        }
+    }
+
+    /// Whether any real consumer waiting on this preload must delay `window.onload`.
+    pub(super) fn holds_load(&self, images: &crate::canvas::ImageStore) -> bool {
+        match self {
+            Self::Fetching(waiters) => waiters.iter().any(|wait| wait.holds_load(images)),
             Self::Sheets { .. } => true,
             Self::Done(_) => false,
         }
@@ -536,7 +545,7 @@ fn register_candidates(doc: &Document, candidates: Vec<Candidate>) -> Vec<(Candi
             Destination::Module => state.load.mods.contains_key(&key.url),
             Destination::Image => {
                 state.images.has(&key.url)
-                    || state.images.loading.contains(&key.url)
+                    || state.images.loading.contains_key(&key.url)
                     || state.images.failed.contains(&key.url)
             }
             _ => false,

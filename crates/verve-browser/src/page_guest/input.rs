@@ -3,9 +3,7 @@
 use std::time::{Duration, Instant};
 
 use verve_dom::{LoadEvent, Request};
-use verve_page::{
-    DragInput, PageInput, PointerKind, dispatch_person_input, live_node, pump_media, split_scrolls,
-};
+use verve_page::{DragInput, PageInput, PointerKind, dispatch_person_input, live_node, pump_media};
 
 use super::{TabEvent, WebPageGuest};
 use crate::url_bar::error_page_html;
@@ -302,25 +300,24 @@ impl WebPageGuest {
     }
 
     pub(super) fn collect_requests(&mut self) {
-        let (scrolls, rest) = split_scrolls(self.document.take_requests());
-        let user_activated = self.document.has_user_activation();
-        for req in rest {
+        let mut scrolls = Vec::new();
+        // 同一批请求可能跨越不同的用户操作，逐条使用发起时的快照。
+        for (req, source) in self.document.take_requests_with_sources() {
             match req {
+                Request::Scroll(scroll) => scrolls.push(scroll),
                 Request::Preview { url } => self.pending_events.push(TabEvent::Peek { url }),
                 Request::Navigate { url, replace } => {
                     self.pending_events.push(TabEvent::NavigateRequest {
                         url,
                         replace,
-                        user_activated,
+                        source,
                     });
                 }
-                Request::Reload => self
-                    .pending_events
-                    .push(TabEvent::ReloadRequest { user_activated }),
+                Request::Reload => self.pending_events.push(TabEvent::ReloadRequest { source }),
                 Request::Open { url, .. } => {
                     self.pending_events.push(TabEvent::OpenTab {
                         url,
-                        user_activated,
+                        user_activated: source.user_activated,
                     });
                 }
                 Request::WriteClipboard {

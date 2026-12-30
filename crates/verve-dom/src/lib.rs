@@ -91,6 +91,7 @@ use std::rc::Rc;
 use crate::fxhash::FxHashSet;
 
 use boa_engine::{Context, JsValue};
+use verve::browser_net::RequestSource;
 
 pub use clipboard::ClipboardData;
 pub use controls::file_input::FileRequest;
@@ -229,30 +230,37 @@ impl Document {
 
     /// What scripts asked of the window since this was last asked.
     pub fn take_requests(&self) -> Vec<Request> {
-        let mut state = self.state.borrow_mut();
-        let mut requests = std::mem::take(&mut state.requests);
-        if state.load.active {
-            // The pictures and fonts of a page that loads are the loader's: the next pump asks
-            // for them. Handed to the embedder here they would never be fetched.
-            let (loads, rest): (Vec<_>, Vec<_>) =
-                requests.into_iter().partition(load::is_load_request);
-            state.requests = loads;
-            requests = rest;
-        }
-        requests.retain(|request| {
-            if let Request::Submit(form) = request {
+        self.take_requests_as(|(request, _)| request)
+    }
+
+    /// 取出与 [`Self::take_requests`] 相同的一批请求，并附带发起时的来源。
+    /// 未提供来源的请求使用 [`RequestSource::default`]。两个接口消费同一队列。
+    pub fn take_requests_with_sources(&self) -> Vec<(Request, RequestSource)> {
+        self.take_requests_as(std::convert::identity)
+    }
+
+    fn take_requests_as<T>(&self, project: impl FnMut((Request, RequestSource)) -> T) -> Vec<T> {
+        let state = &mut *self.state.borrow_mut();
+        let loading = state.load.active;
+        // 加载器接手的图片和字体留在原队列中，等下一次 pump_loads。
+        state
+            .requests
+            .extract_if(|request| !loading || !load::is_load_request(request))
+            .filter(|(request, _)| {
+                let Request::Submit(form) = request else {
+                    return true;
+                };
                 if !state.dom.exists(*form) {
                     return false;
                 }
                 let action = state.dom.get_attr(*form, "action").unwrap_or_default();
-                return state
+                state
                     .url
                     .join(&action)
-                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
-            }
-            true
-        });
-        requests
+                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            })
+            .map(project)
+            .collect()
     }
 
     /// Whether `node` has a listener for any of `kinds` (`click`, `pointerdown`…): what makes a
@@ -435,6 +443,7 @@ impl Document {
     /// that reports boxes does it with them; a page whose layout is the provider's does it
     /// itself, after each turn.
     pub fn deliver_layout(&self, runtime: &mut verve::Runtime) {
+        self.resume_lazy_images();
         let context = runtime.context();
         if bind::observers::watching_layout(context)
             && let Err(error) = bind::observers::deliver_layout(context)

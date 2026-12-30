@@ -1514,6 +1514,10 @@ impl Heap {
         run_finalizers(&dead);
 
         let evac = self.evacuate_and_relocate_full(&mut work, root_visitor);
+        #[cfg(test)]
+        if evac.moved_objects != 0 {
+            crate::moving::assert_marked_bytes(&self.immix, &work.live_immix);
+        }
 
         self.immix.sweep(self.config.max_pooled_blocks);
         self.immix.trim_free_pool(self.config.max_pooled_blocks);
@@ -1577,7 +1581,9 @@ impl Heap {
         work: &mut MarkWork,
         root_visitor: Option<&Visitor>,
     ) -> EvacSummary {
-        let candidates = select_full_candidates(&self.immix, &work.live_immix, self.move_all());
+        #[cfg(test)]
+        crate::moving::assert_marked_bytes(&self.immix, &work.live_immix);
+        let candidates = select_full_candidates(&self.immix, self.move_all());
         let owner_slab = self.global_slab.owner_ptr();
         let summary = evacuate_immix_cells(
             &mut self.immix,

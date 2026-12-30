@@ -538,18 +538,19 @@ impl Scope {
     /// `super` or `new.target`, matching ECMAScript `Contains(Super | NewTarget)` boundaries.
     #[inline]
     pub(crate) fn mark_super_or_new_target_in_enclosing_function_scope(&self) {
-        let mut current = self;
-        loop {
-            if current.is_function() && !current.inner.arrow.get() {
-                current.inner.has_super_or_new_target.0.set(true);
-                return;
-            }
-            if let Some(outer) = &current.inner.outer {
-                current = outer;
-            } else {
-                return;
-            }
+        if let Some(scope) = self.nearest_non_arrow_function() {
+            scope.inner.has_super_or_new_target.0.set(true);
         }
+    }
+
+    // 预解析块体箭头时还没有箭头自己的作用域，当前层就可能是绑定 this 的
+    // 普通函数。完整解析时则从箭头内部开始，两条路径都只跳过箭头和块作用域。
+    fn nearest_non_arrow_function(&self) -> Option<&Self> {
+        let mut current = self;
+        while !current.is_function() || current.inner.arrow.get() {
+            current = current.inner.outer.as_ref()?;
+        }
+        Some(current)
     }
 
     /// Escape enclosing function environment's `this`.
@@ -557,22 +558,8 @@ impl Scope {
     /// The function whose `this` it is: past every arrow function on the way, which has none
     /// of its own — so `this` in an arrow within an arrow keeps the method's.
     pub fn escape_this_in_enclosing_function_scope(&self) {
-        let mut current = self;
-        let mut crossed_function_border = false;
-
-        loop {
-            if crossed_function_border && current.is_function() && !current.inner.arrow.get() {
-                current.inner.this_escaped.set(true);
-                return;
-            }
-            if let Some(outer) = &current.inner.outer {
-                if current.is_function() {
-                    crossed_function_border = true;
-                }
-                current = outer;
-            } else {
-                return;
-            }
+        if let Some(scope) = self.nearest_non_arrow_function() {
+            scope.inner.this_escaped.set(true);
         }
     }
 

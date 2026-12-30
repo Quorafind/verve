@@ -31,8 +31,11 @@ use crate::streams::{
 
 mod form_data;
 mod guard;
+mod request;
 use form_data::{FORM_DATA_METHODS, FormData, construct_form_data, multipart, parse_form};
 pub use guard::forbidden_request_header;
+use request::construct_request;
+pub(crate) use request::{RequestSender, make_request_object};
 mod wire;
 use guard::Guard;
 
@@ -1009,22 +1012,6 @@ fn normalize_method(method: &str) -> JsResult<String> {
     Ok(method.to_owned())
 }
 
-fn construct_request(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let proto = classes(context)?.request_proto.to_js_object();
-    let proto = prototype_for(this, "Request", proto, context)?;
-    Ok(construct_request_with_proto(context, proto, &arg(args, 0), &arg(args, 1), false)?.into())
-}
-
-pub(super) fn make_request_object(
-    context: &mut Context,
-    input: &JsValue,
-    init: &JsValue,
-    allow_credentials: bool,
-) -> JsResult<JsObject> {
-    let proto = classes(context)?.request_proto.to_js_object();
-    construct_request_with_proto(context, proto, input, init, allow_credentials)
-}
-
 fn check_enum(name: &str, value: &str, allowed: &[&str]) -> JsResult<()> {
     if allowed.contains(&value) {
         Ok(())
@@ -1040,7 +1027,7 @@ fn construct_request_with_proto(
     proto: JsObject,
     input: &JsValue,
     init: &JsValue,
-    allow_credentials: bool,
+    sender: RequestSender,
 ) -> JsResult<JsObject> {
     let field = |name: &str, cx: &mut Context| -> JsResult<Option<String>> {
         let value = get(init, name, cx)?;
@@ -1082,7 +1069,7 @@ fn construct_request_with_proto(
             let text = text_of(input, context)?;
             let url = crate::native::construct_global(context, "URL", &[js_text(&text)])
                 .map_err(|_| type_error(format!("Failed to parse URL from {text}")))?;
-            if !allow_credentials
+            if sender != RequestSender::XmlHttpRequest
                 && (!text_of(&url.get(js_string!("username"), context)?, context)?.is_empty()
                     || !text_of(&url.get(js_string!("password"), context)?, context)?.is_empty())
             {
@@ -1246,7 +1233,11 @@ fn construct_request_with_proto(
     {
         headers.push(("content-type".into(), kind));
     }
-    let guard = Guard::of_request(&fields.mode, context);
+    let guard = if sender == RequestSender::Host {
+        Guard::None
+    } else {
+        Guard::of_request(&fields.mode, context)
+    };
     let headers = new_headers(context, guard::filled(guard, headers), guard)?;
     with_headers(&headers, |h| h.spelled = spelled);
     let data = Request {

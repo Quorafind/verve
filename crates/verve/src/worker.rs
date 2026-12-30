@@ -14,7 +14,10 @@
 //! host set [`crate::Runtime::set_worker_host`], an address of the page's own origin that the
 //! host fetches (`app://`, `https://`).
 
+mod grant;
 pub(crate) mod scope;
+
+use grant::{apply_grant_network, grant_of};
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -59,18 +62,6 @@ pub(crate) struct Port {
 }
 
 // ─── The worker's own realm ─────────────────────────────────────────────────────────────────
-
-fn apply_grant_network(runtime: &mut Runtime, grant: &Grant) {
-    runtime.set_permissions(grant.permissions.clone());
-    runtime.set_cookie_jar(grant.cookie_jar.clone());
-    runtime.set_transport(grant.transport.clone());
-    runtime.set_request_filter(grant.filter.clone());
-    #[cfg(feature = "native-http")]
-    for pem in &grant.trusted {
-        let _ = runtime.add_trusted_certificates(pem);
-    }
-    crate::network::set_realm_proxy(runtime.context(), grant.proxy.clone());
-}
 
 /// A runtime made a worker's: `self`, `postMessage`, `close`, the `message` listeners.
 fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
@@ -339,6 +330,9 @@ const WORKER_STACK: usize = 16 * 1024 * 1024;
 #[derive(Clone)]
 struct Grant {
     bindings: crate::node::Bindings,
+    navigator: crate::navigator::Identity,
+    web_page: bool,
+    secure_creator: bool,
     permissions: crate::Permissions,
     #[cfg(feature = "code-cache")]
     code_cache_protection: crate::code_cache::Protection,
@@ -482,6 +476,7 @@ impl Fetcher {
             let u = js_text(url.as_str());
             let mut how = InternalFetch::of_realm(cx);
             how.resource_type = crate::browser_net::ResourceType::Script;
+            how.initiator = self.page_origin.clone();
             let p = fetch_internal(cx, &u, &JsValue::undefined(), how);
             when(cx, p.into(), slot.clone(), on_fetch_res, set_fetch_err)
                 .map_err(|e| e.to_string())?;
@@ -675,6 +670,7 @@ fn worker_thread(
         }
     }
     let setup = grant.setup;
+    let secure_creator = grant.secure_creator;
     let mut runtime = match worker_runtime(&name, grant) {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -726,6 +722,10 @@ fn worker_thread(
         && let Err(e) = setup(&mut runtime, base.as_ref())
     {
         let _ = out.send(FromWorker::Console(Level::Error, format!("[worker] {e}")));
+    }
+    // blob: 和 data: 等本地地址同样受创建者的上下文限制，嵌套 Worker 继续继承。
+    if !secure_creator {
+        runtime.set_secure_context_check(|_| false);
     }
     if module {
         install_worker_module_source(&mut runtime, &url, &script, Rc::clone(&fetcher));
@@ -1094,47 +1094,6 @@ fn not_a_script(url: &str) -> JsError {
     type_error(format!(
         "Worker: '{url}' is not a script here — a blob: or data: address is"
     ))
-}
-
-/// What the page grants the workers it starts, as its embedder set it.
-fn grant_of(context: &Context) -> Grant {
-    let state = shared(context);
-    let network = state.network.borrow();
-    // The network is what the embedder granted workers; the disk and workers are the page's
-    // own, so a worker is no way around them — and a worker without Node has no disk at all,
-    // whatever the page's realm keeps for its preload.
-    let node = state.bindings.process.is_some() && state.workers_node.get();
-    let disk = |access: &crate::FsAccess| {
-        if node {
-            access.clone()
-        } else {
-            crate::FsAccess::Only(Vec::new())
-        }
-    };
-    Grant {
-        bindings: state.bindings,
-        permissions: crate::Permissions {
-            fs_read: disk(&network.permissions.fs_read),
-            fs_write: disk(&network.permissions.fs_write),
-            worker: network.permissions.worker,
-            addon: node && network.permissions.addon,
-            ..network.worker_permissions.clone()
-        },
-        node,
-        // A worker is as local as its page, and a page that never said is not.
-        local_refused: state.esm.refuses_local() || (!node && !state.esm.local_stated()),
-        #[cfg(feature = "code-cache")]
-        code_cache_protection: state.code_cache_protection.borrow().clone(),
-        setup: state.worker_setup.get(),
-        cookie_jar: state.browser.borrow().jar.clone(),
-        transport: state.browser.borrow().transport.clone(),
-        filter: state.browser.borrow().filter.clone(),
-        blobs: state.blobs.borrow().clone(),
-        broadcast: state.broadcast.borrow().clone(),
-        #[cfg(feature = "native-http")]
-        trusted: network.trusted.clone(),
-        proxy: network.proxy.clone(),
-    }
 }
 
 /// The `Worker` object the page holds: listener lists, `onmessage`, `onerror` and its id.

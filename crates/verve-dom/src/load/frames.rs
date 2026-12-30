@@ -13,7 +13,7 @@ use boa_engine::Context;
 use encoding_rs::{Encoding, UTF_8};
 use url::Url;
 
-use super::{Destination, LoadResult, Wait, net};
+use super::{LoadResult, net};
 use crate::charset::{read_document, read_text, read_xml};
 use crate::dom::NodeId;
 use crate::state::{State, shared};
@@ -464,7 +464,10 @@ pub(crate) fn navigate(context: &mut Context, iframe: NodeId) {
                 .frame_navigated(iframe, doc, "about:blank", 200);
             arrived_at(context, iframe, doc, about("blank"));
         }
-        Target::Fetch(url, navigation) => fetch(context, iframe, url, navigation),
+        // src 由承载 iframe 元素的父文档发起。
+        Target::Fetch(url, navigation) => {
+            net::start_frame(context, url, (iframe, navigation), iframe, false);
+        }
     }
 }
 
@@ -533,8 +536,20 @@ fn javascript_url(
     Ok(boa_engine::JsValue::undefined())
 }
 
-/// Sends `iframe` to `url`, as a link in its document does.
+/// Location 赋值来自当前执行脚本的文档，它也可能通过 WindowProxy 导航其他帧。
 pub(crate) fn go(context: &mut Context, iframe: NodeId, url: Url) {
+    let client = crate::bind::frames::window_document(context);
+    go_from(context, iframe, url, client, false);
+}
+
+/// 链接即使以父帧为目标，发起方也始终是链接所在的文档。
+pub(crate) fn go_from(
+    context: &mut Context,
+    iframe: NodeId,
+    url: Url,
+    client: NodeId,
+    user_activated: bool,
+) {
     let navigation = {
         let state = shared(context);
         let mut state = state.borrow_mut();
@@ -543,16 +558,7 @@ pub(crate) fn go(context: &mut Context, iframe: NodeId, url: Url) {
         }
         state.load.frames.begin(iframe)
     };
-    fetch(context, iframe, url, navigation);
-}
-
-fn fetch(context: &mut Context, iframe: NodeId, url: Url, navigation: u64) {
-    net::start(
-        context,
-        url,
-        Destination::Frame,
-        Wait::Frame(iframe, navigation),
-    );
+    net::start_frame(context, url, (iframe, navigation), client, user_activated);
 }
 
 /// `iframe` shows a document other than one fetched for it (its `srcdoc`, a `blob:`): what was

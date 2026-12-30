@@ -232,6 +232,50 @@ fn resize_observer_keeps_registration_order_across_sparse_changes_and_reobserve(
 }
 
 #[test]
+fn document_root_tracks_the_viewport_instead_of_all_descendant_boxes() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            viewport: (800., 600.),
+            ..Options::default()
+        });
+        page.eval(
+            r#"
+            document.body.innerHTML = '<main></main><div id="end"></div>';
+            const end = document.getElementById('end');
+            const hits = [[], []];
+            const observers = [document, null].map((root, index) => {
+                const io = new IntersectionObserver(([e]) => {
+                    const b = e.rootBounds;
+                    hits[index].push([e.isIntersecting, b.y, b.width, b.height].join('/'));
+                }, { root, rootMargin: '0px 0px 600px 0px' });
+                io.observe(end);
+                return io;
+            });
+            "#,
+        );
+        let body = page.find("main");
+        let end = page.find("#end");
+        // 未滚动时不能把页尾当成可见。滚动到预取区再移出时各通知一次。
+        for offset in [0., 3801., 3802., 0.] {
+            page.document.set_layout(
+                &mut page.runtime,
+                [
+                    (body, Rect::new(0., -offset, 800., 5000.)),
+                    (end, Rect::new(0., 5000. - offset, 800., 10.)),
+                ],
+            );
+        }
+        assert_eq!(page.eval("observers[0].root === document"), "true");
+        assert_eq!(
+            page.eval("hits[0].join(',')"),
+            "false/0/800/1200,true/0/800/1200,false/0/800/1200"
+        );
+        assert_eq!(page.eval("hits[0].join() === hits[1].join()"), "true");
+        assert_eq!(page.console(), "");
+    });
+}
+
+#[test]
 fn intersection_sampling_tracks_targets_shifted_by_a_reentrant_getter() {
     on_page(|| {
         let mut page = Page::new(Options {

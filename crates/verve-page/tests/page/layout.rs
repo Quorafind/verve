@@ -242,6 +242,82 @@ fn a_box_made_to_scroll_and_back_is_as_far_to_scroll_as_a_new_one() {
 }
 
 #[test]
+fn document_intersections_follow_the_viewport_when_the_list_grows_and_scrolls() {
+    on_page(|| {
+        let (mut runtime, document, _layout) = setup(
+            r#"<!doctype html>
+            <style>body { margin: 0 } #items { height: 5000px } #end { height: 10px }</style>
+            <div id="items"></div><div id="end"></div>"#,
+        );
+        eval_text(
+            &mut runtime,
+            r#"
+            const hits = [];
+            const io = new IntersectionObserver(([e]) => {
+                hits.push([e.isIntersecting, e.rootBounds.height].join('/'));
+            }, {root: document, rootMargin: '0px 0px 600px 0px'});
+            io.observe(document.getElementById('end'));
+            "#,
+        );
+        document.deliver_layout(&mut runtime);
+        assert_eq!(eval_text(&mut runtime, "hits.join()"), "false/900");
+        eval_text(&mut runtime, "window.scrollTo(0, 4200)");
+        document.deliver_layout(&mut runtime);
+        assert_eq!(eval_text(&mut runtime, "hits.join()"), "false/900,true/900");
+        eval_text(
+            &mut runtime,
+            "document.getElementById('items').style.height = '9000px'",
+        );
+        document.deliver_layout(&mut runtime);
+        assert_eq!(
+            eval_text(&mut runtime, "hits.join()"),
+            "false/900,true/900,false/900"
+        );
+    });
+}
+
+#[test]
+fn frame_document_intersections_use_the_host_content_box() {
+    on_page(|| {
+        let (mut runtime, document, _layout) = setup(
+            r#"<!doctype html>
+            <style>
+              body { margin: 0 }
+              iframe { display: block; width: 200px; height: 100px; border: 3px solid }
+            </style>
+            <iframe id="frame"></iframe>"#,
+        );
+        eval_text(
+            &mut runtime,
+            r#"
+            const frame = document.getElementById('frame'), child = frame.contentDocument;
+            child.body.innerHTML = '<div style="height: 160px"></div><div id="end" style="height: 10px"></div>';
+            const hits = [];
+            const io = new IntersectionObserver(entries => {
+                for (const e of entries) {
+                    const box = e.rootBounds;
+                    hits.push([e.target.id, e.isIntersecting, box.width, box.height].join('/'));
+                }
+            }, {root: child});
+            io.observe(child.getElementById('end'));
+            io.observe(frame);
+            "#,
+        );
+        document.deliver_layout(&mut runtime);
+        assert_eq!(
+            eval_text(&mut runtime, "hits.join()"),
+            "end/false/200/100,frame/false/200/100"
+        );
+        eval_text(&mut runtime, "frame.style.height = '220px'");
+        document.deliver_layout(&mut runtime);
+        assert_eq!(
+            eval_text(&mut runtime, "hits.slice(2).join()"),
+            "end/true/200/220"
+        );
+    });
+}
+
+#[test]
 fn the_units_of_a_frame_are_of_its_own_viewport() {
     on_page(|| {
         let (mut runtime, _document, _layout) = setup(
@@ -527,4 +603,186 @@ fn viewport_resize_flushes_nested_container_queries_after_flex_sizing() {
             assert!(missed.is_empty(), "viewport {width}: {missed:?}");
         }
     });
+}
+
+mod lazy_images {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+    use verve_dom::{Destination, LoadRequest, LoadResult, Loader};
+
+    #[derive(Clone, Default)]
+    struct Images(Rc<RefCell<Vec<String>>>);
+
+    impl Loader for Images {
+        fn handles(&self, scheme: &str) -> bool {
+            scheme == "http"
+        }
+
+        fn fetch(&self, request: LoadRequest, done: Box<dyn FnOnce(LoadResult)>) {
+            if request.destination == Destination::Image {
+                self.0.borrow_mut().push(request.url.path().to_owned());
+            }
+            done(LoadResult {
+                status: 200,
+                url: request.url,
+                mime: Some("image/svg+xml".into()),
+                headers: Vec::new(),
+                body: Ok(
+                    br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"/>"#.to_vec(),
+                ),
+            });
+        }
+    }
+
+    fn open(html: &str) -> (Runtime, Document, PageLayout, Images) {
+        let mut runtime = Runtime::new();
+        let images = Images::default();
+        let doc = verve_dom::install(
+            &mut runtime,
+            Options {
+                viewport: (400., 300.),
+                loader: Some(Box::new(images.clone())),
+                ..Options::default()
+            },
+        )
+        .expect("DOM");
+        let layout = PageLayout::install(&doc, Arc::new(HeadlessMeasurer));
+        doc.load_html(&mut runtime, "http://page.test/", html);
+        (runtime, doc, layout, images)
+    }
+
+    fn requests(doc: &Document, runtime: &mut Runtime, images: &Images) -> Vec<String> {
+        // 再走一轮布局，检查重复通知不会再次发起同一请求。
+        for _ in 0..2 {
+            doc.ensure_layout();
+            doc.deliver_layout(runtime);
+            doc.pump_loads(runtime);
+        }
+        images.0.take()
+    }
+
+    const LIST: &str = r#"<!doctype html>
+        <style>body{margin:0} img{display:block;width:20px;height:20px}</style>
+        <img loading="lazy" src="/near.svg">
+        <div style="height:6000px"></div>
+        <img id="far" loading="lazy" src="/far.svg">"#;
+
+    #[test]
+    fn scroll_starts_only_the_newly_visible_image_once() {
+        on_page(|| {
+            let (mut runtime, doc, layout, images) = open(LIST);
+            assert_eq!(requests(&doc, &mut runtime, &images), ["/near.svg"]);
+            layout.wheel(&mut runtime, &doc, [40., 40.], [0., 6000.]);
+            assert_eq!(requests(&doc, &mut runtime, &images), ["/far.svg"]);
+            layout.wheel(&mut runtime, &doc, [40., 40.], [0., -6000.]);
+            layout.wheel(&mut runtime, &doc, [40., 40.], [0., 6000.]);
+            assert!(requests(&doc, &mut runtime, &images).is_empty());
+        });
+    }
+
+    #[test]
+    fn resizing_uses_the_latest_source_and_skips_removed_nodes() {
+        on_page(|| {
+            let html = format!(r#"{LIST}<img id="gone" loading="lazy" src="/gone.svg">"#);
+            let (mut runtime, doc, _layout, images) = open(&html);
+            assert_eq!(requests(&doc, &mut runtime, &images), ["/near.svg"]);
+            eval_text(
+                &mut runtime,
+                "document.getElementById('gone').remove(); document.getElementById('far').src='/new.svg'",
+            );
+            assert!(requests(&doc, &mut runtime, &images).is_empty());
+            doc.set_viewport(&mut runtime, 400., 6400.);
+            assert_eq!(requests(&doc, &mut runtime, &images), ["/new.svg"]);
+        });
+    }
+
+    #[test]
+    fn eager_starts_an_unchanged_source_while_still_offscreen() {
+        on_page(|| {
+            let (mut runtime, doc, _layout, images) = open(LIST);
+            assert_eq!(requests(&doc, &mut runtime, &images), ["/near.svg"]);
+            eval_text(
+                &mut runtime,
+                "document.getElementById('far').loading='eager'",
+            );
+            assert_eq!(requests(&doc, &mut runtime, &images), ["/far.svg"]);
+        });
+    }
+
+    #[test]
+    fn a_sandbox_without_scripts_loads_offscreen_images_immediately() {
+        on_page(|| {
+            let (mut runtime, doc, _layout, images) = open(
+                r#"<!doctype html><iframe sandbox="allow-same-origin" srcdoc='
+                    <div style="height:6000px"></div>
+                    <img loading="lazy" width="20" height="20" src="http://page.test/frame.svg">
+                '></iframe>"#,
+            );
+            assert_eq!(requests(&doc, &mut runtime, &images), ["/frame.svg"]);
+        });
+    }
+
+    #[test]
+    fn changing_a_deferred_source_rejects_the_old_decode_and_loads_the_new_image() {
+        on_page(|| {
+            let (mut runtime, doc, _layout, images) = open(LIST);
+            assert_eq!(requests(&doc, &mut runtime, &images), ["/near.svg"]);
+            eval_text(
+                &mut runtime,
+                r#"const target = document.getElementById('far');
+                   let outcome = 'pending';
+                   target.decode().then(() => outcome = 'resolved', e => outcome = e.name);
+                   outcome"#,
+            );
+            runtime.run_microtasks();
+            assert_eq!(eval_text(&mut runtime, "outcome"), "pending");
+            eval_text(&mut runtime, "target.src = '/replacement.svg'");
+            assert!(requests(&doc, &mut runtime, &images).is_empty());
+            assert_eq!(eval_text(&mut runtime, "outcome"), "EncodingError");
+            doc.set_viewport(&mut runtime, 400., 6400.);
+            assert_eq!(requests(&doc, &mut runtime, &images), ["/replacement.svg"]);
+            assert_eq!(eval_text(&mut runtime, "target.naturalWidth"), "20");
+        });
+    }
+
+    #[test]
+    fn removing_the_layout_provider_resumes_deferred_images_once() {
+        on_page(|| {
+            let (mut runtime, doc, _layout, images) = open(LIST);
+            assert_eq!(requests(&doc, &mut runtime, &images), ["/near.svg"]);
+            doc.set_layout_provider(None);
+            assert_eq!(requests(&doc, &mut runtime, &images), ["/far.svg"]);
+            assert!(requests(&doc, &mut runtime, &images).is_empty());
+        });
+    }
+
+    #[test]
+    fn a_script_can_set_loading_after_src_before_dispatch() {
+        on_page(|| {
+            let (mut runtime, doc, layout, images) =
+                open(r#"<!doctype html><div style="height:6000px"></div><div id="row"></div>"#);
+            eval_text(
+                &mut runtime,
+                r#"
+                const row=document.getElementById('row');
+                const late=new Image(20, 20);
+                late.src='/late.svg';
+                late.loading='lazy';
+                row.appendChild(late);
+                const shared=new Image(20, 20);
+                shared.src='/shared.svg';
+                const other=new Image(20, 20);
+                other.src=shared.src;
+                shared.loading='lazy';
+                row.appendChild(shared);
+                row.appendChild(other);
+            "#,
+            );
+            assert_eq!(requests(&doc, &mut runtime, &images), ["/shared.svg"]);
+            assert_eq!(eval_text(&mut runtime, "late.complete"), "false");
+            layout.wheel(&mut runtime, &doc, [40., 40.], [0., 6000.]);
+            assert_eq!(requests(&doc, &mut runtime, &images), ["/late.svg"]);
+            assert_eq!(eval_text(&mut runtime, "late.naturalWidth"), "20");
+        });
+    }
 }
