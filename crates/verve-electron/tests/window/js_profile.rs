@@ -30,7 +30,7 @@ document.title = 'done';
 </script></body></html>";
 
 #[test]
-fn a_page_with_a_hot_function_leaves_a_renderer_profile_that_names_it() {
+fn a_page_with_a_hot_function_writes_a_profile_only_with_diagnostics() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("js-profile-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -53,6 +53,13 @@ fn a_page_with_a_hot_function_leaves_a_renderer_profile_that_names_it() {
     // The page's isolate lives on: its profile is written now, as the app's exit would write it.
     verve::js_profile::flush();
     let file = dir.join(format!("renderer-1-{}.folded", std::process::id()));
+    if !cfg!(feature = "diagnostics") {
+        assert!(
+            !file.exists(),
+            "profiling must be inactive without diagnostics"
+        );
+        return;
+    }
     let folded = std::fs::read_to_string(&file)
         .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
     let mut leaves: HashMap<&str, u64> = HashMap::new();

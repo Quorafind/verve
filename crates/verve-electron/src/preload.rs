@@ -324,6 +324,9 @@ pub(crate) fn run(runtime: &mut Runtime) {
         }
         runtime.run_microtasks();
     }
+    // 切回页面世界后，全局作用域的指纹可能改变。先写回本轮预加载脚本，
+    // 让紧接着创建的窗口也能命中缓存。普通页面脚本仍等到空闲时写入。
+    runtime.flush_code_cache();
     runtime.enter_world(previous);
     runtime.run_microtasks();
     crate::trace::mark(crate::trace::Point::PreloadDone);
