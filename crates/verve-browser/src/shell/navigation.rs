@@ -190,8 +190,10 @@ mod tests {
             "{exe}: does not include the generated version header"
         );
         for key in ["FILEVERSION", "PRODUCTVERSION"] {
+            // Windows 检出时可能使用 CRLF。逐行核对完整宏，避免匹配到同名前缀。
+            let directive = format!("{key} VERVE_VERSION");
             assert!(
-                rc.contains(&format!("{key} VERVE_VERSION\n")),
+                rc.lines().any(|line| line == directive),
                 "{exe}: {key} is not the generated version"
             );
         }
