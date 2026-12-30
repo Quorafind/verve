@@ -127,6 +127,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [features]
+oxc-direct = ["boa_engine/oxc-direct"]
 # Every API Verve carries by default. An Electron build turns off what its compatibility target
 # does not need, one switch at a time; see `docs/electron/size.md`.
 default = ["node", "web-platform", "npm", "typescript", "wasm", "napi", "sqlite", "dns-records", "x509", "brotli", "diagnostics"]

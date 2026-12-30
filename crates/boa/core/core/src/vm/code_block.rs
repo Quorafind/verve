@@ -386,11 +386,22 @@ pub struct LazyCode {
 enum Pending {
     /// Compiled from its syntax tree.
     Ast(Box<PendingFunction>),
+    /// Oxc 直编器保存的延迟函数描述符。
+    #[cfg(feature = "oxc-direct")]
+    Direct(Box<crate::bytecompiler::direct::Deferred>),
     /// Read back from the `n`th code block of a module read from a code cache.
     Cached(std::rc::Rc<crate::code_cache::CachedModule>, usize),
 }
 
 impl LazyCode {
+    #[cfg(feature = "oxc-direct")]
+    pub(crate) fn direct(function: crate::bytecompiler::direct::Deferred) -> Self {
+        Self {
+            pending: RefCell::new(Some(Pending::Direct(Box::new(function)))),
+            compiled: HeapRefCell::new(None),
+        }
+    }
+
     pub fn new(pending: PendingFunction) -> Self {
         Self {
             pending: RefCell::new(Some(Pending::Ast(Box::new(pending)))),
@@ -429,6 +440,19 @@ impl LazyCode {
         let (code, is_cached) = {
             let mut pending = self.pending.borrow_mut();
             match pending.as_ref() {
+                #[cfg(feature = "oxc-direct")]
+                Some(Pending::Direct(function)) => {
+                    if !function.parsed_with(interner) {
+                        return Err("Oxc lazy function belongs to a different interner");
+                    }
+                    // 补解析可能失败。保留原始描述符直到成功，避免重试时误报正在编译。
+                    // 分配字节码期间释放借用，允许 GC 检查该桩的缓存状态。
+                    let function = function.as_ref().clone();
+                    drop(pending);
+                    let code = function.compile(&stub.source_info, eager, interner, heap)?;
+                    *self.pending.borrow_mut() = None;
+                    (code, false)
+                }
                 Some(Pending::Ast(function)) => {
                     if !function.parsed_with(interner) {
                         return Err(
@@ -508,6 +532,16 @@ impl CodeBlock {
     /// Creates a new `CodeBlock`.
     #[must_use]
     pub fn new(name: JsString, length: u32, strict: bool) -> Self {
+        let source_info = SourceInfo::new(
+            SourceMap::empty(SourcePath::None),
+            name,
+            SpannedSourceText::new_empty(),
+        );
+        Self::with_source_info(source_info, length, strict)
+    }
+
+    /// 延迟函数桩已知源码区间，直接装入最终信息，避免再分配空的源码记录。
+    pub(crate) fn with_source_info(source_info: SourceInfo, length: u32, strict: bool) -> Self {
         let mut flags = CodeBlockFlags::empty();
         flags.set(CodeBlockFlags::STRICT, strict);
         Self {
@@ -525,11 +559,7 @@ impl CodeBlock {
             expected_properties: 0,
             object_literals: Box::default(),
             array_literals: Box::default(),
-            source_info: SourceInfo::new(
-                SourceMap::empty(SourcePath::None),
-                name,
-                SpannedSourceText::new_empty(),
-            ),
+            source_info,
             global_lexs: Box::default(),
             global_fns: Box::default(),
             global_vars: Box::default(),
@@ -873,7 +903,7 @@ impl CodeBlock {
 
     /// The code that runs for this function without compiling anything: this code block, the
     /// body compiled from it, or the code block read back from a code cache for it, which is
-    /// made now if it is not yet. `None` for a function still to compile from its syntax tree.
+    /// made now if it is not yet. `None` for a function still to compile from syntax or source.
     pub fn read_back(code: &HeapBox<Self>, heap: &mut Heap) -> Option<HeapBox<Self>> {
         let Some(lazy) = &code.lazy else {
             return Some(code.clone());

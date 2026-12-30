@@ -23,6 +23,8 @@
 mod class;
 mod declaration;
 mod declarations;
+#[cfg(feature = "oxc-direct")]
+pub(crate) mod direct;
 mod env;
 mod expression;
 mod function;

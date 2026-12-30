@@ -150,32 +150,24 @@ impl Script {
         context: &mut Context,
     ) -> JsResult<Self> {
         let path = src.path().map(Path::to_path_buf);
-        let mut parser = Parser::new(src);
-        parser.set_identifier(context.next_parser_identifier());
-        parser.set_lazy_preparse(true);
-        if context.is_strict() {
-            parser.set_strict();
-        }
         let scope = context.realm().scope().clone();
         let before = scope.num_bindings();
-        let parsed = parser.parse_script_with_lazy_source(&scope, context.interner_mut());
+        let parsed = Self::parse_phase(src, realm.as_ref(), &scope, context);
+        // 两种前端都可能写入共享作用域。即使编译返回错误，也要先撤回绑定。
         let global_lexicals = before..scope.num_bindings();
         scope.withdraw_bindings(global_lexicals.clone());
-        let (mut code, source) = parsed?;
-        if !context.optimizer_options().is_empty() {
+        let (mut phase, source_text) = parsed?;
+        if let ScriptPhase::Ast(code) = &mut phase
+            && !context.optimizer_options().is_empty()
+        {
             crate::optimizer::Optimizer::new_shallow(context).apply(code.statements_mut());
         }
-
-        let source_text = match source {
-            Some(source) => SourceText::new(source),
-            None => SourceText::from_utf8(parser.utf8_source().unwrap_or("")),
-        };
 
         let script = Self {
             inner: RootedBox::new_in(
                 Inner {
                     realm: realm.unwrap_or_else(|| context.realm().clone()),
-                    phase: HeapRefCell::new(ScriptPhase::Ast(code)),
+                    phase: HeapRefCell::new(phase),
                     global_scope: scope,
                     global_lexicals,
                     declared: std::cell::Cell::new(false),
@@ -194,6 +186,47 @@ impl Script {
             return script.through_code_cache(context);
         }
         Ok(script)
+    }
+
+    fn parse_phase<R: ReadChar>(
+        src: Source<'_, R>,
+        #[cfg_attr(not(feature = "oxc-direct"), allow(unused_variables))] realm: Option<&Realm>,
+        scope: &boa_ast::scope::Scope,
+        context: &mut Context,
+    ) -> JsResult<(ScriptPhase, SourceText)> {
+        #[cfg(feature = "oxc-direct")]
+        let path = src.path();
+        let mut parser = Parser::new(src);
+        // Oxc 从脚本自身的指令序言判断严格模式；宿主强制严格和跨 realm
+        // 脚本沿用原路径。只在已有完整 UTF-8 切片时直编，不转码或重读。
+        #[cfg(feature = "oxc-direct")]
+        if context.oxc_direct()
+            && !context.is_strict()
+            && realm.is_none_or(|realm| realm == context.realm())
+            && let Some(text) = parser.utf8_source()
+        {
+            let source = SourceText::from_utf8(text);
+            let code = crate::bytecompiler::direct::script(
+                text,
+                source.clone(),
+                path.map(Path::to_path_buf),
+                scope.clone(),
+                context,
+            )?;
+            context.record_oxc_compilation(false);
+            return Ok((ScriptPhase::Codeblock(code), source));
+        }
+        parser.set_identifier(context.next_parser_identifier());
+        parser.set_lazy_preparse(true);
+        if context.is_strict() {
+            parser.set_strict();
+        }
+        let (code, source) = parser.parse_script_with_lazy_source(scope, context.interner_mut())?;
+        let source = match source {
+            Some(source) => SourceText::new(source),
+            None => SourceText::from_utf8(parser.utf8_source().unwrap_or("")),
+        };
+        Ok((ScriptPhase::Ast(code), source))
     }
 
     /// The script written down and read back, as [`Script::code_cache`] and

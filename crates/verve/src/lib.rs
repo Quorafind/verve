@@ -646,6 +646,9 @@ impl Runtime {
             builder = builder.snapshot(blueprint);
         }
         let mut context = builder.build().expect("a Boa context builds");
+        // 网页和它创建的 Worker 共用前端选择。Node 保持其原有的宿主语义。
+        #[cfg(feature = "oxc-direct")]
+        context.set_oxc_direct(bindings.process.is_none());
         let boa_us = t_start.map(|t| t.elapsed().as_micros());
         // Deep recursion through natives stops with a RangeError before the thread's stack
         // runs out: half of it, on a thread whose size is known (see `set_thread_stack`).

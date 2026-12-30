@@ -344,7 +344,7 @@ impl Scope {
     }
 
     /// Adjust the binding indices to exclude local bindings and drop transient `Sym` index memory.
-    pub(crate) fn reorder_binding_indices(&self) {
+    pub fn reorder_binding_indices(&self) {
         let mut bindings = self.inner.bindings.borrow_mut();
         let mut index = 0;
         for binding in bindings.iter_mut() {
@@ -387,7 +387,7 @@ impl Scope {
     }
 
     /// Set the index of this scope.
-    pub(crate) fn set_index(&self, index: u32) {
+    pub fn set_index(&self, index: u32) {
         self.inner.index.set(index);
     }
 
@@ -522,7 +522,7 @@ impl Scope {
 
     /// Marks this function scope as an arrow function's: one whose `this` is its
     /// enclosing function's.
-    pub(crate) fn mark_arrow(&self) {
+    pub fn mark_arrow(&self) {
         self.inner.arrow.set(true);
     }
 
@@ -572,7 +572,7 @@ impl Scope {
 
     /// Creates a mutable binding while recording its interned `Sym` in the transient analysis index.
     #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn create_mutable_binding_with_sym(
+    pub fn create_mutable_binding_with_sym(
         &self,
         sym: Sym,
         name: JsString,
@@ -630,7 +630,7 @@ impl Scope {
 
     /// Creates an immutable binding while recording its interned `Sym` in the transient analysis index.
     #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn create_immutable_binding_with_sym(&self, sym: Sym, name: JsString, strict: bool) {
+    pub fn create_immutable_binding_with_sym(&self, sym: Sym, name: JsString, strict: bool) {
         let already_exists = self
             .has_binding_sym(sym)
             .unwrap_or_else(|| self.has_binding(&name));
