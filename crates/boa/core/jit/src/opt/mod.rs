@@ -1779,7 +1779,15 @@ fn finalize_opt_code(
     let inv_ptr = core::ptr::from_ref(invalidated.as_ref()) as usize;
     let source_info_ptr = core::ptr::from_ref(source_info.as_ref()) as usize;
     let mut fast_flags = 0u32;
-    if direct_call_ok && meta.global_env_len.is_none() && !unknown_protector {
+    // 原生跳板与调用者共用执行上下文，通用迭代器在此处必须退优化。
+    // 遇过退优化的迭代循环改用自带迭代器状态的直接调用，保留稳定数组的快路径。
+    let needs_iter_context = meta.iter_loop_count != 0
+        && cb
+            .sfi
+            .get()
+            .is_some_and(|sfi| SharedFunctionInfo::from_cell(sfi).deopt_count() != 0);
+    if direct_call_ok && !needs_iter_context && meta.global_env_len.is_none() && !unknown_protector
+    {
         fast_flags |= code::OPT_FAST_OK;
     }
     if has_for_of_handlers {
