@@ -17,6 +17,7 @@ use crate::input::LastInput;
 pub(crate) mod atoms;
 mod attr_ids;
 mod attrs;
+mod class_hint;
 mod copies;
 mod direction;
 mod edit;
@@ -159,6 +160,7 @@ pub struct Dom {
     pub(crate) encodings: crate::charset::DocumentEncodings,
     /// How many elements have each `id` and `name`: see [`Dom::may_be_named`].
     named_values: named_values::NamedValues,
+    class_hint: class_hint::ClassHint,
     /// Arena-wide `id` attribute index for O(1) `getElementById` and `#id` selectors.
     id_index: id_index::IdIndex,
     /// Trees in no tree: candidates for reclaiming.
@@ -264,6 +266,7 @@ impl Dom {
             attr_ids: attr_ids::AttrIds::default(),
             encodings: Default::default(),
             named_values: named_values::NamedValues::default(),
+            class_hint: class_hint::ClassHint::default(),
             id_index: id_index::IdIndex::default(),
             relinked: Vec::new(),
             adoptions: None,
@@ -334,6 +337,7 @@ impl Dom {
     fn insert(&mut self, node: Node) -> NodeId {
         self.live += 1;
         self.named_values.add_node(&node);
+        self.class_hint.add_node(&node);
         self.revision = self.revision.wrapping_add(1);
         let (index, id) = match self.free.pop() {
             Some(index) => {
@@ -831,42 +835,6 @@ impl Dom {
         std::iter::once(root)
             .chain(self.descendants(root))
             .find(|id| self.get(*id).and_then(|n| n.tag()) == Some(tag))
-    }
-
-    /// The id of the node that holds the arena place `index` now.
-    pub(crate) fn id_at(&self, index: usize) -> Option<NodeId> {
-        let slot = self.slots.get(index)?;
-        slot.node.as_ref().map(|_| join(index, slot.generation))
-    }
-
-    pub fn get(&self, id: NodeId) -> Option<&Node> {
-        let (index, generation) = split(id);
-        let slot = self.slots.get(index)?;
-        (slot.generation == generation)
-            .then_some(slot.node.as_deref())
-            .flatten()
-    }
-
-    /// The node, to change; it is marked changed.
-    pub fn get_mut(&mut self, id: NodeId) -> Option<&mut Node> {
-        if !self.exists(id) {
-            return None;
-        }
-        self.mark(id);
-        self.node_mut(id)
-    }
-
-    fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
-        let (index, generation) = split(id);
-        let slot = self.slots.get_mut(index)?;
-        if slot.generation != generation {
-            return None;
-        }
-        slot.node.as_mut().map(Arc::make_mut)
-    }
-
-    pub fn exists(&self, id: NodeId) -> bool {
-        self.get(id).is_some()
     }
 
     pub fn children(&self, id: NodeId) -> &[NodeId] {

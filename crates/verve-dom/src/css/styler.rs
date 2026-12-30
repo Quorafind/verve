@@ -385,6 +385,8 @@ pub struct Features {
     pub(super) sibling_edge: Vec<AfterReader>,
     /// A selector reads the `style` attribute (`[style]`) or `content: attr(style)`.
     pub(super) reads_style_attr: bool,
+    /// 只有 :has() 参数内的 [style] 才让纯内联写入影响祖先或前置兄弟。
+    has_reads_style_attr: bool,
     /// A selector has `:has()`: a change can reach any ancestor, as the subject of the rule.
     pub(super) has: bool,
     /// 在规则直接目标以外读取的类名和 data-/aria- 属性。
@@ -416,7 +418,7 @@ pub struct Features {
     /// earlier siblings for `:has(+ ...)`) matching one of these need re-evaluation.
     has_subjects: Vec<Compound>,
     /// 仅收集可能改变其他元素匹配结果的 :has()，避免与无关的 :hover 锚点交叉。
-    has_anchors: Vec<Compound>,
+    has_anchors: Vec<(Compound, Option<Box<Selector>>)>,
     /// The shapes of elements that any `:empty` selector can evaluate on.
     empty_subjects: Vec<Compound>,
 }
@@ -451,6 +453,7 @@ impl Features {
                 let name = attr.name.as_str();
                 if name.eq_ignore_ascii_case("style") {
                     self.reads_style_attr = true;
+                    self.has_reads_style_attr |= in_has;
                 } else if !local && name.eq_ignore_ascii_case("class") {
                     self.reads_class_elsewhere = true;
                     self.has_reads_class_attr |= in_has;
@@ -497,7 +500,18 @@ impl Features {
                     push_unique(&mut self.has_before_subjects, shape.clone());
                 }
                 if propagates {
-                    push_unique(&mut self.has_anchors, shape.clone());
+                    let condition = compound.required_descendant();
+                    // 同一锚点可能用于多条规则。条件不同就不能凭其中一条剪枝。
+                    if let Some((_, common)) =
+                        self.has_anchors.iter_mut().find(|(old, _)| old == &shape)
+                    {
+                        if common.as_deref() != condition {
+                            *common = None;
+                        }
+                    } else {
+                        self.has_anchors
+                            .push((shape.clone(), condition.cloned().map(Box::new)));
+                    }
                 }
                 push_unique(&mut self.has_subjects, shape);
             }
@@ -541,6 +555,7 @@ impl Features {
             other => other,
         };
         match touch {
+            Touch::Style => self.has_reads_style_attr,
             Touch::ClassToken(_) if self.has_reads_class_attr => true,
             Touch::ClassToken(_) | Touch::DataOrAria(_) => {
                 self.attribute_reads.get(&touch).copied().unwrap_or(false)
@@ -587,7 +602,30 @@ impl Features {
     }
 
     pub(super) fn is_has_anchor(&self, dom: &Dom, id: NodeId) -> bool {
-        self.has_anchors.iter().any(|shape| shape.is_on(dom, id))
+        self.has_anchors
+            .iter()
+            .any(|(shape, _)| shape.is_on(dom, id))
+    }
+
+    /// 所有可能从该节点传播的 :has() 都必须依赖同一条件。每个根每轮最多
+    /// 查一次后代，避免大量选择器各自扫描整棵树。
+    pub(super) fn has_anchor_misses(&self, dom: &Dom, id: NodeId) -> bool {
+        let mut required = None;
+        for (shape, condition) in &self.has_anchors {
+            if !shape.is_on(dom, id) {
+                continue;
+            }
+            let Some(selector) = condition.as_deref() else {
+                return false;
+            };
+            if required.is_some_and(|other| other != selector) {
+                return false;
+            }
+            required = Some(selector);
+        }
+        required.is_some_and(|selector| {
+            !selector.matches_relative(dom, id, &Default::default(), &mut Default::default())
+        })
     }
 
     pub(super) fn is_has_before_subject(&self, dom: &Dom, id: NodeId) -> bool {

@@ -135,7 +135,9 @@ pub struct Computed {
     /// Whether any cascaded color used `light-dark()`.
     uses_color_scheme: bool,
     /// Whether any cascaded declaration used `sibling-index()` or `sibling-count()`.
-    uses_sibling_fn: bool,
+    pub(super) uses_sibling_fn: bool,
+    /// 上一轮在文档根和主体上确认不可能向外传播的 :has()。
+    pub(super) has_misses: [Option<NodeId>; 2],
     /// Post-layout content-box sizes `[w, h]` measured for size containers (shared copy-on-write).
     measured_containers: Arc<FxHashMap<NodeId, [f32; 2]>>,
     /// Reusable color and math parse cache kept across refreshes on the live document.
@@ -497,15 +499,16 @@ impl Computed {
         {
             self.boxes.mark_dirty();
         }
-        let roots = reach::roots(
+        let (roots, misses) = reach::roots(
             dom,
             styler.features(),
-            self.uses_sibling_fn,
+            self,
             changed,
             touched,
             child_from,
-            pending.as_ref().map(|change| (&*self, change)),
+            pending.as_ref(),
         );
+        self.has_misses = misses;
         if !roots.is_empty() {
             let empty = Arc::new(Style::new());
             let mut pass = Pass::new(
@@ -569,6 +572,7 @@ impl Computed {
 
     fn reset_styles(&mut self, key: u64) {
         self.styles.clear();
+        self.has_misses = [None; 2];
         if !self.explicit_parents.is_empty() {
             self.explicit_parents = Arc::default();
         }
@@ -628,6 +632,7 @@ impl Computed {
             self.boxes.mark_dirty();
             self.memo.0.inputs = Inputs::default();
             self.memo.0.root_theme = None;
+            self.has_misses = [None; 2];
             self.key = Some(key);
         }
     }

@@ -23,9 +23,17 @@ impl Dom {
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         let name = self.attr_name(id, name).into_owned();
         let observed = self.record_mutations || self.watch_attrs;
-        // 同值的 ARIA/data 属性仍通知观察者和自定义元素，但不需要重算样式。
-        if (name.starts_with("aria-") || name.starts_with("data-"))
-            && self.get(id).and_then(|node| node.attr(&name)) == Some(value)
+        // 同值仍通知观察者和自定义元素。class 还要核对词序列，
+        // 因为 Rust 调用方可以直接设置含空白的词。
+        if (name == "class" || name.starts_with("aria-") || name.starts_with("data-"))
+            && let Some(node) = self.get(id)
+            && node.attr(&name) == Some(value)
+            && (name != "class"
+                || node
+                    .classes()
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .eq(class_words(value)))
         {
             if observed {
                 self.record_attr_write(id, name, value, Some(value.to_owned()));
@@ -59,6 +67,7 @@ impl Dom {
                 }
                 data.classes = classes;
                 data.upsert_attr("class", value);
+                self.note_classes(id);
             }
             "style" => {
                 let (style, important) = parse_style(value);
@@ -314,71 +323,89 @@ impl Dom {
 
     /// Changes the classes with `f`, as one change to the `class` attribute.
     pub fn change_classes(&mut self, id: NodeId, f: impl FnOnce(&mut Vec<String>)) {
-        let old = if self.record_mutations {
-            self.get_attr(id, "class")
-        } else {
-            None
-        };
-        let Some(node) = self.node_mut(id) else {
+        let Some(node) = self.get(id) else {
             return;
         };
         let mut classes: Vec<String> = node.classes().iter().map(|c| c.to_string()).collect();
         f(&mut classes);
-        // DOMTokenList's update steps: the attribute is written as the classes say, even when
-        // they are as they were; an element with no attribute and no classes is left alone.
-        if node.attr("class").is_none() && classes.is_empty() {
+        let raw = node.attr("class");
+        if raw.is_none() && classes.is_empty() {
             return;
         }
         let text = classes.join(" ");
-        let data = node.element_mut();
-        data.set_classes_vec(classes);
-        data.upsert_attr("class", &text);
-        self.mark(id);
-        self.record(Mutation::Attributes {
-            target: id,
-            name: "class".into(),
-            old,
-        });
+        let old = if self.record_mutations || self.watch_attrs {
+            raw.map(str::to_owned)
+        } else {
+            None
+        };
+        if (raw != Some(text.as_str())
+            || !node
+                .classes()
+                .iter()
+                .map(AsRef::as_ref)
+                .eq(classes.iter().map(String::as_str)))
+            && let Some(node) = self.node_mut(id)
+        {
+            let data = node.element_mut();
+            data.set_classes_vec(classes);
+            data.upsert_attr("class", &text);
+            self.note_classes(id);
+            self.mark(id);
+        }
+        self.record_class_write(id, old);
     }
 
-    /// Single-token `classList.add(token)` fast path avoiding `Vec<String>` cloning.
     pub fn add_class_token(&mut self, id: NodeId, token: &str) {
-        let old = if self.record_mutations {
-            self.get_attr(id, "class")
-        } else {
-            None
-        };
-        let Some(node) = self.node_mut(id) else {
-            return;
-        };
-        let created = node.classes().is_empty() && node.attr("class").is_none();
-        node.element_mut().add_class_in_place(token);
-        self.mark_class_token(id, token, created);
-        if self.record_mutations {
-            self.record(Mutation::Attributes {
-                target: id,
-                name: "class".into(),
-                old,
-            });
-        }
+        self.write_class_token(id, token, true);
     }
 
-    /// Single-token `classList.remove(token)` fast path avoiding `Vec<String>` cloning.
     pub fn remove_class_token(&mut self, id: NodeId, token: &str) {
-        let old = if self.record_mutations {
-            self.get_attr(id, "class")
+        self.write_class_token(id, token, false);
+    }
+
+    /// DOMTokenList 即使只规范化了空白也会改变 [class] 的匹配结果。
+    /// 比较放在取得可变引用之前，重复写入不复制快照共享的节点。
+    fn write_class_token(&mut self, id: NodeId, token: &str, add: bool) {
+        let Some(node) = self.get(id) else {
+            return;
+        };
+        let raw = node.attr("class");
+        let absent = raw.is_none() && node.classes().is_empty();
+        if absent && !add {
+            return;
+        }
+        let old = if self.record_mutations || self.watch_attrs {
+            raw.map(str::to_owned)
         } else {
             None
         };
-        let Some(node) = self.node_mut(id) else {
-            return;
-        };
-        // DOMTokenList update steps: leave an element with no `class` attribute and no classes untouched.
-        if node.attr("class").is_none() && node.classes().is_empty() {
-            return;
+        let token_changed = node.has_class(token) != add;
+        if (token_changed
+            || !raw.is_some_and(|text| super::node::matches_joined_classes(text, node.classes())))
+            && let Some(node) = self.node_mut(id)
+        {
+            let data = node.element_mut();
+            if token_changed {
+                if add {
+                    data.append_class(token);
+                } else {
+                    data.remove_class(token);
+                }
+            }
+            data.sync_class_attr_from_classes();
+            if add && token_changed {
+                self.class_hint.add_token(token);
+            }
+            self.mark_class_token(id, token, absent);
         }
-        node.element_mut().remove_class_in_place(token);
-        self.mark_class_token(id, token, false);
+        self.record_class_write(id, old);
+    }
+
+    fn record_class_write(&mut self, id: NodeId, old: Option<String>) {
+        // classList 和 setAttribute 一样，同值也要触发自定义元素的属性反应。
+        if self.watch_attrs {
+            self.log_attr(id, "class", old.clone(), self.get_attr(id, "class"));
+        }
         if self.record_mutations {
             self.record(Mutation::Attributes {
                 target: id,
@@ -593,4 +620,106 @@ pub(crate) fn class_words(value: &str) -> impl Iterator<Item = &str> {
     value
         .split(['\t', '\n', '\x0C', '\r', ' '])
         .filter(|word| !word.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_class_writes_notify_without_copying_or_invalidating() {
+        let mut dom = Dom::new();
+        let body = dom.body;
+        dom.set_attr(body, "class", "page nav");
+        dom.take_changes();
+        let snapshot = dom.clone();
+        let revision = dom.revision;
+        dom.record_mutations = true;
+        dom.watch_attrs = true;
+        dom.add_class_token(body, "nav");
+        dom.remove_class_token(body, "absent");
+        dom.change_classes(body, |words| words.retain(|word| word != "absent"));
+        dom.set_attr(body, "CLASS", "page nav");
+        let event = Mutation::Attributes {
+            target: body,
+            name: "class".to_owned(),
+            old: Some("page nav".to_owned()),
+        };
+        assert_eq!(dom.take_mutations(), vec![event; 4]);
+        let changes = dom.take_attr_changes();
+        assert_eq!(changes.len(), 4);
+        assert!(changes.iter().all(|change| {
+            change.node == body
+                && change.name == "class"
+                && change.old.as_deref() == Some("page nav")
+                && change.new == change.old
+        }));
+        assert_eq!(dom.revision, revision);
+        assert!(dom.take_changes().nodes.is_empty());
+        assert!(std::ptr::eq(
+            dom.get(body).unwrap(),
+            snapshot.get(body).unwrap()
+        ));
+
+        dom.set_attr(body, "style", "width: 12px");
+        dom.add_class_token(body, "nav");
+        dom.remove_class_token(body, "x");
+        dom.set_attr(body, "class", "page nav");
+        assert_eq!(dom.touch_of(body), Some(Touch::Style));
+    }
+
+    #[test]
+    fn repeated_class_writes_distinguish_missing_empty_and_normalized_text() {
+        let mut dom = Dom::new();
+        let body = dom.body;
+        dom.take_changes();
+        dom.record_mutations = true;
+        dom.remove_class_token(body, "missing");
+        assert!(dom.take_mutations().is_empty());
+        assert!(dom.take_changes().nodes.is_empty());
+
+        dom.set_attr(body, "class", "");
+        assert_eq!(dom.take_changes().nodes, vec![body]);
+        dom.take_mutations();
+        dom.remove_class_token(body, "missing");
+        assert_eq!(
+            dom.take_mutations(),
+            vec![Mutation::Attributes {
+                target: body,
+                name: "class".to_owned(),
+                old: Some(String::new()),
+            }]
+        );
+        assert!(dom.take_changes().nodes.is_empty());
+
+        dom.set_attr(body, "class", "A \t B");
+        dom.take_changes();
+        dom.add_class_token(body, "A");
+        assert_eq!(dom.get(body).unwrap().attr("class"), Some("A B"));
+        assert_eq!(dom.take_changes().nodes, vec![body]);
+        dom.remove_class_token(body, "a");
+        assert!(dom.take_changes().nodes.is_empty());
+        dom.remove_class_token(body, "A");
+        assert_eq!(dom.take_changes().nodes, vec![body]);
+        assert_eq!(dom.get(body).unwrap().attr("class"), Some("B"));
+        dom.remove_class_token(body, "B");
+        assert_eq!(dom.take_changes().nodes, vec![body]);
+        assert_eq!(dom.get(body).unwrap().attr("class"), Some(""));
+    }
+
+    #[test]
+    fn repeated_class_writes_keep_raw_text_and_tokens_in_sync() {
+        let mut dom = Dom::new();
+        let body = dom.body;
+        // Rust 调用方可以直接提供带空白的词。相同文本不保证原词序列相同。
+        dom.change_classes(body, |words| words.push("a b".to_owned()));
+        dom.take_changes();
+        assert!(dom.get(body).unwrap().has_class("a b"));
+        dom.set_attr(body, "class", "a b");
+        assert_eq!(dom.take_changes().nodes, vec![body]);
+        assert!(dom.get(body).unwrap().has_class("b"));
+        dom.change_classes(body, |words| *words = vec!["a b".to_owned()]);
+        assert_eq!(dom.take_changes().nodes, vec![body]);
+        assert!(dom.get(body).unwrap().has_class("a b"));
+    }
 }
