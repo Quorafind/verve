@@ -6,7 +6,7 @@
 //! comes to is read here, with `verve_dom::css::length_calc` doing the arithmetic and the units.
 
 pub(crate) use verve_dom::css::split_trimmed as split_outside;
-use verve_dom::css::{Environment, length_calc};
+use verve_dom::css::{Environment, LengthCalc, length_calc};
 pub(crate) use verve_dom::css::{call_arguments, function_name, number, words};
 
 use crate::calc_expr::{CalcExpr, parse_calc_expr};
@@ -64,11 +64,40 @@ pub(crate) enum DimVal {
     Calc(CalcExpr),
 }
 
+/// 构树时同一尺寸会反复出现在边距、字体、宽高和圆角中。只直接处理能由
+/// f32 精确表示的短整数，保留百分数标志。其余输入交给统一的 CSS 求值器。
+#[inline]
+fn computed_length(text: &str, units: &Units) -> Option<LengthCalc> {
+    let full = || length_calc(text, units.font_size, units.root_font_size, &units.env);
+    let (digits, percent) = match text.as_bytes() {
+        b"0" => return Some(LengthCalc::default()),
+        [digits @ .., b'p', b'x'] => (digits, false),
+        [digits @ .., b'%'] => (digits, true),
+        _ => return full(),
+    };
+    if digits.is_empty() || digits.len() > 7 {
+        return full();
+    }
+    let mut amount = 0u32;
+    for byte in digits {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return full();
+        }
+        amount = amount * 10 + u32::from(digit);
+    }
+    Some(LengthCalc {
+        px: if percent { 0. } else { amount as f32 },
+        percent: if percent { amount as f32 } else { 0. },
+        has_percent: percent,
+    })
+}
+
 /// A length, percentage, or deferred mathematical expression (`calc()`, `min()`, `max()`,
 /// `clamp()`) mixing lengths with percentages.
 pub(crate) fn length_percent_calc(text: &str, units: &Units) -> Option<DimVal> {
     let trimmed = text.trim();
-    if let Some(amount) = length_calc(trimmed, units.font_size, units.root_font_size, &units.env) {
+    if let Some(amount) = computed_length(trimmed, units) {
         return Some(if !amount.has_percent {
             DimVal::Px(amount.px)
         } else if amount.px == 0. {
@@ -91,12 +120,7 @@ pub(crate) fn length_percent_calc(text: &str, units: &Units) -> Option<DimVal> {
 /// A length or a percentage: `None` for a value that is neither, and for `calc()` that mixes a
 /// length with a percentage.
 pub(crate) fn length_percent(text: &str, units: &Units) -> Option<Dim> {
-    let amount = length_calc(
-        text.trim(),
-        units.font_size,
-        units.root_font_size,
-        &units.env,
-    )?;
+    let amount = computed_length(text.trim(), units)?;
     if !amount.has_percent {
         Some(Dim::Px(amount.px))
     } else if amount.px == 0. {
@@ -120,6 +144,45 @@ mod tests {
 
     fn units() -> Units {
         Units::new(20., 16., (800., 600.))
+    }
+
+    #[test]
+    fn short_lengths_and_fallbacks_match_css_evaluation() {
+        let units = units();
+        for value in [
+            "0",
+            "0px",
+            "0%",
+            "0001px",
+            "9999999%",
+            "9999999px",
+            "10000000px",
+            "-0px",
+            "-12%",
+            "+17px",
+            ".5px",
+            "100.0%",
+            "1e2px",
+            "1PX",
+            "2em",
+            "calc(20% + 1px)",
+            "3/*x*/px",
+            "px",
+            "%",
+            " 2px",
+            "1 px",
+            "1%%",
+            "１px",
+            "1💬px",
+        ] {
+            let reference = length_calc(value, units.font_size, units.root_font_size, &units.env);
+            let bits = |v: LengthCalc| (v.px.to_bits(), v.percent.to_bits(), v.has_percent);
+            assert_eq!(
+                computed_length(value, &units).map(bits),
+                reference.map(bits),
+                "{value}"
+            );
+        }
     }
 
     #[test]

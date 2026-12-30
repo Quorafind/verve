@@ -1,6 +1,8 @@
 //! The borders a plain fill does not draw: styled ones (mitered colours, `double`, `groove`,
 //! `ridge`, `inset`, `outset`, `dotted`, `dashed`) and the nine slices of a `border-image`.
 
+use std::sync::Arc;
+
 use tiny_skia::{
     FillRule, FilterQuality, LineCap, Mask, Paint, PathBuilder, Pattern, Pixmap, PixmapPaint,
     SpreadMode, Stroke, StrokeDash, Transform,
@@ -418,25 +420,14 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn border_image_source(&mut self, bounds: Rect, paint: &Fill) -> Option<Pixmap> {
-        if let Fill::Raster { key, alpha } = paint {
-            if let Some(page) = self.page_pixmap(*key, 0) {
-                let mut pix = (*page).clone();
-                if *alpha < 0.999 {
-                    for b in pix.data_mut() {
-                        *b = (f32::from(*b) * alpha).round() as u8;
-                    }
-                }
-                return Some(pix);
+    fn border_image_source(&mut self, bounds: Rect, paint: &Fill) -> Option<Arc<Pixmap>> {
+        if let Fill::Raster { key, alpha } = paint
+            && let Some(mut picture) = self.page_pixmap(*key, 0).or_else(|| self.raster(*key))
+        {
+            if *alpha < 0.999 {
+                super::scale_opacity(Arc::make_mut(&mut picture).data_mut(), *alpha);
             }
-            if let Some(mut r) = self.raster(*key) {
-                if *alpha < 0.999 {
-                    for b in r.data_mut() {
-                        *b = (f32::from(*b) * alpha).round() as u8;
-                    }
-                }
-                return Some(r);
-            }
+            return Some(picture);
         }
         let w = bounds.width.ceil().clamp(1., 2048.) as u32;
         let h = bounds.height.ceil().clamp(1., 2048.) as u32;
@@ -445,7 +436,7 @@ impl<'a> Painter<'a> {
         if let Some(path) = rounded(rect, [0.; 4]) {
             sub.fill(&path, rect, paint, None);
         }
-        Some(sub.picture)
+        Some(Arc::new(sub.picture))
     }
 }
 

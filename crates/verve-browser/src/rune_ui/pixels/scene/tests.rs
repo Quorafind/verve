@@ -130,11 +130,16 @@ fn projected_scene_reuses_layers_only_for_matching_geometry_and_environment() {
     };
     let (layers, revision, handle) = paint(&first, &initial, 1., false, false);
     assert_eq!(paint(&first, &initial, 1., false, false).1, revision);
+    let (id, generation) = handle.cache_signature().unwrap();
     let (same, updated, _) = paint(&first, &changed, 1., false, false);
     assert_eq!(same, layers);
-    assert_ne!(updated, revision);
+    assert_eq!(updated, revision);
+    let signature = handle.cache_signature().unwrap();
+    assert_eq!(signature.0, id);
+    assert_ne!(signature.1, generation);
     assert_eq!(handle.to_rgba().unwrap().2.as_slice(), rgba.as_ref());
     assert_eq!(paint(&first, &changed, 1., false, false).1, updated);
+    assert_eq!(handle.cache_signature(), Some(signature));
     let hits_changed = DisplayList {
         revision: u64::MAX - 2,
         items: verve_layout::PaintItems::from_segments(vec![
@@ -154,6 +159,96 @@ fn projected_scene_reuses_layers_only_for_matching_geometry_and_environment() {
     let (_, _, handle) = paint(&moved, &changed, 2., true, false);
     page.retire_cpu_images();
     assert_eq!(handle.size(), (0, 0));
+}
+
+#[cfg(feature = "renderer-process")]
+#[test]
+fn memoized_tile_layers_show_partial_updates_on_the_next_frame() {
+    use rune::render::cpu_boot::{CpuPainter, Scene as CpuScene, Target};
+    use rune::{Env, Runtime};
+
+    let keys = [
+        verve_layout::canvas_key(0, 0),
+        verve_layout::canvas_key(1, 0),
+    ];
+    let left: Arc<[u8]> = [255, 0, 0, 255].repeat(64).into();
+    let tiles = |right: [u8; 4]| {
+        ImageTable::from_rgba_tiles([
+            (keys[0], 8, 8, left.clone()),
+            (keys[1], 8, 8, right.repeat(64).into()),
+        ])
+    };
+    let commands = [0, 1].map(|i| {
+        let bounds = Rect::new(i as f32 * 8., 0., 8., 8.);
+        command(Shape::Picture {
+            bounds,
+            visible: bounds,
+            radii: [0.; 4],
+            image: keys[i],
+            frame: 0,
+            alpha: 1.,
+        })
+    });
+    for scale in [1u32, 2] {
+        let raster = LayerRaster {
+            list: &DisplayList::default(),
+            images: &tiles([0, 255, 0, 255]),
+            videos: &VideoFrameTable::default(),
+            glyphs: &Counter::default(),
+            scale: scale as f32,
+        };
+        let scene = Scene::build(
+            &commands,
+            &raster,
+            Rect::new(0., 0., 16., 8.),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let revision = scene.revision;
+        let stable = scene.images[&(keys[0], 0)].1.clone();
+        let signature = stable.cache_signature();
+        let mut rt = Runtime::new(
+            scene,
+            |scene, _| el().size(16., 8.).child(scene.view(1, None)),
+            (16., 8.),
+            Env::new(false, scale as f32),
+        );
+        let mut painter = CpuPainter::new(1);
+        let (w, h) = (16 * scale, 8 * scale);
+        let mut pixels = vec![0; (w * h * 4) as usize];
+        // 同一窗口连续提交三帧。检查最终画布的 BGRA，避免只核对句柄里的新字节。
+        for (i, right) in [[0, 255, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]]
+            .into_iter()
+            .enumerate()
+        {
+            if i != 0 {
+                rt.update(|scene, _| {
+                    assert!(scene.refresh_tiles(&tiles(right)));
+                    assert_eq!(scene.revision, revision);
+                });
+            }
+            rt.frame(1. / 60.);
+            let frame = CpuScene::new(
+                &rt.instances,
+                &rt.text.atlas,
+                &rt.images,
+                (w, h),
+                rt.clear_color(),
+            );
+            painter
+                .paint(&frame, &mut Target::new(&mut pixels, w, h))
+                .unwrap();
+            let at = |x: u32| {
+                let offset = ((4 * scale * w + x * scale) * 4) as usize;
+                &pixels[offset..offset + 4]
+            };
+            assert_eq!(at(4), [0, 0, 255, 255]);
+            assert_eq!(at(12), [right[2], right[1], right[0], right[3]]);
+            assert_eq!(stable.cache_signature(), signature);
+        }
+    }
 }
 
 #[test]

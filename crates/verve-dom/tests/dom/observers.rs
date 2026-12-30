@@ -317,6 +317,62 @@ fn intersection_sampling_tracks_targets_shifted_by_a_reentrant_getter() {
 }
 
 #[test]
+fn layout_sampling_survives_observer_removal_in_getter_and_callback() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(r#"document.body.innerHTML = '<div id="a"></div><div id="b"></div>';"#);
+        let a = page.find("#a");
+        let b = page.find("#b");
+        page.document.set_layout(
+            &mut page.runtime,
+            [
+                (a, Rect::new(0., 0., 10., 10.)),
+                (b, Rect::new(0., 0., 20., 20.)),
+            ],
+        );
+        page.eval(
+            r#"
+            const order = [], a = document.getElementById('a'), b = document.getElementById('b');
+            const removed = new IntersectionObserver(() => order.push('removed'));
+            removed.observe(a);
+            const first = new IntersectionObserver(entries => {
+                order.push('first:' + entries.map(e => e.target.id).join(''));
+                first.disconnect();
+                Promise.resolve().then(() => order.push('microtask'));
+            });
+            first.observe(b);
+            first.observe(a);
+            Object.defineProperty(first, 'thresholds', {
+                get() { removed.disconnect(); return [0]; }
+            });
+            new IntersectionObserver(entries => {
+                order.push('next:' + entries.map(e => e.target.id).join(''));
+            }).observe(a);
+            const size = new ResizeObserver(entries => {
+                order.push('size:' + entries.map(e => e.contentRect.width).join('/'));
+            });
+            size.observe(a);
+            size.observe(b);
+            new ResizeObserver(entries => {
+                order.push('last:' + entries.map(e => e.target.id).join(''));
+            }).observe(b);
+            "#,
+        );
+        // 采样期间移除第一个观察者，回调期间再移除第二个。写回和派发都须按 id 复核。
+        page.document.trace_resume_layout(&mut page.runtime);
+        page.document.deliver_layout(&mut page.runtime);
+        assert_eq!(
+            page.eval("order.join(',')"),
+            "first:ba,next:a,size:10/20,last:b,microtask"
+        );
+        page.document
+            .update_layout(&mut page.runtime, [(a, Rect::new(0., 0., 30., 10.))]);
+        assert_eq!(page.eval("order.slice(-1).join()"), "size:30");
+        assert_eq!(page.console(), "");
+    });
+}
+
+#[test]
 fn intersection_observer_honors_root_margin_and_thresholds() {
     on_page(|| {
         let mut page = Page::new(Options {

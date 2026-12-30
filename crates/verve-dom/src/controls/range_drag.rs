@@ -140,10 +140,14 @@ impl Dom {
     /// The value of the range input `id`: what a person or a script set, or the `value` attribute,
     /// sanitized, or the middle of the range.
     pub fn range_value(&self, id: NodeId) -> String {
+        self.range_value_from(id, true)
+    }
+
+    pub(crate) fn range_value_from(&self, id: NodeId, use_draft: bool) -> String {
         let (min, max, _) = self.range_limits(id);
         let node = self.get(id);
         let typed = node
-            .filter(|n| n.dirty_value())
+            .filter(|n| use_draft && n.dirty_value())
             .and_then(|n| n.draft())
             .map(|draft| draft.text().to_owned());
         let wanted = typed

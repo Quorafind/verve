@@ -4,7 +4,7 @@ use std::io;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use verve_dom::{HostSnapshot, Snapshot};
+use verve_dom::{HostSnapshot, NodeId, Snapshot};
 
 const CACHE_BYTES: usize = 256 * 1024;
 
@@ -20,12 +20,18 @@ pub(super) struct Sender {
 }
 
 impl Sender {
-    pub(super) fn capture(&mut self, snapshot: HostSnapshot) -> Projection {
-        if let Some(previous) = &self.previous
-            && let Some(revision) = snapshot.reused_revision(previous)
-        {
-            return Projection::Reuse(revision);
+    pub(super) fn project(
+        &mut self,
+        view: &Snapshot,
+        visible: impl IntoIterator<Item = NodeId>,
+    ) -> Projection {
+        match HostSnapshot::capture_changed(view, visible, self.previous.as_deref()) {
+            Some(snapshot) => self.replace(snapshot),
+            None => Projection::Reuse(view.revision),
         }
+    }
+
+    fn replace(&mut self, snapshot: HostSnapshot) -> Projection {
         let snapshot = Arc::new(snapshot);
         // 超过预算的整帧也会替换接收端基线，必须同时忘记旧的比较对象。
         self.previous = snapshot.fits_cache(CACHE_BYTES).then(|| snapshot.clone());
@@ -73,12 +79,12 @@ mod tests {
         };
         let mut sender = Sender::default();
         let mut receiver = Receiver::default();
-        let first = sender.capture(make(5, "a"));
+        let first = sender.project(&make(5, "a").into_snapshot().unwrap(), []);
         let bytes = postcard::to_allocvec(&first).unwrap();
         let old = receiver
             .decode(postcard::from_bytes(&bytes).unwrap())
             .unwrap();
-        let next = sender.capture(make(6, "a"));
+        let next = sender.project(&make(6, "a").into_snapshot().unwrap(), []);
         let bytes = postcard::to_allocvec(&next).unwrap();
         assert!(bytes.len() <= 2);
         let new = receiver
@@ -87,12 +93,13 @@ mod tests {
         assert_eq!((old.dom.revision, old.revision), (5, 5));
         assert_eq!((new.dom.revision, new.revision), (6, 6));
         assert!(Receiver::default().decode(next).is_err());
-        assert!(matches!(sender.capture(make(6, "b")), Projection::Full(_)));
-        assert!(matches!(sender.capture(make(6, "b")), Projection::Reuse(6)));
+        let b = make(6, "b").into_snapshot().unwrap();
+        assert!(matches!(sender.project(&b, []), Projection::Full(_)));
+        assert!(matches!(sender.project(&b, []), Projection::Reuse(6)));
         assert!(matches!(
-            sender.capture(make(6, &"x".repeat(CACHE_BYTES))),
+            sender.replace(make(6, &"x".repeat(CACHE_BYTES))),
             Projection::Full(_)
         ));
-        assert!(matches!(sender.capture(make(6, "b")), Projection::Full(_)));
+        assert!(matches!(sender.project(&b, []), Projection::Full(_)));
     }
 }

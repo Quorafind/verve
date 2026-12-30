@@ -659,8 +659,87 @@ fn sparse_properties_and_job_callback_survive_move_all() {
 }
 
 #[test]
+fn release_idle_caches_without_code_edges_needs_one_gc_across_realms() {
+    let mut context = Context::default();
+    context.heap_options_mut().verify = true;
+    context.heap_options_mut().move_all = true;
+    let second = context.create_realm().expect("second realm");
+    let draft = JsObject::with_null_proto_in(context.heap_mut());
+    let kept = draft.downgrade();
+    context
+        .global_object()
+        .set(js_string!("draft"), draft, true, &mut context)
+        .expect("retain in original realm");
+    let first = context.enter_realm(second);
+    let dead = JsObject::with_null_proto_in(context.heap_mut()).downgrade();
+    let before = context.heap().stats().full_collections;
+    context.release_idle_caches();
+    assert_eq!(context.heap().stats().full_collections - before, 1);
+    assert!(!dead.is_alive());
+    assert!(kept.is_alive());
+    let _second = context.enter_realm(first);
+    let original = context
+        .global_object()
+        .get(js_string!("draft"), &mut context)
+        .expect("read draft");
+    assert!(JsObject::equals(
+        &kept.upgrade().expect("surviving draft"),
+        &original.as_object().expect("same object")
+    ));
+    assert!(context.verify_heap().is_ok());
+}
+
+#[test]
+fn independently_rooted_feedback_loses_only_cache_edges_on_idle_mark() {
+    use crate::object::shape::v2::TempRoot;
+    use crate::vm::feedback::{FeedbackMetadata, FeedbackVector};
+    use boa_jit_abi::{FeedbackIcState, FeedbackSlotKind};
+
+    let mut ctx = Context::default();
+    ctx.heap_options_mut().verify = true;
+    ctx.heap_options_mut().move_all = true;
+    let metadata =
+        FeedbackMetadata::from_slots(Box::new([FeedbackSlotKind::Ic, FeedbackSlotKind::Closure]));
+    // 模拟挂起帧直接保活向量。用可弱引用的对象作为仅经 IC 强边保活的哨兵。
+    let vector = TempRoot::new(FeedbackVector::alloc_in(None, &metadata, 0, ctx.heap_mut()));
+    let closure = TempRoot::new(FeedbackVector::get_or_create_closure_cell(
+        vector.cell_ptr(),
+        1,
+        ctx.heap_mut(),
+    ));
+    let sentry = JsObject::with_null_proto_in(ctx.heap_mut());
+    let weak = sentry.downgrade();
+    FeedbackVector::set_ic_head(
+        vector.cell_ptr(),
+        0,
+        FeedbackIcState::Monomorphic,
+        Some(sentry.cell_ptr()),
+    );
+    drop(sentry);
+    ctx.collect_heap();
+    assert!(weak.is_alive());
+    assert!(FeedbackVector::ic_stub_head(vector.cell_ptr(), 0).is_some());
+    let before = ctx.heap().stats().full_collections;
+    ctx.release_idle_caches();
+    assert_eq!(ctx.heap().stats().full_collections - before, 1);
+    assert!(!weak.is_alive());
+    assert!(FeedbackVector::ic_stub_head(vector.cell_ptr(), 0).is_none());
+    assert_eq!(
+        FeedbackVector::ic_state(vector.cell_ptr(), 0),
+        FeedbackIcState::Uninitialized
+    );
+    assert_eq!(
+        FeedbackVector::get_or_create_closure_cell(vector.cell_ptr(), 1, ctx.heap_mut()),
+        closure.cell_ptr()
+    );
+    assert!(ctx.verify_heap().is_ok());
+}
+
+#[test]
 fn deferred_feedback_vector_and_release_idle_caches_preserve_js_and_generators() {
     let mut ctx = Context::default();
+    ctx.heap_options_mut().verify = true;
+    ctx.heap_options_mut().move_all = true;
     ctx.eval(Source::from_bytes(
         r#"
         function coldOnce(x) { return x + 1; }
@@ -727,8 +806,13 @@ fn deferred_feedback_vector_and_release_idle_caches_preserve_js_and_generators()
         "hot loop in single-call function must materialize FeedbackVector for OSR"
     );
 
-    // Releasing idle caches detaches FeedbackVectors while keeping closures & suspended generators intact.
+    // 普通迁移和校验只追踪引用。只有空闲标记才解除反馈向量的保活边。
+    ctx.collect_heap();
+    assert!(fb_of(&mut ctx, "__warm").is_some());
+    assert!(fb_of(&mut ctx, "__loop").is_some());
+    let before = ctx.heap().stats().full_collections;
     ctx.release_idle_caches();
+    assert_eq!(ctx.heap().stats().full_collections - before, 1);
     assert!(ctx.verify_heap().is_ok());
     assert!(
         fb_of(&mut ctx, "__warm").is_none(),
@@ -881,7 +965,9 @@ fn release_idle_caches_preserves_cached_closure_and_source() {
     };
     for value in [19.0, 22.0] {
         assert!(!lazy());
+        let before = context.heap().stats().full_collections;
         context.release_idle_caches();
+        assert_eq!(context.heap().stats().full_collections - before, 2);
         assert!(lazy());
         let body = context
             .eval(Source::from_bytes("step.toString()"))

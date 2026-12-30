@@ -15,7 +15,6 @@ use verve_dom::css::{ContentItem, PseudoElement, Style};
 use verve_dom::{NodeId, Rect, Snapshot};
 
 use crate::display_list::{Border, BorderLine, BoxItem, PaintItem, Rgba};
-use crate::fonts::Platform;
 use crate::inline::style::{self, Env};
 use crate::inline::vertical;
 use crate::measure::ShapedRun;
@@ -342,8 +341,7 @@ impl Builder<'_> {
             measurer: &*measurer,
             snapshot: self.snapshot,
             root_font_size: self.root_font_size,
-            platform: Platform::current(),
-            registry: self.fonts,
+            families: self.family_stacks(),
         };
         let text = style::read_generated(&env, node, &read.style);
         let metrics = text.metrics;

@@ -426,13 +426,19 @@ pub(crate) fn from_page(
     stage: WebRequestStage,
     details: &WebRequestDetails,
 ) {
-    let hub = Arc::clone(&super::shared(context).hub);
-    let then: Option<Then> = (call != 0).then(|| {
-        Box::new(move |reply: WebRequestReply, _: &mut Context| {
-            hub.to_renderer(contents, ToRenderer::WebRequestReply { call, reply });
-        }) as Then
-    });
+    let then =
+        (call != 0).then(|| page_reply(Arc::clone(&super::shared(context).hub), contents, call));
     run(context, session, stage, details, (Some(contents), then));
+}
+
+// 每份文档的首个 webRequest 都从 1 开始，仅原文档可以收到监听器的延迟回复。
+fn page_reply(hub: Arc<crate::Hub>, contents: ContentsId, call: u64) -> Then {
+    let generation = hub.page_generation(contents);
+    Box::new(move |reply, _| {
+        if hub.page_generation(contents) == generation {
+            hub.to_renderer(contents, ToRenderer::WebRequestReply { call, reply });
+        }
+    })
 }
 
 /// The listeners of a session, for the main process's own requests: they run where they stand.
@@ -458,4 +464,33 @@ impl Listeners for MainListeners {
     fn changed(&self, changes: Vec<CookieChange>, context: &mut Context) {
         super::cookies::emit_changes(context, self.session, changes);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_late_web_request_reply_cannot_enter_the_next_documents_sync_lane() {
+    let hub = crate::Hub::new(crate::ElectronOptions {
+        app_path: std::env::temp_dir(),
+        dark: false,
+    });
+    let page = hub.create_renderer(1, Default::default());
+    let load = || ToRenderer::Load {
+        url: "data:text/html,ok".into(),
+        options: Default::default(),
+    };
+    page.to_renderer(load());
+    let previous = page_reply(Arc::clone(&hub), page.contents, 1);
+    assert!(page.to_renderer(load()));
+    let current = page_reply(Arc::clone(&hub), page.contents, 1);
+    let lane = hub.lane_of(page.contents).expect("renderer lane");
+    lane.open((0, 0), Arc::new(|| {}));
+    let context = &mut Context::default();
+    previous(WebRequestReply::default(), context);
+    assert!(lane.take().is_empty());
+    current(WebRequestReply::default(), context);
+    assert!(matches!(
+        lane.close().as_slice(),
+        [ToRenderer::WebRequestReply { call: 1, .. }]
+    ));
+    hub.shutdown(0);
 }

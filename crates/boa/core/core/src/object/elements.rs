@@ -32,6 +32,11 @@ use crate::{JsValue, object::property_map::StoredPropertyDescriptor};
 
 use super::shape::v2::TempRoot;
 
+#[cfg(windows)]
+mod cold;
+#[cfg(windows)]
+pub use cold::recv_with_cold_elements;
+
 /// Distance or capacity threshold triggering transition from dense [`Elements`] to [`SparseElements`].
 pub const SPARSE_ELEMENTS_THRESHOLD: u32 = 1024;
 

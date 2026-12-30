@@ -89,6 +89,18 @@ impl WebGlContext {
         }
     }
 
+    fn flush_before_texture_upload(&mut self, id: u32) {
+        // 队列写入会先于下一次提交生效。采样过目标纹理的绘制必须先提交，
+        // FBO 还可能直接写入该纹理，即使通道中只有 clear 也要遵守先后顺序。
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pass| pass.is_fbo || pass.may_sample_texture(id))
+        {
+            self.flush_pending();
+        }
+    }
+
     /// Uploads a 2D texture or cubemap face (`gl.texImage2D`).
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn tex_image_2d(
@@ -107,7 +119,7 @@ impl WebGlContext {
             self.set_error(gl::INVALID_OPERATION);
             return;
         }
-        self.flush_pending_if_draws();
+        self.flush_before_texture_upload(id);
         let is_cube =
             (gl::TEXTURE_CUBE_MAP_POSITIVE_X..=gl::TEXTURE_CUBE_MAP_NEGATIVE_Z).contains(&target);
         let layer = if is_cube {
@@ -171,7 +183,9 @@ impl WebGlContext {
                 rec.height = height;
                 rec.depth = depth_layers;
                 rec.mip_levels = 1;
+                rec.immutable = false;
                 rec.format = info.wgpu_format;
+                self.bg0_cache.retain(|key, _| !key.uses_texture(id));
                 rec.texture = Some(wtex);
                 rec.view = Some(view);
                 rec.sampler = None;
@@ -184,12 +198,9 @@ impl WebGlContext {
             && height > 0
             && level < rec.mip_levels
         {
-            let unpacked = texture::unpack_pixels(
+            let unpacked = texture::upload_pixels(
                 raw, width, height, format, pixel_type, info, flip_y, premul, align,
             );
-            if level == 0 && !is_cube && info.wgpu_format == wgpu::TextureFormat::Rgba8Unorm {
-                rec.level0_rgba8 = Some(unpacked.clone());
-            }
             gpu.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: wtex,
@@ -201,10 +212,10 @@ impl WebGlContext {
                     },
                     aspect: wgpu::TextureAspect::All,
                 },
-                &unpacked,
+                &unpacked.bytes,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(width * info.dst_bpp),
+                    bytes_per_row: Some(unpacked.bytes_per_row),
                     rows_per_image: Some(height),
                 },
                 wgpu::Extent3d {
@@ -231,7 +242,7 @@ impl WebGlContext {
         pixels: &[u8],
     ) {
         let id = self.bound_texture_for(target);
-        self.flush_pending_if_draws();
+        self.flush_before_texture_upload(id);
         let flip_y = self.state.unpack_flip_y;
         let premul = self.state.unpack_premultiply_alpha;
         let align = self.state.unpack_alignment;
@@ -259,7 +270,7 @@ impl WebGlContext {
             dst_bpp: wgpu_format_bpp(rec.format),
             is_depth: false,
         };
-        let unpacked = texture::unpack_pixels(
+        let unpacked = texture::upload_pixels(
             pixels, width, height, format, pixel_type, info, flip_y, premul, align,
         );
         gpu.queue.write_texture(
@@ -273,10 +284,10 @@ impl WebGlContext {
                 },
                 aspect: wgpu::TextureAspect::All,
             },
-            &unpacked,
+            &unpacked.bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width * info.dst_bpp),
+                bytes_per_row: Some(unpacked.bytes_per_row),
                 rows_per_image: Some(height),
             },
             wgpu::Extent3d {
@@ -347,7 +358,9 @@ impl WebGlContext {
         rec.width = width;
         rec.height = height;
         rec.depth = depth_layers;
+        self.bg0_cache.retain(|key, _| !key.uses_texture(id));
         rec.mip_levels = mips;
+        rec.immutable = true;
         rec.format = info.wgpu_format;
         rec.texture = Some(wtex);
         rec.view = Some(view);
@@ -358,77 +371,69 @@ impl WebGlContext {
     /// Generates a full mipmap chain for a 2D RGBA8 texture (`gl.generateMipmap`).
     pub fn generate_mipmap(&mut self, target: u32) {
         let id = self.bound_texture_for(target);
-        self.flush_pending_if_draws();
+        // 待提交的清屏也可能写入该纹理，必须先于生成缩小层执行。
+        self.flush_pending();
         let Some(gpu) = self.ensure_gpu() else {
             return;
         };
         let Some(rec) = self.textures.get_mut(&id) else {
             return;
         };
-        if target != gl::TEXTURE_2D || rec.format != wgpu::TextureFormat::Rgba8Unorm {
-            return;
-        }
-        let Some(base_pixels) = rec.level0_rgba8.clone() else {
+        let Some(base) = rec.texture.as_ref() else {
             return;
         };
-        let (w, h) = (rec.width, rec.height);
-        let mips = texture::mip_count(w, h);
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC;
+        if target != gl::TEXTURE_2D
+            || rec.format != wgpu::TextureFormat::Rgba8Unorm
+            || rec.depth != 1
+            || !base.usage().contains(usage)
+        {
+            return;
+        }
+        // texStorage2D 既有层数不可扩展。只有可变纹理首次生成时才换底层存储。
+        let mips = if rec.immutable {
+            rec.mip_levels
+        } else {
+            texture::mip_count(rec.width, rec.height)
+        };
         if mips <= 1 {
             return;
         }
-        let wtex = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("webgl-tex2d-mips"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: mips,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let mut cur_w = w;
-        let mut cur_h = h;
-        let mut cur_pixels = base_pixels;
-        for level in 0..mips {
-            gpu.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &wtex,
-                    mip_level: level,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &cur_pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(cur_w * 4),
-                    rows_per_image: Some(cur_h),
-                },
-                wgpu::Extent3d {
-                    width: cur_w,
-                    height: cur_h,
-                    depth_or_array_layers: 1,
-                },
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("webgl-mips"),
+            });
+        if rec.mip_levels == mips {
+            super::mipmap::generate(&gpu, base, &mut encoder);
+        } else {
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("webgl-tex2d-mips"),
+                size: base.size(),
+                mip_level_count: mips,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: rec.format,
+                usage,
+                view_formats: &[],
+            });
+            encoder.copy_texture_to_texture(
+                base.as_image_copy(),
+                texture.as_image_copy(),
+                base.size(),
             );
-            if level + 1 < mips {
-                let (nw, nh, next) = texture::downsample_rgba8(&cur_pixels, cur_w, cur_h);
-                cur_w = nw;
-                cur_h = nh;
-                cur_pixels = next;
-            }
+            super::mipmap::generate(&gpu, &texture, &mut encoder);
+            self.bg0_cache.retain(|key, _| !key.uses_texture(id));
+            rec.mip_levels = mips;
+            rec.view = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+            rec.texture = Some(texture);
+            rec.sampler = None;
+            rec.bump_generation();
         }
-        let view = wtex.create_view(&wgpu::TextureViewDescriptor::default());
-        rec.mip_levels = mips;
-        rec.texture = Some(wtex);
-        rec.view = Some(view);
-        rec.sampler = None;
-        rec.bump_generation();
+        gpu.queue.submit(Some(encoder.finish()));
     }
 
     pub fn create_sampler(&mut self) -> u32 {

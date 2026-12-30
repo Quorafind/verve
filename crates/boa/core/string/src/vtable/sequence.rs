@@ -110,55 +110,46 @@ impl<T: InternalStringType> SequenceString<T> {
         }
     }
 
+    /// 同一长度只有一种分配布局。构建器交出的内存也可能归还到按整页分组
+    /// 的 Latin-1 缓存，因此必须在分配和扩容时就计入末页的剩余空间。
+    pub(crate) fn storage_layout(len: usize) -> Option<Layout> {
+        let (layout, offset) = T::base_layout()
+            .extend(Layout::array::<T::Byte>(len).ok()?)
+            .ok()?;
+        debug_assert_eq!(offset, T::DATA_OFFSET);
+        let layout = layout.pad_to_align();
+        match pooled_latin1_size(T::KIND, layout.size()) {
+            Some(size) => Layout::from_size_align(size, layout.align()).ok(),
+            None => Some(layout),
+        }
+    }
+
+    /// 分配尚未写入头部及正文的缓冲区。调用方用 storage_layout 计算布局。
+    pub(crate) fn allocate_storage(layout: Layout) -> Option<NonNull<Self>> {
+        if let Some(size) = pooled_latin1_size(T::KIND, layout.size())
+            && let Ok(Some(ptr)) = LARGE_LATIN1_SEQ_POOL.try_with(|cell| {
+                let mut pool = cell.borrow_mut();
+                let idx = pool.entries.iter().position(|&(sz, _)| sz == size)?;
+                let (sz, p) = pool.entries.swap_remove(idx);
+                pool.total_bytes -= sz;
+                Some(p)
+            })
+        {
+            return Some(ptr.cast());
+        }
+        // SAFETY: storage_layout 始终包含非零的头部，且对齐满足 Self。
+        unsafe { NonNull::new(alloc(layout)).map(NonNull::cast) }
+    }
+
     /// Allocates a new [`SequenceString`] with an internal capacity of `len` characters.
     ///
     /// # Errors
     ///
-    /// Returns `Err(None)` on integer overflows `usize::MAX`.
-    /// Returns `Err(Some(Layout))` on allocation error.
+    /// Returns `Err(None)` on integer overflows and `Err(Some(layout))` on allocation error.
     pub(crate) fn try_allocate(len: usize) -> Result<NonNull<Self>, Option<Layout>> {
-        let (base_layout, offset) = Layout::array::<T::Byte>(len)
-            .and_then(|arr| T::base_layout().extend(arr))
-            .map(|(layout, offset)| (layout.pad_to_align(), offset))
-            .map_err(|_| None)?;
-
-        debug_assert_eq!(offset, T::DATA_OFFSET);
-        debug_assert_eq!(base_layout.align(), align_of::<Self>());
-
-        let (layout, pooled_ptr) =
-            if let Some(psize) = pooled_latin1_size(T::KIND, base_layout.size()) {
-                let pooled_layout =
-                    Layout::from_size_align(psize, align_of::<Self>()).map_err(|_| None)?;
-                let cached = LARGE_LATIN1_SEQ_POOL
-                    .try_with(|cell| {
-                        let mut pool = cell.borrow_mut();
-                        let idx = pool.entries.iter().position(|&(sz, _)| sz == psize)?;
-                        let (sz, p) = pool.entries.swap_remove(idx);
-                        pool.total_bytes = pool.total_bytes.saturating_sub(sz);
-                        Some(p)
-                    })
-                    .ok()
-                    .flatten();
-                (pooled_layout, cached)
-            } else {
-                (base_layout, None)
-            };
-
-        let inner = if let Some(p) = pooled_ptr {
-            p.cast::<Self>()
-        } else {
-            #[allow(clippy::cast_ptr_alignment)]
-            // SAFETY:
-            // The layout size of `SequenceString` is never zero, since it has to store
-            // the length of the string and the reference count.
-            let raw = unsafe { alloc(layout).cast::<Self>() };
-
-            // We need to verify that the pointer returned by `alloc` is not null, otherwise
-            // we should abort, since an allocation error is pretty unrecoverable for us
-            // right now.
-            NonNull::new(raw).ok_or(Some(layout))?
-        };
-
+        let layout = Self::storage_layout(len).ok_or(None)?;
+        let inner = Self::allocate_storage(layout).ok_or(Some(layout))?;
+        let offset = T::DATA_OFFSET;
         // SAFETY:
         // `NonNull` verified for us that the pointer returned by `alloc` is valid,
         // meaning we can write to its pointed memory.
@@ -220,16 +211,10 @@ fn seq_drop<T: InternalStringType>(vtable: NonNull<JsStringVTable>) {
         return;
     }
 
-    // SAFETY: All the checks for the validity of the layout have already been made on allocation.
-    let base_layout = unsafe {
-        Layout::for_value(this)
-            .extend(Layout::array::<T::Byte>(this.vtable.len).unwrap_unchecked())
-            .unwrap_unchecked()
-            .0
-            .pad_to_align()
+    let Some(layout) = SequenceString::<T>::storage_layout(this.vtable.len) else {
+        abort();
     };
-
-    if let Some(psize) = pooled_latin1_size(T::KIND, base_layout.size()) {
+    if let Some(psize) = pooled_latin1_size(T::KIND, layout.size()) {
         let recycled = LARGE_LATIN1_SEQ_POOL
             .try_with(|cell| {
                 let mut pool = cell.borrow_mut();
@@ -246,18 +231,10 @@ fn seq_drop<T: InternalStringType>(vtable: NonNull<JsStringVTable>) {
         if recycled {
             return;
         }
-        // SAFETY: Matches the exact `Layout::from_size_align(psize, align_of::<Self>())` used on alloc.
-        unsafe {
-            let layout = Layout::from_size_align_unchecked(psize, align_of::<SequenceString<T>>());
-            dealloc(vtable.as_ptr().cast(), layout);
-        }
-        return;
     }
 
-    // SAFETY: If refcount is 0, this is the last reference, so deallocating is safe.
-    unsafe {
-        dealloc(vtable.as_ptr().cast(), base_layout);
-    }
+    // SAFETY: 最后一个引用已释放，布局与分配、构建和扩容共用同一计算。
+    unsafe { dealloc(vtable.as_ptr().cast(), layout) }
 }
 
 #[inline]

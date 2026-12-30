@@ -6,6 +6,7 @@
 //! parent). [`Reader::inherited_length`] therefore finds the element the value was written on and
 //! reads it against that element's font size.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use taffy::WritingMode;
@@ -17,7 +18,7 @@ use super::breaks::{Hyphens, LineBreak, OverflowWrap, WordBreak};
 use super::space::{Transform, WhiteSpace};
 use crate::cache::{LayoutCache, is_cacheable_text};
 use crate::display_list::{Border, DecorationKind, Rgba};
-use crate::fonts::{self, FontRegistry, Platform};
+use crate::fonts::FamilyStacks;
 use crate::measure::{FontKey, FontMetrics, FontRequest, Slant, TextMeasurer};
 use crate::paint_style::{Paint, border_side_width};
 use crate::shadow;
@@ -297,8 +298,7 @@ pub(crate) struct Env<'a> {
     pub measurer: &'a dyn TextMeasurer,
     pub snapshot: &'a Snapshot,
     pub root_font_size: f32,
-    pub platform: Platform,
-    pub registry: &'a FontRegistry,
+    pub families: Rc<FamilyStacks<'a>>,
 }
 
 struct Reader<'a> {
@@ -326,10 +326,23 @@ impl<'a> Reader<'a> {
         self.inherited_with_size(property).map(|(dim, _)| dim)
     }
 
-    /// The same, and the font size of the element that wrote it: a percentage of it is of that
-    /// element's font size, not of the one that inherited it.
+    /// For a percentage also return the writer's font size, which may differ from the reader's.
     fn inherited_with_size(&self, property: &str) -> Option<(Dim, f32)> {
         let raw = self.text(property)?;
+        // 普通像素值和零不依赖声明处的字号。仍用原解析器处理数字及舍入，
+        // 百分比、相对单位和表达式则继续向上查找声明者。
+        let value = raw.trim();
+        if value == "normal" {
+            return None;
+        }
+        if value == "0"
+            || value.strip_suffix("px").is_some_and(|v| {
+                v.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-'))
+            })
+        {
+            return Some((length_percent(raw, &self.units)?, self.units.font_size));
+        }
         let mut at = self.node;
         let snapshot = self.env.snapshot;
         while let Some(parent) = snapshot.parent_of(at) {
@@ -493,8 +506,10 @@ fn from_reader(
         .text("color")
         .and_then(|text| color_with(text, [0., 0., 0., 1.]))
         .unwrap_or([0., 0., 0., 1.]);
-    let declared = fonts::split_families(reader.text_or("font-family", ""));
-    let families = fonts::stack(reader.env.platform, &declared, lang, reader.env.registry);
+    let families = reader
+        .env
+        .families
+        .get(reader.text_or("font-family", ""), lang);
     let request = FontRequest {
         weight,
         slant: Slant::parse(reader.text_or("font-style", "normal")),

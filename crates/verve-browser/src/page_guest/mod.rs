@@ -135,6 +135,9 @@ pub enum TabEvent {
         epoch: u64,
         accepted: bool,
     },
+    FormDraft {
+        epoch: u64,
+    },
 }
 
 /// High-level actions emitted by [`TabSession::poll`] for the browser UI.
@@ -196,14 +199,22 @@ impl MediaState {
     }
 }
 
+/// 重显时优先发布一帧。只有从冻结恢复时，才将同批到达的动画帧留到下次。
+#[derive(Default, PartialEq, Eq)]
+enum ResumeTurn {
+    #[default]
+    Normal,
+    Shown,
+    Thawed,
+}
+
 /// Timer throttling, idle/periodic GC sweeps, background hibernation, and trace dump state.
 struct LifecycleState {
     timers_ran: Instant,
-    last_activity: Instant,
+    idle: verve_page::IdleSweep,
     last_wheel: Option<Instant>,
     last_heavy_turn: Option<Instant>,
     last_sweep: Instant,
-    idle_swept: bool,
     hidden_since: Option<Instant>,
     #[cfg(feature = "renderer-process")]
     release_hidden_early: bool,
@@ -214,7 +225,7 @@ struct LifecycleState {
     freeze_retry_after: Option<Instant>,
     automatic_freeze_disabled: bool,
     manual_freeze: Option<(bool, u64)>,
-    resume_first_frame: bool,
+    resume_turn: ResumeTurn,
     deferred_inputs: Vec<PageInput>,
     deferred_color_scheme: Option<bool>,
     /// The layout's use count when this guest last looked, and when it last saw it move.
@@ -233,11 +244,10 @@ impl LifecycleState {
         let now = Instant::now();
         Self {
             timers_ran: now,
-            last_activity: now,
+            idle: verve_page::IdleSweep::new(now),
             last_wheel: None,
             last_heavy_turn: None,
             last_sweep: now,
-            idle_swept: false,
             hidden_since: (!visible).then_some(now),
             #[cfg(feature = "renderer-process")]
             release_hidden_early: false,
@@ -248,7 +258,7 @@ impl LifecycleState {
             freeze_retry_after: None,
             automatic_freeze_disabled: false,
             manual_freeze: None,
-            resume_first_frame: false,
+            resume_turn: ResumeTurn::Normal,
             deferred_inputs: Vec::new(),
             deferred_color_scheme: None,
             layout_uses: 0,

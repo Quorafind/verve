@@ -97,7 +97,8 @@ function infoPlist () {
 
 // The helper apps @electron/packager and electron-builder rename and edit the plists of
 // (observed with packager 20.3.0: it stops at Electron Helper.app/Contents/Info.plist when they are
-// missing). Each is a plist and a shell script that exits 0; Verve runs every process in one.
+// missing). Each is a plist and a shell script that exits 0. The optional renderer process
+// reuses the main executable, so these helpers do not need a runtime of their own.
 const HELPERS = ['Electron Helper', 'Electron Helper (GPU)', 'Electron Helper (Plugin)', 'Electron Helper (Renderer)'];
 
 function helperPlist (name) {

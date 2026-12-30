@@ -122,3 +122,60 @@ fn changing_a_static_ancestors_transform_rebinds_absolute_descendants() {
         }
     });
 }
+
+#[test]
+fn offscreen_translations_keep_unrelated_transforms_and_return_inside_the_clip() {
+    on_page(|| {
+        for deferred in [false, true] {
+            let mut page = scene();
+            compare(
+                &mut page,
+                "document.getElementById('sibling').style.transform='rotate(3deg)'",
+                false,
+            );
+            let sibling = page.rect("sibling");
+            for dx in [2400, 1700, 100, 30] {
+                compare(
+                    &mut page,
+                    &format!("parentStyle.transform='translateX({dx}px)'"),
+                    deferred,
+                );
+                assert_eq!(page.rect("sibling"), sibling);
+                page.expect_rects(&[("child", [dx as f32, 0., 40., 20.])]);
+            }
+            page.expect_hits(&[(35., 5., "child")]);
+            // 从非平移恢复为平移时，需要同时移除旧的变换条目。
+            compare(&mut page, "childStyle.transform='rotate(20deg)'", deferred);
+            compare(
+                &mut page,
+                "childStyle.transform='translateX(10px)'",
+                deferred,
+            );
+            page.expect_hits(&[(45., 5., "child")]);
+        }
+    });
+}
+
+#[test]
+fn plain_descendants_keep_the_nearest_enclosing_clip() {
+    on_page(|| {
+        let mut page = lay_out(
+            r#"<style>
+                body { margin:0 }
+                #card { overflow:hidden; width:45px; height:40px }
+                #a, #b, #child { width:100px; height:30px }
+                #child { background:blue }
+            </style>
+            <div id="card"><div id="a"><div id="b"><div id="child"></div></div></div></div>"#,
+            "const parentStyle=document.getElementById('card').style",
+        );
+        for script in [
+            "parentStyle.transform='translateX(5000px)'",
+            "parentStyle.transform='translateX(10px)'",
+        ] {
+            compare(&mut page, script, true);
+        }
+        page.expect_hits(&[(30., 10., "child")]);
+        assert_ne!(page.engine.hit_test(60., 10.), Some(page.node("child")));
+    });
+}

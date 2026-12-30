@@ -453,10 +453,10 @@ queue_feature() {
             add_step "-p verve-gpui --features browser-components --lib" "components" "VERVE_NO_SYSTEM_DIALOGS=1"
             add_step "-p verve-electron --features browser-components --test app" "browser_components"
             add_step "-p verve-electron --test app" "browser_components"
-            add_step "-p verve-browser --no-default-features --features rune,web,devtools --test rune" "components::"
+            add_step "-p verve-browser --no-default-features --features rune,web,devtools,renderer-process --test rune" "components::"
             ;;
         browser:window)
-            add_step "-p verve-browser --no-default-features --features rune,web,devtools --bin verve-browser-rune --test rune"
+            add_step "-p verve-browser --no-default-features --features rune,web,devtools,renderer-process --bin verve-browser-rune --test rune --test renderer_process --test renderer_failure"
             ;;
         browser:tabs)
             add_step "-p verve-browser --lib" "app:: discard:: history::"
@@ -572,7 +572,7 @@ queue_module() {
         browser)
             # Keep Rune and the default GPUI suite in separate feature sets.
             queue_feature browser window
-            add_step "-p verve-browser --lib --test browser --test gpu_smoke"
+            add_step "-p verve-browser --lib --test browser --test gpu_smoke --test check --test renderer_process --test renderer_failure"
             ;;
         boa)       for f in heap mir masm regex jit-t1 jit-t2 builtins engine; do queue_feature boa "$f"; done ;;
         jit)       for f in t1 t2 diff verve; do queue_feature jit "$f"; done ;;

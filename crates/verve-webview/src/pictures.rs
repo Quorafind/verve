@@ -67,6 +67,8 @@ pub(crate) struct Pictures {
     videos: Arc<VideoFrameTable>,
     /// 直通期间 videos 只为离屏效果保留纹理引用，完整截图还需要恢复 CPU 图片。
     direct_videos: bool,
+    /// 隐藏窗口不会上传新帧，替换的直通视频也无需排队等待下一次绘制。
+    suspended: bool,
     retired: Vec<Arc<RenderImage>>,
     /// What the window's pictures tell the memory trace, when a hook is registered.
     mem: Option<Box<dyn crate::hooks::MemorySink>>,
@@ -756,7 +758,9 @@ impl Pictures {
     pub(crate) fn clear_videos(&mut self) {
         self.direct_videos = false;
         for (_, (_, mut picture)) in self.by_video.drain() {
-            picture.image.give_up(&mut self.retired);
+            if !self.suspended {
+                picture.image.give_up(&mut self.retired);
+            }
         }
         if !self.videos.is_empty() {
             self.videos = Arc::new(VideoFrameTable::default());
@@ -803,7 +807,9 @@ impl Pictures {
             .map(|(node, _)| *node)
             .collect();
         for node in stale {
-            if let Some((_, mut picture)) = self.by_video.remove(&node) {
+            if let Some((_, mut picture)) = self.by_video.remove(&node)
+                && !self.suspended
+            {
                 picture.image.give_up(&mut self.retired);
             }
         }
@@ -820,7 +826,9 @@ impl Pictures {
             self.direct_videos = true;
         }
         let changed = table.apply_delta(removed, &mut self.by_video, |_, frame, old| {
-            if let Some(mut old) = old {
+            if let Some(mut old) = old
+                && !self.suspended
+            {
                 old.image.give_up(&mut self.retired);
             }
             VideoPicture::new(frame?)
@@ -941,9 +949,11 @@ impl Pictures {
         if let Some(mut old) = self.by_page.remove(&key) {
             old.picture.give_up(&mut self.retired);
         }
-        // A canvas that has a newer surface lets go of the older one at once: nothing draws it
-        // again, and each is as big as the canvas.
-        if let Some(slot) = canvas_slot(key) {
+        // 普通画布绘制新一代时立即回收旧帧。窗口图块也使用 canvas_key，但由
+        // set_table 按完整键回收，逐图块扫描全部槽位会使整页换帧变成平方开销。
+        if matches!(source, PageSource::Decoded(_))
+            && let Some(slot) = canvas_slot(key)
+        {
             let older: Vec<ImageKey> = self
                 .by_page
                 .keys()
@@ -1203,6 +1213,30 @@ impl Pictures {
 
     /// Drops every cached GPU/CPU picture immediately and returns them to GPUI's sprite atlas.
     pub(crate) fn clear_all(&mut self, window: &mut gpui::Window) {
+        self.clear_videos();
+        self.table = Arc::new(ImageTable::default());
+        self.release_cache(window);
+        crate::screenshot::clear_vector_cache();
+    }
+
+    /// 暂停呈现只回收可再生资源。原始图片表和视频源仍供后台截图和恢复首帧使用。
+    /// 返回是否有纹理可能仍被上一帧引用。
+    pub(crate) fn set_visibility(&mut self, visible: bool, window: &mut gpui::Window) -> bool {
+        self.suspended = !visible;
+        if visible {
+            return false;
+        }
+        for (_, picture) in self.by_video.values_mut() {
+            picture.image.give_up(&mut self.retired);
+        }
+        // 直通视频的当前像素只在 by_video 中，不能跟普通视频的缓存一起丢弃。
+        if !self.direct_videos {
+            self.by_video.clear();
+        }
+        self.release_cache(window)
+    }
+
+    fn release_cache(&mut self, window: &mut gpui::Window) -> bool {
         for (_, mut picture) in self.by_gradient.drain() {
             picture.give_up(&mut self.retired);
         }
@@ -1212,7 +1246,6 @@ impl Pictures {
         for (_, mut picture) in self.by_vector.drain() {
             picture.give_up(&mut self.retired);
         }
-        self.clear_videos();
         for (_, entry) in self.by_mask.drain() {
             if let Some(baked) = entry.baked {
                 self.retired.push(baked.image);
@@ -1224,12 +1257,12 @@ impl Pictures {
         self.by_video.shrink_to_fit();
         self.by_mask.shrink_to_fit();
         self.glyphs.clear();
-        self.table = Arc::new(ImageTable::default());
+        let had_images = !self.retired.is_empty();
         for image in self.retired.drain(..) {
             let _ = window.drop_image(image);
         }
         self.retired.shrink_to_fit();
-        crate::screenshot::clear_vector_cache();
+        had_images
     }
 }
 

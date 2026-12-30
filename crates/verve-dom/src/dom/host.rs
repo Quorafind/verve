@@ -129,8 +129,12 @@ fn address(url: &str) -> String {
 impl HostSnapshot {
     /// 只允许版本号变化。显式拆出所有字段，以免扩充协议时遗漏比较。
     pub fn reused_revision(&self, previous: &Self) -> Option<u64> {
+        (self.same_header(previous) && self.nodes == previous.nodes).then_some(self.revision)
+    }
+
+    fn same_header(&self, previous: &Self) -> bool {
         let Self {
-            revision,
+            revision: _,
             viewport,
             dpr,
             url,
@@ -138,18 +142,15 @@ impl HostSnapshot {
             roots,
             focused,
             field,
-            nodes,
+            nodes: _,
         } = self;
-        (*viewport == previous.viewport
+        *viewport == previous.viewport
             && *dpr == previous.dpr
             && *roots == previous.roots
             && *focused == previous.focused
-            && nodes.len() == previous.nodes.len()
             && url == &previous.url
             && base == &previous.base
             && field == &previous.field
-            && nodes == &previous.nodes)
-            .then_some(*revision)
     }
 
     /// 按实际预留容量限制发送端常驻的比较基线，不把大输入框或密集列表留到下一帧。
@@ -181,20 +182,37 @@ impl HostSnapshot {
 
     /// 按焦点、可见命中节点的顺序收集，每条父链只传一次。超出预算时仍由页面本身命中。
     pub fn capture(snapshot: &Snapshot, visible: impl IntoIterator<Item = NodeId>) -> Self {
+        Self::capture_changed(snapshot, visible, None).expect("initial host projection")
+    }
+
+    /// 始终按当前快照重走命中链。只要前缀相同就借用旧投影，避免每次动画
+    /// 都为相同的标签、文本和白名单属性分配字符串。None 仅表示版本号可单发。
+    pub fn capture_changed(
+        snapshot: &Snapshot,
+        visible: impl IntoIterator<Item = NodeId>,
+        previous: Option<&Self>,
+    ) -> Option<Self> {
         let dom = &snapshot.dom;
-        let mut nodes = vec![HostNode {
+        let root = HostNode {
             id: dom.document,
             parent: None,
             kind: Kind::Document,
             no_select: false,
             no_pointer: false,
-        }];
-        let mut depths = HashMap::from([(dom.document, 0usize)]);
+        };
+        let old = previous.map_or(&[][..], |p| p.nodes.as_slice());
+        let mut nodes = if old.first() == Some(&root) {
+            Vec::new()
+        } else {
+            vec![root]
+        };
+        let mut depths = HashMap::with_capacity(old.len().min(MAX_NODES));
+        depths.insert(dom.document, 0usize);
         let mut remaining = MAX_CONTENT;
         let mut path = Vec::new();
         let roots = [dom.html, dom.head, dom.body];
         for id in roots.into_iter().chain(dom.focused).chain(visible) {
-            if nodes.len() >= MAX_NODES {
+            if depths.len() >= MAX_NODES {
                 break;
             }
             let mut at = snapshot.pseudo_source(id).map_or(id, |(source, _)| source);
@@ -210,7 +228,7 @@ impl HostSnapshot {
             let Some(&depth) = depths.get(&at) else {
                 continue;
             };
-            if depth + path.len() > MAX_DEPTH || nodes.len() + path.len() > MAX_NODES {
+            if depth + path.len() > MAX_DEPTH || depths.len() + path.len() > MAX_NODES {
                 continue;
             }
             for (level, &(id, parent)) in path.iter().rev().enumerate() {
@@ -223,23 +241,38 @@ impl HostSnapshot {
                 {
                     break;
                 }
-                let Some(kind) = Kind::capture(node, &mut remaining) else {
-                    break;
-                };
-                nodes.push(HostNode {
-                    id,
-                    parent: Some(parent),
-                    kind,
-                    no_select: snapshot.style(id, "user-select") == Some("none"),
-                    no_pointer: snapshot.style(id, "pointer-events") == Some("none"),
-                });
+                let no_select = snapshot.style(id, "user-select") == Some("none");
+                let no_pointer = snapshot.style(id, "pointer-events") == Some("none");
+                let same = nodes.is_empty()
+                    && old.get(depths.len()).is_some_and(|prior| {
+                        prior.id == id
+                            && prior.parent == Some(parent)
+                            && prior.no_select == no_select
+                            && prior.no_pointer == no_pointer
+                            && prior.kind.matches_node(node, &mut remaining)
+                    });
+                if !same {
+                    let Some(kind) = Kind::capture(node, &mut remaining) else {
+                        break;
+                    };
+                    if nodes.is_empty() {
+                        nodes.extend_from_slice(&old[..depths.len()]);
+                    }
+                    nodes.push(HostNode {
+                        id,
+                        parent: Some(parent),
+                        kind,
+                        no_select,
+                        no_pointer,
+                    });
+                }
                 depths.insert(id, depth + level + 1);
             }
         }
         let focused = dom
             .focused
             .filter(|id| depths.contains_key(id) && dom.get(*id).is_some_and(Node::is_element));
-        Self {
+        let mut current = Self {
             revision: snapshot.revision,
             viewport: snapshot.viewport,
             dpr: snapshot.device_pixel_ratio,
@@ -255,7 +288,14 @@ impl HostSnapshot {
             focused,
             field: focused.and_then(|id| Field::capture(dom.get(id)?)),
             nodes,
+        };
+        if current.nodes.is_empty() {
+            if old.len() == depths.len() && previous.is_some_and(|p| current.same_header(p)) {
+                return None;
+            }
+            current.nodes.extend_from_slice(&old[..depths.len()]);
         }
+        Some(current)
     }
 
     // 输入编号可能稀疏、跨代或伪造。只允许指向已验证的父节点，整个过程无需递归。
@@ -406,20 +446,52 @@ impl HostSnapshot {
 }
 
 impl Kind {
+    fn attributes<'a>(
+        node: &'a Node,
+        remaining: &'a mut usize,
+    ) -> impl Iterator<Item = (u8, &'a str)> {
+        ATTRS.iter().enumerate().filter_map(move |(index, name)| {
+            let value = node.attr(name)?;
+            if value.len() > MAX_URL || value.len() > *remaining {
+                return None;
+            }
+            *remaining -= value.len();
+            Some((index as u8, value))
+        })
+    }
+
+    fn matches_node(&self, node: &Node, remaining: &mut usize) -> bool {
+        // 不匹配时仍要用原有的字节额度收集真实节点。
+        let mut budget = *remaining;
+        let same = match (self, &node.kind) {
+            (Self::Element { tag, attrs }, NodeKind::Element(name)) => {
+                let actual = if name.len() <= MAX_TAG {
+                    name.as_ref()
+                } else {
+                    "span"
+                };
+                tag == actual
+                    && Self::attributes(node, &mut budget)
+                        .eq(attrs.iter().map(|(k, v)| (*k, v.as_str())))
+            }
+            (Self::Text(old), NodeKind::Text(text)) => {
+                let len = text.floor_char_boundary(budget.min(1024));
+                budget -= len;
+                old == &text[..len]
+            }
+            _ => false,
+        };
+        if same {
+            *remaining = budget;
+        }
+        same
+    }
+
     fn capture(node: &Node, remaining: &mut usize) -> Option<Self> {
         match &node.kind {
             NodeKind::Element(tag) => {
-                let attrs = ATTRS
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, name)| {
-                        let value = node.attr(name)?;
-                        if value.len() > MAX_URL || value.len() > *remaining {
-                            return None;
-                        }
-                        *remaining -= value.len();
-                        Some((index as u8, value.to_owned()))
-                    })
+                let attrs = Self::attributes(node, remaining)
+                    .map(|(index, value)| (index, value.to_owned()))
                     .collect();
                 let tag = if tag.len() <= MAX_TAG {
                     tag.as_ref()
@@ -642,6 +714,44 @@ mod tests {
 
     fn small() -> HostSnapshot {
         HostSnapshot::capture(&snapshot(Dom::new()), [])
+    }
+
+    #[test]
+    fn borrowed_projection_preserves_hit_order_fields_and_late_changes() {
+        let mut dom = Dom::new();
+        let a = dom.create_element("a");
+        dom.set_attr(a, "href", "/one");
+        dom.append(dom.body, a);
+        let text = dom.create_text("位置");
+        dom.append(a, text);
+        let input = dom.create_element("input");
+        dom.append(dom.body, input);
+        let hits = [text, a, input];
+        let old = HostSnapshot::capture(&snapshot(dom.clone()), hits);
+        let check = |source: &Dom, visible: &[NodeId], equal: bool| {
+            let view = snapshot(source.clone());
+            let full = HostSnapshot::capture(&view, visible.iter().copied());
+            let delta = HostSnapshot::capture_changed(&view, visible.iter().copied(), Some(&old));
+            assert_eq!(delta.is_none(), equal);
+            assert_eq!(
+                full.reused_revision(delta.as_ref().unwrap_or(&old)),
+                Some(view.revision)
+            );
+        };
+        check(&dom, &hits, true);
+        check(&dom, &[input, a, text], false);
+        check(&dom, &[text], false);
+        dom.set_attr(a, "data-private", "ignored");
+        check(&dom, &hits, true);
+        dom.set_attr(input, "aria-label", "changed");
+        check(&dom, &hits, false);
+        dom.set_attr(a, "href", "/two");
+        check(&dom, &hits, false);
+        dom.focused = Some(input);
+        dom.get_mut(input)
+            .unwrap()
+            .set_draft(Some(Draft::new("未保存")));
+        check(&dom, &hits, false);
     }
 
     #[test]

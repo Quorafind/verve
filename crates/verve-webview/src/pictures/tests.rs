@@ -104,6 +104,35 @@ fn window_tiles_share_the_plain_image_and_retire_faded_copies_on_replacement() {
 
 #[test]
 #[cfg(feature = "renderer-process")]
+fn window_tiles_use_the_whole_key_and_retire_only_on_replacement() {
+    let mut pictures = Pictures::default();
+    // 投影键借用 canvas 的编码，低位也属于图块身份，不代表同一画布的代次。
+    let a = verve_layout::canvas_key(9, 1);
+    let b = verve_layout::canvas_key(9, 2);
+    let tile = |color| Arc::new(crate::WindowTile::new(1, 1, vec![color, 0, 0, 255]).unwrap());
+    let kept = tile(1);
+    pictures.set_table(Arc::new(ImageTable::from_bgra_tiles([
+        (a, kept.clone()),
+        (b, tile(2)),
+    ])));
+    let first = pictures.image(a, 0, 1.).unwrap();
+    let second = pictures.image(b, 0, 1.).unwrap();
+    assert_eq!(pictures.by_page.len(), 2);
+    assert!(pictures.take_retired().is_empty());
+
+    pictures.set_table(Arc::new(ImageTable::from_bgra_tiles([
+        (a, kept),
+        (b, tile(3)),
+    ])));
+    let retired = pictures.take_retired();
+    assert_eq!(retired.len(), 1);
+    assert!(Arc::ptr_eq(&retired[0], &second));
+    assert!(Arc::ptr_eq(&pictures.image(a, 0, 1.).unwrap(), &first));
+    assert_eq!(bytes(&pictures.image(b, 0, 1.).unwrap()), [3, 0, 0, 255]);
+}
+
+#[test]
+#[cfg(feature = "renderer-process")]
 fn idle_window_tiles_retire_the_oldest_handle_and_can_be_drawn_again() {
     let mut pictures = Pictures::default();
     let tiles = [1, 2].map(|color| {
@@ -234,10 +263,11 @@ fn a_newer_generation_of_a_canvas_gives_up_the_older_at_once() {
         verve_layout::canvas_key(9, 1),
         verve_layout::canvas_key(9, 2),
     );
-    let table = |key, color| Arc::new(ImageTable::new([(key, Arc::new(surface(color)))].into()));
-    pictures.set_table(table(first, 1));
+    // 两代放在同一张表里，确保旧画布由绘制新一代时淘汰，排除换表回收的干扰。
+    pictures.set_table(Arc::new(ImageTable::new(
+        [(first, Arc::new(surface(1))), (next, Arc::new(surface(2)))].into(),
+    )));
     let old = pictures.image(first, 0, 1.).expect("a surface");
-    pictures.set_table(table(next, 2));
     let new = pictures.image(next, 0, 1.).expect("a surface");
     assert!(!Arc::ptr_eq(&old, &new));
     // Not after a grace period of 300 frames: when the newer one is first drawn.

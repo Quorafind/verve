@@ -558,8 +558,7 @@ impl ImageStore {
             .collect()
     }
 
-    /// What the drawer is handed: every image's bytes and size.
-    pub fn snapshot(&self) -> HashMap<String, ImageBytes> {
+    pub(super) fn loaded(&self) -> impl Iterator<Item = (&str, ImageBytes)> {
         let image = |entry: &Entry| {
             Some(ImageBytes {
                 mime: entry.mime.clone(),
@@ -569,7 +568,13 @@ impl ImageStore {
         };
         self.entries
             .iter()
-            .filter_map(|(url, entry)| Some((url.clone(), image(entry)?)))
+            .filter_map(move |(url, entry)| Some((url.as_str(), image(entry)?)))
+    }
+
+    /// What the drawer is handed: every image's bytes and size.
+    pub fn snapshot(&self) -> HashMap<String, ImageBytes> {
+        self.loaded()
+            .map(|(url, image)| (url.to_owned(), image))
             .collect()
     }
 }

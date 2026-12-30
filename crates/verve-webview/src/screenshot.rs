@@ -184,6 +184,31 @@ pub struct GlyphMask {
     pub coverage: Vec<u8>,
 }
 
+/// 同一段文字共用颜色。只为实际出现过的覆盖值计算一次浮点预乘和取整。
+struct GlyphTint {
+    color: Rgba,
+    pixels: [Option<PremultipliedColorU8>; 256],
+}
+
+impl GlyphTint {
+    fn new(color: Rgba) -> Self {
+        Self {
+            color,
+            pixels: [None; 256],
+        }
+    }
+
+    fn pixel(&mut self, coverage: u8) -> PremultipliedColorU8 {
+        *self.pixels[coverage as usize].get_or_insert_with(|| {
+            let [r, g, b, a] = self.color;
+            let alpha = a * f32::from(coverage) / 255.;
+            let channel = |value: f32| (value * alpha * 255.).round() as u8;
+            PremultipliedColorU8::from_rgba(channel(r), channel(g), channel(b), channel(1.))
+                .unwrap_or(PremultipliedColorU8::TRANSPARENT)
+        })
+    }
+}
+
 impl GlyphMask {
     /// 设备像素笔位先取整，再加字形偏移。损伤计算与实际绘制共用落点。
     fn top_left(&self, px: f32, py: f32) -> (i32, i32) {
@@ -224,7 +249,7 @@ impl GlyphMask {
         &self,
         position: (i32, i32),
         clip: Option<(u32, u32)>,
-        [r, g, b, a]: Rgba,
+        tint: &mut GlyphTint,
     ) -> Option<(i32, i32, Pixmap)> {
         let (mut x, mut y) = position;
         let (mut width, mut height) = (self.width, self.height);
@@ -237,21 +262,13 @@ impl GlyphMask {
             y = y.max(0);
         }
         let mut tinted = Pixmap::new(width, height)?;
-        let channel = |value: f32, coverage: f32| (value * coverage * 255.).round() as u8;
         let rows = self
             .coverage
             .chunks_exact(self.width as usize)
             .skip(top as usize);
         for (row, target) in rows.zip(tinted.pixels_mut().chunks_exact_mut(width as usize)) {
             for (pixel, &cover) in target.iter_mut().zip(&row[left as usize..]) {
-                let alpha = a * f32::from(cover) / 255.;
-                *pixel = PremultipliedColorU8::from_rgba(
-                    channel(r, alpha),
-                    channel(g, alpha),
-                    channel(b, alpha),
-                    channel(1., alpha),
-                )
-                .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+                *pixel = tint.pixel(cover);
             }
         }
         Some((x, y, tinted))
@@ -423,7 +440,7 @@ pub(crate) struct Painter<'a> {
     /// Live video frames converted to premultiplied RGBA pixmaps so far, by DOM node.
     video_pixmaps: Vec<(NodeId, Arc<Pixmap>)>,
     /// The gradients rasterised so far.
-    rasters: Vec<(ImageKey, Pixmap)>,
+    rasters: Vec<(ImageKey, Arc<Pixmap>)>,
     /// The mask of the clip the last shape was drawn under.
     mask: Option<(Rect, Arc<Mask>)>,
     /// Active 2D affine transforms stack (`Shape::TransformBegin` / `TransformEnd`).
@@ -495,6 +512,10 @@ impl<'a> Painter<'a> {
         while at < commands.len() {
             if let Shape::MaskBegin(mask) = &commands[at].shape {
                 let len = masked::group_len(&commands[at..]);
+                if self.outside(mask.bounds) {
+                    at += len + 1;
+                    continue;
+                }
                 let glyph_ctx = self.glyph_ctx.as_mut().map(GlyphCtx::reborrow);
                 let surface = masked::BakeSurface {
                     list: self.list,
@@ -558,7 +579,9 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn draw_rounded_clip(&mut self, bounds: Rect, radii: [f32; 4], group: &[Command]) {
+    // 子画布的坐标始终从原设备画布求得。局部更新的偏移只作用于可见性
+    // 检查和最终贴回，避免把嵌套变换、裁剪与文字的坐标平移两次。
+    fn isolated_layer(&mut self, bounds: Rect, group: &[Command]) -> Option<(i32, i32, Pixmap)> {
         #[cfg(feature = "renderer-process")]
         let (dx, dy) = self.patch_origin;
         #[cfg(not(feature = "renderer-process"))]
@@ -570,21 +593,45 @@ impl<'a> Painter<'a> {
             bounds.height,
         );
         if self.outside(visible) {
+            return None;
+        }
+        let (left, top, width, height) = masked::device_rect(bounds, 1.)?;
+        let content = Pixmap::new(width, height)?;
+        let glyph_ctx = self.glyph_ctx.as_mut().map(GlyphCtx::reborrow);
+        let mut sub =
+            Painter::over_with_glyphs(content, self.list, self.images, self.videos, glyph_ctx);
+        sub.glyphs = self.glyphs;
+        sub.run(&masked::moved_all(group, (left, top), 1.));
+        Some((left, top, sub.picture))
+    }
+
+    fn composite_layer(&mut self, left: i32, top: i32, inner: &Pixmap) {
+        // tiny-skia 对负设备原点的矩形取整会在末端延展边缘像素。
+        // 仅补丁平移造成的负坐标应直接裁切，保持与完整画布一致。
+        let nonnegative_origin = left >= 0 && top >= 0;
+        #[cfg(feature = "renderer-process")]
+        let (left, top) = (
+            left.saturating_sub(self.patch_origin.0),
+            top.saturating_sub(self.patch_origin.1),
+        );
+        let blend_mode = self.current_blend();
+        let transform = self.current_transform();
+        if nonnegative_origin && blend_mode == SkiaBlendMode::SourceOver && transform.is_identity()
+        {
+            source_over_at(&mut self.picture, inner, left, top);
             return;
         }
-        let Some((left, top, width, height)) = masked::device_rect(bounds, 1.) else {
-            return;
+        let paint = PixmapPaint {
+            blend_mode,
+            ..PixmapPaint::default()
         };
-        let Some(content) = Pixmap::new(width, height) else {
+        self.picture
+            .draw_pixmap(left, top, inner.as_ref(), &paint, transform, None);
+    }
+
+    fn draw_rounded_clip(&mut self, bounds: Rect, radii: [f32; 4], group: &[Command]) {
+        let Some((left, top, mut inner)) = self.isolated_layer(bounds, group) else {
             return;
-        };
-        let inner = {
-            let glyph_ctx = self.glyph_ctx.as_mut().map(GlyphCtx::reborrow);
-            let mut sub =
-                Painter::over_with_glyphs(content, self.list, self.images, self.videos, glyph_ctx);
-            sub.glyphs = self.glyphs;
-            sub.run(&masked::moved_all(group, (left, top), 1.));
-            sub.picture
         };
         let local = Rect::new(
             bounds.x - left as f32,
@@ -592,78 +639,29 @@ impl<'a> Painter<'a> {
             bounds.width,
             bounds.height,
         );
-        let (Some(mut out), Some(path)) = (Pixmap::new(width, height), rounded(local, radii))
-        else {
-            return;
-        };
-        let clip_paint = Paint {
-            shader: Pattern::new(
-                inner.as_ref(),
-                SpreadMode::Pad,
-                FilterQuality::Nearest,
-                1.,
-                Transform::identity(),
-            ),
-            anti_alias: true,
-            ..Paint::default()
-        };
-        out.fill_path(
-            &path,
-            &clip_paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-        let paint = PixmapPaint {
-            blend_mode: self.current_blend(),
-            ..PixmapPaint::default()
-        };
-        self.picture.draw_pixmap(
-            left.saturating_sub(dx),
-            top.saturating_sub(dy),
-            out.as_ref(),
-            &paint,
-            self.current_transform(),
-            None,
-        );
+        if rounded(local, radii)
+            .and_then(|path| clip_layer(&mut inner, &path))
+            .is_some()
+        {
+            self.composite_layer(left, top, &inner);
+        }
     }
 
     fn draw_opacity_group(&mut self, alpha: f32, group: &[Command]) {
+        if alpha <= 0. && self.current_blend() == SkiaBlendMode::SourceOver {
+            return;
+        }
         let Some(bounds) = plan::commands_bounds(group) else {
             return;
         };
-        let Some((left, top, width, height)) = masked::device_rect(bounds, 1.) else {
+        let Some((left, top, mut inner)) = self.isolated_layer(bounds, group) else {
             return;
-        };
-        let Some(pixmap) = Pixmap::new(width, height) else {
-            return;
-        };
-        let mut inner = {
-            let glyph_ctx = self.glyph_ctx.as_mut().map(GlyphCtx::reborrow);
-            let mut sub =
-                Painter::over_with_glyphs(pixmap, self.list, self.images, self.videos, glyph_ctx);
-            sub.glyphs = self.glyphs;
-            sub.run(&masked::moved_all(group, (left, top), 1.));
-            sub.picture
         };
         let factor = alpha.clamp(0., 1.);
         if factor < 0.999 {
-            for byte in inner.data_mut() {
-                *byte = (f32::from(*byte) * factor).round() as u8;
-            }
+            scale_opacity(inner.data_mut(), factor);
         }
-        let paint = PixmapPaint {
-            blend_mode: self.current_blend(),
-            ..PixmapPaint::default()
-        };
-        self.picture.draw_pixmap(
-            left,
-            top,
-            inner.as_ref(),
-            &paint,
-            self.current_transform(),
-            None,
-        );
+        self.composite_layer(left, top, &inner);
     }
 
     fn draw_filtered(&mut self, bounds: Rect, filters: &[FilterOp], group: &[Command]) {
@@ -672,6 +670,15 @@ impl<'a> Painter<'a> {
         let top = (bounds.y - margin).floor() as i32;
         let width = (bounds.width + 2. * margin).ceil().clamp(1., 4096.) as u32;
         let height = (bounds.height + 2. * margin).ceil().clamp(1., 4096.) as u32;
+        // 只检查最终要贴回的临时层，保留可能进入画布的模糊和阴影。
+        if self.outside(Rect::new(
+            left as f32,
+            top as f32,
+            width as f32,
+            height as f32,
+        )) {
+            return;
+        }
         let Some(pixmap) = Pixmap::new(width, height) else {
             return;
         };
@@ -700,6 +707,9 @@ impl<'a> Painter<'a> {
 
     #[allow(clippy::too_many_lines)]
     fn draw_text_clip(&mut self, plan: &TextClipPlan, group: &[Command]) {
+        if self.outside(plan.bounds) {
+            return;
+        }
         let Some((left, top, width, height)) = masked::device_rect(plan.bounds, 1.) else {
             return;
         };
@@ -822,6 +832,27 @@ impl<'a> Painter<'a> {
             _ => false,
         };
         if outside {
+            return;
+        }
+        // mask_of 在设备坐标中绘制裁剪框，不跟随图元的当前变换。
+        // 仅跳过确定被完全遮掉的叶节点，保留所有成组命令和退化裁剪。
+        if let Some(clip) = command.clip
+            && matches!(
+                command.shape,
+                Shape::Picture { .. }
+                    | Shape::Glyphs { .. }
+                    | Shape::Fill { .. }
+                    | Shape::EllipticalFill { .. }
+                    | Shape::Caret { .. }
+            )
+            && (clip.x > self.picture.width() as f32 + 1.
+                || clip.y > self.picture.height() as f32 + 1.
+                || clip.x + clip.width < -1.
+                || clip.y + clip.height < -1.)
+            && tiny_skia::Rect::from_xywh(clip.x, clip.y, clip.width, clip.height).is_some()
+            && clip.width > 0.
+            && clip.height > 0.
+        {
             return;
         }
         let mask = command.clip.and_then(|clip| self.mask_of(clip));
@@ -1043,6 +1074,7 @@ impl<'a> Painter<'a> {
         let clip = transform
             .is_identity()
             .then_some((self.picture.width(), self.picture.height()));
+        let mut tint = GlyphTint::new(color);
         for glyph in glyphs.iter() {
             // moved_all 已变换基线原点和字号，只有共享 Glyphs 内的笔位仍是 CSS 像素。
             let advance = glyph.x * scale;
@@ -1077,7 +1109,7 @@ impl<'a> Painter<'a> {
                 (0, 0, placed)
             };
             let clip = if pen.is_some() { clip } else { None };
-            if let Some((x, y, tinted)) = coverage.tinted((x, y), clip, color) {
+            if let Some((x, y, tinted)) = coverage.tinted((x, y), clip, &mut tint) {
                 self.picture
                     .draw_pixmap(x, y, tinted.as_ref(), &paint, placed, mask);
             }
@@ -1495,7 +1527,7 @@ impl<'a> Painter<'a> {
                 };
                 let paint = Paint {
                     shader: Pattern::new(
-                        picture.as_ref(),
+                        Pixmap::as_ref(&picture),
                         SpreadMode::Pad,
                         FilterQuality::Bilinear,
                         *alpha,
@@ -1569,15 +1601,15 @@ impl<'a> Painter<'a> {
     }
 
     /// The gradient `key` names, rasterised once.
-    fn raster(&mut self, key: ImageKey) -> Option<Pixmap> {
+    fn raster(&mut self, key: ImageKey) -> Option<Arc<Pixmap>> {
         if let Some((_, picture)) = self.rasters.iter().find(|(seen, _)| *seen == key) {
-            return Some(picture.clone());
+            return Some(Arc::clone(picture));
         }
         let spec = self.list.rasters.iter().find(|spec| spec.key == key)?;
         let drawn = raster::rasterize(spec, 1.);
         let size = tiny_skia::IntSize::from_wh(drawn.width, drawn.height)?;
-        let picture = Pixmap::from_vec(drawn.rgba, size)?;
-        self.rasters.push((key, picture.clone()));
+        let picture = Arc::new(Pixmap::from_vec(drawn.rgba, size)?);
+        self.rasters.push((key, Arc::clone(&picture)));
         Some(picture)
     }
 
@@ -1611,6 +1643,14 @@ impl<'a> Painter<'a> {
         let top = shape.y.floor() as i32 - reach;
         let width = (shape.width.ceil() as i32 + 2 * reach + 1).max(1) as u32;
         let height = (shape.height.ceil() as i32 + 2 * reach + 1).max(1) as u32;
+        if self.outside(Rect::new(
+            left as f32,
+            top as f32,
+            width as f32,
+            height as f32,
+        )) {
+            return;
+        }
         let (Some(mut layer), Some(path)) = (
             Pixmap::new(width, height),
             rounded(
@@ -1660,6 +1700,80 @@ impl<'a> Painter<'a> {
             self.current_transform(),
             mask,
         );
+    }
+}
+
+/// 覆盖率是 8 位整数。与高精度纹理采样相同，按最近整数取整。
+/// 分母是奇数，整数乘积不会恰好落在两个字节值的正中。
+fn scaled_byte(value: u8, coverage: u8) -> u8 {
+    ((u16::from(value) * u16::from(coverage) + 127) / 255) as u8
+}
+
+/// 原图层已预乘透明度。仅生成一字节的覆盖图，省去第二张 RGBA 画布与整层纹理取样。
+fn clip_layer(inner: &mut Pixmap, path: &SkiaPath) -> Option<()> {
+    let mut mask = Mask::new(inner.width(), inner.height())?;
+    mask.fill_path(path, FillRule::Winding, true, Transform::identity());
+    for (px, &coverage) in inner.data_mut().chunks_exact_mut(4).zip(mask.data()) {
+        if coverage != 255 {
+            for c in px {
+                *c = scaled_byte(*c, coverage);
+            }
+        }
+    }
+    Some(())
+}
+
+/// 整数平移的同尺寸 SourceOver 不需要逐像素反查源坐标。
+/// 先求交集，局部画布两边可能同时裁掉图层。
+fn source_over_at(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
+    let sx = x.saturating_neg().max(0) as u32;
+    let sy = y.saturating_neg().max(0) as u32;
+    let dx = x.max(0) as u32;
+    let dy = y.max(0) as u32;
+    let w = src
+        .width()
+        .saturating_sub(sx)
+        .min(dst.width().saturating_sub(dx));
+    let h = src
+        .height()
+        .saturating_sub(sy)
+        .min(dst.height().saturating_sub(dy));
+    if w == 0 || h == 0 {
+        return;
+    }
+    let stride = dst.width() as usize * 4;
+    let bytes = w as usize * 4;
+    for row in 0..h {
+        let i = ((sy + row) as usize * src.width() as usize + sx as usize) * 4;
+        let j = (dy + row) as usize * stride + dx as usize * 4;
+        let source = src.data()[i..i + bytes].chunks_exact(4);
+        let target = dst.data_mut()[j..j + bytes].chunks_exact_mut(4);
+        for (s, d) in source.zip(target) {
+            match s[3] {
+                255 => d.copy_from_slice(s),
+                0 => (),
+                alpha => {
+                    for (channel, &value) in d.iter_mut().zip(s) {
+                        *channel = value.saturating_add(scaled_byte(*channel, 255 - alpha));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 大图层里的覆盖值只有 256 种。沿用原有逐通道取整，避免更改半透明像素。
+fn scale_opacity(bytes: &mut [u8], factor: f32) {
+    let scale = |byte: u8| (f32::from(byte) * factor).round() as u8;
+    if bytes.len() < 1024 {
+        for byte in bytes {
+            *byte = scale(*byte);
+        }
+        return;
+    }
+    let table: [u8; 256] = std::array::from_fn(|i| scale(i as u8));
+    for byte in bytes {
+        *byte = table[*byte as usize];
     }
 }
 

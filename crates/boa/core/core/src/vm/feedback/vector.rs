@@ -52,6 +52,10 @@ const _: () = {
 };
 
 fn trace_feedback_cell(cell: CellRef<'_>, visitor: &mut Visitor) {
+    if visitor.releasing_idle_caches() {
+        FeedbackCell::clear_vector(cell.cell_ptr());
+        return;
+    }
     // SAFETY: Invoked by STW GC on a live, initialized `FeedbackCell`.
     let fc = unsafe { cell_prefix_ref::<FeedbackCell>(cell.cell_ptr()) };
     visitor.visit_raw_value_slot(raw_value_slot_ref(&fc.vector));
@@ -306,6 +310,10 @@ unsafe fn feedback_slots<'a>(cell: CellPtr) -> &'a [FeedbackSlotEntry] {
 }
 
 fn trace_feedback_vector(cell: CellRef<'_>, visitor: &mut Visitor) {
+    if visitor.releasing_idle_caches() {
+        // 挂起的生成器仍可能独立持有向量。只清理可重建的 IC，保留其余强弱边。
+        FeedbackVector::clear_caches_for_idle(cell.cell_ptr());
+    }
     visitor.note_weak_container();
     // SAFETY: Invoked by STW GC on a live, initialized `FeedbackVector`.
     let hdr = unsafe { cell_prefix_ref::<FeedbackVectorHeader>(cell.cell_ptr()) };
@@ -656,7 +664,7 @@ impl FeedbackVector {
         Self::record_call_target_with_recv_in(cell, index, callee, None, heap);
     }
 
-    /// Variant of [`Self::record_call_target_in`] that also records weak receiver JS function
+    /// Variant of [`Self::record_call_target_in`] that also records weak receiver function
     /// targets (via `entry.aux` + `PolyCallCell`) when calling a monomorphic native function such
     /// as `Function.prototype.call`.
     #[inline]
@@ -855,34 +863,25 @@ impl FeedbackVector {
         if aux == 1 {
             let Some(prev) = poly.targets[0].get() else {
                 poly.targets[0].set(Some(recv));
+                if cell_is_function(recv) {
+                    entry.aux.set(2);
+                }
                 mark_dirty_cell(poly_cell);
                 return;
             };
             if prev == recv {
                 return;
             }
-            let Some(new_sfi) = cell_function_sfi(recv) else {
-                entry.aux.set(4);
-                entry.strong.set(RawValue::NULL);
-                return;
-            };
-            if cell_is_function(prev) && cell_function_sfi(prev) == Some(new_sfi) {
-                poly.targets[0].set(Some(recv));
-                entry.aux.set(2);
-                mark_dirty_cell(poly_cell);
-                return;
-            }
-            if !cell_is_function(prev) {
-                entry.aux.set(4);
-                entry.strong.set(RawValue::NULL);
-                return;
-            }
-            poly.targets[1].set(Some(recv));
-            entry.aux.set(3);
-            mark_dirty_cell(poly_cell);
+            // 原生接收者只按对象身份记录。换成另一个函数后不能再使用固定目标。
+            entry.aux.set(4);
+            entry.strong.set(RawValue::NULL);
             return;
         }
-        let Some(new_sfi) = cell_function_sfi(recv) else {
+        // 同一个 .call 位置也可能从 JS 闭包切换为原生函数，后者没有 SFI 字段。
+        let Some(new_sfi) = cell_is_function(recv)
+            .then(|| cell_function_sfi(recv))
+            .flatten()
+        else {
             entry.aux.set(4);
             entry.strong.set(RawValue::NULL);
             return;

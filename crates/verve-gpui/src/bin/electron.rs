@@ -23,14 +23,19 @@ use verve_electron::log::{attach_parent_console, redirect_stderr};
 static ALLOCATOR: verve_electron::alloc_trace::Counting = verve_electron::alloc_trace::Counting;
 
 #[cfg(all(
-    any(target_os = "windows", target_os = "macos"),
+    any(target_os = "macos", all(windows, not(feature = "renderer-process"))),
     not(feature = "alloc-trace")
 ))]
 #[global_allocator]
 static ALLOCATOR: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
+// 独立文档各有自己的堆。复用 Browser 的系统堆和空闲回收钩子，
+// 避免每个短生命周期的进程都为多条线程重复提交分配器的尺寸分类页。
+#[cfg(all(windows, feature = "renderer-process", not(feature = "alloc-trace")))]
+use verve_browser::system_heap::init as init_allocator;
+
 #[cfg(all(
-    any(target_os = "windows", target_os = "macos"),
+    any(target_os = "macos", all(windows, not(feature = "renderer-process"))),
     not(feature = "alloc-trace")
 ))]
 fn init_allocator() {
@@ -101,6 +106,18 @@ fn main() -> ExitCode {
         launcher::forget_ignored_env(&fuses);
         launcher::take_stderr_file()
     };
+    #[cfg(feature = "renderer-process")]
+    if let Some(status) = verve_electron::hub::worker_entry(|| {
+        // 子进程只需要字体和页面光栅化，窗口和 GPU 由宿主持有。
+        let system = gpui_platform::current_text_system();
+        let text = std::sync::Arc::new(gpui::TextSystem::new(system.clone()));
+        (
+            std::sync::Arc::new(verve_webview::GpuiMeasurer::new(text)),
+            std::sync::Arc::new(verve_browser::timeline::SystemGlyphs::for_renderer(system)),
+        )
+    }) {
+        return status;
+    }
     // A process that started this one for an app dropped on its page reads what this one says in
     // its file, and shows the error itself.
     let stderr_file = stderr_file.filter(|path| {
@@ -190,6 +207,11 @@ fn boot_traced(
             let _ = verve::warm_realm_snapshot();
         });
     let booted = launcher::boot(start);
+    #[cfg(feature = "renderer-process")]
+    if let Ok((hub, _)) = &booted {
+        hub.enable_renderer_processes(warm_gpu)
+            .map_err(|e| e.to_string())?;
+    }
     verve_electron::trace::mark(verve_electron::trace::Point::Booted);
     booted
 }

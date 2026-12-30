@@ -133,11 +133,12 @@ impl Styler {
                 if selector.subject().foreign {
                     continue;
                 }
-                let needs = &rule.required[k];
+                let hint = &rule.hints()[k];
+                let needs = &hint.required;
                 needs_ancestors |= !needs.is_empty();
                 buckets.push(
                     selector.key_with(&freq),
-                    BucketEntry::new(index, k, needs, false, rule.selector_pointer[k], false),
+                    BucketEntry::new(index, k, needs, false, hint.pointer, false),
                 );
             }
         }

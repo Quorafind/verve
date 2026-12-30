@@ -103,7 +103,7 @@ windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation
 embed-resource = { version = "3", optional = true }
 
 [features]
-default = ["gpui", "web", "gpu-video", "devtools"]
+default = ["gpui", "web", "gpu-video", "devtools", "renderer-process"]
 web = ["net-service", "wasm", "gpu", "media"]
 js = ["dep:verve", "verve/oxc-direct"]
 dom = ["js", "dep:verve-dom"]
@@ -150,7 +150,7 @@ gpui = ["shell", "dep:gpui", "dep:gpui_platform", "dep:mimalloc-safe", "dep:embe
 gpu-video = ["gpui", "media", "verve-webview/gpu-video"]
 rune = ["shell", "dep:rune", "dep:tempfile", "dep:rustybuzz", "dep:skrifa", "dep:embed-resource"]
 devtools = ["verve?/diagnostics", "dep:embed-resource"]
-# 实验模式仅由浏览器入口开启，每个已加载的网页独占一个渲染进程。
+# 浏览器入口默认启用。单独选择 shell 或无窗口内核时仍可使用进程内文档线程。
 renderer-process = [
     "shell", "net-service",
     "dep:postcard", "dep:serde_bytes", "verve-page/renderer-process",

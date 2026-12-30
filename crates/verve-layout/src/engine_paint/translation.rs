@@ -14,7 +14,6 @@ pub(super) fn reusable(state: &State) -> bool {
     state.placed_fresh
         && !state.painted_stale
         && !state.sticky
-        && state.painted.transforms.is_empty()
         && state.scrollers.boxes.iter().all(|&i| {
             let wanted = state
                 .scroll
@@ -32,6 +31,11 @@ pub(super) fn reusable(state: &State) -> bool {
 }
 
 fn translation(state: &State, index: usize) -> Option<[f32; 2]> {
+    // 其他分支的变换不会影响本次平移。旧变换若在本分支上，必须完整
+    // 重新放置，才能在切回纯平移时移除旧的变换矩阵。
+    if state.painted.transform_of(index).is_some() {
+        return None;
+    }
     let Some(transform) = state.tree.boxes[index].props.transform() else {
         return Some([0.; 2]);
     };

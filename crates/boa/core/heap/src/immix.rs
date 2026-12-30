@@ -839,6 +839,10 @@ impl ImmixSpace {
 
     /// Drops excess completely empty blocks from the free pool back to the allocator.
     pub(crate) fn trim_free_pool(&mut self, max_pooled: usize) {
+        // 已在预算内时保留索引容量，显式清空仍归还整个分配。
+        if max_pooled != 0 && self.free_blocks.len() <= max_pooled {
+            return;
+        }
         while self.free_blocks.len() > max_pooled {
             if let Some(id) = self.free_blocks.pop() {
                 self.blocks.remove(&id);
@@ -888,4 +892,15 @@ fn collect_block_finalizers(b: &ImmixBlock, only_unmarked: bool, out: &mut Vec<C
         }
         keep
     });
+}
+
+#[test]
+fn pool_budget_preserves_spare_indices_until_explicit_clear() {
+    let mut space = ImmixSpace::default();
+    space.free_blocks.reserve(32);
+    let capacity = space.free_blocks.capacity();
+    space.trim_free_pool(4);
+    assert_eq!(space.free_blocks.capacity(), capacity);
+    space.trim_free_pool(0);
+    assert_eq!(space.free_blocks.capacity(), 0);
 }

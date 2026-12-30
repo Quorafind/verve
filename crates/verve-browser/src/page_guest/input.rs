@@ -161,7 +161,7 @@ impl WebPageGuest {
     }
 
     fn handle_frame(&mut self) {
-        if !self.document.is_hidden() && !self.lifecycle.resume_first_frame {
+        if !self.document.is_hidden() && self.lifecycle.resume_turn != super::ResumeTurn::Thawed {
             let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::Frame);
             self.layout
                 .glide(&mut self.runtime, &self.document, Instant::now());

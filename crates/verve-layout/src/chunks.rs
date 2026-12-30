@@ -248,10 +248,20 @@ impl<'a> ChunkAssembler<'a> {
 /// and the rest shared via `Arc<[PaintItem]>` without copying their items.
 pub(crate) fn splice(
     before: &DisplayList,
-    changed: Vec<(usize, Vec<PaintItem>)>,
-) -> (PaintItems, Vec<Chunk>, usize, usize) {
-    let mut changed = changed.into_iter().peekable();
+    mut changed: Vec<(usize, Vec<PaintItem>)>,
+) -> (PaintItems, Arc<Vec<Chunk>>, usize, usize) {
     let before_chunks = before.chunks();
+    // 局部重绘可能生成完全相同的指令。先核对候选块，避免复制整页的分段表和块表。
+    changed.retain(|(at, items)| before.chunk_items(*at) != Some(items.as_slice()));
+    if changed.is_empty() {
+        return (
+            before.items.clone(),
+            Arc::clone(&before.chunks),
+            0,
+            before_chunks.len(),
+        );
+    }
+    let mut changed = changed.into_iter().peekable();
     let before_segs = before.items.segments();
     let aligned = before_chunks.len() == before_segs.len();
     let mut segments: Vec<Arc<[PaintItem]>> = Vec::with_capacity(before_chunks.len());
@@ -259,26 +269,20 @@ pub(crate) fn splice(
     let (mut rebuilt, mut reused) = (0, 0);
     let mut offset = 0usize;
     for (at, chunk) in before_chunks.iter().enumerate() {
-        let was_opt = before.chunk_items(at);
         let now = changed
             .next_if(|(place, _)| *place == at)
             .map(|(_, now)| now);
-        let (revision, bounds, cullable, seg) = match (now, was_opt) {
-            (Some(now), Some(was)) if now.as_slice() != was => {
+        let (revision, bounds, cullable, seg) = match now {
+            Some(now) => {
                 rebuilt += 1;
                 let (bounds, cullable) = measure(&now);
                 (next_revision(), bounds, cullable, Arc::from(now))
             }
-            (Some(now), None) => {
-                rebuilt += 1;
-                let (bounds, cullable) = measure(&now);
-                (next_revision(), bounds, cullable, Arc::from(now))
-            }
-            _ => {
+            None => {
                 reused += 1;
                 let seg = if aligned {
                     Arc::clone(&before_segs[at])
-                } else if let Some(was) = was_opt {
+                } else if let Some(was) = before.chunk_items(at) {
                     Arc::from(was.to_vec())
                 } else {
                     Arc::from(
@@ -303,7 +307,12 @@ pub(crate) fn splice(
         });
         offset = next_offset;
     }
-    (PaintItems::from_segments(segments), chunks, rebuilt, reused)
+    (
+        PaintItems::from_segments(segments),
+        chunks.into(),
+        rebuilt,
+        reused,
+    )
 }
 
 /// Where `body` draws, and whether it can be skipped whole (see [`Chunk::cullable`]).
@@ -344,4 +353,38 @@ fn measure(body: &[PaintItem]) -> (Option<Rect>, bool) {
         }
     }
     (bounds, cullable && depth == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splice_shares_identical_tables_and_rebuilds_only_changed_chunks() {
+        let group = |node, opacity| {
+            vec![
+                PaintItem::PushOpacity { node, opacity },
+                PaintItem::PopOpacity,
+            ]
+        };
+        let mut assembler = ChunkAssembler::new(1, None);
+        assembler.mark(&mut group(1, 0.5), 2, 0, Arc::default());
+        let (items, chunks, _, _) = assembler.finish(&mut group(2, 0.5));
+        let before = DisplayList {
+            items,
+            chunks: chunks.into(),
+            ..DisplayList::default()
+        };
+        let (items, chunks, rebuilt, reused) = splice(&before, vec![(1, group(2, 0.5))]);
+        assert_eq!((rebuilt, reused), (0, 2));
+        assert!(items.ptr_eq(&before.items));
+        assert!(Arc::ptr_eq(&chunks, &before.chunks));
+
+        let (items, chunks, rebuilt, reused) =
+            splice(&before, vec![(0, group(1, 0.5)), (1, group(2, 0.6))]);
+        assert_eq!((rebuilt, reused), (1, 1));
+        assert_eq!(chunks[0], before.chunks[0]);
+        assert_ne!(chunks[1].revision, before.chunks[1].revision);
+        assert_eq!(items.segments()[1].as_ref(), group(2, 0.6).as_slice());
+    }
 }

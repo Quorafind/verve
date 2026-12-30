@@ -184,24 +184,22 @@ impl GpuStore {
                 }
             }
         }
-        let gl_ids: Vec<CanvasId> = self.webgl.keys().copied().collect();
-        for id in gl_ids {
-            let is_connected_elem = self
-                .entries
-                .get(&id)
-                .is_some_and(|e| matches!(e.owner, CanvasOwner::Element(n) if connected(n)));
-            if !is_connected_elem {
-                if let Some(entry) = self.entries.get_mut(&id) {
-                    entry.frame = None;
-                }
+        for (&id, gl) in &mut self.webgl {
+            let Some(entry) = self.entries.get_mut(&id) else {
+                continue;
+            };
+            if !matches!(entry.owner, CanvasOwner::Element(n) if connected(n)) {
+                entry.frame = None;
                 continue;
             }
-            if let Some(gl) = self.webgl.get_mut(&id)
-                && let Ok(Some((w, h, pixels))) = gl.readback(false)
-                && let Some(entry) = self.entries.get_mut(&id)
-                && let Some(node) = entry.publish_pixels(w, h, pixels)
-            {
-                repaints.push(node);
+            let t = super::webgl::trace::start();
+            if let Ok(Some((w, h, pixels))) = gl.readback(false) {
+                if let Some(t) = t {
+                    super::webgl::trace::record(t, id, "readback", "canvas", pixels.len());
+                }
+                if let Some(node) = entry.publish_pixels(w, h, pixels) {
+                    repaints.push(node);
+                }
             }
         }
         repaints

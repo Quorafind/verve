@@ -22,7 +22,7 @@ use verve_electron::msg::{
     WindowOp, WindowOptions,
 };
 use verve_layout::{DisplayList, ImageTable};
-use verve_page::{HoverNotice, VideoFrameTable};
+use verve_page::{HoverNotice, PageView};
 use verve_webview::{AppRegion, DomView, GpuiMeasurer, Shown, regions_of, white};
 
 #[cfg(feature = "browser-components")]
@@ -65,16 +65,47 @@ pub(crate) struct Window {
     asked: Rc<Cell<Option<Instant>>>,
     /// The regions the last display list had, to see when they change.
     listed: RefCell<Vec<AppRegion>>,
-    /// The token of the frame asked for the page and not sent yet; 0 for none.
-    frame_asked: Rc<Cell<u64>>,
-    /// The last token given.
-    frame_token: Cell<u64>,
+    frames: Rc<FrameRequests>,
     /// When the page first asked for a frame while the window was not drawn: Electron runs such a
     /// page at 60 Hz until its first paint, then once a second.
     undrawn_since: Cell<Option<Instant>>,
     /// When the next frame of an undrawn window is due: frames keep the display's pace by
     /// deadlines, not by a sleep after each, so the page's own time does not stretch the period.
     frame_due: Rc<Cell<Instant>>,
+}
+
+/// 隐藏时定时器可以连续送帧。GPUI 只需保留一个等待实际显示的回调，
+/// 恢复时由它接手当前请求，不能让过期回调清掉更新的请求。
+#[derive(Default)]
+struct FrameRequests {
+    latest: Cell<u64>,
+    pending: Cell<Option<u64>>,
+    queued: Cell<bool>,
+}
+
+impl FrameRequests {
+    fn request(&self) -> Option<(u64, bool)> {
+        if self.pending.get().is_some() {
+            return None;
+        }
+        let token = self.latest.get().wrapping_add(1);
+        self.latest.set(token);
+        self.pending.set(Some(token));
+        Some((token, !self.queued.replace(true)))
+    }
+
+    fn presented(&self) -> bool {
+        self.queued.set(false);
+        self.pending.take().is_some()
+    }
+
+    fn timed(&self, token: u64) -> bool {
+        if self.pending.get() != Some(token) {
+            return false;
+        }
+        self.pending.set(None);
+        true
+    }
 }
 
 /// What a window needs to be made.
@@ -245,8 +276,7 @@ pub(crate) async fn open(
         reporter,
         asked,
         listed: RefCell::default(),
-        frame_asked: Rc::default(),
-        frame_token: Cell::new(0),
+        frames: Rc::default(),
         undrawn_since: Cell::new(None),
         frame_due: Rc::new(Cell::new(Instant::now())),
     };
@@ -332,7 +362,9 @@ impl Window {
         // is borrowed or quitting) and when GPUI shuts down: the main process hears of it, and
         // the shell forgets the window.
         let (gone, inbox) = (Rc::clone(&self.reporter), inbox_for_gone.clone());
+        let frames = Rc::clone(&self.frames);
         self.native.on_destroy(Rc::new(move || {
+            frames.pending.set(None);
             gone.close();
             inbox.push_item(Item::Gone(id));
         }));
@@ -507,37 +539,38 @@ impl Window {
     /// 60 Hz for its first `FIRST_PAINT` and once a second after; a page that does not throttle
     /// runs at 60 Hz. A window that is drawn takes over at once through `on_next_frame`.
     pub fn ask_frame(&self, throttled: bool, cx: &mut AsyncApp) {
-        if self.frame_asked.get() != 0 {
+        let Some((token, queue)) = self.frames.request() else {
             return;
-        }
-        let token = self.frame_token.get() + 1;
-        self.frame_token.set(token);
-        self.frame_asked.set(token);
-        let (asked, reporter) = (Rc::clone(&self.frame_asked), Rc::clone(&self.reporter));
-        let send = move || {
-            if asked.replace(0) == token {
-                // The page reads its own clock: the one `performance.now()` is on.
-                reporter.input(ToRendererInput::Frame { now: 0. });
-            }
         };
-        let (still, native) = (Rc::clone(&self.frame_asked), Rc::clone(&self.native));
+        let (frames, native) = (Rc::clone(&self.frames), Rc::clone(&self.native));
+        let reporter = Rc::clone(&self.reporter);
+        let send = move || {
+            reporter.input(ToRendererInput::Frame { now: 0. });
+        };
         let since = self.undrawn_since.get().unwrap_or_else(|| {
             let now = Instant::now();
             self.undrawn_since.set(Some(now));
             now
         });
-        let on_frame = send.clone();
-        let done = self.handle.update(cx, move |_, window, _| {
-            window.on_next_frame(move |_, _| on_frame());
-        });
-        if done.is_err() {
-            self.frame_asked.set(0);
-            return;
+        if queue {
+            let on_frame = send.clone();
+            let asked = Rc::clone(&frames);
+            let done = self.handle.update(cx, move |_, window, _| {
+                window.on_next_frame(move |_, _| {
+                    if asked.presented() {
+                        on_frame();
+                    }
+                });
+            });
+            if done.is_err() {
+                frames.presented();
+                return;
+            }
         }
         let due = Rc::clone(&self.frame_due);
         let mut deadline = due.get().max(Instant::now());
         cx.spawn(async move |cx| {
-            while still.get() == token {
+            while frames.pending.get() == Some(token) {
                 let look = native.observe();
                 let undrawn = !look.visible || look.minimized;
                 let slow = throttled && since.elapsed() > FIRST_PAINT;
@@ -547,8 +580,11 @@ impl Window {
                     deadline.saturating_duration_since(Instant::now())
                 };
                 crate::frame_timer::sleep(wait, cx).await;
+                if frames.pending.get() != Some(token) {
+                    return;
+                }
                 let look = native.observe();
-                if still.get() == token && (!look.visible || look.minimized) {
+                if (!look.visible || look.minimized) && frames.timed(token) {
                     // The next is a period after this one was due, or after now when this one
                     // is late: missed periods are skipped, not caught up in a burst.
                     let (now, next) = (Instant::now(), deadline + FRAME_PERIOD);
@@ -562,89 +598,52 @@ impl Window {
         .detach();
     }
 
-    /// Hands the window the display list its page published, and the regions it is dragged by if
-    /// the list is a new one. The same list again only ends the wheel's prediction.
-    pub fn show_list(&self, list: Arc<DisplayList>, cx: &mut AsyncApp) {
-        verve_electron::trace::mark(verve_electron::trace::Point::ListStart);
-        let shown = self.handle.update(cx, |view, _, cx| {
-            let shown = view.show(Arc::clone(&list));
-            if shown != Shown::Unchanged {
+    /// 一次提交同一帧的文档、图片、视频和显示列表，避免重显时向 GPUI
+    /// 多次提交中间状态。即使前一步已要求重绘，后续表和输入回执也必须更新。
+    pub fn show_frame(&self, generation: u64, frame: &PageView, cx: &mut AsyncApp) {
+        let shown = self.handle.update(cx, |view, window, cx| {
+            let mut redraw = view.note_document(generation);
+            if let Some(update) = &frame.update {
+                let page = (frame.ime_rect, frame.applied, &frame.gliding[..]);
+                if view.set_page(update.snapshot.clone(), page) {
+                    window.invalidate_character_coordinates();
+                    redraw = true;
+                }
+            } else {
+                redraw |= view.ack_frame(frame.applied, &frame.gliding);
+            }
+            redraw |= view.show_images(Arc::clone(&frame.images));
+            redraw |= view.show_videos(Arc::clone(&frame.videos));
+            let shown = frame.display_list.as_ref().map(|list| {
+                verve_electron::trace::mark(verve_electron::trace::Point::ListStart);
+                let shown = view.show(Arc::clone(list));
+                redraw |= shown != Shown::Unchanged;
+                shown
+            });
+            if let Some(select) = frame.open_select {
+                redraw |= view.open_popup(select);
+            }
+            if redraw {
                 cx.notify();
             }
             shown
         });
-        if !matches!(shown, Ok(Shown::New)) {
-            return;
+        // 仅有输入确认或窗口更新失败时，屏幕上仍可能是隐藏前的显示列表。
+        if matches!(&shown, Ok(Some(_))) {
+            self.reporter.submitted(generation, frame.applied);
         }
-        verve_electron::trace::mark(verve_electron::trace::Point::FirstList);
-        let regions = regions_of(&list);
-        if *self.listed.borrow() != regions {
-            self.listed.replace(regions.clone());
-            self.set_app_regions(regions, cx);
+        if let (Ok(Some(Shown::New)), Some(list)) = (shown, &frame.display_list) {
+            verve_electron::trace::mark(verve_electron::trace::Point::FirstList);
+            let regions = regions_of(list);
+            if *self.listed.borrow() != regions {
+                self.listed.replace(regions.clone());
+                self.set_app_regions(regions, cx);
+            }
         }
     }
 
-    /// Hands the window the page its renderer published and where its caret is: what a link, a
-    /// field and a cursor are read from, and where the input method puts its candidate window.
-    pub fn show_page(
-        &self,
-        snapshot: verve_dom::Snapshot,
-        (caret, applied, gliding): (Option<verve_dom::Rect>, u64, &[verve_dom::NodeId]),
-        cx: &mut AsyncApp,
-    ) {
-        let _ = self.handle.update(cx, |view, window, cx| {
-            if view.set_page(snapshot, (caret, applied, gliding)) {
-                window.invalidate_character_coordinates();
-                cx.notify();
-            }
-        });
-    }
-
-    /// Lightweight acknowledgement when a page processed input or a frame without a new DOM
-    /// snapshot (e.g. scroll glide or no-op animation frame).
-    pub fn ack_frame(&self, applied: u64, gliding: &[verve_dom::NodeId], cx: &mut AsyncApp) {
-        let _ = self.handle.update(cx, |view, _, cx| {
-            if view.ack_frame(applied, gliding) {
-                cx.notify();
-            }
-        });
-    }
-
-    /// The page now shows the document `generation`; a pop-up of an earlier one is closed.
-    pub fn note_document(&self, generation: u64, cx: &mut AsyncApp) {
-        let _ = self.handle.update(cx, |view, _, cx| {
-            if view.note_document(generation) {
-                cx.notify();
-            }
-        });
-    }
-
-    /// Opens the pop-up of the drop-down `<select>` the page asked for, from the list it was
-    /// handed. The window is drawn again.
-    pub fn open_popup(&self, select: verve_dom::NodeId, cx: &mut AsyncApp) {
-        let _ = self.handle.update(cx, |view, _, cx| {
-            if view.open_popup(select) {
-                cx.notify();
-            }
-        });
-    }
-
-    /// Hands the window the pictures its page has decoded.
-    pub fn show_images(&self, table: Arc<ImageTable>, cx: &mut AsyncApp) {
-        let _ = self.handle.update(cx, |view, _, cx| {
-            if view.show_images(table) {
-                cx.notify();
-            }
-        });
-    }
-
-    /// Hands the window the latest live video frame table without rebuilding its display list.
-    pub fn show_videos(&self, table: Arc<VideoFrameTable>, cx: &mut AsyncApp) {
-        let _ = self.handle.update(cx, |view, _, cx| {
-            if view.show_videos(table) {
-                cx.notify();
-            }
-        });
+    pub fn resume(&self) -> crate::report::Resume {
+        self.reporter.resume()
     }
 
     /// What the window draws now: its display list, how big the page was drawn, the color under
@@ -682,6 +681,7 @@ impl Window {
 
     /// The window goes without asking, and the main process is told once.
     pub fn destroy(self, cx: &mut AsyncApp) {
+        self.frames.pending.set(None);
         self.native.release();
         // An error is a window GPUI already dropped: it is gone, as was asked.
         let _ = self
@@ -745,4 +745,38 @@ pub(crate) fn primary(cx: &AsyncApp) -> Option<Display> {
         .position(|display| display.primary)
         .unwrap_or(0);
     displays.into_iter().nth(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameRequests;
+
+    #[test]
+    fn hidden_ticks_share_one_callback_until_the_window_returns() {
+        let frames = FrameRequests::default();
+        for i in 0..600 {
+            let (token, queue) = frames.request().unwrap();
+            assert_eq!(queue, i == 0);
+            assert_eq!(frames.request(), None);
+            assert!(frames.timed(token));
+        }
+        let (current, queue) = frames.request().unwrap();
+        assert!(!queue);
+        assert!(!frames.timed(current - 1));
+        assert!(frames.presented());
+        assert!(!frames.timed(current));
+        assert!(frames.request().unwrap().1);
+    }
+
+    #[test]
+    fn a_late_frame_after_a_hidden_tick_does_not_send_twice() {
+        let frames = FrameRequests::default();
+        let (first, _) = frames.request().unwrap();
+        assert!(frames.timed(first));
+        assert!(!frames.presented());
+        let (next, queue) = frames.request().unwrap();
+        assert!(queue);
+        assert!(!frames.timed(first));
+        assert!(frames.timed(next));
+    }
 }

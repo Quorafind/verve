@@ -750,6 +750,24 @@ fn o27_bg_t2_compilation_moving_gc_safe() {
 
 #[test]
 fn release_idle_caches_reclaims_jit_code_and_recompiles_cleanly() {
+    // 每轮从根重新取地址，避免把迁移前的裸指针带进下一轮。
+    fn hot_caches(ctx: &mut Context) -> (bool, bool) {
+        let value = ctx
+            .global_object()
+            .get(boa_core::JsString::from("__hotCalc"), ctx)
+            .expect("hotCalc");
+        let function = value.as_object().expect("hot function");
+        let cell = function.cell_ptr();
+        let sfi = boa_core::object::cell::cell_function_sfi(cell).expect("hot SFI");
+        let compiled = boa_core::vm::sfi::SharedFunctionInfo::from_cell(sfi)
+            .baseline_code_cell()
+            .is_some();
+        let feedback = boa_core::object::cell::cell_function_feedback_cell(cell)
+            .and_then(|fc| boa_core::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .is_some();
+        (compiled, feedback)
+    }
+
     let mut ctx = Context::default();
     ctx.jit_options_mut().apply_tier(TierMode::Default);
     ctx.jit_options_mut().t2_sync = true;
@@ -785,13 +803,23 @@ fn release_idle_caches_reclaims_jit_code_and_recompiles_cleanly() {
         .expect("warmup");
     assert_eq!(res1.as_i32(), Some(60 * 70));
 
+    assert_eq!(hot_caches(&mut ctx), (true, true));
+    ctx.heap_options_mut().verify = true;
+    ctx.heap_options_mut().move_all = true;
+    ctx.collect_heap();
+    assert_eq!(hot_caches(&mut ctx), (true, true));
+
     let before = ctx.jit_stats();
     assert!(
         before.live_functions > 0 && before.live_code_bytes > 0,
         "expected live JIT code before release_idle_caches: {before:?}"
     );
 
+    // 这里用源码执行，没有需要额外回收的 mmap 惰性桩。
+    let full = ctx.heap().stats().full_collections;
     ctx.release_idle_caches();
+    assert_eq!(ctx.heap().stats().full_collections - full, 1);
+    assert_eq!(hot_caches(&mut ctx), (false, false));
     assert!(ctx.verify_heap().is_ok());
     let flushed = ctx.jit_stats();
     assert_eq!(
@@ -820,6 +848,7 @@ fn release_idle_caches_reclaims_jit_code_and_recompiles_cleanly() {
         "4200|133|190"
     );
     let after = ctx.jit_stats();
+    assert_eq!(hot_caches(&mut ctx), (true, true));
     assert!(
         after.live_functions > 0 && after.live_code_bytes > 0,
         "expected hot function to recompile after idle cache flush: {after:?}"

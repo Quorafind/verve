@@ -142,6 +142,35 @@ pub struct Computed {
     memo: ScratchMemo,
 }
 
+#[cfg(test)]
+mod overlay_tests;
+
+/// 新旧叠加层都由本次更新独占。取出已有键后，剩下的就是动画消失的键。
+/// 相等时移交旧 Arc，保留下游快照的指针身份，不重复深比较或创建删除列表。
+fn replace_overlay<K: Copy + Eq + std::hash::Hash>(
+    current: &mut HashMap<K, Arc<Style>>,
+    mut next: HashMap<K, Arc<Style>>,
+    mut changed_node: impl FnMut(K, Option<&Arc<Style>>) -> NodeId,
+) -> Vec<NodeId> {
+    let mut changed = Vec::new();
+    for (&key, style) in &mut next {
+        if let Some(old) = current.remove(&key)
+            && (Arc::ptr_eq(&old, style) || *old == **style)
+        {
+            *style = old;
+        } else {
+            changed.push(changed_node(key, Some(style)));
+        }
+    }
+    for &key in current.keys() {
+        changed.push(changed_node(key, None));
+    }
+    *current = next;
+    changed.sort_unstable();
+    changed.dedup();
+    changed
+}
+
 impl Computed {
     /// 仅丢弃可重建的解析和级联缓存，保留当前样式、动画和视口依赖。
     pub(crate) fn release_scratch_memo(&mut self) {
@@ -283,18 +312,7 @@ impl Computed {
     /// Puts the values animations give the nodes they drive over the cascade's. Answers the
     /// nodes whose shown style changed by it.
     pub(crate) fn set_overlay(&mut self, overlay: HashMap<NodeId, Arc<Style>>) -> Vec<NodeId> {
-        let moved = |a: &HashMap<NodeId, Arc<Style>>, b: &HashMap<NodeId, Arc<Style>>| {
-            a.iter()
-                .filter(|(node, style)| b.get(node) != Some(style))
-                .map(|(node, _)| *node)
-                .collect::<Vec<_>>()
-        };
-        let mut changed = moved(&overlay, &self.overlay);
-        changed.extend(moved(&self.overlay, &overlay));
-        changed.sort_unstable();
-        changed.dedup();
-        self.overlay = overlay;
-        changed
+        replace_overlay(&mut self.overlay, overlay, |node, _| node)
     }
 
     /// Merges per-node style overrides (e.g. scroll-driven animations evaluated by layout) into the
@@ -342,21 +360,30 @@ impl Computed {
         &mut self,
         overlay: HashMap<(NodeId, PseudoElement), Arc<Style>>,
     ) -> Vec<NodeId> {
-        let mut changed: Vec<NodeId> = overlay
-            .iter()
-            .filter(|(key, style)| self.pseudo_overlay.get(key) != Some(style))
-            .map(|((node, _), _)| *node)
-            .collect();
-        changed.extend(
-            self.pseudo_overlay
-                .iter()
-                .filter(|(key, style)| overlay.get(key) != Some(style))
-                .map(|((node, _), _)| *node),
-        );
-        changed.sort_unstable();
-        changed.dedup();
-        self.pseudo_overlay = overlay;
-        self.rebuild_pseudo_shown();
+        // 级联变化由刷新路径重建底图。两次刷新之间，只替换变化的样式，
+        // 保留计数器等生成内容。已有快照共享底图时，延迟到确实变化才复制。
+        let base = self.boxes.all();
+        let mut shown = if overlay.is_empty() {
+            None
+        } else {
+            self.pseudo_shown.as_mut().and_then(Arc::get_mut)
+        };
+        let changed = replace_overlay(&mut self.pseudo_overlay, overlay, |key, style| {
+            if let Some(map) = &mut shown
+                && let Some(entry) = map.get_mut(&key)
+            {
+                entry.style = match style {
+                    Some(value) => Arc::clone(value),
+                    None => Arc::clone(&base[&key].style),
+                };
+            }
+            key.0
+        });
+        if self.pseudo_overlay.is_empty() {
+            self.pseudo_shown = None;
+        } else if shown.is_none() && !changed.is_empty() {
+            self.rebuild_pseudo_shown();
+        }
         changed
     }
 
@@ -423,6 +450,8 @@ impl Computed {
             None,
         );
         self.boxes.count(dom, &self.styles);
+        // 即使动画采样值没变，全量重算也可能改变生成内容或移除伪元素。
+        self.rebuild_pseudo_shown();
         self.uses_color_scheme = pass.walk.used_color_scheme;
         self.uses_sibling_fn = pass.walk.used_sibling_fn;
         self.memo.0 = pass.walk.memo;

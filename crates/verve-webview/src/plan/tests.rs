@@ -354,6 +354,60 @@ fn paint_plan_keeps_scrolled_effects_and_optional_hits_without_cursor_text() {
 }
 
 #[test]
+fn drawing_resolves_hits_in_order_without_storing_hitbox_placements() {
+    use verve_layout::{AppRegionKind, TransformItem};
+    let hit = |node, x, cursor, app_region| PaintItem::Hitbox {
+        node,
+        bounds: Rect::new(x, 5., 30., 20.),
+        cursor,
+        app_region,
+    };
+    let list = list(vec![
+        PaintItem::PushClip {
+            bounds: Rect::new(5., 0., 55., 20.),
+            radii: [4.; 4],
+        },
+        PaintItem::PushScroll { node: 9 },
+        hit(1, 10., Cursor::Pointer, Some(AppRegionKind::Drag)),
+        hit(2, 90., Cursor::Text, None),
+        PaintItem::PushTransform(Box::new(TransformItem {
+            matrix: [1., 0., 0., 1., 3., 4.],
+            scrolls: vec![9],
+            sticky: None,
+        })),
+        hit(3, 20., Cursor::Text, Some(AppRegionKind::NoDrag)),
+        PaintItem::PopTransform,
+        PaintItem::PopScroll,
+        PaintItem::PopClip,
+        hit(4, 1., Cursor::Default, None),
+    ]);
+    let window = Rect::new(0., 0., 120., 80.);
+    for x in [0., 15., 60.] {
+        let offset = |node| (node == 9).then_some([x, 3.]);
+        let full = plan_within(&list, &offset, window);
+        let draw = paint_plan_within(&list, &offset, window, true);
+        assert_eq!(draw, full);
+        if x == 15. {
+            assert_eq!(draw.hitboxes.len(), 3);
+            assert_eq!(draw.hitboxes[0].bounds, Rect::new(5., 2., 20., 18.));
+            assert_eq!(draw.hitboxes[1].node, 3);
+            assert_eq!(draw.hitboxes[1].cursor, Cursor::Text);
+            assert_eq!(draw.hitboxes[1].app_region, Some(AppRegionKind::NoDrag));
+            assert_eq!(draw.hitboxes[2].bounds, Rect::new(1., 5., 30., 20.));
+        }
+        for include_hits in [true, false] {
+            let (items, _, hits) = list.placed_for_draw(&offset, window, include_hits);
+            assert_eq!(items.capacity(), 0);
+            if include_hits {
+                assert_eq!(hits, full.hitboxes);
+            } else {
+                assert_eq!(hits.capacity(), 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn paint_plan_does_not_reserve_commands_for_hitboxes() {
     let list = list(
         (1..=256)

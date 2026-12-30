@@ -4,6 +4,76 @@ use super::{Dom, Node, NodeId};
 use crate::field::Draft;
 
 impl Dom {
+    /// 仅在冻结前检查仍连在文档上的表单。直接遍历槽位，覆盖子文档和影子树，
+    /// 不构建整棵树的节点列表，也不把字段内容交给宿主。
+    pub fn has_form_draft(&self) -> bool {
+        use crate::controls::input_value::{Facets, Mode, mode, sanitize, type_of};
+
+        if self
+            .files
+            .iter()
+            .any(|(&id, files)| !files.is_empty() && self.is_connected(id))
+        {
+            return true;
+        }
+        (0..self.slots.len()).any(|index| {
+            let Some(slot) = self.slots.get(index).filter(|slot| slot.connected) else {
+                return false;
+            };
+            let Some(node) = &slot.node else {
+                return false;
+            };
+            if !node.dirty_value() && !node.dirty_checked() && node.selected().is_none() {
+                return false;
+            }
+            let id = super::join(index, slot.generation);
+            match node.tag() {
+                Some("textarea") if node.dirty_value() => node
+                    .draft()
+                    .is_some_and(|draft| draft.text() != self.text_content(id)),
+                Some("input") => {
+                    let kind = type_of(node.attr("type"));
+                    match mode(&kind) {
+                        Mode::DefaultOn => {
+                            node.dirty_checked() && node.checked() != node.attr("checked").is_some()
+                        }
+                        Mode::Value if node.dirty_value() && kind == "range" => {
+                            self.range_value(id) != self.range_value_from(id, false)
+                        }
+                        Mode::Value if node.dirty_value() => node.draft().is_some_and(|draft| {
+                            let default = node.attr("value").unwrap_or_default();
+                            draft.text() != default
+                                && draft.text() != sanitize(&kind, default, Facets::of(self, id))
+                        }),
+                        _ => false,
+                    }
+                }
+                Some("option") if node.dirty_checked() => {
+                    node.checked() != node.attr("selected").is_some()
+                        && self
+                            .select_of_option(id)
+                            .is_some_and(|select| self.get_attr(select, "multiple").is_some())
+                }
+                Some("select") if node.attr("multiple").is_none() => {
+                    let options = self.options(id);
+                    let default = options
+                        .iter()
+                        .copied()
+                        .find(|&o| self.get_attr(o, "selected").is_some())
+                        .or_else(|| {
+                            (!self.is_list_select(id))
+                                .then(|| {
+                                    options.iter().copied().find(|&o| !self.option_disabled(o))
+                                })
+                                .flatten()
+                        });
+                    self.selected_option(id) != default
+                }
+                _ => false,
+            }
+        })
+    }
+
     /// What is in a field: the typed text of an `<input>` or `<textarea>`, the chosen option's
     /// value of a `<select>`.
     pub fn value(&self, id: NodeId) -> String {

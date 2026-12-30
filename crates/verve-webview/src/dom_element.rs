@@ -169,7 +169,9 @@ impl Element for DomElement {
     ) -> Vec<(Hitbox, CursorStyle)> {
         let t_pre = crate::img_diag::enabled().then(Instant::now);
         let mut state = self.state.borrow_mut();
-        if let Some(stats) = state.stats.as_mut() {
+        if window.is_visible()
+            && let Some(stats) = state.stats.as_mut()
+        {
             stats.begin();
         }
         let viewport = (f32::from(bounds.size.width), f32::from(bounds.size.height));
@@ -179,8 +181,9 @@ impl Element for DomElement {
         {
             window.refresh();
         }
-        // 宿主独占拖动手势。沿用原绘制计划，跳过所有文本与链接的光标命中框。
-        if self.preview {
+        // 隐藏窗口仍要更新截图和恢复所需的视口，但无需重建绘制计划和命中框。
+        // 拖动预览由宿主独占手势，也跳过命中框。
+        if self.preview || !window.is_visible() {
             return Vec::new();
         }
         // A wheel that is easing moves the prediction a frame at a time.
@@ -259,6 +262,9 @@ impl Element for DomElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if !window.is_visible() {
+            return;
+        }
         let t_paint = crate::img_diag::enabled().then(Instant::now);
         for (hitbox, style) in hitboxes.iter() {
             window.set_cursor_style(*style, hitbox);
@@ -292,6 +298,8 @@ impl Element for DomElement {
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
                 crate::img_diag::with_mut(|d| d.end_frame_ms = ms);
             }
+            // 本帧也会淘汰旧纹理。静态窗口未必有下一帧，请 GPUI 在场景不再引用时归还。
+            self.give_back_pictures(window);
             self.blink(&plan, window, cx);
         }
         if !self.preview {

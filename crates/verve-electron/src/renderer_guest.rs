@@ -36,9 +36,33 @@ use crate::renderer_permissions::PagePermissions;
 use crate::{page_script, preload, probe};
 use verve_page::{MediaFetchBroker, PageImages, PageLayout, VideoFrameTable};
 
-/// How long a quiet page waits before running a one-shot GC + detached-DOM sweep and returning
-/// freed heap pages to the operating system.
-const IDLE_SWEEP_DELAY: Duration = Duration::from_secs(2);
+// 与绘制日志用同一个墙钟锚点对齐，不记录 URL、脚本内容或返回值。
+// 跨线程仅用墙钟对齐，单段耗时使用单调时钟。
+pub(crate) static TRACE_RESUME: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("VERVE_TRACE_RECLAIM").is_some_and(|v| v == "1"));
+
+static TRACE_ACTIVITY: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("VERVE_TRACE_ACTIVITY").is_some_and(|v| v == "1"));
+
+pub(crate) fn trace_resume(contents: ContentsId, fields: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros();
+    let line = format!(
+        "verve_resume pid={} contents={contents} time_us={time} {fields}\n",
+        std::process::id()
+    );
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
+/// 短暂隐藏可以复用图片清单；深睡已释放缓存，必须用当前绘制清单重新同步。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resume {
+    Warm,
+    Cold,
+}
 
 /// One page: the runtime its scripts run in, its document, and what it has yet to tell the main
 /// process.
@@ -83,18 +107,18 @@ pub struct RendererGuest {
     said_wants_frame: bool,
     /// Whether this renderer has published at least one DOM snapshot since creation.
     has_published_snapshot: bool,
-    /// Forces a snapshot publish on the next turn (e.g. when returning from hidden).
-    needs_publish: bool,
+    /// 只在真正重显后设置，首次可见发布消费。重复显隐不能丢失尚未完成的冷恢复。
+    resume: Option<Resume>,
     /// Set when shell input was processed so `view.applied` is acknowledged to the shell.
     ack_pending: bool,
     /// Last `Document::images_generation()` synced into [`Self::images`].
     synced_images_gen: u64,
     /// When the page's timers last ran: a page that is out of sight runs them once a second.
     timers_ran: Instant,
-    /// When this page last handled external work or input, for one-shot idle memory reclamation.
-    last_activity: Instant,
-    /// Whether the one-shot idle GC + DOM sweep has already run since the last activity.
-    idle_swept: bool,
+    idle: verve_page::IdleSweep,
+    /// 最近一次任务或外部唤醒。空轮询不延长后台静默期。
+    last_job: Instant,
+    hidden_since: Option<Instant>,
     /// What the page tells the memory trace, when `VERVE_TRACE_MEMORY` is on.
     mem: Option<crate::memtrace::Source>,
     /// Active in-page search state for `webContents.findInPage` / `stopFindInPage`.
@@ -180,12 +204,13 @@ impl RendererGuest {
             app_path: hub.options().app_path.clone(),
             said_wants_frame: false,
             has_published_snapshot: false,
-            needs_publish: false,
+            resume: None,
             ack_pending: false,
             synced_images_gen: u64::MAX,
             timers_ran: Instant::now(),
-            last_activity: Instant::now(),
-            idle_swept: false,
+            idle: verve_page::IdleSweep::new(Instant::now()),
+            last_job: Instant::now(),
+            hidden_since: None,
             mem: crate::memtrace::source(format!("renderer {contents}")),
             find_state: FindState::default(),
             audio_muted: false,
@@ -193,29 +218,28 @@ impl RendererGuest {
         }
     }
 
-    fn note_activity(&mut self) {
-        self.last_activity = Instant::now();
-        self.idle_swept = false;
+    fn idle_sweep_delay(&self) -> Option<Duration> {
+        if !self.idle.can_sweep(&self.document, &self.layout) {
+            return None;
+        }
+        self.idle.delay(self.document.is_hidden())
     }
 
-    fn can_idle_sweep(&self) -> bool {
-        !self.idle_swept
-            && !self.document.is_loading()
-            && !self.document.wants_frame()
-            && self.layout.gliding().is_empty()
-    }
-
-    fn maybe_idle_sweep(&mut self) {
-        if !self.can_idle_sweep() {
-            return;
+    fn hibernate_delay(&self) -> Option<Duration> {
+        let since = self.hidden_since?;
+        if self.idle.hibernated()
+            || !self.document.is_hidden()
+            || self.document.is_loading()
+            || self.document.media_blocks_freeze()
+            || self.document.is_fullscreen()
+        {
+            return None;
         }
-        if !self.document.is_hidden() && self.last_activity.elapsed() < IDLE_SWEEP_DELAY {
-            return;
-        }
-        self.document.sweep(&mut self.runtime);
-        self.runtime.trim_idle_memory();
-        crate::allocator::purge();
-        self.idle_swept = true;
+        Some(
+            self.idle
+                .hibernate_after(Duration::from_secs(1))
+                .saturating_sub(since.elapsed()),
+        )
     }
 
     /// Says what this page holds to the memory trace, if it is on and a second has gone.
@@ -239,6 +263,13 @@ impl RendererGuest {
         has_session_preloads: bool,
     ) -> Runtime {
         let mut runtime = Runtime::new();
+        // Electron 创建的运行时带有宿主绑定。仅纯网页与 Browser 共用直编器，
+        // 不在同一上下文中切换 Node 或预加载脚本的编译和缓存语义。
+        #[cfg(feature = "oxc-direct")]
+        runtime.context().set_oxc_direct(
+            !prefs.node_integration && prefs.preload.is_none() && !has_session_preloads,
+        );
+        verve_page::memory::configure_page(&mut runtime);
         // The isolate a navigation gave the page has a profile of its own.
         let role = match page {
             (contents, 0) => format!("renderer-{contents}"),
@@ -286,7 +317,7 @@ impl RendererGuest {
     /// What the main process asks of the page: a load, a message, a script to run, a sheet, an
     /// edit, or to close.
     pub fn apply(&mut self, msg: ToRenderer) {
-        self.note_activity();
+        self.idle.note_activity();
         match msg {
             ToRenderer::Load { url, .. } => self.load(&url),
             ToRenderer::Ipc { .. } | ToRenderer::Post { .. } | ToRenderer::InvokeReply { .. } => {
@@ -320,7 +351,20 @@ impl RendererGuest {
                 world,
                 user_gesture,
                 frame,
-            } => self.execute_javascript(call, &code, (world, frame), user_gesture),
+            } => {
+                let started = (*TRACE_RESUME).then(Instant::now);
+                self.execute_javascript(call, &code, (world, frame), user_gesture);
+                if let Some(started) = started {
+                    trace_resume(
+                        self.contents,
+                        format_args!(
+                            "stage=script call={call} hidden={} elapsed_us={}",
+                            self.document.is_hidden(),
+                            started.elapsed().as_micros()
+                        ),
+                    );
+                }
+            }
             ToRenderer::InsertCss { key, css, user } => {
                 page_script::insert_css(&mut self.runtime, &key, &css, user);
             }
@@ -450,7 +494,7 @@ impl RendererGuest {
 
     /// Evaluates `code` in the page's realm, answering the result as JSON.
     pub fn eval(&mut self, code: &str) -> Result<String, String> {
-        self.note_activity();
+        self.idle.note_activity();
         probe::evaluate(&mut self.runtime, code)
     }
 
@@ -531,7 +575,7 @@ impl RendererGuest {
     /// A person's click on the first element `selector` matches; `false` if there is none.
     /// P24/P32 bring the pointer itself, and this stays for shells that have no pointer.
     pub fn click(&mut self, selector: &str) -> bool {
-        self.note_activity();
+        self.idle.note_activity();
         let found =
             verve_dom::host::with_dom(self.runtime.context(), |dom| dom.query(dom.body, selector));
         found.is_some_and(|node| {
@@ -542,7 +586,7 @@ impl RendererGuest {
 
     /// A person's typing into whatever has the focus.
     pub fn type_text(&mut self, text: &str) {
-        self.note_activity();
+        self.idle.note_activity();
         self.document.type_text(&mut self.runtime, text);
     }
 
@@ -551,7 +595,7 @@ impl RendererGuest {
     /// frames act on the page; composition goes to the document (P24), focus is P32's.
     pub fn input(&mut self, msg: ToRendererInput) {
         if !matches!(msg, ToRendererInput::Visibility(false)) {
-            self.note_activity();
+            self.idle.note_activity();
         }
         if !matches!(msg, ToRendererInput::Visibility(_)) {
             self.ack_pending = true;
@@ -579,10 +623,34 @@ impl RendererGuest {
                 // Electron's documentation has it ("also affects the Page Visibility API").
                 let was_hidden = self.document.is_hidden();
                 let hidden = !drawn && self.prefs.background_throttling;
+                let started = (*TRACE_RESUME).then(Instant::now);
                 self.document.set_visibility(&mut self.runtime, hidden);
-                self.images.set_hidden(hidden, Instant::now());
-                if was_hidden && !hidden {
-                    self.needs_publish = true;
+                let now = Instant::now();
+                self.images.set_hidden(hidden, now);
+                if !was_hidden && hidden {
+                    self.idle
+                        .hide(now, &mut self.images, self.runtime.context().heap_mut());
+                    self.hidden_since = Some(now);
+                    self.last_job = now;
+                } else if was_hidden && !hidden {
+                    self.hidden_since = None;
+                    if self.idle.hibernated() {
+                        self.resume = Some(Resume::Cold);
+                    } else {
+                        self.resume.get_or_insert(Resume::Warm);
+                    }
+                    self.idle.resume_page(&self.document, &mut self.images);
+                }
+                if let Some(started) = started {
+                    trace_resume(
+                        self.contents,
+                        format_args!(
+                            "stage=visibility hidden={hidden} changed={} cold={} elapsed_us={}",
+                            hidden != was_hidden,
+                            self.resume == Some(Resume::Cold),
+                            started.elapsed().as_micros()
+                        ),
+                    );
                 }
             }
             // The shell's display is ready for a frame: the callbacks run and animations move
@@ -641,7 +709,18 @@ impl RendererGuest {
             self.layout
                 .glide(&mut self.runtime, &self.document, Instant::now());
             let now = verve::now(self.runtime.context());
-            self.document.frame(&mut self.runtime, now);
+            if *TRACE_ACTIVITY {
+                let (ran, [animations, raf, lazy, observers]) =
+                    self.document.trace_frame(&mut self.runtime, now);
+                trace_resume(
+                    self.contents,
+                    format_args!(
+                        "stage=activity_frame ran={ran} animation_us={animations} raf_us={raf} lazy_us={lazy} observers_us={observers}"
+                    ),
+                );
+            } else {
+                self.document.frame(&mut self.runtime, now);
+            }
         }
     }
 
@@ -913,10 +992,16 @@ impl Guest for RendererGuest {
     type Event = FromRenderer;
 
     fn tick(&mut self) {
-        // A page out of sight (`backgroundThrottling` on) has its `setTimeout` and `setInterval`
-        // timers once a second, and everything else as usual; shown again they run at once, as
-        // this is the turn that follows the `Visibility` message.
-        if self.document.is_hidden() && self.timers_ran.elapsed() < beat::HIDDEN_BEAT {
+        let tracing_resume = self.resume.is_some() && *TRACE_RESUME;
+        let started = (tracing_resume || *TRACE_ACTIVITY).then(Instant::now);
+        // 先发布 visibilitychange 和同批帧产生的结果。只将原来受节流的脚本计时器
+        // 留到下一轮，消息、解码、工作线程和微任务照常处理。next_due 仍用原截止。
+        let held = if self.document.is_hidden() {
+            self.timers_ran.elapsed() < beat::HIDDEN_BEAT
+        } else {
+            self.resume.is_some()
+        };
+        if held {
             beat::run_held(&mut self.runtime);
         } else {
             beat::run(&mut self.runtime);
@@ -927,9 +1012,68 @@ impl Guest for RendererGuest {
         // turn, after the timers, the frames and what the loader ran, and what their callbacks
         // ask for is drained next. Hidden pages defer observer layout until shown again.
         if !self.document.is_hidden() {
-            self.document.deliver_layout(&mut self.runtime);
+            let observers = started.map(|_| Instant::now());
+            let stages = if *TRACE_ACTIVITY || (tracing_resume && self.resume == Some(Resume::Cold))
+            {
+                Some(self.document.trace_resume_layout(&mut self.runtime))
+            } else {
+                self.document.deliver_layout(&mut self.runtime);
+                None
+            };
+            if let (Some(started), Some(observers)) = (started, observers) {
+                if *TRACE_ACTIVITY && let Some([lazy, sampling, microtasks]) = stages {
+                    trace_resume(
+                        self.contents,
+                        format_args!(
+                            "stage=activity_tick beat_us={} lazy_us={lazy} sampling_us={sampling} microtasks_us={microtasks}",
+                            (observers - started).as_micros()
+                        ),
+                    );
+                }
+                if tracing_resume {
+                    trace_resume(
+                        self.contents,
+                        format_args!(
+                            "stage=resume_layout beat_us={} observers_us={}",
+                            (observers - started).as_micros(),
+                            observers.elapsed().as_micros()
+                        ),
+                    );
+                }
+                if tracing_resume
+                    && self.resume == Some(Resume::Cold)
+                    && let Some([images, sampling, microtasks]) = stages
+                {
+                    trace_resume(
+                        self.contents,
+                        format_args!(
+                            "stage=resume_delivery lazy_us={images} sampling_us={sampling} microtasks_us={microtasks}"
+                        ),
+                    );
+                }
+            }
         }
-        self.maybe_idle_sweep();
+        let hidden = self.document.is_hidden();
+        // 隐藏时不发布新帧，也要消费视口外图片到期事件，避免每毫秒重新唤醒。
+        if hidden && (self.images.pending() != 0 || self.images.release_due()) {
+            self.images.poll_decoded();
+        }
+        let pressure =
+            self.idle
+                .relieve_pressure(&self.document, &mut self.runtime, &mut self.images);
+        if let Some(delay) = self.hibernate_delay() {
+            // 休眠包含完整清理。短暂切换期间不先跑一轮普通 GC，再于一秒后重做。
+            if delay.is_zero() || pressure >= verve_page::memory::Pressure::Collect {
+                self.idle.hibernate_page(
+                    &self.document,
+                    &mut self.runtime,
+                    &mut self.layout,
+                    &mut self.images,
+                );
+            }
+        } else if self.idle_sweep_delay() == Some(Duration::ZERO) {
+            self.idle.sweep_page(&self.document, &mut self.runtime);
+        }
     }
 
     fn next_due(&self) -> Option<Duration> {
@@ -951,19 +1095,33 @@ impl Guest for RendererGuest {
         // An animated picture on show wakes the page at the end of its frame, by a timer.
         let frame = self.images.next_frame(Instant::now());
         let release = self.images.next_release();
-        let idle_sweep = self.can_idle_sweep().then(|| {
-            if self.document.is_hidden() {
-                Duration::ZERO
-            } else {
-                IDLE_SWEEP_DELAY.saturating_sub(self.last_activity.elapsed())
-            }
-        });
+        let idle_sweep = self.hibernate_delay().or_else(|| self.idle_sweep_delay());
         due.into_iter()
             .chain(soon)
             .chain(frame)
             .chain(release)
             .chain(idle_sweep)
             .min()
+    }
+
+    fn needs_idle_poll(&self) -> bool {
+        // 仅静止的节流页面可撤掉周期轮询。真正的任务和 poke 仍通过同一通道唤醒。
+        !self.prefs.background_throttling
+            || !self.document.is_hidden()
+            || self.last_job.elapsed() < Duration::from_secs(1)
+            || self.document.is_loading()
+            || self.document.pending_loads() != 0
+            || self.loader.waiting() != 0
+            || self.document.is_fullscreen()
+            || self.document.media_blocks_freeze()
+            || self.images.pending() != 0
+            || self.runtime.has_background_freeze_blockers()
+    }
+
+    fn park<R>(&mut self, jobs: &std::sync::mpsc::Receiver<R>) -> Option<R> {
+        // isolate 仅在无需轮询且没有真实截止时间时进入此处。
+        // SAFETY: 此时已离开 JS/JIT，隔离线程独占运行时，没有在途元素借用。
+        unsafe { verve_page::memory::park(&mut self.runtime, jobs) }
     }
 
     fn drain(&mut self, _out: &mut IsolateOutbox<FromRenderer>) {
@@ -975,8 +1133,11 @@ impl Guest for RendererGuest {
         api::ipc_renderer::flush(self.runtime.context());
     }
 
-    fn publish(&mut self, applied: u64, _ran: bool) -> Option<RendererView> {
+    fn publish(&mut self, applied: u64, ran: bool) -> Option<RendererView> {
         if self.document.is_hidden() {
+            if ran {
+                self.last_job = Instant::now();
+            }
             let flipped = std::mem::replace(&mut self.said_wants_frame, false);
             if !flipped {
                 return None;
@@ -994,7 +1155,10 @@ impl Guest for RendererGuest {
                 open_select: None,
             });
         }
-        let forced = std::mem::take(&mut self.needs_publish) || !self.has_published_snapshot;
+        let resume = self.resume.take();
+        let tracing_resume = resume.is_some() && *TRACE_RESUME;
+        let started = (tracing_resume || *TRACE_ACTIVITY).then(Instant::now);
+        let forced = resume.is_some() || !self.has_published_snapshot;
         let ack = std::mem::take(&mut self.ack_pending);
         // What a task drew in a canvas is a change the layout has to hear of.
         self.document.commit_canvases();
@@ -1004,7 +1168,9 @@ impl Guest for RendererGuest {
             .show_selection(&mut self.runtime, &self.document);
         let (list, new_list) = self.layout.list();
         let doc_changed = forced || new_list || self.document.has_pending_update();
-        let update = self.sync_publish_update(doc_changed, new_list.then_some(&*list));
+        let sync_list = new_list || resume == Some(Resume::Cold);
+        let syncing = started.map(|_| Instant::now());
+        let update = self.sync_publish_update(doc_changed, sync_list.then_some(&*list));
         self.document.wake_frames(&mut self.runtime);
         let changed = update.as_ref().is_some_and(|u| !u.changes.is_empty());
         let (images, new_images) = self.images.table();
@@ -1029,6 +1195,27 @@ impl Guest for RendererGuest {
             || new_videos
             || open_select.is_some()
             || flipped;
+        if let (Some(started), Some(syncing)) = (started, syncing) {
+            let layout = (syncing - started).as_micros();
+            let sync = syncing.elapsed().as_micros();
+            if tracing_resume {
+                trace_resume(
+                    self.contents,
+                    format_args!(
+                        "stage=resume_publish cold={} layout_list_us={layout} sync_and_frames_us={sync}",
+                        resume == Some(Resume::Cold),
+                    ),
+                );
+            }
+            if *TRACE_ACTIVITY {
+                trace_resume(
+                    self.contents,
+                    format_args!(
+                        "stage=activity_publish layout_us={layout} sync_us={sync} new_list={new_list} changed={changed} moved={moved} images={new_images} wants={wants_frame} wanted={wanted}"
+                    ),
+                );
+            }
+        }
         wanted.then(|| {
             crate::trace::mark(crate::trace::Point::FirstPublish);
             crate::trace::page_published();
@@ -1061,8 +1248,116 @@ impl Guest for RendererGuest {
     }
 
     fn shutdown(&mut self) {
+        #[cfg(feature = "oxc-direct")]
+        if *TRACE_RESUME {
+            let ctx = self.runtime.context();
+            let [scripts, modules] = ctx.oxc_compilation_counts();
+            trace_resume(
+                self.contents,
+                format_args!(
+                    "stage=frontend direct={} scripts={scripts} modules={modules}",
+                    ctx.oxc_direct()
+                ),
+            );
+        }
         self.runtime.flush_code_cache();
         let role = format_args!("renderer {}", self.contents);
         crate::trace::code_cache(role, self.runtime.code_cache_stats());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(background_throttling: bool) -> RendererGuest {
+        let hub = Hub::new(crate::ElectronOptions {
+            app_path: std::env::current_dir().unwrap(),
+            dark: false,
+        });
+        let prefs = WebPreferences {
+            background_throttling,
+            ..WebPreferences::default()
+        };
+        RendererGuest::new(&hub, 1, 0, prefs)
+    }
+
+    #[test]
+    #[cfg(feature = "oxc-direct")]
+    fn direct_compilation_is_limited_to_web_only_pages() {
+        let mut web = page(true);
+        let before = web.runtime.context().oxc_compilation_counts();
+        assert!(web.runtime.context().oxc_direct());
+        assert_eq!(web.eval("21 * 2").unwrap(), "42");
+        assert!(web.runtime.context().oxc_compilation_counts()[0] > before[0]);
+        let hub = Hub::new(crate::ElectronOptions {
+            app_path: std::env::current_dir().unwrap(),
+            dark: false,
+        });
+        for (node, preload, session) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let prefs = WebPreferences {
+                node_integration: node,
+                preload: preload.then(|| "preload.js".into()),
+                ..WebPreferences::default()
+            };
+            let mut runtime = RendererGuest::runtime_for(&hub, (2, 0), &prefs, session);
+            assert!(!runtime.context().oxc_direct());
+        }
+    }
+
+    #[test]
+    fn show_publishes_before_held_timers_and_keeps_their_deadline() {
+        let mut page = page(true);
+        page.input(ToRendererInput::Visibility(false));
+        page.eval(
+            r#"window.log = [];
+            document.addEventListener('visibilitychange', () => {
+                log.push(document.visibilityState);
+                Promise.resolve().then(() => log.push('micro'));
+            });
+            setTimeout(() => log.push('timer'), 0); 0"#,
+        )
+        .unwrap();
+        page.input(ToRendererInput::Visibility(true));
+        page.tick();
+        assert!(page.publish(1, true).unwrap().update.is_some());
+        assert_eq!(page.eval("log.join()").unwrap(), r#""visible,micro""#);
+        assert_eq!(page.next_due(), Some(Duration::ZERO));
+        page.input(ToRendererInput::Visibility(true));
+        page.tick();
+        assert_eq!(page.eval("log.join()").unwrap(), r#""visible,micro,timer""#);
+    }
+
+    #[test]
+    fn cold_resume_survives_repeated_visibility_in_one_batch() {
+        let mut page = page(true);
+        page.input(ToRendererInput::Visibility(false));
+        page.hidden_since = Some(Instant::now() - Duration::from_secs(3));
+        page.tick();
+        assert!(page.idle.hibernated());
+        for show in [true, false, true] {
+            page.input(ToRendererInput::Visibility(show));
+        }
+        assert!(page.resume == Some(Resume::Cold));
+        page.tick();
+        let frame = page.publish(3, true).unwrap();
+        assert!(frame.update.is_some() && frame.display_list.is_some());
+        assert!(page.resume.is_none());
+    }
+
+    #[test]
+    fn unthrottled_page_keeps_running_timers_when_shown() {
+        let mut page = page(false);
+        page.input(ToRendererInput::Visibility(false));
+        page.eval("window.n = 0; setTimeout(() => n++, 0); 0")
+            .unwrap();
+        page.input(ToRendererInput::Visibility(true));
+        page.tick();
+        assert_eq!(page.eval("n").unwrap(), "1");
+        assert!(page.resume.is_none());
     }
 }

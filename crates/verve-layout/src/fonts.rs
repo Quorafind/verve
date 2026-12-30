@@ -6,7 +6,9 @@
 //! first one the system (or a registered face) has. A face the page registered comes first under
 //! its own name, even over a system font of the same name or a generic family.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::measure::{FaceDescriptors, FontRequest, Slant};
 
@@ -52,7 +54,7 @@ impl FontRegistry {
 
     /// Whether any face of `family` is registered.
     pub fn contains(&self, family: &str) -> bool {
-        self.families.contains_key(&key(family))
+        !self.families.is_empty() && self.families.contains_key(&key(family))
     }
 
     pub(crate) fn source_replaced(&mut self) {
@@ -380,12 +382,95 @@ pub fn stack(
     names
 }
 
+/// 只在一轮构树中复用字体族展开结果。借用注册表可确保这些结果不会跨过字体注册。
+/// 每次仍根据完整的字体请求解析字体，字形和度量不在此处缓存。
+pub(crate) struct FamilyStacks<'a> {
+    registry: &'a FontRegistry,
+    entries: RefCell<Vec<StackEntry>>,
+}
+
+struct StackEntry {
+    css: Box<str>,
+    lang: Option<Box<str>>,
+    names: Rc<Vec<String>>,
+}
+
+impl<'a> FamilyStacks<'a> {
+    pub(crate) fn new(registry: &'a FontRegistry) -> Self {
+        Self {
+            registry,
+            entries: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn get(&self, css: &str, lang: Option<&str>) -> Rc<Vec<String>> {
+        if let Some(entry) = self
+            .entries
+            .borrow()
+            .iter()
+            .find(|e| e.css.as_ref() == css && e.lang.as_deref() == lang)
+        {
+            return Rc::clone(&entry.names);
+        }
+        let names = Rc::new(stack(
+            Platform::current(),
+            &split_families(css),
+            lang,
+            self.registry,
+        ));
+        // 不增加长期布局缓存。单次构树也只留下少量常用列表，避免大量特殊字体声明占用内存。
+        let mut entries = self.entries.borrow_mut();
+        if entries.len() < 8
+            && css.len() <= 512
+            && lang.is_none_or(|v| v.len() <= 64)
+            && names.len() <= 32
+        {
+            entries.push(StackEntry {
+                css: css.into(),
+                lang: lang.map(Into::into),
+                names: Rc::clone(&names),
+            });
+        }
+        names
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn families(text: &str) -> Vec<String> {
         split_families(text)
+    }
+
+    #[test]
+    fn family_stacks_reuse_only_matching_css_and_language_during_one_build() {
+        let mut registry = FontRegistry::default();
+        let css = "system-ui, 'Family, A', serif";
+        let first = {
+            let lists = FamilyStacks::new(&registry);
+            let ja = lists.get(css, Some("ja"));
+            assert!(Rc::ptr_eq(&ja, &lists.get(css, Some("ja"))));
+            for lang in [None, Some("zh-Hant"), Some("ko"), Some("ja")] {
+                let expected = stack(Platform::current(), &families(css), lang, &registry);
+                assert_eq!(lists.get(css, lang).as_slice(), expected.as_slice());
+            }
+            assert!(!Rc::ptr_eq(&ja, &lists.get("system-ui", Some("ja"))));
+            let long = "a".repeat(513);
+            assert!(!Rc::ptr_eq(
+                &lists.get(&long, None),
+                &lists.get(&long, None)
+            ));
+            for n in 0..100 {
+                lists.get(&format!("face-{n}"), None);
+            }
+            assert_eq!(lists.entries.borrow().len(), 8);
+            ja
+        };
+        registry.register("system-ui", &FaceDescriptors::default());
+        let next = FamilyStacks::new(&registry).get(css, Some("ja"));
+        assert_ne!(first[0], next[0]);
+        assert_eq!(next[0], "system-ui");
     }
 
     #[test]

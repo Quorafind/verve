@@ -52,6 +52,11 @@ pub trait Guest: 'static {
         true
     }
 
+    /// 无截止时间时只等原生消息。休眠实现必须在返回前还原页面，连关闭也不例外。
+    fn park<R>(&mut self, jobs: &Receiver<R>) -> Option<R> {
+        jobs.recv().ok()
+    }
+
     /// Moves what the guest has for the embedder into `out`. Called after every job and every
     /// beat.
     fn drain(&mut self, out: &mut Outbox<Self::Event>);
@@ -380,7 +385,7 @@ fn run<G: Guest>(
         let idling = crate::timing::span(crate::timing::Account::Idle);
         let received = match wait {
             Some(wait) => jobs.recv_timeout(wait),
-            None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            None => guest.park(&jobs).ok_or(RecvTimeoutError::Disconnected),
         };
         drop(idling);
         let first = match received {

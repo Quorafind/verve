@@ -60,6 +60,204 @@ fn answer(reply: TransportReply) {
 }
 
 #[test]
+fn a_suspended_head_sheet_releases_the_parser_but_not_window_load() {
+    on_page(|| {
+        for (suspend, resume) in [
+            ("link.media = 'print'", "link.media = 'all'"),
+            ("link.disabled = true", "link.disabled = false"),
+            (
+                "link.rel = 'alternate stylesheet'",
+                "link.rel = 'stylesheet'",
+            ),
+        ] {
+            let (mut page, pending) = load(
+                r#"<!doctype html>
+                <script>window.events = []; window.onload = () => events.push('window')</script>
+                <link id=a rel="  StYlEsHeEt  " media="  " href=" /a.css " onload="events.push('sheet')">
+                <script>events.push('script')</script><body>ready"#,
+            );
+            let mut requests = pending.take();
+            assert_eq!(requests.len(), 1);
+            page.eval("const link = document.querySelector('#a')");
+            assert!(page.document.has_blocking_sheets());
+            page.eval(suspend);
+            assert!(!page.document.has_blocking_sheets(), "{suspend}");
+            page.eval(resume);
+            assert!(page.document.has_blocking_sheets(), "{resume}");
+            pump(&mut page);
+            assert_eq!(page.eval("events.join()"), "");
+            page.eval(suspend);
+            pump(&mut page);
+            assert_eq!(page.eval("events.join()"), "script");
+            assert!(!page.document.holds_paint());
+            answer(requests.pop().expect("sheet").1);
+            pump(&mut page);
+            assert_eq!(page.eval("events.join()"), "script,sheet,window");
+            page.eval(resume);
+            pump(&mut page);
+            assert_eq!(page.eval("!!link.sheet"), "true", "{resume}");
+            assert!(pending.take().is_empty());
+        }
+    });
+}
+
+#[test]
+fn removing_and_rejoining_a_shared_request_changes_only_its_own_hold() {
+    on_page(|| {
+        let (mut page, pending) = load(
+            r#"<!doctype html>
+            <link id=a rel=stylesheet href=/both.css>
+            <link id=b rel=stylesheet href=/both.css>
+            <script>window.ran = true</script>"#,
+        );
+        let mut requests = pending.take();
+        assert_eq!(requests.len(), 1);
+        page.eval("const aLink = document.querySelector('#a'); aLink.remove()");
+        assert!(page.document.has_blocking_sheets());
+        page.eval("document.querySelector('#b').media = 'print'");
+        assert!(!page.document.has_blocking_sheets());
+        page.eval("document.head.appendChild(aLink)");
+        assert!(page.document.has_blocking_sheets());
+        pump(&mut page);
+        assert_eq!(page.eval("!!window.ran"), "false");
+        assert!(pending.take().is_empty());
+        answer(requests.pop().expect("shared").1);
+        pump(&mut page);
+        assert_eq!(page.eval("!!window.ran"), "true");
+        assert!(!page.document.has_blocking_sheets());
+    });
+}
+
+#[test]
+fn rejoining_a_changed_link_cannot_resume_the_old_request() {
+    on_page(|| {
+        let (mut page, pending) = load(
+            r#"<!doctype html>
+            <link id=a rel=stylesheet href=/old.css>
+            <script>window.ran = true</script>"#,
+        );
+        let old = pending.take().pop().expect("old").1;
+        page.eval(
+            "const link = document.querySelector('#a');
+             link.remove(); link.href = '/new.css'; document.head.appendChild(link);
+             link.media = 'print'; link.media = 'all'",
+        );
+        pump(&mut page);
+        assert!(page.document.has_blocking_sheets());
+        answer(pending.take().pop().expect("new").1);
+        pump(&mut page);
+        assert!(!page.document.has_blocking_sheets());
+        assert_eq!(page.eval("!!window.ran"), "true");
+        answer(old);
+        pump(&mut page);
+        assert!(!page.document.is_loading());
+    });
+}
+
+#[test]
+fn rejoining_disabled_link_rechecks_href_before_resuming() {
+    on_page(|| {
+        for changed in [false, true] {
+            let (mut page, pending) = load(
+                r#"<!doctype html>
+                <link id=a rel=stylesheet href=/old.css>
+                <script>window.ran = true</script>"#,
+            );
+            let old = pending.take().pop().expect("old").1;
+            page.eval(
+                "const link = document.querySelector('#a');
+                 link.remove(); link.setAttribute('disabled', '')",
+            );
+            if changed {
+                page.eval("link.href = '/new.css'");
+            }
+            page.eval("document.head.appendChild(link)");
+            assert!(!page.document.has_blocking_sheets());
+            assert!(pending.take().is_empty());
+            page.eval("link.removeAttribute('disabled')");
+            pump(&mut page);
+            assert!(page.document.has_blocking_sheets());
+            let mut requests = pending.take();
+            assert_eq!(requests.len(), usize::from(changed));
+            answer(old);
+            pump(&mut page);
+            assert_eq!(page.document.has_blocking_sheets(), changed);
+            if changed {
+                let (request, reply) = requests.pop().expect("replacement");
+                assert_eq!(request.url.path(), "/new.css");
+                answer(reply);
+                pump(&mut page);
+            }
+            assert_eq!(page.eval("!!window.ran"), "true");
+            assert!(!page.document.has_blocking_sheets());
+        }
+    });
+}
+
+#[test]
+fn rejoining_a_shared_url_after_a_detour_fires_once_per_owner() {
+    on_page(|| {
+        let (mut page, pending) = load(
+            r#"<!doctype html>
+            <script>window.events = []</script>
+            <link id=a rel=stylesheet href=/a.css onload="events.push('changed')">
+            <link rel=stylesheet href=/a.css onload="events.push('kept')">"#,
+        );
+        let shared = pending.take().pop().expect("shared").1;
+        page.eval(
+            "const link = document.querySelector('#a');
+             link.remove(); link.href = '/b.css'; document.head.appendChild(link);
+             link.remove(); link.href = '/a.css'; document.head.appendChild(link)",
+        );
+        pump(&mut page);
+        // 解析器已离开 Reading 阶段，新挂入的同址表有自己的请求。
+        let mut requests = pending.take();
+        assert_eq!(requests.len(), 2);
+        let fresh = requests
+            .iter()
+            .position(|r| r.0.url.path() == "/a.css")
+            .expect("new a");
+        answer(shared);
+        pump(&mut page);
+        assert_eq!(page.eval("events.join()"), "kept");
+        assert!(page.document.has_blocking_sheets());
+        answer(requests.swap_remove(fresh).1);
+        pump(&mut page);
+        assert!(!page.document.has_blocking_sheets());
+        assert_eq!(page.eval("events.sort().join()"), "changed,kept");
+        answer(requests.pop().expect("detour").1);
+        pump(&mut page);
+        assert_eq!(page.eval("events.length"), "2");
+        assert!(!page.document.is_loading());
+    });
+}
+
+#[test]
+fn superseded_sheet_does_not_hold_the_parser_after_its_replacement_arrives() {
+    on_page(|| {
+        let (mut page, pending) = load(
+            r#"<!doctype html>
+            <script>window.events = []</script>
+            <link id=a rel=stylesheet href=/old.css onload="events.push('sheet')">
+            <script>events.push('script')</script>"#,
+        );
+        let old = pending.take().pop().expect("old").1;
+        page.eval("document.querySelector('#a').href = '/new.css'");
+        pump(&mut page);
+        assert!(page.document.has_blocking_sheets());
+        assert_eq!(page.eval("events.length"), "0");
+        answer(pending.take().pop().expect("new").1);
+        pump(&mut page);
+        assert!(!page.document.has_blocking_sheets());
+        assert_eq!(page.eval("events.join()"), "script,sheet");
+        answer(old);
+        pump(&mut page);
+        assert_eq!(page.eval("events.join()"), "script,sheet");
+        assert!(!page.document.is_loading());
+    });
+}
+
+#[test]
 fn each_parser_link_gets_its_own_sheet_and_event_on_one_request() {
     on_page(|| {
         let (mut page, pending) = load(

@@ -251,10 +251,12 @@ fn buffer_data(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
         }
         return Ok(JsValue::undefined());
     }
-    let slice = sliced_buffer_bytes(&src, &arg(args, 3), &arg(args, 4), context)?;
-    if let Some(g) = shared(context).borrow_mut().canvas.gpu.webgl.get_mut(&id) {
-        g.buffer_data(target, &slice, usage);
-    }
+    let state = shared(context);
+    with_buffer_bytes(&src, &arg(args, 3), &arg(args, 4), context, |slice| {
+        if let Some(g) = state.borrow_mut().canvas.gpu.webgl.get_mut(&id) {
+            g.buffer_data(target, slice, usage);
+        }
+    })?;
     Ok(JsValue::undefined())
 }
 
@@ -262,10 +264,18 @@ fn buffer_sub_data(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
     let id = gl_id(this)?;
     let target = arg(args, 0).to_u32(context)?;
     let dst_off = arg(args, 1).to_number(context)?.max(0.0) as usize;
-    let slice = sliced_buffer_bytes(&arg(args, 2), &arg(args, 3), &arg(args, 4), context)?;
-    if let Some(g) = shared(context).borrow_mut().canvas.gpu.webgl.get_mut(&id) {
-        g.buffer_sub_data(target, dst_off, &slice);
-    }
+    let state = shared(context);
+    with_buffer_bytes(
+        &arg(args, 2),
+        &arg(args, 3),
+        &arg(args, 4),
+        context,
+        |slice| {
+            if let Some(g) = state.borrow_mut().canvas.gpu.webgl.get_mut(&id) {
+                g.buffer_sub_data(target, dst_off, slice);
+            }
+        },
+    )?;
     Ok(JsValue::undefined())
 }
 
@@ -318,14 +328,26 @@ fn get_buffer_parameter(
     })
 }
 
-fn sliced_buffer_bytes(
+// 借用期间仅调用同步 GPU 上传，不能执行 JS 或保留底层视图。带偏移的重载
+// 仍在转换参数前取得快照，避免 valueOf 在同一缓冲区上重入。
+fn with_buffer_bytes(
     src: &JsValue,
     off_arg: &JsValue,
     len_arg: &JsValue,
     context: &mut Context,
-) -> JsResult<Vec<u8>> {
+    mut upload: impl FnMut(&[u8]),
+) -> JsResult<()> {
+    if off_arg.is_undefined()
+        && len_arg.is_undefined()
+        && let Some(view) = src.as_object()
+        && boa_engine::object::cell::cell_view_byte_slice_with(view.cell_ptr(), &mut upload)
+            .is_some()
+    {
+        return Ok(());
+    }
     let Some(bytes) = verve::encoding::bytes_of(src, context)? else {
-        return Ok(Vec::new());
+        upload(&[]);
+        return Ok(());
     };
     let elem_size = src
         .as_object()
@@ -348,7 +370,63 @@ fn sliced_buffer_bytes(
         }
     };
     let end = start.saturating_add(len).min(bytes.len());
-    Ok(bytes[start.min(end)..end].to_vec())
+    upload(&bytes[start.min(end)..end]);
+    Ok(())
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tiny_skia::Pixmap;
+
+    #[test]
+    fn view_stays_within_its_byte_range_and_offsets_are_in_elements() {
+        let mut runtime = verve::Runtime::new();
+        let view = runtime
+            .eval("new Uint16Array([9, 3, 5, 7, 11]).subarray(1, 4)")
+            .unwrap();
+        let undef = JsValue::undefined();
+        let mut calls = 0;
+        let mut check = |off: JsValue, len: JsValue, words: &[u16]| {
+            with_buffer_bytes(&view, &off, &len, runtime.context(), |bytes| {
+                calls += 1;
+                assert_eq!(
+                    bytes,
+                    words
+                        .iter()
+                        .flat_map(|v| v.to_ne_bytes())
+                        .collect::<Vec<_>>()
+                );
+            })
+            .unwrap();
+        };
+        check(undef.clone(), undef.clone(), &[3, 5, 7]);
+        check(1.into(), 1.into(), &[5]);
+        check(1.into(), 0.into(), &[5, 7]);
+        check(99.into(), undef, &[]);
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn pixmap_upload_only_writes_to_the_private_copy() {
+        let mut canvas = Pixmap::new(2, 1).unwrap();
+        canvas
+            .data_mut()
+            .copy_from_slice(&[0, 0, 0, 0, 7, 8, 9, 255]);
+        let mut image = Arc::new(canvas);
+        let ptr = image.data().as_ptr();
+        let sibling = image.clone();
+        assert_eq!(straight_pixels(&mut image).as_ptr(), ptr);
+        drop(sibling);
+        Arc::get_mut(&mut image).unwrap().data_mut()[..4].copy_from_slice(&[32, 16, 64, 128]);
+        let mut private = image.clone();
+        assert_eq!(&straight_pixels(&mut private)[..4], &[64, 32, 128, 128]);
+        assert_eq!(&image.data()[..4], &[32, 16, 64, 128]);
+        let ptr = image.data().as_ptr();
+        assert_eq!(straight_pixels(&mut image).as_ptr(), ptr);
+        assert_eq!(image.data(), private.data());
+    }
 }
 
 // ─── VAO & Vertex Attributes ────────────────────────────────────────────────────────────────
@@ -576,13 +654,19 @@ fn tex_image_2d(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
     let target = arg(args, 0).to_u32(context)?;
     let level = arg(args, 1).to_u32(context)?;
     let internal_format = arg(args, 2).to_u32(context)?;
-    if args.len() == 6 {
-        let format = arg(args, 3).to_u32(context)?;
-        let pixel_type = arg(args, 4).to_u32(context)?;
-        let source = arg(args, 5);
-        if let Some((w, h, pixels)) = extract_image_source_rgba(&source, context)?
-            && let Some(g) = shared(context).borrow_mut().canvas.gpu.webgl.get_mut(&id)
-        {
+    let size = if args.len() == 6 {
+        None
+    } else {
+        Some((arg(args, 3).to_u32(context)?, arg(args, 4).to_u32(context)?))
+    };
+    let pos = if size.is_some() { 6 } else { 3 };
+    let format = arg(args, pos).to_u32(context)?;
+    let pixel_type = arg(args, pos + 1).to_u32(context)?;
+    let src = arg(args, pos + 2);
+    let state = shared(context);
+    let start = super::trace::start();
+    let upload = |w, h, pixels: Option<&[u8]>, kind| {
+        if let Some(g) = state.borrow_mut().canvas.gpu.webgl.get_mut(&id) {
             g.tex_image_2d(
                 target,
                 level,
@@ -591,39 +675,21 @@ fn tex_image_2d(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
                 h,
                 format,
                 pixel_type,
-                Some(&pixels),
+                pixels,
             );
+            if let Some(t) = start {
+                super::trace::record(t, id, "image", kind, pixels.map_or(0, <[u8]>::len));
+            }
         }
-        return Ok(JsValue::undefined());
-    }
-    let width = arg(args, 3).to_u32(context)?;
-    let height = arg(args, 4).to_u32(context)?;
-    let format = arg(args, 6).to_u32(context)?;
-    let pixel_type = arg(args, 7).to_u32(context)?;
-    let src = arg(args, 8);
-    let pixels = if src.is_null_or_undefined() {
-        None
-    } else if let Some((_, _, img_px)) = extract_image_source_rgba(&src, context)? {
-        Some(img_px)
-    } else {
-        Some(sliced_buffer_bytes(
-            &src,
-            &arg(args, 9),
-            &JsValue::undefined(),
-            context,
-        )?)
     };
-    if let Some(g) = shared(context).borrow_mut().canvas.gpu.webgl.get_mut(&id) {
-        g.tex_image_2d(
-            target,
-            level,
-            internal_format,
-            width,
-            height,
-            format,
-            pixel_type,
-            pixels.as_deref(),
-        );
+    if let Some((w, h)) = size
+        && src.is_null_or_undefined()
+    {
+        upload(w, h, None, "empty");
+    } else {
+        with_texture_pixels(&src, size, &arg(args, 9), context, |w, h, px, kind| {
+            upload(w, h, Some(px), kind)
+        })?;
     }
     Ok(JsValue::undefined())
 }
@@ -634,44 +700,68 @@ fn tex_sub_image_2d(this: &JsValue, args: &[JsValue], context: &mut Context) -> 
     let level = arg(args, 1).to_u32(context)?;
     let xoff = arg(args, 2).to_u32(context)?;
     let yoff = arg(args, 3).to_u32(context)?;
-    if args.len() == 7 {
-        let format = arg(args, 4).to_u32(context)?;
-        let pixel_type = arg(args, 5).to_u32(context)?;
-        if let Some((w, h, pixels)) = extract_image_source_rgba(&arg(args, 6), context)?
-            && let Some(g) = shared(context).borrow_mut().canvas.gpu.webgl.get_mut(&id)
-        {
-            g.tex_sub_image_2d(target, level, xoff, yoff, w, h, format, pixel_type, &pixels);
-        }
-        return Ok(JsValue::undefined());
-    }
-    let width = arg(args, 4).to_u32(context)?;
-    let height = arg(args, 5).to_u32(context)?;
-    let format = arg(args, 6).to_u32(context)?;
-    let pixel_type = arg(args, 7).to_u32(context)?;
-    let src = arg(args, 8);
-    let pixels = if let Some((_, _, img_px)) = extract_image_source_rgba(&src, context)? {
-        img_px
+    let size = if args.len() == 7 {
+        None
     } else {
-        sliced_buffer_bytes(&src, &arg(args, 9), &JsValue::undefined(), context)?
+        Some((arg(args, 4).to_u32(context)?, arg(args, 5).to_u32(context)?))
     };
-    if let Some(g) = shared(context).borrow_mut().canvas.gpu.webgl.get_mut(&id) {
-        g.tex_sub_image_2d(
-            target, level, xoff, yoff, width, height, format, pixel_type, &pixels,
-        );
-    }
+    let pos = if size.is_some() { 6 } else { 4 };
+    let format = arg(args, pos).to_u32(context)?;
+    let pixel_type = arg(args, pos + 1).to_u32(context)?;
+    let state = shared(context);
+    let start = super::trace::start();
+    with_texture_pixels(
+        &arg(args, pos + 2),
+        size,
+        &arg(args, 9),
+        context,
+        |w, h, px, kind| {
+            if let Some(g) = state.borrow_mut().canvas.gpu.webgl.get_mut(&id) {
+                g.tex_sub_image_2d(target, level, xoff, yoff, w, h, format, pixel_type, px);
+                if let Some(t) = start {
+                    super::trace::record(t, id, "subimage", kind, px.len());
+                }
+            }
+        },
+    )?;
     Ok(JsValue::undefined())
 }
 
-fn extract_image_source_rgba(
-    value: &JsValue,
-    context: &mut Context,
-) -> JsResult<Option<(u32, u32, Vec<u8>)>> {
-    if let Some(src) = source_pixmap(value, context)? {
-        let mut pixels = src.pixmap.data().to_vec();
-        unpremultiply(&mut pixels);
-        return Ok(Some((src.pixmap.width(), src.pixmap.height(), pixels)));
+// Canvas 导出的副本可原地去预乘。共享的位图只有在确实需要改动时才复制。
+fn straight_pixels(pixmap: &mut std::sync::Arc<tiny_skia::Pixmap>) -> &[u8] {
+    use std::sync::Arc;
+    if Arc::get_mut(pixmap).is_none()
+        && pixmap
+            .data()
+            .chunks_exact(4)
+            .all(|px| matches!(px[3], 0 | 255))
+    {
+        return pixmap.data();
     }
-    image_data_pixels(value, context)
+    let bytes = Arc::make_mut(pixmap).data_mut();
+    unpremultiply(bytes);
+    bytes
+}
+
+fn with_texture_pixels(
+    source: &JsValue,
+    size: Option<(u32, u32)>,
+    offset: &JsValue,
+    context: &mut Context,
+    mut upload: impl FnMut(u32, u32, &[u8], &'static str),
+) -> JsResult<()> {
+    if let Some(mut src) = source_pixmap(source, context)? {
+        let (w, h) = size.unwrap_or_else(|| (src.pixmap.width(), src.pixmap.height()));
+        upload(w, h, straight_pixels(&mut src.pixmap), "pixmap");
+    } else if let Some((w, h, bytes)) = image_data_pixels(source, context)? {
+        let (w, h) = size.unwrap_or((w, h));
+        upload(w, h, &bytes, "data");
+    } else if let Some((w, h)) = size {
+        with_buffer_bytes(source, offset, &JsValue::undefined(), context, |px| {
+            upload(w, h, px, "buffer")
+        })?;
+    }
+    Ok(())
 }
 
 fn tex_storage_2d(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

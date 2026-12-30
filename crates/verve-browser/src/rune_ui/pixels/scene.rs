@@ -83,13 +83,11 @@ impl Scene {
                 changed.push((old, handle, w, h, bytes));
             }
         }
-        // set_shared 会通知窗口，所有键、尺寸和长度通过检查后再提交这一批。
-        if !changed.is_empty() {
-            for (old, handle, w, h, bytes) in changed {
-                handle.set_shared(w, h, bytes.clone());
-                *old = Arc::downgrade(bytes);
-            }
-            self.revision = Self::next_revision();
+        // 所有图块校验完再提交。Rune 的 El 持有同一 Pixels 句柄，set_shared 单独
+        // 更新纹理代次并唤醒窗口。图层几何没变，保留 memo 版本可避免重新组装整棵树。
+        for (old, handle, w, h, bytes) in changed {
+            handle.set_shared(w, h, bytes.clone());
+            *old = Arc::downgrade(bytes);
         }
         true
     }

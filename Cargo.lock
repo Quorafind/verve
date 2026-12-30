@@ -4366,6 +4366,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ecbdfe44b1bd960b68170b417450a628c43f7cf56bb3c5317e61cb230ee7f226"
+
+[[package]]
 name = "mac-notification-sys"
 version = "0.6.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9051,11 +9057,15 @@ dependencies = [
  "getrandom 0.3.4",
  "image",
  "libc",
+ "postcard",
+ "serde",
+ "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
  "url",
  "verve",
  "verve-asar",
+ "verve-browser",
  "verve-browser-components",
  "verve-dom",
  "verve-layout",
@@ -9157,6 +9167,7 @@ name = "verve-page"
 version = "0.1.0"
 dependencies = [
  "image",
+ "lz4_flex",
  "postcard",
  "serde",
  "verve",
@@ -9176,6 +9187,7 @@ dependencies = [
  "gpui_platform",
  "gpui_renderer_d3d11",
  "image",
+ "raw-window-handle",
  "skrifa 0.36.0",
  "tiny-skia 0.11.4",
  "url",

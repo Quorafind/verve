@@ -23,6 +23,18 @@ pub struct RendererHandle {
 }
 
 impl RendererHandle {
+    pub(crate) fn os_process_id(&self) -> u32 {
+        #[cfg(feature = "renderer-process")]
+        if self.hub.is_process_host() {
+            return self
+                .hub
+                .slot(self.contents)
+                .and_then(|slot| lock(&slot.remote).as_ref().map(|remote| remote.pid()))
+                .unwrap_or(0);
+        }
+        std::process::id()
+    }
+
     /// Sends `msg` to the page.
     pub fn to_renderer(&self, msg: ToRenderer) -> bool {
         self.hub.to_renderer(self.contents, msg)
@@ -41,6 +53,11 @@ pub(super) struct RendererSlot {
     /// says, and what is said in its name, is heard only while its number is this one.
     generation: Arc<AtomicU64>,
     isolate: Mutex<Option<Isolate<RendererGuest>>>,
+    #[cfg(feature = "renderer-process")]
+    remote: Mutex<Option<super::process::Remote>>,
+    /// 下一份文档打开同一路径的存储前，旧进程须先完成最后一次落盘。
+    #[cfg(feature = "renderer-process")]
+    retiring: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     view: Mutex<Option<RendererView>>,
     /// What the page hears while it waits in a synchronous request.
     lane: Arc<super::lane::Lane>,
@@ -54,6 +71,41 @@ pub(super) struct RendererSlot {
 }
 
 impl RendererSlot {
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn received(&self, generation: u64, view: RendererView) -> bool {
+        let mut waiting = lock(&self.view);
+        if self.generation() != generation || self.gone.load(Ordering::SeqCst) {
+            return false;
+        }
+        store_received(&mut waiting, view)
+    }
+
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn finished_input(&self, generation: u64) {
+        let mut input = lock(&self.input);
+        if self.generation() == generation {
+            input.pop_front();
+        }
+    }
+
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn disconnected(&self, generation: u64, reason: GoneReason) {
+        // 只接受当前连接的退出。主动关页、替换和 forcefullyCrashRenderer 已取走它。
+        let mut remote = lock(&self.remote);
+        if self.generation() != generation || remote.is_none() {
+            return;
+        }
+        let old = remote.take();
+        let notify = !self.gone.swap(true, Ordering::SeqCst);
+        self.loaded.store(true, Ordering::SeqCst);
+        lock(&self.input).clear();
+        drop(remote);
+        drop(old);
+        if notify && let Some(hub) = self.hub.upgrade() {
+            hub.from_renderer(self.contents, generation, FromRenderer::Gone { reason });
+        }
+    }
+
     /// Which document's isolate the page has now.
     pub(super) fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
@@ -76,13 +128,15 @@ impl RendererSlot {
             None => (None, Vec::new(), Health::Alive),
         };
         let has_view = view.is_some();
-        if let Some(mut view) = view {
-            let mut waiting = lock(&self.view);
-            // A view the shell has not read yet is replaced, but what changed in it is not lost.
-            if let Some(unread) = waiting.take() {
-                carry_changes(unread, &mut view);
+        if let Some(view) = view {
+            #[cfg(feature = "renderer-process")]
+            if let Some(worker) = hub.worker() {
+                worker.publish(view);
+            } else {
+                store_view(&mut lock(&self.view), view);
             }
-            *waiting = Some(view);
+            #[cfg(not(feature = "renderer-process"))]
+            store_view(&mut lock(&self.view), view);
         }
         let wake_devtools = hub.any_devtools.load(Ordering::Relaxed)
             && events
@@ -107,6 +161,31 @@ impl RendererSlot {
     }
 }
 
+/// 宿主和 renderer_view 在同一把锁下交接。未读帧已有唤醒，取走后的
+/// 第一帧重新唤醒。绘制线程仍须区分隐藏通知和待编码帧，不走这里。
+#[cfg(feature = "renderer-process")]
+fn store_received(waiting: &mut Option<RendererView>, view: RendererView) -> bool {
+    let wake = waiting.is_none();
+    if view.display_list.is_none()
+        && let Some(unread) = waiting.as_mut()
+    {
+        // 隐藏没有新画面，保留未读的快照、清单和配套图表。
+        unread.applied = view.applied;
+        unread.wants_frame = false;
+        unread.gliding.clear();
+    } else {
+        store_view(waiting, view);
+    }
+    wake
+}
+
+pub(super) fn store_view(waiting: &mut Option<RendererView>, mut view: RendererView) {
+    if let Some(unread) = waiting.take() {
+        carry_changes(unread, &mut view);
+    }
+    *waiting = Some(view);
+}
+
 /// Adds the update of the view `unread`, which `newer` takes the place of, to `newer`'s: a newer
 /// view with no update keeps the unread one, and with one it has the changes of both. The nodes
 /// the unread view freed are said once, however many views pass before the shell looks.
@@ -129,6 +208,10 @@ fn carry_changes(unread: RendererView, newer: &mut RendererView) {
 
 /// Interrupts the script a page is running and lets its isolate go.
 pub(super) fn stop(page: &RendererSlot) {
+    #[cfg(feature = "renderer-process")]
+    if let Some(remote) = lock(&page.remote).take() {
+        *lock(&page.retiring) = Some(remote.retire());
+    }
     let isolate = lock(&page.isolate).take();
     if let Some(isolate) = &isolate {
         isolate.retire();
@@ -137,7 +220,7 @@ pub(super) fn stop(page: &RendererSlot) {
 
 impl Hub {
     /// The slot of page `contents`, while it is registered.
-    fn slot(&self, contents: ContentsId) -> Option<Arc<RendererSlot>> {
+    pub(super) fn slot(&self, contents: ContentsId) -> Option<Arc<RendererSlot>> {
         lock(&self.renderers).get(&contents).cloned()
     }
 
@@ -155,18 +238,26 @@ impl Hub {
         contents: ContentsId,
         prefs: WebPreferences,
     ) -> RendererHandle {
+        #[cfg(feature = "renderer-process")]
+        let generation = self.worker().map_or(0, |worker| worker.generation);
+        #[cfg(not(feature = "renderer-process"))]
+        let generation = 0;
         let slot = Arc::new(RendererSlot {
             hub: Arc::downgrade(self),
             contents,
             prefs,
             isolate: Mutex::new(None),
+            #[cfg(feature = "renderer-process")]
+            remote: Mutex::new(None),
+            #[cfg(feature = "renderer-process")]
+            retiring: Mutex::default(),
             view: Mutex::new(None),
             lane: Arc::default(),
             gone: AtomicBool::new(false),
             loaded: AtomicBool::new(false),
             intercept_keys: AtomicBool::new(false),
             input: Mutex::new(std::collections::VecDeque::new()),
-            generation: Arc::new(AtomicU64::new(0)),
+            generation: Arc::new(AtomicU64::new(generation)),
         });
         // Registered first: what the page says while its isolate is made is heard.
         lock(&self.renderers).insert(contents, Arc::clone(&slot));
@@ -182,11 +273,40 @@ impl Hub {
     fn spawn_renderer(self: &Arc<Self>, slot: &Arc<RendererSlot>) {
         let (contents, prefs) = (slot.contents, slot.prefs.clone());
         let generation = slot.generation.load(Ordering::SeqCst);
+        #[cfg(feature = "renderer-process")]
+        if self.is_process_host() {
+            let mut remote = lock(&slot.remote);
+            let previous = lock(&slot.retiring).take();
+            match super::process::Remote::spawn(self, contents, generation, prefs, previous) {
+                Ok(process) => *remote = Some(process),
+                Err(error) => {
+                    slot.loaded.store(true, Ordering::SeqCst);
+                    slot.gone.store(true, Ordering::SeqCst);
+                    drop(remote);
+                    crate::log::stderr!(
+                        "electron: no renderer process for page {contents}: {error}"
+                    );
+                    self.from_renderer(
+                        contents,
+                        generation,
+                        FromRenderer::Gone {
+                            reason: GoneReason::LaunchFailed,
+                        },
+                    );
+                }
+            }
+            return;
+        }
         let hub = Arc::clone(self);
         let make = move || RendererGuest::new(&hub, contents, generation, prefs);
         let published = Arc::downgrade(slot);
         let weak = Arc::downgrade(self);
+        // 只有子角色需要等待文档线程释放运行时和持久存储。
+        #[cfg(feature = "renderer-process")]
+        let retired = self.worker().and_then(|worker| worker.retirement_signal());
         let wake = move || {
+            #[cfg(feature = "renderer-process")]
+            let _guard = &retired;
             let wake_shell = published
                 .upgrade()
                 .is_some_and(|slot| slot.published(generation));
@@ -262,6 +382,11 @@ impl Hub {
         if current.load(Ordering::SeqCst) != generation {
             return;
         }
+        #[cfg(feature = "renderer-process")]
+        if let Some(worker) = self.worker() {
+            worker.events(events);
+            return;
+        }
         for event in &events {
             if let FromRenderer::Console {
                 level,
@@ -306,6 +431,15 @@ impl Hub {
         self.log_to_renderer(contents, &msg);
         let replaced =
             matches!(msg, ToRenderer::Load { .. }) && self.renew_for_navigation(contents);
+        #[cfg(feature = "renderer-process")]
+        if self.is_process_host() {
+            if let Some(slot) = self.slot(contents)
+                && let Some(remote) = lock(&slot.remote).as_ref()
+            {
+                remote.apply(msg);
+            }
+            return replaced;
+        }
         // An answer the page waits for in a synchronous request cannot wait for a job.
         let msg = match self.slot(contents) {
             Some(slot) => match slot.lane.divert(msg) {
@@ -359,12 +493,43 @@ impl Hub {
                 | ToRendererInput::Text(_)
                 | ToRendererInput::Composition(_)
         );
-        let slot = self.slot(contents);
-        let slot = slot.filter(|_| by_person && self.has_renderer(contents));
+        self.log_input(contents, &msg);
+        self.send_input(contents, msg, by_person)
+    }
+
+    pub(super) fn send_input(
+        &self,
+        contents: ContentsId,
+        msg: ToRendererInput,
+        by_person: bool,
+    ) -> u64 {
+        let Some(slot) = self.slot(contents) else {
+            return 0;
+        };
+        #[cfg(feature = "renderer-process")]
+        if self.is_process_host() {
+            let generation = slot.generation();
+            let connection = lock(&slot.remote);
+            let Some(remote) = connection.as_ref() else {
+                return 0;
+            };
+            if slot.generation() != generation || slot.gone.load(Ordering::SeqCst) {
+                return 0;
+            }
+            // 在取走旧连接前完成登记和发送，换代时一起清空旧输入。
+            if by_person {
+                lock(&slot.input).push_back(std::time::Instant::now());
+            }
+            let serial = remote.input(msg, by_person);
+            if serial == 0 && by_person {
+                lock(&slot.input).pop_back();
+            }
+            return serial;
+        }
+        let slot = (by_person && self.has_renderer(contents)).then_some(slot);
         if let Some(slot) = &slot {
             lock(&slot.input).push_back(std::time::Instant::now());
         }
-        self.log_input(contents, &msg);
         self.on_renderer(contents, move |guest| {
             guest.input(msg);
             if let Some(slot) = slot {
@@ -394,6 +559,12 @@ impl Hub {
     /// retired or has crashed answers nothing.
     pub fn has_renderer(&self, contents: ContentsId) -> bool {
         let slot = self.slot(contents);
+        #[cfg(feature = "renderer-process")]
+        if self.is_process_host() {
+            return slot.is_some_and(|slot| {
+                !slot.gone.load(Ordering::SeqCst) && lock(&slot.remote).is_some()
+            });
+        }
         slot.is_some_and(|slot| !slot.gone.load(Ordering::SeqCst) && lock(&slot.isolate).is_some())
     }
 
@@ -409,6 +580,13 @@ impl Hub {
     /// process's heartbeat reads for `'unresponsive'`.
     pub fn renderer_busy_for(&self, contents: ContentsId) -> Option<Duration> {
         let slot = self.slot(contents)?;
+        #[cfg(feature = "renderer-process")]
+        if self.is_process_host() {
+            return lock(&slot.remote)
+                .as_ref()?
+                .busy_for()
+                .or_else(|| lock(&slot.input).front().map(std::time::Instant::elapsed));
+        }
         lock(&slot.isolate).as_ref()?.busy_for()
     }
 
@@ -421,6 +599,10 @@ impl Hub {
         };
         slot.loaded.store(true, Ordering::SeqCst);
         if !slot.gone.swap(true, Ordering::SeqCst) {
+            #[cfg(feature = "renderer-process")]
+            if let Some(remote) = lock(&slot.remote).take() {
+                remote.abort();
+            }
             stop(&slot);
             lock(&slot.input).clear();
             let generation = slot.generation.load(Ordering::SeqCst);
@@ -477,6 +659,47 @@ mod tests {
             videos: std::sync::Arc::default(),
             open_select: None,
         }
+    }
+
+    #[cfg(feature = "renderer-process")]
+    #[test]
+    fn hidden_keeps_unread_pixels_and_rearms_the_wake_after_consumption() {
+        use verve_browser::page_guest::process::frame::Decoder;
+
+        let decoder = Decoder::default();
+        let mut visible = view_changing(vec![5]);
+        visible.applied = 10;
+        visible.display_list = Some(Arc::default());
+        visible.open_select = Some(5);
+        visible.wants_frame = true;
+        let images = visible.images.clone();
+        let mut waiting = None;
+        assert!(store_received(&mut waiting, visible));
+        assert!(!store_received(&mut waiting, decoder.hidden_view(11)));
+        let hidden = waiting.take().unwrap();
+        assert_eq!(hidden.applied, 11);
+        assert!(!hidden.wants_frame);
+        assert!(hidden.display_list.is_some());
+        assert!(Arc::ptr_eq(&hidden.images, &images));
+        assert_eq!(hidden.open_select, Some(5));
+        assert_eq!(hidden.update.unwrap().changes.nodes, [5]);
+
+        let prior = decoder.hidden_view(12);
+        assert!(store_received(&mut waiting, decoder.hidden_view(13)));
+        let notice = waiting.as_ref().unwrap();
+        assert!(notice.display_list.is_none());
+        assert!(Arc::ptr_eq(&prior.images, &notice.images));
+        assert!(Arc::ptr_eq(&prior.videos, &notice.videos));
+
+        let mut resumed = view_changing(vec![7]);
+        resumed.applied = 14;
+        resumed.display_list = Some(Arc::default());
+        resumed.wants_frame = true;
+        assert!(!store_received(&mut waiting, resumed));
+        let latest = waiting.take().unwrap();
+        assert_eq!(latest.applied, 14);
+        assert!(latest.wants_frame);
+        assert_eq!(latest.update.unwrap().changes.nodes, [7]);
     }
 
     #[test]

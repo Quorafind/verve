@@ -1099,8 +1099,18 @@ impl State {
 
     /// The cascade of every sheet now, for the environment now.
     pub fn styler(&mut self) -> Rc<Styler> {
+        self.prepare_stylesheets();
+        self.prepared_styler()
+    }
+
+    /// 同步样式来源及版本。CSSOM 和文档模式都可能在没有普通 DOM 变更时改变规则。
+    pub(crate) fn prepare_stylesheets(&mut self) {
         self.settle_quirks();
         self.read_style_elements();
+    }
+
+    /// 仅在本轮已调用 prepare_stylesheets 且样式来源未再变化时使用。
+    pub(crate) fn prepared_styler(&mut self) -> Rc<Styler> {
         if let Some((key, styler)) = &self.styler
             && *key == self.sheets_key
         {

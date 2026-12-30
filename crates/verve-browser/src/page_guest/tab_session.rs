@@ -1063,6 +1063,9 @@ impl TabSession {
             }
             TabEvent::ZoomDelta { .. } => return false,
             TabEvent::KeepAlive(on) => return std::mem::replace(&mut self.keep_alive, on) != on,
+            TabEvent::FormDraft { epoch } => {
+                return !self.visible && epoch == self.freeze.epoch && !self.typed.replace(true);
+            }
             TabEvent::FreezeChanged { epoch, frozen } => {
                 return !self.visible
                     && epoch == self.freeze.epoch

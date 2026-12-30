@@ -342,7 +342,7 @@ jobs:
           cargo test --locked -p verve --no-default-features --features web-platform --lib globals::tests::
           cargo test --locked -p verve-browser --no-default-features --features minimal --lib headless::
           cargo test --locked -p verve-browser --no-default-features --features headless --lib headless::
-          cargo check --locked -p verve-browser --no-default-features --features rune --bin verve-browser-rune
+          cargo check --locked -p verve-browser --no-default-features --features rune,renderer-process --bin verve-browser-rune
           cargo check --locked -p verve-browser --features rune --bins
       - run: bash scripts/test.sh browser
 

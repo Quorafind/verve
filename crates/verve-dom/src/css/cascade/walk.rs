@@ -509,16 +509,11 @@ impl<'a> Walk<'a> {
             include_starting,
             Some(inherited.as_ref()),
         );
-        let has_revert = (self.styler.revert
-            && matched.element.iter().any(|(_, d)| says_revert(d)))
-            || inline.iter().chain(&hints).any(says_revert);
+        let flags = matched.element_features;
+        let has_revert = flags.revert || inline.iter().chain(&hints).any(says_revert);
         let container = query_container_sizes(self.dom, id, &self.containers);
-        let has_attr = matched.element.iter().any(|(_, d)| has_attr_call(&d.value))
-            || inline.iter().chain(&hints).any(|d| has_attr_call(&d.value));
-        let has_sib = matched
-            .element
-            .iter()
-            .any(|(_, d)| has_sibling_fn(&d.value))
+        let has_attr = flags.attr || inline.iter().chain(&hints).any(|d| has_attr_call(&d.value));
+        let has_sib = flags.sibling
             || inline
                 .iter()
                 .chain(&hints)

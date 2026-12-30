@@ -14,8 +14,7 @@ fn idle_sweep_covers_nearby_and_overdue_startup_cleanup_once() {
         let now = Instant::now();
         guest.lifecycle.load_finished_at = Some(now - Duration::from_millis(elapsed_ms));
         guest.lifecycle.post_load_stage = stage;
-        guest.lifecycle.last_activity = now - Duration::from_secs(3);
-        guest.lifecycle.idle_swept = false;
+        guest.lifecycle.idle = verve_page::IdleSweep::new(now - Duration::from_secs(3));
         let before = guest.runtime.heap_stats().full_collections;
         guest.maybe_idle_sweep(now);
         assert!(guest.runtime.heap_stats().full_collections > before);
@@ -23,7 +22,7 @@ fn idle_sweep_covers_nearby_and_overdue_startup_cleanup_once() {
             guest.lifecycle.post_load_stage, next_stage,
             "elapsed={elapsed_ms}"
         );
-        assert!(guest.lifecycle.idle_swept);
+        assert!(!guest.lifecycle.idle.pending());
     }
 }
 
@@ -32,8 +31,7 @@ fn idle_gc_does_not_run_again_when_a_timer_restarts_animation() {
     let mut guest = headless_guest(true);
     let now = Instant::now();
     guest.lifecycle.load_finished_at = Some(now - Duration::from_millis(2_200));
-    guest.lifecycle.last_activity = now - Duration::from_secs(3);
-    guest.lifecycle.idle_swept = false;
+    guest.lifecycle.idle = verve_page::IdleSweep::new(now - Duration::from_secs(3));
     guest.maybe_idle_sweep(now);
     let previous = guest.runtime.heap_stats().full_collections;
     eval(&mut guest, "requestAnimationFrame(() => {}); 'pending'");

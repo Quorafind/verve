@@ -13,6 +13,7 @@
 //! a stand-in with the same insets stays under the flat parent to find where the box would have
 //! stood, for the insets the style leaves `auto` on both sides.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,7 +25,7 @@ use verve_dom::fxhash::FxHashMap;
 use verve_dom::{Namespace, NodeId, Rect, Snapshot};
 
 use crate::cache::{LayoutCache, is_cacheable_box};
-use crate::fonts::FontRegistry;
+use crate::fonts::{FamilyStacks, FontRegistry};
 use crate::grid::Areas;
 use crate::inline::{Ifc, InlineLayout, Parts, RoomFit, TextDecoration};
 use crate::layout_tree::{CellPlacement, LayoutTree, StylePool};
@@ -492,7 +493,8 @@ pub(crate) struct Builder<'a> {
     pub(crate) cell_placements: Vec<(usize, CellPlacement)>,
     pub unsupported: u32,
     pub measurer: Arc<dyn TextMeasurer>,
-    pub fonts: &'a FontRegistry,
+    fonts: &'a FontRegistry,
+    family_stacks: OnceCell<Rc<FamilyStacks<'a>>>,
     pub cache: &'a mut LayoutCache,
     /// The inline content of the boxes that hold it, by box.
     pub ifcs: Vec<(usize, Parts)>,
@@ -546,6 +548,7 @@ pub(crate) fn build(
         unsupported: 0,
         measurer: measurer.clone(),
         fonts,
+        family_stacks: OnceCell::new(),
         cache,
         ifcs: Vec::new(),
         markers: Vec::new(),
@@ -566,6 +569,14 @@ fn references_svg(style: &verve_dom::css::Style) -> bool {
 }
 
 impl<'a> Builder<'a> {
+    /// 行内原子盒可能递归构造子树，用 Rc 让不同的收集器共享本次构树的字体族列表。
+    pub(crate) fn family_stacks(&self) -> Rc<FamilyStacks<'a>> {
+        Rc::clone(
+            self.family_stacks
+                .get_or_init(|| Rc::new(FamilyStacks::new(self.fonts))),
+        )
+    }
+
     /// A builder with no boxes, for reading again what an existing box holds (see
     /// `Builder::reread_inline`).
     pub(crate) fn scratch(
@@ -588,6 +599,7 @@ impl<'a> Builder<'a> {
             unsupported: 0,
             measurer: measurer.clone(),
             fonts,
+            family_stacks: OnceCell::new(),
             cache,
             ifcs: Vec::new(),
             markers: Vec::new(),

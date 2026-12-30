@@ -689,6 +689,35 @@ fn a_background_keeps_its_bytes_when_the_img_sharing_the_address_goes_away() {
 }
 
 #[test]
+fn image_sync_resolves_changed_styles_and_posters_against_the_current_base() {
+    on_page(|| {
+        let mut p = page();
+        p.eval(
+            r#"document.head.innerHTML = '<base href="https://cdn.test/a/">';
+               document.body.innerHTML = '<div style="background-image:url(bg.png)"></div><video poster="clip.png"></video>'"#,
+        );
+        let mut requests = p.image_requests();
+        requests.sort();
+        assert_eq!(
+            requests,
+            ["https://cdn.test/a/bg.png", "https://cdn.test/a/clip.png"]
+        );
+        assert!(p.image_requests().is_empty());
+        p.eval(
+            r#"document.querySelector('base').setAttribute('href', 'https://cdn.test/b/');
+               document.querySelector('div').style.backgroundImage = 'url(tile.png)';
+               document.querySelector('video').setAttribute('poster', 'next.png')"#,
+        );
+        let mut requests = p.image_requests();
+        requests.sort();
+        assert_eq!(
+            requests,
+            ["https://cdn.test/b/next.png", "https://cdn.test/b/tile.png"]
+        );
+    });
+}
+
+#[test]
 fn an_empty_poster_asks_for_nothing() {
     on_page(|| {
         let mut p = page();

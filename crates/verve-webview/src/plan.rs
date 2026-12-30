@@ -354,19 +354,15 @@ pub fn paint_plan_within(
     window: Rect,
     include_hits: bool,
 ) -> Plan {
-    let (items, masks) = list.placed_for_paint(offset_of, window);
-    let interaction = if include_hits {
-        Interaction::Hits
-    } else {
-        Interaction::None
-    };
-    lower(items, &masks, offset_of, interaction)
+    let (items, masks, hitboxes) = list.placed_for_draw(offset_of, window, include_hits);
+    let mut plan = lower(items, &masks, offset_of, Interaction::None);
+    plan.hitboxes = hitboxes;
+    plan
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Interaction {
     Full,
-    Hits,
     None,
 }
 

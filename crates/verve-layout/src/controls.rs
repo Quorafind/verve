@@ -947,12 +947,13 @@ pub(crate) fn is_plain(snapshot: &Snapshot, node: NodeId) -> bool {
 /// Whether `node` is a `<video controls>` or `<audio controls>` and should paint a built-in bar.
 pub(crate) fn media_bar_kind(snapshot: &Snapshot, node: NodeId) -> Option<ControlKind> {
     let found = snapshot.dom.get(node)?;
-    found.attr("controls")?;
     let is_video = match found.tag()? {
         "video" => true,
         "audio" => false,
         _ => return None,
     };
+    // 每个可见盒都会查询控制条，只有媒体元素需要遍历属性。
+    found.attr("controls")?;
     let state = snapshot.media.get(&node);
     let duration = state
         .and_then(|m| m.duration)

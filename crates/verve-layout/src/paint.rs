@@ -16,6 +16,8 @@ use std::sync::Arc;
 
 use verve_dom::Rect;
 
+#[cfg(test)]
+mod around_tests;
 mod control;
 mod repaint;
 mod text;
@@ -131,8 +133,8 @@ struct Painter<'a> {
     /// Reusable scratch buffers avoiding per-box heap allocations for `around` and `wanted`.
     around_buf: Vec<Around>,
     wanted_buf: Vec<Effect>,
-    /// Single-entry cache of the enclosing `Around` chain shared by plain children of one parent.
-    cached_parent: Option<usize>,
+    /// 最近一次的直接父盒与首个影响裁剪、滚动或 sticky 的祖先（或根）。
+    cached_parent: Option<(usize, usize)>,
     cached_parent_around: Vec<Around>,
 }
 
@@ -833,16 +835,38 @@ impl Painter<'_> {
             && !node.props.rendered_legend
             && self.placed.dynamic_sticky_of(index).is_none()
         {
-            if self.cached_parent != Some(parent) {
-                around_into(
-                    self.tree,
-                    self.laid,
-                    self.placed,
-                    index,
-                    &mut self.cached_parent_around,
-                );
-                self.cached_parent = Some(parent);
+            // 同一裁剪链下的兄弟分支可以共用结果。只跨过不改变 around_into
+            // 输出的包含块，保留边界下的最后一层，避免在未命中时重复走这段路径。
+            let mut child = index;
+            let mut at = parent;
+            loop {
+                if let Some((last, boundary)) = self.cached_parent
+                    && (at == last || at == boundary)
+                {
+                    self.cached_parent = Some((parent, boundary));
+                    return true;
+                }
+                let ancestor = &self.tree.boxes[at];
+                let Some(next) = ancestor.parent() else { break };
+                if Some(at) == self.tree.html
+                    || ancestor.props.rendered_legend
+                    || ancestor.props.clips()
+                    || ancestor.props.paint.clip_path().is_some()
+                    || self.placed.dynamic_sticky_of(at).is_some()
+                {
+                    break;
+                }
+                child = at;
+                at = next;
             }
+            around_into(
+                self.tree,
+                self.laid,
+                self.placed,
+                child,
+                &mut self.cached_parent_around,
+            );
+            self.cached_parent = Some((parent, at));
             return true;
         }
         around_into(
@@ -1171,11 +1195,16 @@ impl Painter<'_> {
     /// The picture of a replaced element, fitted into its content box.
     fn picture(&mut self, index: usize, rect: Rect, radii: [f32; 4], radii_y: Option<[f32; 4]>) {
         let node = &self.tree.boxes[index];
+        let drawing = self.drawings.get(&index);
+        let picture = node.props.picture();
+        if drawing.is_none() && picture.is_none() {
+            return;
+        }
         let content = content_box(rect, self.laid, index);
         if content.width <= 0. || content.height <= 0. {
             return;
         }
-        if let Some(drawing) = self.drawings.get(&index) {
+        if let Some(drawing) = drawing {
             // Two copies of one icon are one drawing.
             if !self.vectors.iter().any(|spec| spec.key == drawing.key) {
                 self.vectors.push(VectorSpec {
@@ -1193,7 +1222,7 @@ impl Painter<'_> {
             });
             return;
         }
-        let Some(picture) = node.props.picture() else {
+        let Some(picture) = picture else {
             return;
         };
         if picture.natural.contains(&0.) {
@@ -1339,16 +1368,35 @@ impl Painter<'_> {
         });
     }
 
+    /// 相邻盒子通常共享完整效果栈。直接比较借用的值，避免为每个盒子
+    /// 复制变换、滤镜中的滚动链和 sticky 约束。层叠上下文也必须相同。
+    fn already_open(open: &[Effect], groups: &[Effect], around: &[Around]) -> bool {
+        if open.len() != groups.len() + around.len() {
+            return false;
+        }
+        let (prefix, suffix) = open.split_at(groups.len());
+        prefix == groups
+            && suffix.iter().zip(around).all(|pair| match pair {
+                (Effect::Clip(a, ra), Around::Clip(b, rb)) => a == b && ra == rb,
+                (Effect::Scroll(a), Around::Scroll(b)) => a == b,
+                (Effect::Sticky(a), Around::Sticky(b)) => a == b,
+                _ => false,
+            })
+    }
+
     /// Opens effects for the slice held in either `cached_parent_around` (`use_cached`) or `around_buf`.
     fn open_current_around(&mut self, use_cached: bool) {
-        let mut wanted = std::mem::take(&mut self.wanted_buf);
-        wanted.clear();
-        wanted.extend(self.groups.iter().cloned());
         let src = if use_cached {
             self.cached_parent_around.as_slice()
         } else {
             self.around_buf.as_slice()
         };
+        if Self::already_open(&self.open, &self.groups, src) {
+            return;
+        }
+        let mut wanted = std::mem::take(&mut self.wanted_buf);
+        wanted.clear();
+        wanted.extend(self.groups.iter().cloned());
         wanted.extend(src.iter().map(|entry| match entry {
             Around::Clip(rect, radii) => Effect::Clip(*rect, *radii),
             Around::Scroll(node) => Effect::Scroll(*node),
@@ -1361,6 +1409,9 @@ impl Painter<'_> {
     /// Opens what the items of a box need around them: the opacity groups being painted, then
     /// the clips and scroll frames of its containing blocks.
     fn open_around(&mut self, around: &[Around]) {
+        if Self::already_open(&self.open, &self.groups, around) {
+            return;
+        }
         let mut wanted = std::mem::take(&mut self.wanted_buf);
         wanted.clear();
         wanted.extend(self.groups.iter().cloned());
@@ -1436,4 +1487,33 @@ fn visible_part(rect: Rect, clips: impl Iterator<Item = (Rect, [f32; 4])>) -> Op
         part = part.intersection(&clip)?;
     }
     (part.width > 0. && part.height > 0.).then_some(part)
+}
+
+#[test]
+fn adjacent_boxes_share_only_identical_effect_stacks() {
+    let rect = Rect::new(1., 2., 100., 80.);
+    let open = [
+        Effect::Opacity(0.5, 3),
+        Effect::Scroll(7),
+        Effect::Clip(rect, [2.; 4]),
+    ];
+    let around = [Around::Scroll(7), Around::Clip(rect, [2.; 4])];
+    let groups = &open[..1];
+    assert!(Painter::already_open(&open, groups, &around));
+    assert!(!Painter::already_open(
+        &open,
+        &[Effect::Opacity(0.5, 4)],
+        &around
+    ));
+    assert!(!Painter::already_open(&open, groups, &around[..1]));
+    assert!(!Painter::already_open(
+        &open,
+        groups,
+        &[Around::Scroll(8), around[1].clone()]
+    ));
+    assert!(!Painter::already_open(
+        &open,
+        groups,
+        &[Around::Scroll(7), Around::Clip(rect, [0.; 4])]
+    ));
 }

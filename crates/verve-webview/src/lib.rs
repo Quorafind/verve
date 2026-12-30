@@ -88,3 +88,17 @@ pub fn prewarm_gpu() {
 pub fn finish_gpu_prewarm() {
     gpu_warm::finish();
 }
+
+/// 在窗口所属的 UI 线程管理呈现缓冲。离屏及无原生句柄的测试窗口无需处理。
+#[cfg(feature = "gpui")]
+fn observe_window_buffers(_window: &gpui::Window) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = HasWindowHandle::window_handle(_window)
+            && let RawWindowHandle::Win32(native) = handle.as_raw()
+        {
+            gpui_renderer_d3d11::observe_window_buffers(native.hwnd.get(), _window);
+        }
+    }
+}

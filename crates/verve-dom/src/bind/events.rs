@@ -7,7 +7,10 @@
 //! length of its dispatch it is `window.event`, as React reads it to tell how urgent an update
 //! is.
 
-use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
+use boa_engine::{
+    Context, JsObject, JsResult, JsStr, JsString, JsValue, js_string,
+    native_function::NativeFunctionPointer, string::StaticString,
+};
 use verve::dom_events::FieldDefault as F;
 use verve::native::{self, arg, arg_text, js_text, type_error};
 
@@ -1165,8 +1168,32 @@ pub fn submit(context: &mut Context, form: NodeId, submitter: Option<NodeId>) ->
     Ok(())
 }
 
+// 多个原型、世界与进程共用只读名称。JS 函数和属性描述符仍逐个原型创建。
+struct Handler {
+    key: StaticString,
+    get: (StaticString, NativeFunctionPointer),
+    set: (StaticString, NativeFunctionPointer),
+}
+
+const fn event_key(name: &'static str) -> StaticString {
+    assert!(name.is_ascii());
+    StaticString::new(JsStr::latin1(name.as_bytes()))
+}
+
+macro_rules! handler_events {
+    ($($kind:literal),+ $(,)?) => {
+        &[$(Handler {
+            key: event_key(concat!("on", $kind)),
+            get: (event_key(concat!("get on", $kind)),
+                |this, _, cx| verve::dom_events::handler_getter(this, $kind, cx)),
+            set: (event_key(concat!("set on", $kind)),
+                |this, args, cx| verve::dom_events::handler_setter(this, args, $kind, cx)),
+        }),+]
+    };
+}
+
 /// The events with an `on…` property on elements, the document and the window.
-pub const HANDLER_EVENTS: &[&str] = &[
+static HANDLER_EVENTS: &[Handler] = handler_events![
     "abort",
     "animationcancel",
     "animationend",
@@ -1271,7 +1298,7 @@ pub const HANDLER_EVENTS: &[&str] = &[
 ];
 
 /// What the window has beyond the elements' handlers.
-pub const WINDOW_EVENTS: &[&str] = &[
+static WINDOW_EVENTS: &[Handler] = handler_events![
     "afterprint",
     "beforeprint",
     "beforeunload",
@@ -1290,17 +1317,38 @@ pub const WINDOW_EVENTS: &[&str] = &[
     "unload",
 ];
 
+static DOCUMENT_EVENTS: &[Handler] = handler_events!["freeze", "resume"];
+
+fn install_on(
+    context: &mut Context,
+    prototype: &JsObject,
+    handlers: &'static [Handler],
+) -> JsResult<()> {
+    for Handler { key, get, set } in handlers {
+        let getter = native::function_with_name(context, JsString::from_static(&get.0), 0, get.1);
+        let setter = native::function_with_name(context, JsString::from_static(&set.0), 1, set.1);
+        super::define_accessor(
+            context,
+            prototype,
+            JsString::from_static(key),
+            Some(getter),
+            Some(setter),
+        )?;
+    }
+    Ok(())
+}
+
 /// Puts the handler properties on the element and document prototypes and the window.
 pub fn install_handlers(context: &mut Context) -> JsResult<()> {
     for owner in ["HTMLElement", "SVGElement", "MathMLElement", "Document"] {
         let prototype = crate::state::class_prototype(context, owner);
-        verve::dom_events::handler_accessors(context, &prototype, HANDLER_EVENTS)?;
+        install_on(context, &prototype, HANDLER_EVENTS)?;
     }
     let document = crate::state::class_prototype(context, "Document");
-    verve::dom_events::handler_accessors(context, &document, &["freeze", "resume"])?;
+    install_on(context, &document, DOCUMENT_EVENTS)?;
     let window = crate::state::class_prototype(context, "Window");
-    verve::dom_events::handler_accessors(context, &window, HANDLER_EVENTS)?;
-    verve::dom_events::handler_accessors(context, &window, WINDOW_EVENTS)?;
+    install_on(context, &window, HANDLER_EVENTS)?;
+    install_on(context, &window, WINDOW_EVENTS)?;
     let _ = MODIFIERS;
     let _ = NodeKind::Fragment;
     Ok(())

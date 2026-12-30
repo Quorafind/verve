@@ -361,6 +361,24 @@ fn letter_spacing_and_text_transform_change_the_width() {
 }
 
 #[test]
+fn inherited_spacing_and_line_height_keep_the_writers_font_size() {
+    on_page(|| {
+        let page = page(
+            r#"<div style="letter-spacing:2px;line-height:30px">
+                   <div id="px" style="font-size:20px">abc</div>
+               </div>
+               <div style="letter-spacing:0.2em;line-height:300%">
+                   <div id="relative" style="font-size:20px">abc</div>
+               </div>"#,
+        );
+        for id in ["px", "relative"] {
+            assert_eq!(text_rects(&page, id)[0][2], 36.);
+            assert_eq!(height_of(&page, id), 30.);
+        }
+    });
+}
+
+#[test]
 fn text_overflow_ellipsis_cuts_the_line_and_adds_the_mark() {
     on_page(|| {
         let page = page(

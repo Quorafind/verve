@@ -77,7 +77,11 @@ fn draw_arrays(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
     let first = arg(args, 1).to_i32(context)?;
     let count = arg(args, 2).to_i32(context)?;
     if let Some(g) = shared(context).borrow_mut().canvas.gpu.webgl.get_mut(&id) {
+        let t = super::trace::start();
         g.draw_arrays_instanced(mode, first, count, 1);
+        if let Some(t) = t {
+            super::trace::record(t, id, "arrays", "draw", 0);
+        }
     }
     Ok(JsValue::undefined())
 }
@@ -93,7 +97,11 @@ fn draw_arrays_instanced(
     let count = arg(args, 2).to_i32(context)?;
     let instances = arg(args, 3).to_i32(context)?;
     if let Some(g) = shared(context).borrow_mut().canvas.gpu.webgl.get_mut(&id) {
+        let t = super::trace::start();
         g.draw_arrays_instanced(mode, first, count, instances);
+        if let Some(t) = t {
+            super::trace::record(t, id, "arrays_instanced", "draw", 0);
+        }
     }
     Ok(JsValue::undefined())
 }
@@ -105,7 +113,11 @@ fn draw_elements(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
     let index_type = arg(args, 2).to_u32(context)?;
     let offset = arg(args, 3).to_number(context)? as i64;
     if let Some(g) = shared(context).borrow_mut().canvas.gpu.webgl.get_mut(&id) {
+        let t = super::trace::start();
         g.draw_elements_instanced(mode, count, index_type, offset, 1);
+        if let Some(t) = t {
+            super::trace::record(t, id, "elements", "draw", 0);
+        }
     }
     Ok(JsValue::undefined())
 }
@@ -122,7 +134,11 @@ fn draw_elements_instanced(
     let offset = arg(args, 3).to_number(context)? as i64;
     let instances = arg(args, 4).to_i32(context)?;
     if let Some(g) = shared(context).borrow_mut().canvas.gpu.webgl.get_mut(&id) {
+        let t = super::trace::start();
         g.draw_elements_instanced(mode, count, index_type, offset, instances);
+        if let Some(t) = t {
+            super::trace::record(t, id, "elements_instanced", "draw", 0);
+        }
     }
     Ok(JsValue::undefined())
 }
@@ -138,7 +154,11 @@ fn draw_range_elements(
     let index_type = arg(args, 4).to_u32(context)?;
     let offset = arg(args, 5).to_number(context)? as i64;
     if let Some(g) = shared(context).borrow_mut().canvas.gpu.webgl.get_mut(&id) {
+        let t = super::trace::start();
         g.draw_elements_instanced(mode, count, index_type, offset, 1);
+        if let Some(t) = t {
+            super::trace::record(t, id, "elements", "draw", 0);
+        }
     }
     Ok(JsValue::undefined())
 }

@@ -149,6 +149,42 @@ fn keyframes_take_the_base_value_at_both_ends() {
 }
 
 #[test]
+fn sampling_keeps_duplicate_offsets_sparse_properties_and_extrapolation() {
+    let k = Keyframes::parse(
+        "from { left: 0px } 25% { opacity: 0 } 50% { left: 20px }
+         50% { left: 30px } 75% { opacity: 1 } to { left: 40px }",
+    );
+    let mut base = Style::new();
+    base.insert("opacity".into(), "0.5".into());
+    let at = |t| k.style_at(&base, t, &Easing::Linear);
+    for (t, left) in [
+        (-0.25, "-10px"),
+        (0.5, "20px"),
+        (0.75, "35px"),
+        (1.25, "45px"),
+    ] {
+        assert_eq!(at(t)["left"], left);
+    }
+    for (t, opacity) in [(0.125, "0.25"), (0.5, "0.5"), (0.875, "0.75")] {
+        assert_eq!(at(t)["opacity"], opacity);
+    }
+}
+
+#[test]
+fn sampled_endpoints_composite_against_current_base_and_preserve_singletons() {
+    let k = Keyframes::parse(
+        "from { left: 0px } 50% { left: 10px; animation-composition: add; --tag: ready } to { left: 20px }",
+    );
+    for (base_left, expected) in [("10px", "10px"), ("30px", "20px")] {
+        let mut base = Style::new();
+        base.insert("left".into(), base_left.into());
+        let sample = k.style_at(&base, 0.25, &Easing::Linear);
+        assert_eq!(sample["left"], expected);
+        assert_eq!(sample["--tag"], "ready");
+    }
+}
+
+#[test]
 fn display_keyframes_and_discrete_transitions_share_visibility_boundaries() {
     let positions = [-0.1, 0., 0.1, 0.5, 0.9, 1., 1.1];
     for (from, to, expected) in [

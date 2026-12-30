@@ -11,6 +11,10 @@ use crate::{Document, Rect, Snapshot};
 /// A scroll a script asked for, for the drawer to do (and then report with
 /// [`Document::set_scroll_offsets`]).
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum ScrollRequest {
     /// `scrollTo`, or `scrollTop`/`scrollLeft` set: to this offset, on the axes given. The
     /// document's root element stands for the window.
@@ -41,6 +45,10 @@ pub enum ScrollRequest {
 
 /// Where `scrollIntoView` puts a box along an axis: `block` and `inline` of its options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum Align {
     /// The box's start edge at the scrolling box's.
     Start,
@@ -54,6 +62,10 @@ pub enum Align {
 
 /// The number the host knows a face by while it fetches it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct FontFaceId(pub(crate) u32);
 
 /// A font a page declared, with its bytes: what [`Document::set_font_provider`]'s provider is

@@ -2,6 +2,10 @@
 //! premultiplied alpha), and mipmap generation.
 
 use super::constants as gl;
+use std::borrow::Cow;
+
+#[cfg(test)]
+mod upload_tests;
 
 /// Resolved `wgpu::TextureFormat` and byte stride per texel for a WebGL texture.
 #[derive(Clone, Copy, Debug)]
@@ -301,18 +305,100 @@ pub fn unpack_pixels(
     premul: bool,
     unpack_align: u32,
 ) -> Vec<u8> {
+    let upload = upload_pixels(
+        src,
+        width,
+        height,
+        src_format,
+        src_type,
+        dst,
+        flip_y,
+        premul,
+        unpack_align,
+    );
+    let row_bytes = width as usize * dst.dst_bpp as usize;
+    let stride = upload.bytes_per_row as usize;
+    if stride <= row_bytes {
+        return upload.bytes.into_owned();
+    }
+    // 向外提供的像素必须紧密排列。只有队列写入可以直接保留源行距。
+    let mut packed = Vec::with_capacity(row_bytes * height as usize);
+    for row in upload.bytes.chunks(stride) {
+        packed.extend_from_slice(&row[..row_bytes]);
+    }
+    packed
+}
+
+pub(super) struct PixelUpload<'a> {
+    pub(super) bytes: Cow<'a, [u8]>,
+    pub(super) bytes_per_row: u32,
+}
+
+/// 原生格式允许直接把源行距交给 write_texture，不额外复制行间的对齐填充。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn upload_pixels(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    src_format: u32,
+    src_type: u32,
+    dst: TexFormatInfo,
+    flip_y: bool,
+    premul: bool,
+    unpack_align: u32,
+) -> PixelUpload<'_> {
     let w = width as usize;
     let h = height as usize;
     let dst_bpp = dst.dst_bpp as usize;
-    let mut out = vec![0u8; w * h * dst_bpp];
-    if w == 0 || h == 0 || src.is_empty() {
-        return out;
-    }
-    let src_channels = format_channels(src_format);
-    let src_comp_bytes = type_component_bytes(src_type);
-    let src_bpp = src_channels * src_comp_bytes;
+    let src_bpp = format_channels(src_format) * type_component_bytes(src_type);
     let align = (unpack_align as usize).clamp(1, 8);
     let src_row_stride = (w * src_bpp).div_ceil(align) * align;
+    let direct = src_bpp == dst_bpp
+        && matches!(
+            src_format,
+            gl::RGBA | gl::RGBA_INTEGER | gl::RED | gl::RED_INTEGER | gl::RG | gl::RG_INTEGER
+        );
+    let multiply = premul && dst.wgpu_format == wgpu::TextureFormat::Rgba8Unorm;
+    let row_bytes = w * dst_bpp;
+    let size = h * row_bytes;
+    let owned = |bytes| PixelUpload {
+        bytes: Cow::Owned(bytes),
+        bytes_per_row: row_bytes as u32,
+    };
+    if direct && w > 0 && h > 0 {
+        // 最后一行无需尾部填充，也不能把视图后的无关数据一并提交。
+        if let Some(required) = (h - 1)
+            .checked_mul(src_row_stride)
+            .and_then(|start| start.checked_add(row_bytes))
+            && let Some(rows) = src.get(..required)
+        {
+            let flip = flip_y && h > 1;
+            if !flip
+                && (src_row_stride == row_bytes || src_row_stride.is_multiple_of(dst_bpp))
+                && let Ok(bytes_per_row) = u32::try_from(src_row_stride)
+                && (!multiply || (dst_bpp == 4 && rows.chunks_exact(4).all(|p| p[3] == 255)))
+            {
+                return PixelUpload {
+                    bytes: Cow::Borrowed(rows),
+                    bytes_per_row,
+                };
+            }
+            // 源数据完整时直接写满输出，避免先对整张翻转纹理清零。
+            let mut out = Vec::with_capacity(size);
+            for y in 0..h {
+                let start = (if flip { h - 1 - y } else { y }) * src_row_stride;
+                out.extend_from_slice(&rows[start..start + row_bytes]);
+                if multiply {
+                    premultiply_rgba8(&mut out[y * row_bytes..]);
+                }
+            }
+            return owned(out);
+        }
+    }
+    let mut out = vec![0u8; size];
+    if w == 0 || h == 0 || src.is_empty() {
+        return owned(out);
+    }
 
     for y in 0..h {
         let src_y = if flip_y { h - 1 - y } else { y };
@@ -321,15 +407,10 @@ pub fn unpack_pixels(
             continue;
         }
         let dst_row = &mut out[y * w * dst_bpp..(y + 1) * w * dst_bpp];
-        if src_bpp == dst_bpp
-            && matches!(
-                src_format,
-                gl::RGBA | gl::RGBA_INTEGER | gl::RED | gl::RED_INTEGER | gl::RG | gl::RG_INTEGER
-            )
-        {
+        if direct {
             let avail = (src.len() - row_start).min(w * dst_bpp);
             dst_row[..avail].copy_from_slice(&src[row_start..row_start + avail]);
-            if premul && dst.wgpu_format == wgpu::TextureFormat::Rgba8Unorm {
+            if multiply {
                 premultiply_rgba8(dst_row);
             }
             continue;
@@ -344,7 +425,7 @@ pub fn unpack_pixels(
             premul,
         );
     }
-    out
+    owned(out)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -550,4 +631,54 @@ pub fn downsample_rgba8(src: &[u8], width: u32, height: u32) -> (u32, u32, Vec<u
 pub fn mip_count(width: u32, height: u32) -> u32 {
     let max_dim = width.max(height).max(1);
     32 - max_dim.leading_zeros()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_borrows_only_complete_tightly_packed_rows() {
+        let bytes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let dst = resolve_texture_format(gl::RGBA8, gl::RGBA, gl::UNSIGNED_BYTE);
+        let upload = |len, flip, premul, align| {
+            upload_pixels(
+                &bytes[..len],
+                1,
+                2,
+                gl::RGBA,
+                gl::UNSIGNED_BYTE,
+                dst,
+                flip,
+                premul,
+                align,
+            )
+        };
+        let packed = upload(12, false, false, 4);
+        assert!(matches!(packed.bytes, Cow::Borrowed(_)));
+        assert_eq!(packed.bytes.as_ref(), &bytes[..8]);
+        assert_eq!(
+            unpack_pixels(
+                &bytes,
+                1,
+                2,
+                gl::RGBA,
+                gl::UNSIGNED_BYTE,
+                dst,
+                false,
+                false,
+                8
+            ),
+            [1, 2, 3, 4, 9, 10, 11, 12]
+        );
+        assert_eq!(
+            upload(7, false, false, 4).bytes.as_ref(),
+            &[1, 2, 3, 4, 5, 6, 7, 0]
+        );
+        assert_eq!(
+            upload(8, true, false, 4).bytes.as_ref(),
+            &[5, 6, 7, 8, 1, 2, 3, 4]
+        );
+        assert!(matches!(upload(8, false, true, 4).bytes, Cow::Owned(_)));
+    }
 }

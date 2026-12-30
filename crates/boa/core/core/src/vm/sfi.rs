@@ -59,6 +59,11 @@ const _: () = {
 };
 
 fn trace_sfi_cell(cell: CellRef<'_>, visitor: &mut Visitor) {
+    #[cfg(feature = "jit")]
+    if visitor.releasing_idle_caches() {
+        // 在记录出边前断开机器码。本轮仍正常标记函数的字节码及反馈元数据。
+        SharedFunctionInfo::clear_baseline_code(cell.cell_ptr());
+    }
     // SAFETY: Invoked by STW GC on a live, initialized `SharedFunctionInfo` cell.
     let sfi = unsafe { cell_prefix_ref::<SharedFunctionInfo>(cell.cell_ptr()) };
     visitor.visit_raw_value_slot(raw_value_slot_ref(&sfi.bytecode));

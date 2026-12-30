@@ -1,4 +1,4 @@
-// Modified by Verve: expose the shared video frame bridge.
+// Modified by Verve: share the video bridge and release dormant window buffers.
 #![cfg(target_os = "windows")]
 #![doc = include_str!("../README.md")]
 
@@ -8,6 +8,7 @@ mod directx_renderer;
 #[cfg(any(test, feature = "headless-renderer"))]
 mod headless;
 pub mod video;
+mod window_buffers;
 
 use std::sync::{
     Arc,
@@ -19,9 +20,9 @@ use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND;
 
 use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
-pub use directx_renderer::D3D11Renderer;
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use headless::D3D11HeadlessRenderer;
+pub use window_buffers::{D3D11Renderer, observe_window_buffers};
 
 /// Text rendering preferences used by the D3D11 glyph shaders.
 #[derive(Clone, Copy)]

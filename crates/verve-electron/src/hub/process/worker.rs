@@ -1,0 +1,373 @@
+//! 文档线程仍然运行 RendererGuest。读线程可在 JS 等待 sendSync 或同步
+//! 网络请求时投递回复。绘制线程只处理最新快照，不阻塞输入或宿主。
+
+use std::fs::File;
+use std::io::{self, BufReader};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use verve_browser::page_guest::process::frame::{Encoder, FramePacket};
+use verve_browser::paint::screenshot::GlyphRaster;
+use verve_layout::TextMeasurer;
+
+use super::{
+    Boot, Command, Event, MAX_EVENTS, ROLE, Role, Transfer, invalid, pipe, ports::Ports, start,
+    thread,
+};
+use crate::hub::{Hub, lock};
+use crate::msg::{ContentsId, FromRenderer, RendererView, SyncReply, ToRenderer, ToRendererInput};
+use crate::renderer_guest::{TRACE_RESUME, trace_resume};
+
+type Fonts = (Arc<dyn TextMeasurer>, Arc<dyn GlyphRaster>);
+
+/// 必须在启动应用、GPUI 和 Node 模式之前分派，不把命令行作为配置来源。
+pub fn worker_entry(fonts: impl FnOnce() -> Fonts) -> Option<ExitCode> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(ROLE.as_ref()) {
+        return None;
+    }
+    if args.next().is_some() {
+        return Some(ExitCode::FAILURE);
+    }
+    Some(
+        match verve_page::memory::limit_renderer_process().and_then(|()| run(fonts)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                crate::log::stderr!("electron renderer: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    )
+}
+
+#[derive(Clone)]
+struct Output(Arc<Mutex<File>>);
+
+impl Output {
+    fn send(&self, event: Event) {
+        let mut writer = lock(&self.0);
+        let sent = match &event {
+            Event::InputDone | Event::Hidden(_) | Event::Frame(FramePacket::Repeat { .. }) => {
+                pipe::write_short(&mut *writer, &event)
+            }
+            _ => pipe::write(&mut *writer, &event),
+        };
+        if let Err(error) = sent {
+            // 宿主可能已经先退出。此时控制线程会从 EOF 开始收尾。
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                return;
+            }
+            crate::log::stderr!("electron renderer write: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Display {
+    applied: u64,
+    dark: bool,
+    scale: f32,
+}
+
+struct Pending {
+    view: Option<RendererView>,
+    published: Option<Instant>,
+    display: Display,
+    trim: bool,
+}
+
+pub(in crate::hub) struct Worker {
+    pub(in crate::hub) generation: u64,
+    output: Output,
+    ports: Ports,
+    sync: Mutex<Option<SyncReply>>,
+    display: Mutex<Display>,
+    pending: Mutex<Pending>,
+    trace_frames: bool,
+    background_throttling: bool,
+    retired: Mutex<Option<mpsc::Sender<()>>>,
+    wake: mpsc::SyncSender<()>,
+}
+
+impl Worker {
+    pub(in crate::hub) fn wake(&self) {
+        // 已经有待绘制的快照时，让 RendererSlot 合并更新。
+        let _ = self.wake.try_send(());
+    }
+
+    pub(in crate::hub) fn retirement_signal(&self) -> Option<mpsc::Sender<()>> {
+        lock(&self.retired).take()
+    }
+
+    pub(in crate::hub) fn publish(&self, mut view: RendererView) {
+        let published = self.trace_frames.then(Instant::now);
+        // 缩放、主题和输入编号都取文档生成此帧时的值。
+        let display = *lock(&self.display);
+        view.applied = display.applied;
+        let mut pending = lock(&self.pending);
+        pending.display = display;
+        pending.published = published;
+        crate::hub::renderers::store_view(&mut pending.view, view);
+    }
+
+    pub(in crate::hub) fn events(&self, events: Vec<FromRenderer>) {
+        let mut batch = Vec::new();
+        for mut value in events {
+            match value {
+                FromRenderer::Gone { .. } => std::process::exit(1),
+                FromRenderer::SendSync {
+                    channel,
+                    args,
+                    reply,
+                } => {
+                    if !batch.is_empty() {
+                        self.output.send(Event::Batch(std::mem::take(&mut batch)));
+                    }
+                    // 本文档只有一个 JS 线程，且 sendSync 在收到答复前不会再发起调用。
+                    assert!(lock(&self.sync).replace(reply).is_none());
+                    self.output.send(Event::Sync { channel, args });
+                }
+                _ => {
+                    let ports = match &mut value {
+                        FromRenderer::Post { ports, .. } => self
+                            .ports
+                            .export(std::mem::take(ports))
+                            .expect("cannot export renderer ports"),
+                        _ => Vec::new(),
+                    };
+                    batch.push(Transfer { value, ports });
+                    if batch.len() == MAX_EVENTS {
+                        self.output.send(Event::Batch(std::mem::take(&mut batch)));
+                    }
+                }
+            }
+        }
+        if !batch.is_empty() {
+            self.output.send(Event::Batch(batch));
+        }
+    }
+
+    fn read(
+        &self,
+        hub: &Arc<Hub>,
+        contents: ContentsId,
+        mut reader: BufReader<File>,
+        answers: mpsc::SyncSender<start::Answer>,
+    ) -> io::Result<()> {
+        loop {
+            match pipe::read(&mut reader)? {
+                Command::Session(answer) => answers
+                    .try_send(answer)
+                    .map_err(|_| invalid("unexpected renderer session reply"))?,
+                Command::Port(packet) => self.ports.receive(packet)?,
+                Command::Sync(value) => {
+                    let reply = lock(&self.sync)
+                        .take()
+                        .ok_or_else(|| invalid("unexpected synchronous reply"))?;
+                    if let Some(value) = value {
+                        reply.send(value);
+                    }
+                }
+                Command::Apply(transfer) => {
+                    let Transfer { mut value, ports } = *transfer;
+                    if let ToRenderer::Post { ports: ends, .. } = &mut value {
+                        *ends = self.ports.import(ports)?;
+                    } else if !ports.is_empty() {
+                        return Err(invalid("unexpected application ports"));
+                    }
+                    if let ToRenderer::ExecuteJavaScript { call, .. } = &value
+                        && *TRACE_RESUME
+                    {
+                        trace_resume(contents, format_args!("stage=script_received call={call}"));
+                    }
+                    // 保留同步 XHR 的 Lane 分流。子进程永不负责导航换代。
+                    if hub.to_renderer(contents, value) {
+                        return Err(invalid("multiple documents on one renderer connection"));
+                    }
+                }
+                Command::Input {
+                    serial,
+                    person,
+                    input,
+                } => {
+                    if let ToRendererInput::Visibility(visible) = &*input
+                        && *TRACE_RESUME
+                    {
+                        trace_resume(
+                            contents,
+                            format_args!(
+                                "stage=visibility_received visible={visible} serial={serial}"
+                            ),
+                        );
+                    }
+                    let app = Arc::clone(hub);
+                    hub.on_renderer(contents, move |guest| {
+                        let worker = app.worker().expect("worker role");
+                        let mut input = *input;
+                        // 投影只含可见节点，命中仍按完整文档的布局计算。
+                        match &mut input {
+                            ToRendererInput::Pointer { target, .. }
+                            | ToRendererInput::Wheel { target, .. } => *target = None,
+                            ToRendererInput::Viewport { scale, .. } => {
+                                lock(&worker.display).scale = *scale
+                            }
+                            ToRendererInput::ColorScheme { dark } => {
+                                lock(&worker.display).dark = *dark
+                            }
+                            ToRendererInput::Visibility(drawn) if worker.background_throttling => {
+                                // 静态文档隐藏时可能不发布任何帧。单独唤醒绘制线程，
+                                // 若在消费前又显示则撤销清理，不改变原有发布与确认时序。
+                                lock(&worker.pending).trim = !*drawn;
+                                if !*drawn {
+                                    worker.wake();
+                                }
+                            }
+                            _ => {}
+                        }
+                        guest.input(input);
+                        lock(&worker.display).applied = serial;
+                        if person {
+                            worker.output.send(Event::InputDone);
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
+    let (input, output) = pipe::worker_stdio()?;
+    let mut reader = BufReader::new(input);
+    let Boot {
+        start,
+        contents,
+        generation,
+        prefs,
+        graphical,
+    } = pipe::read(&mut reader)?;
+    let hub = start.open()?;
+    let glyphs = if graphical {
+        let (measurer, glyphs) = fonts();
+        hub.set_text_measurer(measurer);
+        Some(glyphs)
+    } else {
+        None
+    };
+    let output = Output(Arc::new(Mutex::new(output)));
+    let session = output.clone();
+    let answers = start::connect(&hub, &prefs, move |query| {
+        session.send(Event::Session(query));
+        Ok(())
+    });
+    let relay = output.clone();
+    let (wake, signal) = mpsc::sync_channel(1);
+    let (retired, done) = mpsc::channel();
+    let display = Display {
+        applied: 0,
+        dark: hub.dark(),
+        scale: 1.,
+    };
+    let worker = Worker {
+        generation,
+        ports: Ports::new(move |packet| relay.send(Event::Port(packet))),
+        output: output.clone(),
+        sync: Mutex::default(),
+        display: Mutex::new(display),
+        pending: Mutex::new(Pending {
+            view: None,
+            published: None,
+            display,
+            trim: false,
+        }),
+        trace_frames: pipe::frame_trace(),
+        background_throttling: prefs.background_throttling,
+        retired: Mutex::new(Some(retired)),
+        wake,
+    };
+    hub.process
+        .set(Role::Worker(Box::new(worker)))
+        .map_err(|_| invalid("duplicate renderer configuration"))?;
+    // 先保留第一条消息的位置。页面线程启动时可能立刻查询会话。
+    let mut greeting = lock(&output.0);
+    hub.create_renderer(contents, prefs);
+    let control = Arc::clone(&hub);
+    thread("electron-renderer-input", move || {
+        // 即使文档在跑无限循环，宿主退出时也要随管道 EOF 退出。
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            control
+                .worker()
+                .expect("worker role")
+                .read(&control, contents, reader, answers)
+        }));
+        std::process::exit(match result {
+            Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                // 中断旧脚本，再等 isolate 完成 shutdown 和析构。只有控制线程等待。
+                if let Some(slot) = control.slot(contents) {
+                    crate::hub::renderers::stop(&slot);
+                }
+                lock(&control.worker().expect("worker role").sync).take();
+                match done.recv_timeout(Duration::from_secs(4)) {
+                    Err(mpsc::RecvTimeoutError::Disconnected) => 0,
+                    _ => 1,
+                }
+            }
+            Ok(Err(e)) => {
+                crate::log::stderr!("electron renderer input: {e}");
+                1
+            }
+            _ => 1,
+        });
+    })?;
+
+    pipe::write(&mut *greeting, &Event::Ready(std::process::id()))?;
+    drop(greeting);
+
+    let mut encoder = Encoder::transparent();
+    let worker = hub.worker().expect("worker role");
+    let mut seq = 0_u64;
+    while signal.recv().is_ok() {
+        let (view, display, trim, published) = {
+            let mut pending = lock(&worker.pending);
+            (
+                pending.view.take(),
+                pending.display,
+                std::mem::take(&mut pending.trim),
+                pending.published.take(),
+            )
+        };
+        if let Some(view) = view {
+            if view.display_list.is_none() {
+                output.send(Event::Hidden(view.applied));
+            } else {
+                let started = published.map(|_| Instant::now());
+                encoder.set_scale(display.scale);
+                let frame = encoder.encode(view, glyphs.as_deref(), display.dark)?;
+                let event = Event::Frame(frame.into_packet());
+                let repeat = matches!(&event, Event::Frame(FramePacket::Repeat { .. }));
+                if let (Some(published), Some(started)) = (published, started) {
+                    seq += 1;
+                    let send_us = pipe::wall_us();
+                    let sending = Instant::now();
+                    output.send(event);
+                    let write_us = sending.elapsed().as_micros();
+                    pipe::trace_line(format_args!(
+                        "verve_electron_worker pid={} seq={seq} applied={} queue_us={} encode_us={} send_us={send_us} write_us={write_us} repeat={repeat}",
+                        std::process::id(),
+                        display.applied,
+                        (started - published).as_micros(),
+                        (sending - started).as_micros()
+                    ));
+                } else {
+                    output.send(event);
+                }
+            }
+        }
+        if trim {
+            encoder.trim_paint_caches(glyphs.as_deref());
+        }
+    }
+    Ok(())
+}

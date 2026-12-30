@@ -34,7 +34,11 @@ serde = { version = "1", features = ["derive", "rc"], optional = true }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+lz4_flex = { version = "0.14.0", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_System_JobObjects",
+    "Win32_System_Memory", "Win32_System_Threading", "Win32_System_SystemInformation",
+] }
 windows-core = { version = "0.62.2", optional = true }
 windows = { version = "0.62.2", optional = true, features = [
     "Win32_Foundation",

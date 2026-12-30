@@ -443,6 +443,12 @@ pub struct Glyphs {
 }
 
 impl Glyphs {
+    /// 切片持有的整段排版缓冲。缓存估算应按此缓冲去重，不能只计算可见字形。
+    #[inline]
+    pub fn backing(&self) -> &GlyphBuf {
+        &self.all
+    }
+
     /// `all[range]`, each glyph moved by `dx` and its byte counted from `bytes`.
     pub fn part(all: &Arc<GlyphBuf>, range: Range<usize>, dx: f32, bytes: u32) -> Self {
         Self {

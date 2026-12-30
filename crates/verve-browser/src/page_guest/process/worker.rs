@@ -15,20 +15,66 @@ use verve_webview::screenshot::GlyphRaster;
 
 use super::super::{PageConfig, WebPageGuest, job::Job, sandbox_runtime};
 use super::wire::{self, Start, ToHost, ToPage};
-use super::{Mode, frame::Encoder, inspection::Inspector, invalid};
+use super::{
+    Mode,
+    frame::{Encoder, FramePacket},
+    inspection::Inspector,
+    invalid,
+};
 use crate::{cookies::renderer as profile, net::renderer as network};
+
+// Windows 标准输入输出每次读写都要查询是否为控制台。渲染器的两个端点
+// 固定为二进制管道，启动时各复制一次句柄，避免逐包查询和按换行符拆写。
+#[cfg(windows)]
+static OUTPUT: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+// 热缓存分块连同末尾 End 可在一次 ReadFile 中接收。管道短读时仍由解码器续读。
+#[cfg(windows)]
+const PIPE_READ_CAPACITY: usize = wire::CACHE_BATCH;
+
+#[cfg(windows)]
+fn input_pipe() -> io::Result<std::fs::File> {
+    use std::os::windows::io::AsHandle;
+
+    let input = io::stdin().as_handle().try_clone_to_owned()?;
+    let output = io::stdout().as_handle().try_clone_to_owned()?;
+    OUTPUT
+        .set(output.into())
+        .map_err(|_| invalid("duplicate renderer output"))?;
+    Ok(input.into())
+}
+
+fn with_output(write: impl FnOnce(&mut dyn io::Write) -> io::Result<()>) -> io::Result<()> {
+    // 沿用同一把锁覆盖整条报文，包含像素分段写入与末尾 flush。
+    #[cfg(windows)]
+    {
+        let _guard = io::stdout().lock();
+        let mut pipe = OUTPUT
+            .get()
+            .ok_or_else(|| invalid("missing renderer output"))?;
+        write(&mut pipe)
+    }
+    #[cfg(not(windows))]
+    {
+        write(&mut io::stdout().lock())
+    }
+}
 
 fn emit(message: ToHost) -> io::Result<()> {
     // 帧中大块像素直接写入管道，其他消息在持锁前完成编码。报文不可交错。
-    use std::io::Write;
-    if matches!(message, ToHost::Frame(_) | ToHost::Screenshot(_)) {
-        return wire::write_pixels(&mut io::stdout().lock(), message);
+    if matches!(
+        message,
+        ToHost::Frame(FramePacket::Update(_)) | ToHost::Screenshot(_)
+    ) {
+        return with_output(|mut output| wire::write_pixels(&mut output, message));
     }
-    let bytes = wire::encode(&message)?;
+    let mut scratch = [0; wire::SHORT_OUTPUT];
+    let bytes = wire::encode_output(&message, &mut scratch)?;
     drop(message);
-    let mut output = io::stdout().lock();
-    output.write_all(&bytes)?;
-    output.flush()
+    with_output(|output| {
+        output.write_all(&bytes)?;
+        output.flush()
+    })
 }
 
 pub(super) fn send(message: ToHost) {
@@ -135,7 +181,9 @@ struct Control {
 }
 
 impl Control {
-    fn read(&self, mut reader: BufReader<io::Stdin>) -> io::Result<()> {
+    fn read(&self, mut reader: impl io::BufRead) -> io::Result<()> {
+        let trace = std::env::var_os("VERVE_TRACE_RECLAIM").is_some();
+        let mut first_eval = false;
         loop {
             match wire::read::<ToPage>(&mut reader)? {
                 ToPage::Start(_) => return Err(invalid("duplicate renderer start")),
@@ -161,6 +209,24 @@ impl Control {
                         .interrupt();
                 }
                 ToPage::Job { serial, mut job } => {
+                    // 只记录显隐、随后第一次脚本及慢脚本，不记录页面内容。
+                    let timing = if trace {
+                        let action = match &job {
+                            Job::Visibility { visible, .. }
+                            | Job::Input(PageInput::Visibility(visible)) => {
+                                first_eval = *visible;
+                                Some(if *visible { "show" } else { "hide" })
+                            }
+                            Job::Evaluate(_) if std::mem::take(&mut first_eval) => {
+                                Some("first_eval")
+                            }
+                            Job::Evaluate(_) => Some("eval"),
+                            _ => None,
+                        };
+                        action.map(|action| (action, std::time::Instant::now()))
+                    } else {
+                        None
+                    };
                     let page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
                     if page.last_sent() != serial {
                         return Err(invalid("out-of-order renderer job"));
@@ -168,6 +234,7 @@ impl Control {
                     let display = Arc::clone(&self.display);
                     let wake = Arc::clone(&self.wake);
                     page.send(move |guest, _| {
+                        let started = timing.map(|_| std::time::Instant::now());
                         // 只在文档线程应用对应命令时更新绘制参数，不能抢跑到旧帧前面。
                         match &mut job {
                             Job::Input(PageInput::Viewport { scale, .. }) => {
@@ -202,7 +269,20 @@ impl Control {
                         if flush {
                             verve::js_profile::flush();
                         }
+                        let finished = timing.map(|_| std::time::Instant::now());
                         send(ToHost::Reply(serial, result));
+                        if let (Some((action, queued)), Some(start), Some(end)) =
+                            (timing, started, finished)
+                            && (action != "eval" || queued.elapsed().as_millis() >= 8)
+                        {
+                            eprintln!(
+                                "[tab-job] pid={} serial={serial} action={action} queue_us={} apply_us={} reply_us={}",
+                                std::process::id(),
+                                start.duration_since(queued).as_micros(),
+                                end.duration_since(start).as_micros(),
+                                end.elapsed().as_micros(),
+                            );
+                        }
                     });
                 }
             }
@@ -249,12 +329,7 @@ impl Control {
             }
             if !display.visible && !hidden {
                 encoder.reset();
-                if let Some(glyphs) = glyphs {
-                    glyphs.release_cached_glyphs();
-                }
-                // SVG 栅格缓存归绘制线程所有，页面线程冻结无法清除它。
-                verve_webview::screenshot::clear_vector_cache();
-                verve_page::allocator::purge();
+                encoder.trim_paint_caches(glyphs);
                 emit(ToHost::Hidden)?;
             }
             hidden = !display.visible;
@@ -264,11 +339,8 @@ impl Control {
                     emit(ToHost::Observed(inspector.observe(view, timings)?))?;
                 } else {
                     encoder.set_scale(display.scale);
-                    emit(ToHost::Frame(Box::new(encoder.encode(
-                        view,
-                        glyphs,
-                        display.dark,
-                    )?)))?;
+                    let frame = encoder.encode(view, glyphs, display.dark)?;
+                    emit(ToHost::Frame(frame.into_packet()))?;
                 }
             }
         }
@@ -342,6 +414,9 @@ pub(super) fn run(
     generation: u64,
     fonts: impl FnOnce() -> Result<super::Fonts, String>,
 ) -> io::Result<()> {
+    #[cfg(windows)]
+    let mut reader = BufReader::with_capacity(PIPE_READ_CAPACITY, input_pipe()?);
+    #[cfg(not(windows))]
     let mut reader = BufReader::new(io::stdin());
     let ToPage::Start(start) = wire::read::<ToPage>(&mut reader)? else {
         return Err(invalid("expected renderer startup"));
@@ -506,6 +581,79 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::FrameCredit;
+
+    #[cfg(windows)]
+    #[test]
+    fn cached_chunk_and_end_fit_one_pipe_read() {
+        use super::{BufReader, PIPE_READ_CAPACITY, ToPage, network, wire};
+        use std::io::Read;
+
+        struct Pipe<'a>(&'a [u8], usize);
+        impl Read for Pipe<'_> {
+            fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                self.0.read(data)
+            }
+        }
+        let data = vec![0xab; 64 * 1024];
+        let chunk = ToPage::Network(network::Response::Chunk(u64::MAX, data.clone()));
+        let mut packet = wire::encode_queued(&chunk).unwrap();
+        packet.extend(wire::encode(&ToPage::Network(network::Response::End(u64::MAX))).unwrap());
+        let mut reader = BufReader::with_capacity(PIPE_READ_CAPACITY, Pipe(&packet, 0));
+        let ToPage::Network(network::Response::Chunk(id, bytes)) = wire::read(&mut reader).unwrap()
+        else {
+            panic!("expected cached network chunk");
+        };
+        assert_eq!(id, u64::MAX);
+        assert_eq!(bytes, data);
+        assert!(matches!(
+            wire::read(&mut reader).unwrap(),
+            ToPage::Network(network::Response::End(u64::MAX))
+        ));
+        assert_eq!(reader.get_ref().1, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn binary_pipe_preserves_bytes_and_packet_boundaries() {
+        use super::{BufReader, ToHost, ToPage, emit, input_pipe, network, wire};
+        use std::process::{Command, Stdio};
+
+        // 只在子测试进程安装专用端点，覆盖换行、NUL 和非 UTF-8 字节。
+        const MARKER: &str = "verve-binary-pipe-child";
+        if std::env::args_os().any(|arg| arg == MARKER) {
+            let mut input =
+                BufReader::with_capacity(super::PIPE_READ_CAPACITY, input_pipe().unwrap());
+            let ToPage::Network(network::Response::Chunk(id, bytes)) =
+                wire::read(&mut input).unwrap()
+            else {
+                panic!("expected network chunk");
+            };
+            assert_eq!(id, 10);
+            emit(ToHost::Hidden).unwrap();
+            emit(ToHost::Screenshot(bytes)).unwrap();
+            return;
+        }
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::binary_pipe_preserves_bytes_and_packet_boundaries");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture", "--skip", MARKER])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let bytes = (0..=255u8).collect::<Vec<_>>();
+        wire::write(
+            &mut child.stdin.take().unwrap(),
+            &ToPage::Network(network::Response::Chunk(10, bytes.clone())),
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let mut expected = wire::encode(&ToHost::Hidden).unwrap();
+        expected.extend(wire::encode(&ToHost::Screenshot(bytes)).unwrap());
+        assert!(output.stdout.windows(expected.len()).any(|w| w == expected));
+    }
 
     #[test]
     fn early_ack_needs_no_wake_and_empty_slots_spend_no_credit() {

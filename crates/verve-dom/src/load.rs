@@ -295,7 +295,7 @@ pub(crate) enum Wait {
     /// A `<link>`'s stylesheet or style preload fetch.
     Sheet {
         node: crate::dom::NodeId,
-        blocking: bool,
+        blocking: sheets::SheetBlock,
         blocks_load: bool,
         url: String,
         cors: CorsMode,

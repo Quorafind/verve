@@ -12,7 +12,6 @@ use std::sync::Arc;
 use verve_dom::NodeId;
 use verve_dom::css::PseudoElement;
 
-use crate::fonts::Platform;
 use crate::grid::Areas;
 use crate::inline::style::{self, Env, TextDecoration};
 use crate::inline::{Collector, Parts, Plan, has_content};
@@ -200,8 +199,7 @@ impl Builder<'_> {
             measurer: &*measurer,
             snapshot,
             root_font_size: self.root_font_size,
-            platform: Platform::current(),
-            registry: self.fonts,
+            families: self.family_stacks(),
         };
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::IFC);
         let inherited = propagated_cached(&env, owner_node, &mut self.decor_cache);

@@ -50,6 +50,10 @@ impl crate::Document {
 /// 地址和剪贴板内容来自不可信脚本；即使地址限于 HTTP(S)，宿主仍须检查网络权限和用户授权。
 /// Submit 保留稳定的节点 API，宿主执行时须重新校验当时的 action，不能把它当作网络授权。
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum Request {
     /// Go to another page (`location.href = …`, a link pressed); in-page fragments are the
     /// document's own and never asked for.
@@ -81,6 +85,10 @@ pub enum Request {
     WriteClipboard {
         text: Option<String>,
         html: Option<String>,
+        #[cfg_attr(
+            feature = "renderer-process",
+            serde(deserialize_with = "crate::bounded_vec::<_, _, 1024>")
+        )]
         custom: Vec<(String, Vec<u8>)>,
     },
     /// `navigator.clipboard.readText`/`read` (the permission was granted): answer with

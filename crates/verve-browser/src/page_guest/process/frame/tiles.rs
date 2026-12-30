@@ -1,6 +1,5 @@
 //! 每个槽位只对应视口内一个设备像素块，位置、跨度都由视口推导。
 
-use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io;
 use std::sync::Arc;
@@ -389,12 +388,15 @@ enum Buffer {
         area: Tile,
         measuring: bool,
     },
+    // 发送端已经打包的 RGBA。直接写为 Shared，避免在发送前再复制到 Arc。
+    #[serde(skip)]
+    PackedShared(Vec<u8>),
 }
 
 impl Buffer {
     fn len(&self) -> usize {
         match self {
-            Self::Packed(bytes) => bytes.len(),
+            Self::Packed(bytes) | Self::PackedShared(bytes) => bytes.len(),
             Self::Shared(bytes) => bytes.len(),
             Self::Rows { area, .. } => area.len(),
         }
@@ -402,7 +404,7 @@ impl Buffer {
 
     fn bytes(&self) -> std::borrow::Cow<'_, [u8]> {
         match self {
-            Self::Packed(bytes) => std::borrow::Cow::Borrowed(bytes),
+            Self::Packed(bytes) | Self::PackedShared(bytes) => std::borrow::Cow::Borrowed(bytes),
             Self::Shared(bytes) => std::borrow::Cow::Borrowed(bytes),
             Self::Rows { raster, area, .. } => {
                 std::borrow::Cow::Owned(area.pack(&raster.pixels, raster.width, raster.rgba))
@@ -412,7 +414,7 @@ impl Buffer {
 
     fn into_vec(self) -> Vec<u8> {
         match self {
-            Self::Packed(bytes) => bytes,
+            Self::Packed(bytes) | Self::PackedShared(bytes) => bytes,
             Self::Shared(bytes) => bytes.to_vec(),
             Self::Rows { raster, area, .. } => area.pack(&raster.pixels, raster.width, raster.rgba),
         }
@@ -425,6 +427,7 @@ impl Serialize for Buffer {
         let packed;
         let (shared, bytes): (_, &[u8]) = match self {
             Self::Packed(bytes) => (false, bytes),
+            Self::PackedShared(bytes) => (true, bytes),
             Self::Shared(bytes) => (true, bytes),
             Self::Rows {
                 raster,
@@ -481,13 +484,38 @@ pub(super) struct Patch {
 }
 
 impl Patch {
+    fn buffer_mut(&mut self) -> Option<&mut Buffer> {
+        match &mut self.pixels {
+            Pixels::Solid(_) | Pixels::Blocks(..) => None,
+            Pixels::Raster(b) | Pixels::Inset(_, b) | Pixels::Partial(_, b) => Some(b),
+        }
+    }
+
     pub(super) fn measure_rows(&mut self, enable: bool) {
-        let bytes = match &mut self.pixels {
-            Pixels::Solid(_) | Pixels::Blocks(..) => return,
-            Pixels::Raster(b) | Pixels::Inset(_, b) | Pixels::Partial(_, b) => b,
-        };
-        if let Buffer::Rows { measuring, .. } = bytes {
+        if let Some(Buffer::Rows { measuring, .. }) = self.buffer_mut() {
             *measuring = enable;
+        }
+    }
+
+    // 重显后常常只有一个图块变化。把原本写管道时的打包提前到这里，
+    // 以便在生成投影、排队发送前释放整帧。总临时空间不超过一个完整图块。
+    fn pack_sparse(patches: &mut [Self], source_len: usize) {
+        let mut budget = (source_len / 4).min((SIDE * SIDE * 4) as usize);
+        for buffer in patches.iter_mut().filter_map(Self::buffer_mut) {
+            let Some(left) = budget.checked_sub(buffer.len()) else {
+                return;
+            };
+            budget = left;
+        }
+        for buffer in patches.iter_mut().filter_map(Self::buffer_mut) {
+            if let Buffer::Rows { raster, area, .. } = buffer {
+                let bytes = area.pack(&raster.pixels, raster.width, raster.rgba);
+                *buffer = if raster.rgba {
+                    Buffer::PackedShared(bytes)
+                } else {
+                    Buffer::Packed(bytes)
+                };
+            }
         }
     }
 }
@@ -574,6 +602,9 @@ impl Fingerprints {
                 pixels,
             });
         }
+        if !full && source.is_some_and(|r| Arc::strong_count(r) > 1) {
+            Patch::pack_sparse(&mut patches, data.len());
+        }
         patches
     }
 }
@@ -657,6 +688,7 @@ impl Tiles {
         }
         // 同一位置的位图内容变化时保留清单，仅换表。两端以 Arc 身份判断纹理是否可复用。
         let mut rebuild = full;
+        let mut images_changed = full;
         for patch in patches {
             let slot = patch.slot as usize;
             let tile = grid.tile(slot);
@@ -680,15 +712,31 @@ impl Tiles {
             if full {
                 self.cells.push(value);
             } else {
-                rebuild |= match (&self.cells[slot], &value) {
-                    (Cell::Image(a, _), Cell::Image(b, _)) => a != b,
-                    (Cell::Bands(_), Cell::Bands(_)) => false,
-                    _ => true,
-                };
+                // 纯色在清单里，条带也可能只收到未变的边缘像素。保留图像表身份，
+                // 避免显示端把这些更新当成整张表换代，逐个重新核对图片缓存。
+                match (&self.cells[slot], &value) {
+                    (Cell::Solid(a), Cell::Solid(b)) => rebuild |= a != b,
+                    (Cell::Bands(a), Cell::Bands(b)) => {
+                        if !images_changed && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b)) {
+                            continue;
+                        }
+                        images_changed = true;
+                    }
+                    (Cell::Image(a, _), Cell::Image(b, _)) => {
+                        rebuild |= a != b;
+                        images_changed = true;
+                    }
+                    _ => {
+                        rebuild = true;
+                        images_changed = true;
+                    }
+                }
                 self.cells[slot] = value;
             }
         }
-        self.rebuild_images();
+        if images_changed {
+            self.rebuild_images();
+        }
         Ok(rebuild)
     }
 
@@ -702,21 +750,18 @@ impl Tiles {
                 _ => None,
             }))
         } else {
-            let mut images = HashMap::new();
-            for (slot, cell) in cells {
-                match cell {
-                    Cell::Image(_, Raster::Bgra(image)) => {
-                        images.insert(canvas_key(slot as u32, 0), image.clone());
-                    }
-                    Cell::Bands(bands) => {
-                        for (row, band) in bands.iter().enumerate() {
-                            images.insert(canvas_key(band_slot(slot, row), 0), band.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            ImageTable::from_bgra_tiles(images)
+            // 整块复用第零条带的键。直接交给图像表建索引，每帧只散列一遍。
+            ImageTable::from_bgra_tiles(cells.flat_map(|(slot, cell)| {
+                let bands: &[Arc<WindowTile>] = match cell {
+                    Cell::Image(_, Raster::Bgra(image)) => std::slice::from_ref(image),
+                    Cell::Bands(bands) => bands,
+                    _ => &[],
+                };
+                bands
+                    .iter()
+                    .enumerate()
+                    .map(move |(row, band)| (canvas_key(band_slot(slot, row), 0), band.clone()))
+            }))
         });
     }
 
@@ -774,6 +819,50 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solid_and_unchanged_band_updates_preserve_the_image_table() {
+        let grid = Grid::new((257., 256.), 1.).unwrap();
+        let mut tiles = Tiles::default();
+        let solid = |value| Patch {
+            slot: 1,
+            pixels: Pixels::Solid([value; 4]),
+        };
+        let raster = Patch {
+            slot: 0,
+            pixels: Pixels::Raster(Buffer::Packed(vec![0; grid.tile(0).len()])),
+        };
+        assert!(tiles.apply(grid, true, vec![raster, solid(0)]).unwrap());
+        let old = tiles.images.clone();
+        assert!(tiles.apply(grid, false, vec![solid(10)]).unwrap());
+        assert!(Arc::ptr_eq(&old, &tiles.images));
+
+        let patch = |value| Patch {
+            slot: 0,
+            pixels: Pixels::Partial(
+                PatchArea {
+                    left: 0,
+                    top: 63,
+                    right: 255,
+                    bottom: 191,
+                },
+                Buffer::Packed(vec![value; 8]),
+            ),
+        };
+        assert!(tiles.apply(grid, false, vec![patch(50)]).unwrap());
+        assert!(!Arc::ptr_eq(&old, &tiles.images));
+        let bands = tiles.images.clone();
+        assert!(!tiles.apply(grid, false, vec![patch(50)]).unwrap());
+        assert!(Arc::ptr_eq(&bands, &tiles.images));
+        assert!(
+            tiles
+                .apply(grid, false, vec![patch(50), solid(11)])
+                .unwrap()
+        );
+        assert!(Arc::ptr_eq(&bands, &tiles.images));
+        assert!(!tiles.apply(grid, false, vec![patch(51)]).unwrap());
+        assert!(!Arc::ptr_eq(&bands, &tiles.images));
+    }
 
     #[test]
     fn only_dirty_tiles_travel_and_unchanged_pixels_are_shared() {
@@ -1079,6 +1168,47 @@ mod tests {
                 .apply(Grid::new((400., 1.), 1.).unwrap(), false, vec![])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn sparse_redraw_releases_full_raster_and_packs_once_without_changing_wire_bytes() {
+        let grid = Grid::new((884., 541.), 1.).unwrap();
+        for rgba in [true, false] {
+            let data: Vec<_> = (0..grid.height)
+                .flat_map(|y| (0..grid.width).flat_map(move |x| [x as u8, y as u8, 9, 255]))
+                .collect();
+            let mut stamps = Fingerprints {
+                rgba,
+                ..Default::default()
+            };
+            let all = stamps.diff(grid, &data, true);
+            let expected = postcard::to_allocvec(&all[0]).unwrap();
+            drop(all);
+            let mut previous = data.clone();
+            previous[0] = 12;
+            previous[SIDE as usize * 4] = 12;
+            let dense = stamps.diff(grid, &previous, false);
+            assert_eq!(dense.len(), 2);
+            assert!(
+                dense
+                    .iter()
+                    .all(|p| matches!(p.pixels, Pixels::Raster(Buffer::Rows { .. })))
+            );
+            previous[0] = 0;
+            PACKS.set(0);
+            let mut sparse = stamps.take_region(grid, previous, false, Region::full(grid));
+            assert_eq!(sparse.len(), 1);
+            assert_eq!(
+                matches!(sparse[0].pixels, Pixels::Raster(Buffer::PackedShared(_))),
+                rgba
+            );
+            assert_eq!(PACKS.get(), 1);
+            for measuring in [true, false] {
+                sparse[0].measure_rows(measuring);
+                assert!(postcard::to_allocvec(&sparse[0]).unwrap() == expected);
+            }
+            assert_eq!(PACKS.get(), 1);
+        }
     }
 
     #[test]

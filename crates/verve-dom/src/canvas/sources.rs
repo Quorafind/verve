@@ -358,14 +358,24 @@ pub fn css_urls(base: &str, value: &str) -> Vec<String> {
 
 /// Every address `value` names for device pixel ratio `dpr`, resolved against `base`.
 pub fn css_urls_for(base: &str, value: &str, dpr: f32) -> Vec<String> {
-    if !has_css_image_url(value) {
-        return Vec::new();
-    }
-    split_slices(value, |c| c == ',')
-        .into_iter()
-        .filter_map(|layer| url_of_layer_for(layer, dpr))
+    css_image_candidates(value, dpr)
         .filter_map(|raw| resolve_against(base, &raw))
         .collect()
+}
+
+/// 按图层顺序选择候选，交给调用方使用现成的文档基址。
+pub(super) fn css_image_candidates(
+    value: &str,
+    dpr: f32,
+) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+    let layers = if has_css_image_url(value) {
+        split_slices(value, |c| c == ',')
+    } else {
+        Vec::new()
+    };
+    layers
+        .into_iter()
+        .filter_map(move |layer| url_of_layer_for(layer, dpr))
 }
 
 /// `raw` resolved against `base`, when it names something an image may be fetched from: the

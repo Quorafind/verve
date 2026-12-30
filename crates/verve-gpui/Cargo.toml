@@ -57,6 +57,10 @@ windows-sys = { version = "0.61", features = [
 gpui = { workspace = true, features = ["test-support"] }
 gpui_platform = { workspace = true, features = ["text-system", "headless-renderer"] }
 
+# Windows 真窗测试从 GPUI 自己的 D3D11 目标回读，不依赖桌面截图。
+[target.'cfg(windows)'.dev-dependencies]
+gpui_platform = { workspace = true, features = ["test-support"] }
+
 # The icon, manifest and version information of electron.exe (`build.rs`, Windows only). GPUI
 # already has this crate in the graph for its own manifest, so no crate joins the lockfile.
 [target.'cfg(windows)'.build-dependencies]
@@ -70,9 +74,8 @@ embed-resource = "3"
 muda = { version = "0.21", default-features = false }
 tray-icon = { version = "0.26", default-features = false }
 global-hotkey = "0.9"
-# Purging global allocator for the `electron` binary on Windows/macOS (disabled under `alloc-trace`):
-# returns freed heap pages back to the OS promptly; Linux glibc uses `malloc_trim(0)` instead so
-# cross-checking Linux via Zig (`scripts/linux-check.sh`) does not require a CMake toolchain.
+# macOS 和 Windows 线程版使用 mimalloc。Windows 独立版复用 Browser 的系统堆回收。
+# Linux glibc 使用 malloc_trim(0)，通过 Zig 交叉检查时不需要额外安装 CMake。
 mimalloc-safe = { version = "=0.1.71", features = ["skip_collect_on_exit"] }
 
 # What macOS has of a window that GPUI does not give: `NSWindow`, as `gpui_macos` has it, so
@@ -85,9 +88,15 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = ["
 [features]
 # 仅在应用显式启用时给原有 Electron 页面挂载浏览器控件。
 browser-components = ["dep:verve-browser", "verve-electron/browser-components"]
+# 文档子进程独立度量文字，宿主通过共享的 WebView 显示其画面。
+renderer-process = [
+    "dep:verve-browser", "verve-electron/renderer-process",
+    "verve-webview/renderer-process", "gpui_platform/text-system",
+]
 # The `electron` binary with Boa's JIT in its isolates (`crates/verve-electron`'s `jit`); see
 # `docs/jit.md`. Off by default.
 jit = ["verve-electron/jit"]
+oxc-direct = ["verve-electron/oxc-direct"]
 # Runtime diagnostics (`VERVE_TRACE_STARTUP`, `VERVE_TRACE_MEMORY`, `VERVE_JS_PROFILE`).
 diagnostics = ["verve-electron/diagnostics", "verve/diagnostics"]
 # Counts the live bytes of each thread for `VERVE_TRACE_MEMORY` (`crates/verve-electron/src/alloc_trace.rs`).

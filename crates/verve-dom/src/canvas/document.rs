@@ -16,11 +16,25 @@ impl Document {
         let (mut imgs, wanted) = {
             let state = self.state.borrow();
             let view = self.view.borrow();
+            if view.changed.is_empty() && view.restyled.is_empty() {
+                return;
+            }
             let mut imgs = Vec::new();
             let mut wanted = Vec::new();
-            let base = state.base_url().to_string();
+            let base = std::cell::LazyCell::new(|| state.base_url());
             let dpr = state.env.device_pixel_ratio;
-            for &id in view.changed.iter().chain(view.restyled.iter()) {
+            let add_css = |wanted: &mut Vec<String>, value: &str| {
+                wanted.extend(
+                    sources::css_image_candidates(value, dpr)
+                        .filter_map(|raw| img::resolve(&base, &raw)),
+                );
+            };
+            // 同一节点的属性与样式可能同时变化。保留首次遇到的请求顺序。
+            for &id in view
+                .changed
+                .iter()
+                .chain(view.restyled.difference(&view.changed))
+            {
                 let Some(node) = state.dom.get(id) else {
                     continue;
                 };
@@ -45,21 +59,21 @@ impl Document {
                     "border-image-source",
                 ] {
                     let value = view.computed.get(id, property).unwrap_or_default();
-                    wanted.extend(sources::css_urls_for(&base, value, dpr));
+                    add_css(&mut wanted, value);
                 }
                 // The pictures of a generated box (Obsidian's icons are masks on `::before`).
                 for part in [PseudoElement::Before, PseudoElement::After] {
                     if let Some(made) = view.computed.pseudo().get(&(id, part)) {
                         for property in ["background-image", "mask-image", "border-image-source"] {
                             let value = made.style.get(property).map_or("", String::as_str);
-                            wanted.extend(sources::css_urls_for(&base, value, dpr));
+                            add_css(&mut wanted, value);
                         }
                     }
                 }
                 if node.tag() == Some("video")
                     && let Some(poster) = node.attr("poster")
                 {
-                    wanted.extend(sources::resolve_against(&base, poster));
+                    wanted.extend(img::resolve(&base, poster));
                 }
             }
             (imgs, wanted)
@@ -93,12 +107,23 @@ impl Document {
     pub(crate) fn resume_lazy_images(&self) {
         {
             let state = self.state.borrow();
-            if state.images.deferred.is_empty()
-                || (!state.rects_stale
-                    && state.images.deferred_layout
-                        == Some((state.layout_key(), state.observer_layout_gen)))
-            {
+            if state.images.deferred.is_empty() {
                 return;
+            }
+            if let Some((key, generation)) = state.images.deferred_layout
+                && key == state.layout_key()
+            {
+                // 仅滚动或丢弃布局不会让离树图片重新挂载。新候选会清空标记，
+                // 重新挂载会改变布局键。保留 stale，后续同步几何读取仍须刷新。
+                if (!state.rects_stale && generation == state.observer_layout_gen)
+                    || !state
+                        .images
+                        .deferred
+                        .iter()
+                        .any(|&id| state.dom.is_connected(id))
+                {
+                    return;
+                }
             }
         }
         let (mark, area, hook, no_provider, mut nodes) = {
@@ -184,6 +209,16 @@ impl Document {
     /// Monotonic counter bumped whenever the document's stored image bytes change.
     pub fn images_generation(&self) -> u64 {
         self.state.borrow().images.generation()
+    }
+
+    /// 冷恢复时按需读取仍在文档里的图源。不复制 URL、画布或整张图片表。
+    /// 迭代时文档处于只读借用，回调不得进入脚本。
+    pub fn with_image_sources(
+        &self,
+        visit: impl FnOnce(&mut dyn Iterator<Item = crate::canvas::ImageBytes>),
+    ) {
+        let state = self.state.borrow();
+        visit(&mut state.images.loaded().map(|(_, image)| image));
     }
 
     /// Captures only the current image bytes, committed canvas frames, and viewport without

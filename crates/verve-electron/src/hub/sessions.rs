@@ -12,12 +12,18 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::cookies::CookieStore;
+#[cfg(feature = "renderer-process")]
+use super::process::start::{Query, Remote};
 use super::proxy::Proxy;
 use super::{Hub, lock};
 use crate::api::match_pattern::Patterns;
 use crate::msg::{SessionId, WebRequestStage};
 
 /// What `registerSchemesAsPrivileged` grants a scheme.
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Privileges {
     pub standard: bool,
@@ -37,6 +43,10 @@ pub fn scheme_names(privileged: &[Privileged], pick: fn(&Privileges) -> bool) ->
 }
 
 /// A scheme `registerSchemesAsPrivileged` named.
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Privileged {
     pub scheme: String,
@@ -61,6 +71,8 @@ pub struct Session {
     permission_handlers: AtomicU8,
     /// How the session's requests reach the network.
     proxy: Mutex<Option<Proxy>>,
+    #[cfg(feature = "renderer-process")]
+    remote: OnceLock<Arc<Remote>>,
 }
 
 /// A preload script registered on a [`Session`] via `session.registerPreloadScript`.
@@ -99,6 +111,8 @@ impl Session {
             web_request_asks: AtomicU64::new(0),
             permission_handlers: AtomicU8::new(0),
             proxy: Mutex::new(None),
+            #[cfg(feature = "renderer-process")]
+            remote: OnceLock::new(),
         }
     }
 
@@ -139,6 +153,10 @@ impl Session {
 
     /// Whether the main process answers `scheme` for this session's pages.
     pub fn handles(&self, scheme: &str) -> bool {
+        #[cfg(feature = "renderer-process")]
+        if let Some(remote) = self.remote.get() {
+            return remote.flag(Query::Handles(scheme.to_owned()));
+        }
         lock(&self.state).handled.contains(scheme)
     }
 
@@ -155,6 +173,10 @@ impl Session {
     /// Whether a listener of `stage` wants a request for `url` of the type `kind` (a
     /// `resourceType` name): the question every request asks, which costs one lock and no message.
     pub fn web_request_wants(&self, stage: WebRequestStage, url: &url::Url, kind: &str) -> bool {
+        #[cfg(feature = "renderer-process")]
+        if let Some(remote) = self.remote.get() {
+            return remote.flag(Query::Wants(stage, url.to_string(), kind.to_owned()));
+        }
         let filters = lock(&self.web_request);
         filters[stage.index()]
             .as_ref()
@@ -181,6 +203,10 @@ impl Session {
     /// permission checks (`check` true): what a page reads to know that asking the main process
     /// has any point.
     pub fn has_permission_handler(&self, check: bool) -> bool {
+        #[cfg(feature = "renderer-process")]
+        if let Some(remote) = self.remote.get() {
+            return remote.flag(Query::Permission(check));
+        }
         self.permission_handlers.load(Ordering::Relaxed) & Self::handler_bit(check) != 0
     }
 
@@ -213,6 +239,10 @@ impl Session {
     /// How a request of this session for `url` reaches the network: asked for each request, so
     /// two sessions' requests in one realm never share a proxy. Direct when the app set none.
     pub fn route(&self, url: &url::Url) -> verve::browser_net::Route {
+        #[cfg(feature = "renderer-process")]
+        if let Some(remote) = self.remote.get() {
+            return remote.route(url);
+        }
         lock(&self.proxy)
             .as_ref()
             .map_or(verve::browser_net::Route::Direct, |proxy| proxy.route(url))
@@ -220,7 +250,22 @@ impl Session {
 
     /// The user agent `setUserAgent` gave, if any.
     pub fn user_agent(&self) -> Option<String> {
+        #[cfg(feature = "renderer-process")]
+        if let Some(remote) = self.remote.get() {
+            return remote.user_agent();
+        }
         lock(&self.state).user_agent.clone()
+    }
+
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn connect(&self, remote: Arc<Remote>) {
+        // 在 RendererGuest 构造前安装代理，子进程不打开或覆盖宿主的 Cookies.json。
+        assert!(
+            self.cookies
+                .set(Arc::new(CookieStore::remote(Arc::clone(&remote))))
+                .is_ok()
+        );
+        assert!(self.remote.set(remote).is_ok());
     }
 
     /// Makes the session's requests send `agent` as `user-agent` (`None`: the app's own).
@@ -327,6 +372,15 @@ impl Registry {
 }
 
 impl Hub {
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn install_session(&self, session: Session) {
+        let mut registry = lock(&self.sessions);
+        registry.next = session.id;
+        registry
+            .by_partition
+            .insert(session.partition.clone(), Arc::new(session));
+    }
+
     /// The session of `partition` (`None` and `""` are the default session), made the first time.
     pub fn session_for(&self, partition: Option<&str>) -> Arc<Session> {
         let name = partition.unwrap_or_default();

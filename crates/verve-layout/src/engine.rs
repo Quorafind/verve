@@ -1293,7 +1293,7 @@ impl LayoutEngine {
             self.adopt(DisplayList {
                 revision: 0,
                 items,
-                chunks: chunks.into(),
+                chunks,
                 ..(**list_ref).clone()
             })
         };

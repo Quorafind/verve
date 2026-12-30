@@ -7,6 +7,7 @@ use verve_webview::plan::{Command, Paint, Shape};
 use verve_webview::screenshot::GlyphRaster;
 
 use super::tiles::Grid;
+use super::visible::GlyphBudget;
 
 /// 比较阶段的额外掩码查询上限，所有变化的字形串共用。
 const MAX_INK_QUERIES: usize = 512;
@@ -26,7 +27,7 @@ impl Region {
     }
 
     // 只保留一圈抗锯齿像素。扩到图块边界会连带重画同块中未变的文字。
-    fn covering(grid: Grid, rect: Rect) -> Option<Self> {
+    pub(super) fn covering(grid: Grid, rect: Rect) -> Option<Self> {
         let span = |start: f32, length: f32, limit: u32| {
             let a = (start * grid.scale - 1.).floor() as u32;
             let b = ((start + length) * grid.scale + 1.).ceil() as u32;
@@ -49,6 +50,10 @@ pub(super) struct Damage {
 }
 
 impl Damage {
+    pub fn commands(&self) -> Option<&[Command]> {
+        self.previous.as_deref()
+    }
+
     pub fn update(
         &self,
         commands: &[Command],
@@ -63,6 +68,9 @@ impl Damage {
         else {
             return Some(Region::full(grid));
         };
+        if std::ptr::eq(previous.as_slice(), commands) {
+            return None;
+        }
         let mut dirty: Option<Rect> = None;
         let mut text = false;
         // 比较只为少量变化文字查询掩码。长段落换色或整页滚动直接重画。
@@ -133,7 +141,10 @@ impl Damage {
         images: &ImageTable,
     ) -> Option<Region> {
         let full = Some(Region::full(grid));
-        if self.pictures.is_empty() || self.previous.as_deref() != Some(commands) {
+        let Some(previous) = self.commands() else {
+            return full;
+        };
+        if !std::ptr::eq(previous, commands) && previous != commands {
             return full;
         }
         let mut dirty = None;
@@ -142,6 +153,8 @@ impl Damage {
             let Shape::Picture { image, bounds, .. } = &cmd.shape else {
                 continue;
             };
+            // 没有图片命令时，视口之外的解码无需重画。若命令有图片却未能
+            // 追踪其身份（如动画、圆角组），仍回退整帧。
             let Some(old) = sources.next() else {
                 return full;
             };
@@ -165,10 +178,14 @@ impl Damage {
         dirty.and_then(|r| Region::covering(grid, r))
     }
 
-    pub fn remember(&mut self, commands: Vec<Command>) {
+    pub fn remember(&mut self, commands: Vec<Command>) -> Option<Vec<Command>> {
         // 不额外克隆清单，也不为超大页面保留无上限的跨帧缓存。
-        self.previous = (commands.capacity() <= 2048
+        let mut glyph_budget = GlyphBudget::default();
+        let partial = commands.capacity() <= 2048
             && commands.iter().all(|cmd| {
+                if let Shape::Glyphs { glyphs, .. } = &cmd.shape {
+                    glyph_budget.add(glyphs);
+                }
                 matches!(
                     cmd.shape,
                     Shape::Fill {
@@ -185,13 +202,20 @@ impl Damage {
                         | Shape::RoundedClipBegin { .. }
                         | Shape::RoundedClipEnd
                 )
-            }))
-        .then_some(commands);
+            });
+        if partial {
+            // 当前帧已完成光栅化。超限时同时取消两种基线，后续更新走整帧。
+            self.previous = glyph_budget.fits(&commands).then_some(commands);
+            None
+        } else {
+            self.previous = None;
+            Some(commands)
+        }
     }
 }
 
 /// 字体可能有负侧承和溢出的墨迹。按实际掩码求并集，不依赖排版估算框。
-fn ink(shape: &Shape, grid: Grid, raster: &dyn GlyphRaster) -> Option<Rect> {
+pub(super) fn ink(shape: &Shape, grid: Grid, raster: &dyn GlyphRaster) -> Option<Rect> {
     let Shape::Glyphs {
         origin,
         size,
@@ -267,7 +291,7 @@ fn ink_change(
     }
 }
 
-fn union(a: Rect, b: Rect) -> Rect {
+pub(super) fn union(a: Rect, b: Rect) -> Rect {
     let x = a.x.min(b.x);
     let y = a.y.min(b.y);
     Rect::new(
@@ -816,6 +840,83 @@ mod tests {
                     Region { origin, size },
                 );
             }
+        }
+    }
+
+    #[test]
+    fn glyph_budgets_charge_whole_buffers_once_and_fall_back_to_full_refresh() {
+        use super::super::visible::Scene;
+        use verve_layout::{GlyphBuf, Glyphs};
+
+        let mut text = label(0., 1);
+        let Shape::Glyphs { glyphs, .. } = &mut text.shape else {
+            unreachable!()
+        };
+        // 两个内容相同、分配不同的 320 KiB 缓冲。每条命令只显示一个字形。
+        let placed = vec![glyphs.first().unwrap(); 40_960];
+        let a = GlyphBuf::from_placed(&placed);
+        let b = GlyphBuf::from_placed(&placed);
+        *glyphs = Glyphs::part(&a, 0..1, 0., 0);
+        let mut other = text.clone();
+        if let Shape::Glyphs { glyphs, .. } = &mut other.shape {
+            *glyphs = Glyphs::part(&b, 0..1, 0., 0);
+        }
+        let list = DisplayList::default();
+        let mut damage = Damage::default();
+        let shared = vec![text.clone(); 8];
+        assert!(Scene::capture(shared.clone(), &list, &ImageTable::default()).is_some());
+        assert!(damage.remember(shared).is_none());
+        assert!(damage.commands().is_some());
+
+        let distinct = vec![text, other];
+        assert!(Scene::capture(distinct.clone(), &list, &ImageTable::default()).is_none());
+        assert!(damage.remember(distinct).is_none());
+        assert!(damage.commands().is_none());
+        assert_eq!(Arc::strong_count(&a), 1);
+        assert_eq!(Arc::strong_count(&b), 1);
+        let grid = Grid::new((320., 64.), 1.).unwrap();
+        assert_eq!(
+            damage.image_update(&[fill(60.)], grid, &ImageTable::default()),
+            Some(Region::full(grid))
+        );
+        damage.remember(vec![fill(60.)]);
+        assert!(damage.commands().is_some());
+    }
+
+    #[test]
+    fn image_refresh_uses_only_safe_bounded_command_baselines() {
+        let grid = Grid::new((320., 64.), 1.).unwrap();
+        let images = ImageTable::new([(ImageKey(1), frames(82, 1))].into());
+        let mut damage = Damage::default();
+        damage.remember(vec![fill(60.)]);
+        damage.track_images(Some(&ImageTable::default()));
+        let commands = damage.commands().unwrap();
+        assert_eq!(damage.image_update(commands, grid, &images), None);
+        assert_eq!(damage.update(commands, grid, false, Some(&NoText)), None);
+        assert_eq!(
+            damage.update(commands, grid, true, Some(&NoText)),
+            Some(Region::full(grid))
+        );
+        for commands in [
+            vec![fill(60.); 2049],
+            vec![
+                Command {
+                    clip: None,
+                    shape: Shape::TransformBegin([1., 0., 0., 1., 2., 3.]),
+                },
+                fill(60.),
+                Command {
+                    clip: None,
+                    shape: Shape::TransformEnd,
+                },
+            ],
+        ] {
+            damage.remember(commands);
+            assert!(damage.commands().is_none());
+            assert_eq!(
+                damage.image_update(&[fill(60.)], grid, &images),
+                Some(Region::full(grid))
+            );
         }
     }
 

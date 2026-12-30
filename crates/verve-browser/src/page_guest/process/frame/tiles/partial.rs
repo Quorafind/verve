@@ -45,6 +45,26 @@ fn write_rect(tile: Tile, target: &mut [u8], rect: Tile, source: &[u8]) {
     }
 }
 
+/// 条带横跨整个图块，只需裁去源矩形上下超出的行。坐标保持在原图空间。
+fn clipped_rows(rows: Tile, rect: Tile, source: &[u8]) -> Option<(Tile, &[u8])> {
+    let y = rows.y.max(rect.y);
+    let bottom = (rows.y + rows.h).min(rect.y + rect.h);
+    if bottom <= y {
+        return None;
+    }
+    let stride = rect.w as usize * 4;
+    let start = (y - rect.y) as usize * stride;
+    let end = (bottom - rect.y) as usize * stride;
+    Some((
+        Tile {
+            y,
+            h: bottom - y,
+            ..rect
+        },
+        &source[start..end],
+    ))
+}
+
 impl Cell {
     /// GPUI 会为换过像素的图片重新上传整张纹理。只在原尺寸且最多涉及半块时拆条，
     /// 保证相邻图片的边界落在设备像素上。Rune、缩放和大范围更新仍用整块。
@@ -62,89 +82,88 @@ impl Cell {
         if rgba || !unit_scale || tile.h != SIDE || tile.w < BAND_HEIGHT || last - first > 1 {
             return self.patched(tile, area, bytes, rgba);
         }
+        let bytes = bytes.bytes();
         let Cell::Bands(old) = self else {
-            // 首次拆分也沿用整块路径，透明度、底色及 Inset 的还原规则完全一致。
-            let Cell::Image(_, Raster::Bgra(full)) = self.patched(tile, area, bytes, false) else {
-                unreachable!("BGRA patch produces an image")
-            };
+            // 首次拆分就在最终条带上还原底图和补丁，不创建中间整图。
             return Cell::Bands(std::array::from_fn(|row| {
                 let band = tile.band(row);
-                let start = row * band.len();
-                band.bgra(full.pixels()[start..start + band.len()].to_vec())
+                let mut pixels = self.base_rows(tile, band, false);
+                if let Some((part, patch)) = clipped_rows(band, rect, &bytes) {
+                    write_rect(band, &mut pixels, part, patch);
+                }
+                band.bgra(pixels)
             }));
         };
-        let bytes = bytes.bytes();
         let stride = rect.w as usize * 4;
         let mut next = old.clone();
         for row in first..=last {
             let index = row as usize;
             let band = tile.band(index);
-            let y = band.y.max(rect.y);
-            let h = (band.y + band.h).min(rect.y + rect.h) - y;
-            let start = (y - rect.y) as usize * stride;
-            let patch = &bytes[start..start + h as usize * stride];
+            let (part, patch) = clipped_rows(band, rect, &bytes).expect("intersecting band");
             let prior = old[index].pixels();
             // 损伤区域含抗锯齿边缘，跨条时可能只覆盖一行未改变的像素。
             let local = Tile {
                 x: rect.x - band.x,
-                y: y - band.y,
+                y: part.y - band.y,
                 w: rect.w,
-                h,
+                h: part.h,
             };
             if local.rows(prior, band.w).eq(patch.chunks_exact(stride)) {
                 continue;
             }
             let mut pixels = prior.to_vec();
-            write_rect(band, &mut pixels, Tile { y, h, ..rect }, patch);
+            write_rect(band, &mut pixels, part, patch);
             next[index] = band.bgra(pixels);
         }
         Cell::Bands(next)
     }
 
-    /// 调用方已校验旧帧、槽位、矩形和字节数。只有底色需要适配宿主的通道顺序。
-    pub(super) fn patched(&self, tile: Tile, area: PatchArea, bytes: Buffer, rgba: bool) -> Cell {
+    /// 从旧帧取一段完整行。只有底色需要适配宿主的通道顺序。
+    fn base_rows(&self, tile: Tile, rows: Tile, rgba: bool) -> Vec<u8> {
         let fill = |mut color: [u8; 4]| {
             if !rgba {
                 color.swap(0, 2);
             }
-            color.repeat(tile.len() / 4)
+            color.repeat(rows.len() / 4)
         };
-        let overlay = |target: &mut [u8]| {
-            write_rect(
-                tile,
-                target,
-                area.rect(tile).expect("validated patch"),
-                bytes.bytes().as_ref(),
-            );
-        };
-        let mut pixels = match self {
+        match self {
             Cell::Solid(color) => fill(*color),
-            // 连续动画在目标后端的最终缓冲里更新，避免再复制整块。
-            Cell::Image(None, Raster::Rgba(_, _, old)) if rgba => {
-                let mut pixels = Arc::<[u8]>::from(old.as_ref());
-                overlay(Arc::make_mut(&mut pixels));
-                return Self::image(None, tile, Buffer::Shared(pixels), true);
+            Cell::Image(None, raster) => {
+                let start = (rows.y - tile.y) as usize * tile.w as usize * 4;
+                raster_bytes(raster)[start..start + rows.len()].to_vec()
             }
-            Cell::Image(None, raster) => raster_bytes(raster).to_vec(),
             Cell::Image(Some(trim), raster) => {
                 let mut pixels = fill(trim.background);
-                write_rect(
-                    tile,
-                    &mut pixels,
-                    tile.cropped(*trim).expect("validated inset"),
-                    raster_bytes(raster),
-                );
+                let inset = tile.cropped(*trim).expect("validated inset");
+                if let Some((part, bytes)) = clipped_rows(rows, inset, raster_bytes(raster)) {
+                    write_rect(rows, &mut pixels, part, bytes);
+                }
                 pixels
             }
             Cell::Bands(bands) => {
-                let mut full = Vec::with_capacity(tile.len());
-                for band in bands {
-                    full.extend_from_slice(band.pixels());
+                let mut pixels = Vec::with_capacity(rows.len());
+                for (index, band) in bands.iter().enumerate() {
+                    if let Some((_, bytes)) = clipped_rows(rows, tile.band(index), band.pixels()) {
+                        pixels.extend_from_slice(bytes);
+                    }
                 }
-                full
+                pixels
             }
-        };
-        overlay(&mut pixels);
+        }
+    }
+
+    /// 调用方已校验旧帧、槽位、矩形和字节数。
+    pub(super) fn patched(&self, tile: Tile, area: PatchArea, bytes: Buffer, rgba: bool) -> Cell {
+        let rect = area.rect(tile).expect("validated patch");
+        let bytes = bytes.bytes();
+        // 连续动画在目标后端的最终缓冲里更新，避免再复制整块。
+        if rgba && let Cell::Image(None, Raster::Rgba(_, _, old)) = self {
+            let mut pixels = Arc::<[u8]>::from(old.as_ref());
+            write_rect(tile, Arc::make_mut(&mut pixels), rect, &bytes);
+            return Self::image(None, tile, Buffer::Shared(pixels), true);
+        }
+        let mut pixels = self.base_rows(tile, tile, rgba);
+        write_rect(tile, &mut pixels, rect, &bytes);
         Self::image(None, tile, Buffer::Packed(pixels), rgba)
     }
 }
@@ -227,6 +246,51 @@ mod tests {
         };
         assert_eq!(size, (TILE.w, TILE.h));
         raster_bytes(raster).as_chunks::<4>().0
+    }
+
+    #[test]
+    fn first_split_matches_full_pixels_on_a_narrow_edge_tile() {
+        let tile = Tile {
+            w: 73,
+            h: SIDE,
+            ..TILE
+        };
+        let trim = Trim {
+            background: [44, 41, 9, 255],
+            left: 6,
+            top: 60,
+            right: 9,
+            bottom: 62,
+        };
+        let inset = tile.cropped(trim).unwrap();
+        let pattern = |len| Buffer::Packed((0..len).map(|i: usize| (i % 251) as u8).collect());
+        for base in [
+            Cell::Solid(trim.background),
+            Cell::image(None, tile, pattern(tile.len()), false),
+            Cell::image(Some(trim), inset, pattern(inset.len()), false),
+        ] {
+            for (top, bottom) in [(0, 255), (62, 189), (127, 126), (255, 0)] {
+                let area = PatchArea {
+                    left: 4,
+                    top,
+                    right: 2,
+                    bottom,
+                };
+                let n = area.rect(tile).unwrap().len();
+                let Cell::Image(None, full) = base.patched(tile, area, pattern(n), false) else {
+                    panic!("整图路径应生成完整图块")
+                };
+                let Cell::Bands(bands) = base.update_partial(tile, area, pattern(n), false, true)
+                else {
+                    panic!("原尺寸局部更新应生成条带")
+                };
+                let mut expected = raster_bytes(&full).chunks_exact(tile.band(0).len());
+                for band in bands {
+                    assert_eq!(band.pixels(), expected.next().unwrap());
+                }
+                assert!(expected.next().is_none());
+            }
+        }
     }
 
     #[test]

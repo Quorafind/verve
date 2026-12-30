@@ -552,6 +552,8 @@ struct Pending {
     #[boa_heap(ignore)]
     hub: Arc<Hub>,
     contents: ContentsId,
+    #[cfg(feature = "renderer-process")]
+    generation: u64,
     call: u64,
     channel: String,
 }
@@ -567,6 +569,8 @@ fn answer(
     let pending = Pending {
         hub: Arc::clone(&shared(context).hub),
         contents: id,
+        #[cfg(feature = "renderer-process")]
+        generation: shared(context).hub.page_generation(id),
         call,
         channel: channel.to_owned(),
     };
@@ -642,6 +646,11 @@ fn settle(
             Err(ipc::failure(&ipc::error_text(&error, context), context))
         }
     };
+    // 新进程从头分配 invoke 编号，旧文档异步返回的值不能交给它。
+    #[cfg(feature = "renderer-process")]
+    if pending.hub.page_generation(pending.contents) != pending.generation {
+        return Ok(());
+    }
     let call = pending.call;
     let reply = ToRenderer::InvokeReply { call, result };
     pending.hub.to_renderer(pending.contents, reply);
@@ -653,4 +662,38 @@ pub(crate) fn console(context: &mut Context, level: &str, args: &[JsValue]) -> J
     let console = native::global(context, "console")?;
     native::invoke(&console, level, args, context)?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "renderer-process"))]
+#[test]
+fn a_reused_invoke_number_does_not_receive_the_previous_documents_reply() {
+    use crate::log::{Filter, Log};
+    use crate::msg::LoadOptions;
+
+    let hub = Hub::new(crate::ElectronOptions {
+        app_path: std::env::temp_dir(),
+        dark: false,
+    });
+    hub.set_log(Arc::new(Log::to_memory(Filter::parse("ipc"))));
+    let page = hub.create_renderer(1, Default::default());
+    let load = || ToRenderer::Load {
+        url: "data:text/html,ok".into(),
+        options: LoadOptions::default(),
+    };
+    page.to_renderer(load());
+    let mut pending = Pending {
+        hub: Arc::clone(&hub),
+        contents: page.contents,
+        generation: hub.page_generation(page.contents),
+        call: 1,
+        channel: "test".into(),
+    };
+    assert!(page.to_renderer(load()));
+    let context = &mut Context::default();
+    settle(Ok(JsValue::undefined()), &pending, context).expect("late reply");
+    assert!(hub.log().written().is_empty());
+    pending.generation = hub.page_generation(page.contents);
+    settle(Ok(JsValue::undefined()), &pending, context).expect("current reply");
+    assert!(hub.log().written().contains("invoke #1 resolved"));
+    hub.shutdown(0);
 }

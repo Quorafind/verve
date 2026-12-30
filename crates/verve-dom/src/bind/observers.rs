@@ -582,6 +582,28 @@ fn size_object(context: &mut Context, width: f32, height: f32) -> JsResult<JsVal
     Ok(size.into())
 }
 
+// 沿用采样时的注册位置，避免每个观察者及每个变更目标都从头扫描。
+// 选项 getter 和先前回调可能移除观察者，因此每次都核对 id。
+#[derive(Clone, Copy)]
+struct LayoutObserver {
+    index: usize,
+    id: u32,
+}
+
+impl LayoutObserver {
+    fn with<R>(self, context: &Context, f: impl FnOnce(&mut ObserverRecord) -> R) -> Option<R> {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        let records = &mut state.observers;
+        if let Some(record) = records.get_mut(self.index)
+            && record.id == self.id
+        {
+            return Some(f(record));
+        }
+        records.iter_mut().find(|o| o.id == self.id).map(f)
+    }
+}
+
 /// Every resize and intersection observer with something to say hears it. Samples all observers
 /// against a single shared layout pass first, then dispatches their callbacks so one observer's
 /// DOM mutations cannot force repeated synchronous layouts for subsequent observers.
@@ -607,24 +629,30 @@ pub fn deliver_layout(context: &mut Context) -> JsResult<bool> {
         state
             .observers
             .iter()
-            .filter(|o| o.watch != Watch::Mutation && !o.targets.is_empty())
-            .map(|o| (o.id, o.watch, o.world))
+            .enumerate()
+            .filter(|(_, o)| o.watch != Watch::Mutation && !o.targets.is_empty())
+            .map(|(index, o)| (LayoutObserver { index, id: o.id }, o.watch, o.world))
             .collect::<Vec<_>>()
     };
     if observers.is_empty() {
         return Ok(false);
     }
     // Phase 1: sample all resize and intersection entries against one coherent layout snapshot.
-    let mut ready: Vec<(u32, u32, Vec<JsValue>)> = Vec::new();
-    for (id, watch, world) in observers {
+    let mut ready = Vec::new();
+    // 目标快照只在本次采样内复用容量，不跨帧持有节点或几何。
+    let mut sizes = Vec::new();
+    let mut intersections = Vec::new();
+    for (observer, watch, world) in observers {
         let entries = verve::in_world(context, world, |cx| match watch {
-            Watch::Resize => resize_entries(cx, id),
-            _ => intersection_entries(cx, id),
+            Watch::Resize => resize_entries(cx, observer, &mut sizes),
+            _ => intersection_entries(cx, observer, &mut intersections),
         })?;
         if !entries.is_empty() {
-            ready.push((id, world, entries));
+            ready.push((observer, world, entries));
         }
     }
+    // 回调可能重入布局或长时间运行，在此之前先释放两组采样缓冲。
+    drop((sizes, intersections));
     {
         let state = shared(context);
         let mut state = state.borrow_mut();
@@ -633,15 +661,19 @@ pub fn deliver_layout(context: &mut Context) -> JsResult<bool> {
     }
     // Phase 2: deliver callbacks after sampling completes to avoid inter-observer layout thrash.
     let mut told = false;
-    for (id, world, entries) in ready {
-        told |= verve::in_world(context, world, |cx| deliver_entries(id, entries, cx))?;
+    for (observer, world, entries) in ready {
+        told |= verve::in_world(context, world, |cx| deliver_entries(observer, entries, cx))?;
     }
     Ok(told)
 }
 
 /// Invokes one observer's callback with pre-sampled `entries`.
-fn deliver_entries(id: u32, entries: Vec<JsValue>, context: &mut Context) -> JsResult<bool> {
-    let found = with_record(id, context, |o| o.object.upgrade()).flatten();
+fn deliver_entries(
+    observer: LayoutObserver,
+    entries: Vec<JsValue>,
+    context: &mut Context,
+) -> JsResult<bool> {
+    let found = observer.with(context, |o| o.object.upgrade()).flatten();
     let Some(object) = found else {
         return Ok(false);
     };
@@ -672,16 +704,23 @@ fn sampled_target(
     }
 }
 
-fn resize_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>> {
-    let targets = with_record(id, context, |o| {
-        o.targets
-            .iter()
-            .map(|t| (t.node, t.last.map(|r| [r[2], r[3]]), t.resize_seen))
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
+type ResizeSample = (NodeId, Option<[f32; 2]>, bool);
+
+fn resize_entries(
+    context: &mut Context,
+    observer: LayoutObserver,
+    targets: &mut Vec<ResizeSample>,
+) -> JsResult<Vec<JsValue>> {
+    targets.clear();
+    observer.with(context, |o| {
+        targets.extend(
+            o.targets
+                .iter()
+                .map(|t| (t.node, t.last.map(|r| [r[2], r[3]]), t.resize_seen)),
+        );
+    });
     let mut out = Vec::new();
-    for (index, (node, last, seen)) in targets.into_iter().enumerate() {
+    for (index, &(node, last, seen)) in targets.iter().enumerate() {
         if !read_dom(context, |dom| dom.exists(node)) {
             continue;
         }
@@ -690,7 +729,7 @@ fn resize_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>> {
         if seen && !changed {
             continue;
         }
-        with_record(id, context, |o| {
+        observer.with(context, |o| {
             if let Some(t) = sampled_target(o, index, node) {
                 if changed {
                     t.last = Some([now.x, now.y, now.width, now.height]);
@@ -731,32 +770,33 @@ fn resize_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>> {
     Ok(out)
 }
 
-fn intersection_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>> {
-    let (targets, object): (Vec<(NodeId, Option<usize>)>, Option<JsObject>) =
-        with_record(id, context, |o| {
-            (
-                o.targets
-                    .iter()
-                    .map(|t| (t.node, t.threshold_band))
-                    .collect(),
-                o.object.upgrade(),
-            )
+fn intersection_entries(
+    context: &mut Context,
+    observer: LayoutObserver,
+    targets: &mut Vec<(NodeId, Option<usize>)>,
+) -> JsResult<Vec<JsValue>> {
+    targets.clear();
+    let object = observer
+        .with(context, |o| {
+            targets.extend(o.targets.iter().map(|t| (t.node, t.threshold_band)));
+            o.object.upgrade()
         })
-        .unwrap_or_default();
+        .flatten();
     let config = intersection_config(context, object.as_ref())?;
     let bounds = config.bounds.unwrap_or_default();
     let mut out = Vec::new();
-    for (index, (node, last_band)) in targets.into_iter().enumerate() {
-        if !read_dom(context, |dom| dom.exists(node)) {
-            continue;
-        }
-        let eligible = config.bounds.is_some()
-            && read_dom(context, |dom| {
-                dom.is_connected(node)
+    for (index, &(node, last_band)) in targets.iter().enumerate() {
+        let Some(eligible) = read_dom(context, |dom| {
+            dom.exists(node).then(|| {
+                config.bounds.is_some()
+                    && dom.is_connected(node)
                     && config
                         .document
                         .is_none_or(|doc| dom.node_document(node) == doc)
-            });
+            })
+        }) else {
+            continue;
+        };
         let (rect, overlap) = if eligible {
             let rect = super::element::painted(context, node);
             (rect, rect.intersection(&bounds))
@@ -777,7 +817,7 @@ fn intersection_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>
         if last_band == Some(band) {
             continue;
         }
-        with_record(id, context, |o| {
+        observer.with(context, |o| {
             if let Some(t) = sampled_target(o, index, node) {
                 t.intersecting = Some(intersecting);
                 t.threshold_band = Some(band);
@@ -852,27 +892,27 @@ fn intersection_config(
 }
 
 fn apply_root_margin(bounds: Rect, margin: &str) -> Rect {
-    let tokens: Vec<&str> = margin.split_whitespace().collect();
-    if tokens.is_empty() || tokens.len() > 4 {
+    // 按 CSS 四边简写展开，避免每次观察都为至多四个词分配向量。
+    let mut tokens = margin.split_whitespace();
+    let Some(t_tok) = tokens.next() else {
+        return bounds;
+    };
+    let r_tok = tokens.next().unwrap_or(t_tok);
+    let b_tok = tokens.next().unwrap_or(t_tok);
+    let l_tok = tokens.next().unwrap_or(r_tok);
+    if tokens.next().is_some() {
         return bounds;
     }
     let parse_edge = |tok: &str, axis_len: f32| -> Option<f32> {
-        if let Some(pct) = tok.strip_suffix('%') {
+        if matches!(tok, "0px" | "0") {
+            Some(0.)
+        } else if let Some(pct) = tok.strip_suffix('%') {
             pct.parse::<f32>().ok().map(|p| p * axis_len / 100.)
         } else if let Some(px) = tok.strip_suffix("px") {
             px.parse::<f32>().ok()
-        } else if tok == "0" {
-            Some(0.)
         } else {
             None
         }
-    };
-    let (t_tok, r_tok, b_tok, l_tok) = match tokens.as_slice() {
-        [a] => (*a, *a, *a, *a),
-        [v, h] => (*v, *h, *v, *h),
-        [t, h, b] => (*t, *h, *b, *h),
-        [t, r, b, l] => (*t, *r, *b, *l),
-        _ => return bounds,
     };
     let (Some(top), Some(right), Some(bottom), Some(left)) = (
         parse_edge(t_tok, bounds.height),
@@ -911,10 +951,8 @@ fn intersection_band(intersecting: bool, ratio: f32, thresholds: &[f32]) -> usiz
     if !intersecting {
         return 0;
     }
-    let crossed = thresholds
-        .iter()
-        .filter(|&&th| if th == 0. { true } else { ratio >= th })
-        .count();
+    // read_thresholds 已排序去重，阈值 0 在恰好接触边缘时也算跨过。
+    let crossed = thresholds.partition_point(|&th| th == 0. || ratio >= th);
     1 + crossed
 }
 
@@ -1098,4 +1136,34 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     )?;
     let _ = JsString::from("");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observer_margin_handles_shorthand_and_invalid_values() {
+        let root = Rect::new(0., 0., 100., 50.);
+        for (margin, expected) in [
+            ("10%", Rect::new(-10., -5., 120., 60.)),
+            ("1px 2px", Rect::new(-2., -1., 104., 52.)),
+            ("1px 2px 3px", Rect::new(-2., -1., 104., 54.)),
+            ("1px 2px 3px 4px", Rect::new(-4., -1., 106., 54.)),
+            ("1px 2px 3px 4px 0", root),
+            ("1px invalid", root),
+            ("", root),
+        ] {
+            assert_eq!(apply_root_margin(root, margin), expected, "{margin}");
+        }
+    }
+
+    #[test]
+    fn observer_threshold_band_includes_equal_values_and_zero() {
+        let thresholds: Vec<_> = (0..=256).map(|i| i as f32 / 256.).collect();
+        assert_eq!(intersection_band(false, 0., &thresholds), 0);
+        for (i, &ratio) in thresholds.iter().enumerate() {
+            assert_eq!(intersection_band(true, ratio, &thresholds), i + 2);
+        }
+    }
 }

@@ -8,6 +8,10 @@ const GROUP: usize = 16;
 const BYTES: usize = 4 * GROUP;
 const _: () = assert!(SIDE as usize <= GROUP * u32::BITS as usize);
 
+fn full_mask(tile: Tile) -> u32 {
+    ((1u64 << (tile.w as usize / GROUP)) - 1) as u32
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Blocks(
     #[serde(
@@ -46,11 +50,21 @@ impl Blocks {
         }) {
             return None;
         }
+        let full = full_mask(tile);
+        // 只在连续重复时整段比较，避免每行局部变化时反复扫描相同前缀。
+        let mut repeated = true;
         for ((a, b), mask) in pairs.zip(&mut masks[1..]) {
-            let last = a.as_chunks::<BYTES>().0;
-            for (i, (first, second)) in last.iter().zip(b.as_chunks::<BYTES>().0).enumerate() {
+            // 大片背景和竖边通常连续多行相同。行尾不足一组，仍须逐行传输。
+            let (last, next) = (a.as_chunks::<BYTES>().0, b.as_chunks::<BYTES>().0);
+            if repeated && last == next {
+                *mask = full;
+                size -= last.len() * BYTES;
+                continue;
+            }
+            for (i, (first, second)) in last.iter().zip(next).enumerate() {
                 *mask |= u32::from(first == second) << i;
             }
+            repeated = *mask == full;
             size -= mask.count_ones() as usize * BYTES;
         }
         if size > tile.len() / 2 {
@@ -66,7 +80,7 @@ impl Blocks {
                 continue;
             }
             let (groups, tail) = row.as_chunks::<BYTES>();
-            if mask.count_ones() as usize == groups.len() {
+            if mask == full {
                 encoded.extend_from_slice(tail);
                 continue;
             }
@@ -88,11 +102,10 @@ impl Blocks {
 
     pub(super) fn valid(&self, tile: Tile) -> bool {
         let header = tile.h as usize * 4;
-        let groups = tile.w as usize / GROUP;
         if self.0.len() < header || self.0.len() > tile.len() / 2 {
             return false;
         }
-        let allowed = ((1u64 << groups) - 1) as u32;
+        let allowed = full_mask(tile);
         let mut size = tile.len() + header;
         for (row, &bytes) in self.0[..header].as_chunks::<4>().0.iter().enumerate() {
             let mask = u32::from_le_bytes(bytes);
@@ -166,6 +179,35 @@ mod tests {
     use super::super::{Fingerprints, Grid, Patch, Pixels, Tiles, WindowTile, canvas_key};
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn repeated_groups_keep_each_rows_distinct_tail() {
+        let tile = Tile {
+            x: 0,
+            y: 0,
+            w: 33,
+            h: 256,
+        };
+        let mut data = vec![0; tile.len()];
+        for (y, row) in data.chunks_exact_mut(tile.w as usize * 4).enumerate() {
+            row[2 * BYTES..].copy_from_slice(&[y as u8, 91, 77, 255]);
+        }
+        for rgba in [true, false] {
+            let packed = Blocks::encode(tile, &data, tile.w, rgba).unwrap();
+            assert!(packed.valid(tile));
+            let header = tile.h as usize * 4;
+            assert_eq!(packed.0.len(), header + 2 * BYTES + tile.h as usize * 4);
+            assert!(
+                packed.0[4..header]
+                    .chunks_exact(4)
+                    .all(|mask| mask == 3u32.to_le_bytes())
+            );
+            assert_eq!(
+                packed.expand(tile, rgba).into_vec(),
+                tile.pack(&data, tile.w, rgba)
+            );
+        }
+    }
 
     #[test]
     fn masks_keep_row_tails_strides_and_both_channel_orders() {

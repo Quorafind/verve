@@ -300,6 +300,58 @@ fn bump_alloc_and_block_reuse_for_100k_short_lived_cells() {
 }
 
 #[test]
+fn unused_pages_skip_headers_and_cells_spanning_pages_and_can_be_reused() {
+    const PAGE: usize = 4096;
+    let mut heap = Heap::new();
+    let mut kept = Vec::new();
+    for tag in 0..32 {
+        let cell = heap.alloc_fixed(
+            &MEDIUM_SHAPE,
+            MediumCell {
+                header: CellHeader::new(&MEDIUM_SHAPE),
+                tag,
+                payload: [91; 600],
+            },
+        );
+        if tag == 6 || tag == 28 {
+            kept.push(cell);
+        }
+    }
+    heap.collect(&kept);
+    heap.trim_free_pools(0);
+    for invalid in [0, LINE_SIZE / 2, PAGE + 1, BLOCK_SIZE, BLOCK_SIZE * 2] {
+        heap.for_each_unused_page(invalid, |_| panic!("invalid page size"));
+    }
+    let mut reclaimed = 0;
+    heap.for_each_unused_page(PAGE, |pages| {
+        let start = pages.as_ptr() as usize;
+        assert!(start.is_multiple_of(PAGE) && pages.len().is_multiple_of(PAGE));
+        assert!(start % BLOCK_SIZE >= PAGE && start % BLOCK_SIZE + pages.len() <= BLOCK_SIZE);
+        for cell in &kept {
+            assert!(
+                start + pages.len() <= cell.addr()
+                    || start >= cell.addr() + size_of::<MediumCell>()
+            );
+        }
+        pages.fill(core::mem::MaybeUninit::new(0xa5));
+        reclaimed += pages.len();
+    });
+    assert!(reclaimed >= PAGE * 2);
+    for cell in &kept {
+        let survivor = heap
+            .cell_ref(*cell)
+            .expect("live")
+            .downcast_ref::<MediumCell>(&MEDIUM_SHAPE)
+            .expect("medium");
+        assert_eq!(survivor.payload, [91; 600]);
+    }
+    for id in 0..1024 {
+        kept.push(alloc_link(&mut heap, id, None));
+    }
+    assert!(heap.verify(&kept).is_ok());
+}
+
+#[test]
 fn cross_line_object_preserves_all_spanned_lines_and_recycles_others() {
     let mut heap = Heap::new();
     let mut keep = Vec::new();

@@ -64,10 +64,33 @@ fn clipping_takes_the_original_coverage_rows_and_columns() {
         height: 3,
         coverage: (1..=12).collect(),
     };
-    let (x, y, image) = mask.tinted((-1, -1), Some((2, 3)), [1.; 4]).unwrap();
+    let (x, y, image) = mask
+        .tinted((-1, -1), Some((2, 3)), &mut GlyphTint::new([1.; 4]))
+        .unwrap();
     assert_eq!((x, y, image.width(), image.height()), (0, 0, 2, 2));
     let alpha: Vec<_> = image.pixels().iter().map(|p| p.alpha()).collect();
     assert_eq!(alpha, [6, 7, 10, 11]);
+}
+
+#[test]
+fn glyph_tint_preserves_rounding_for_every_coverage_and_color() {
+    for [r, g, b, a] in [
+        [0., 0., 0., 1.],
+        [1.; 4],
+        [0.92, 0.2, 0.5, 0.537],
+        [1., 0., 0., 0.],
+    ] {
+        let mut tint = GlyphTint::new([r, g, b, a]);
+        for coverage in 0..=255 {
+            let alpha = a * f32::from(coverage) / 255.;
+            let channel = |value: f32| (value * alpha * 255.).round() as u8;
+            let expected =
+                PremultipliedColorU8::from_rgba(channel(r), channel(g), channel(b), channel(1.))
+                    .unwrap();
+            assert_eq!(tint.pixel(coverage), expected);
+            assert_eq!(tint.pixel(coverage), expected);
+        }
+    }
 }
 
 #[test]

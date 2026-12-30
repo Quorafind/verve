@@ -18,6 +18,14 @@ on:
         description: "N of the version 39.2.0-verve.N (a positive whole number)"
         required: true
         default: "4"
+      renderer_process:
+        description: "Build with the renderer-process feature (workflow artifacts only)"
+        type: boolean
+        default: false
+      oxc_direct:
+        description: "Enable Oxc direct compilation for web pages without Node or preloads (workflow artifacts only)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,6 +35,9 @@ env:
   # Hard cap on the stripped release `electron` binary (56 MiB; ~52.3 MiB on linux-x64 with GPUI 0.3 + JIT v2 + N-API + WebGPU), in bytes.
   MAX_BYTES: "58720256"
   API_VERSION: "39.2.0"
+  # Tag builds keep the standard runtime. Preserve the Electron filenames inside each artifact.
+  ELECTRON_FEATURES: jit${{ inputs.oxc_direct && ',oxc-direct' || '' }}${{ inputs.renderer_process && ',renderer-process' || '' }}
+  ARTIFACT_SUFFIX: ${{ inputs.renderer_process && '-renderer-process' || '' }}${{ inputs.oxc_direct && '-oxc-direct' || '' }}
 
 jobs:
   meta:
@@ -106,7 +117,9 @@ jobs:
         run: /usr/sbin/softwareupdate --install-rosetta --agree-to-license || true
       - name: Build
         shell: bash
-        run: cargo build --locked --release -p verve-gpui --bin electron --features jit --target ${{ matrix.target }}
+        run: |
+          echo "Electron features: $ELECTRON_FEATURES" >> "$GITHUB_STEP_SUMMARY"
+          cargo build --locked --release -p verve-gpui --bin electron --features "$ELECTRON_FEATURES" --target ${{ matrix.target }}
       - name: Size gate
         shell: bash
         run: |
@@ -144,6 +157,9 @@ jobs:
           if [ "${{ matrix.platform }}" = darwin ]; then exe=dist/Electron.app/Contents/MacOS/Electron; else exe=dist/${{ matrix.exe }}; fi
           "$exe" --version
           "$exe" --headless tests/electron/apps/hello
+          if [ "${{ inputs.renderer_process }}" = true ]; then
+            "$exe" --headless tests/electron/apps/renderer-process/main.js
+          fi
       - name: Zip (unix)
         if: matrix.platform != 'win32'
         run: cd dist && zip -r -y "../$ASSET" .
@@ -153,7 +169,7 @@ jobs:
         run: Compress-Archive -Path dist/* -DestinationPath "$env:ASSET"
       - uses: actions/upload-artifact@v4
         with:
-          name: zip-${{ matrix.platform }}-${{ matrix.arch }}
+          name: zip-${{ matrix.platform }}-${{ matrix.arch }}${{ env.ARTIFACT_SUFFIX }}
           path: ${{ env.ASSET }}
           if-no-files-found: error
 
@@ -201,7 +217,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: release-assets
+          name: release-assets${{ env.ARTIFACT_SUFFIX }}
           path: |
             zips/*.zip
             zips/SHASUMS256.txt

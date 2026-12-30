@@ -58,7 +58,7 @@ use boa_engine::{
     property::{Attribute, PropertyDescriptor},
 };
 use boa_heap::Trace;
-use verve::native::{self, arg, function, get, js_text, text_of, type_error};
+use verve::native::{self, arg, function, get, text_of, type_error};
 
 use crate::dom::NodeId;
 use crate::state::shared;
@@ -384,10 +384,11 @@ pub fn webidl_class(
     let built = builder.build();
     let (constructor, prototype) = (built.constructor(), built.prototype());
     extend_prototype(context, &prototype, spec.methods, spec.accessors)?;
+    let class_name = JsString::from(spec.name);
     prototype.define_property_or_throw(
         boa_engine::JsSymbol::to_string_tag(),
         PropertyDescriptor::builder()
-            .value(js_text(spec.name))
+            .value(class_name.clone())
             .writable(false)
             .enumerable(false)
             .configurable(true),
@@ -400,7 +401,7 @@ pub fn webidl_class(
         .insert((world, spec.name), (constructor.clone(), prototype.clone()));
     if spec.global {
         context.register_global_property(
-            JsString::from(spec.name),
+            class_name,
             constructor.clone(),
             Attribute::WRITABLE | Attribute::CONFIGURABLE,
         )?;
@@ -416,9 +417,10 @@ pub fn extend_prototype(
     accessors: &[Accessor],
 ) -> JsResult<()> {
     for (name, length, f) in methods {
-        let made = function(context, name, *length, *f);
+        let key = native::intern_key(name);
+        let made = native::function_with_name(context, key.clone(), *length, *f);
         prototype.define_property_or_throw(
-            JsString::from(*name),
+            key,
             PropertyDescriptor::builder()
                 .value(made)
                 .writable(true)
@@ -427,18 +429,39 @@ pub fn extend_prototype(
             context,
         )?;
     }
+    // 临时缓冲在同一原型内复用。访问器名不参与普通属性查找，不占用宿主键缓存。
+    let mut buffer = String::new();
     for (name, get, set) in accessors {
-        let mut descriptor = PropertyDescriptor::builder()
-            .enumerable(true)
-            .configurable(true);
-        if let Some(get) = get {
-            descriptor = descriptor.get(function(context, &format!("get {name}"), 0, *get));
-        }
-        if let Some(set) = set {
-            descriptor = descriptor.set(function(context, &format!("set {name}"), 1, *set));
-        }
-        prototype.define_property_or_throw(JsString::from(*name), descriptor, context)?;
+        let mut accessor = |prefix: &str, length, callback| {
+            buffer.clear();
+            buffer.push_str(prefix);
+            buffer.push_str(name);
+            native::function_with_name(context, JsString::from(buffer.as_str()), length, callback)
+        };
+        let getter = get.map(|f| accessor("get ", 0, f));
+        let setter = set.map(|f| accessor("set ", 1, f));
+        define_accessor(context, prototype, JsString::from(*name), getter, setter)?;
     }
+    Ok(())
+}
+
+fn define_accessor(
+    context: &mut Context,
+    prototype: &JsObject,
+    key: JsString,
+    getter: Option<JsObject>,
+    setter: Option<JsObject>,
+) -> JsResult<()> {
+    let mut descriptor = PropertyDescriptor::builder()
+        .enumerable(true)
+        .configurable(true);
+    if let Some(getter) = getter {
+        descriptor = descriptor.get(getter);
+    }
+    if let Some(setter) = setter {
+        descriptor = descriptor.set(setter);
+    }
+    prototype.define_property_or_throw(key, descriptor, context)?;
     Ok(())
 }
 

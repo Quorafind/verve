@@ -78,16 +78,12 @@ impl Metrics {
 pub(super) fn has_sibling_fn(text: &str) -> bool {
     let bytes = text.as_bytes();
     bytes.len() >= 14
-        && bytes.contains(&b'(')
-        && bytes
-            .windows(8)
-            .any(|w| w.eq_ignore_ascii_case(b"sibling-"))
-        && (bytes
-            .windows(14)
-            .any(|w| w.eq_ignore_ascii_case(b"sibling-index("))
-            || bytes
-                .windows(14)
-                .any(|w| w.eq_ignore_ascii_case(b"sibling-count(")))
+        && text.match_indices('(').any(|(at, _)| {
+            // 从左括号回看固定长度的 ASCII 函数名，避免遍历值里每个可能的前缀。
+            at >= 13
+                && (bytes[at - 13..at].eq_ignore_ascii_case(b"sibling-index")
+                    || bytes[at - 13..at].eq_ignore_ascii_case(b"sibling-count"))
+        })
 }
 
 /// Zero-allocation ASCII case-insensitive check for `sibling-count(`.

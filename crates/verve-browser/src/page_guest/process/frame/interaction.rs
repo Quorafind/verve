@@ -63,7 +63,7 @@ enum WireCursor {
     ZoomOut,
 }
 
-#[derive(PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) struct Hit {
     pub node: NodeId,
     bounds: Rect,
@@ -87,10 +87,14 @@ pub(super) fn finite(rect: Rect) -> bool {
 }
 
 impl Hit {
-    pub fn capture(found: Vec<ResolvedHitbox>, window: Rect) -> Vec<Self> {
+    pub fn capture(
+        found: &[ResolvedHitbox],
+        window: Rect,
+        previous: Option<&[Self]>,
+    ) -> Option<Vec<Self>> {
         // 极端重叠页面只保留绘制顺序最靠上的提示框，不能改变实际点中的节点。
-        let mut hits: Vec<_> = found
-            .into_iter()
+        let visible = found
+            .iter()
             .rev()
             .filter_map(|hit| {
                 let bounds = hit.bounds.intersection(&window)?;
@@ -100,10 +104,15 @@ impl Hit {
                     cursor: hit.cursor,
                 })
             })
-            .take(MAX_HITS)
-            .collect();
+            .take(MAX_HITS);
+        // 先按宿主实际接收的顺序反向比较，纯动画帧免去分配、搬移和反转。
+        // 克隆的只是借用切片的迭代器，命中区域改变时才构造新表。
+        if previous.is_some_and(|old| visible.clone().eq(old.iter().rev().copied())) {
+            return None;
+        }
+        let mut hits: Vec<_> = visible.collect();
         hits.reverse();
-        hits
+        Some(hits)
     }
 
     pub fn validate(hits: &[Self]) -> io::Result<()> {
