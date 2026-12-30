@@ -1,7 +1,7 @@
 # 浏览器 GUI 接入指南
 
 浏览器默认使用 GPUI。独立的 `verve-browser-rune` 是第二个真实宿主，
-用 Rune 创建工具栏、侧栏和窗口，接入同一套 Verve 页面线程。
+用 Rune 创建工具栏、侧栏和窗口。两端的日常构建都使用[独立网页渲染进程](renderer-process.zh-CN.md)。
 普通启动时它使用独立的 `Browser-Rune` 数据目录。离线截图和演示默认不写入用户会话。
 
 在主窗口按 `Ctrl+Shift+U` 可调整双侧栏、顶部标签和各组按钮。
@@ -86,8 +86,8 @@ target/small/verve-render.exe example.com target/page.png
 - `shell`：多标签页、工作区、内置页和输入，包含 `paint,web-platform,image-codecs,code-cache`，
   不启用 `node-host`，不限定前端；
   `gpui` 或 `rune` 再加入桌面窗口。`renderer-process` 需要 `shell` 和 `net-service`。
-- `web` 组合 `net-service,wasm,gpu,media`。默认编译 `gpui,web,gpu-video,devtools`；
-  两个 Rune 别名都保留 `web`，无需为精简构建更改默认版。
+- `web` 组合 `net-service,wasm,gpu,media`。默认编译 `gpui,web,gpu-video,devtools,renderer-process`。
+  两个 Rune 别名都启用 `rune,web,devtools,renderer-process`，发布别名还启用 `jit`。
 
 用 `cargo tree --locked -p verve-browser --no-default-features --features minimal -e normal,build`
 确认依赖。不要用工作区全量构建或测试目录估算体积：其他成员可能合并 Cargo 特性，测试还会引入 GPUI。
@@ -130,7 +130,7 @@ cargo build --locked -p verve-browser --features rune
 `browser-window` 会编译并运行调试版，后面的参数直接传给窗口。
 `browser-rune` 只生成 `target/release/verve-browser-rune`（Windows 后缀为 `.exe`）。
 两个别名都启用 `devtools`，可以按 F12 验证本地控制台。要测试精简的 Rune 宿主，
-使用 `cargo build --locked -p verve-browser --no-default-features --features rune --bin verve-browser-rune`。
+使用 `cargo build --locked -p verve-browser --no-default-features --features rune,renderer-process --bin verve-browser-rune`。
 同时构建时不要用 `--bin verve-browser` 限定单一产物。手动运行
 [浏览器发布工作流](../.github/workflows/browser-release.yml) 时也可勾选 `rune`，
 额外生成独立的 Windows x64 ZIP、校验清单和演示截图。该选项默认关闭。
@@ -143,7 +143,7 @@ cargo build --locked -p verve-browser --features rune
 所以 `cargo test` 可能会额外编译 GPUI 的测试支持。
 
 ```powershell
-cargo tree --locked -p verve-browser --no-default-features --features rune -e normal,build --prefix none | Select-String '^(gpui |gpui_platform |rune )'
+cargo tree --locked -p verve-browser --no-default-features --features rune,renderer-process -e normal,build --prefix none | Select-String '^(gpui |gpui_platform |rune )'
 ```
 
 ## 新宿主需要实现什么
@@ -229,6 +229,9 @@ Rune 跟随平台处理，Windows 保留原生最大化按钮命中，macOS 保�
 
 ## 网页合成与视频
 
+默认构建由网页子进程完成栅格化，宿主复用图块。Rune 的 CPU 窗口也能复用这些图块。
+当前协议不传递硬件视频表面。下文的原生视频直通和整页软件回退描述的是进程内文档路径。
+
 两个窗口后端按 [paint_steps](../crates/verve-webview/src/plan/steps.rs) 遍历同一份视口计划。
 相邻的不透明填充和边框可以合并，滤镜、蒙版和组透明度保留边界。
 [简单变换和透明度](../crates/verve-webview/src/plan/gpu.rs)、
@@ -267,11 +270,13 @@ Rune 跟随平台处理，Windows 保留原生最大化按钮命中，macOS 保�
 和带 libx264 的 ffmpeg，在临时目录生成无声测试片，检验换帧、色序、圆角和前景遮挡。
 
 ```powershell
-cargo test --locked -p verve-browser --no-default-features --features rune,devtools --test rune composition:: -- --ignored
+cargo test --locked -p verve-browser --no-default-features --features rune,web,devtools,renderer-process --test rune composition:: -- --ignored
 cargo test --locked -p verve-browser --test gpu_video -- --ignored --test-threads=1
 ```
 
-可用 `VERVE_VIDEO_TRACE=1` 跟踪共享纹理写入、两端绘制和释放信号。
+第一条命令验证独立渲染后的像素。仅在专项测试进程内视频直通时，去掉 `,renderer-process`，
+同一组 Rune 用例还会核对 NV12 导入和释放。第二条命令直接测试 GPUI 离屏管线。
+进程内可用 `VERVE_VIDEO_TRACE=1` 跟踪共享纹理写入、两端绘制和释放信号。
 普通 NV12 播放应出现 `nv12` 或 `draw shared`，不应出现 `readback`、`software`
 或 `shared-copy`。单独的快照和降级用例会主动触发这些路径。
 

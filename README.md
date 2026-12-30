@@ -35,7 +35,7 @@ cargo build --locked --release -p verve-browser --bin verve-browser --features j
 
 GPUI is the default frontend. To try Rune, run `cargo browser-rune` for a release build or `cargo browser-window --demo --cpu --snap target/window.png` for an offline window capture. See the [GUI guide](docs/browser-gui.zh-CN.md) for the shared browser controls and window tests.
 
-Enable the experimental [`renderer-process` feature](docs/renderer-process.zh-CN.md) to run each loaded web page in a separate process. Ending a page process closes its ordinary tab. This feature isolates page crashes and provides no OS permission sandbox.
+The default desktop build and Rune aliases use [`renderer-process`](docs/renderer-process.zh-CN.md). Each loaded external document runs in a separate process. Ending a page process closes its ordinary tab. The feature isolates crashes and provides no OS permission sandbox. You can still build the in-process version explicitly.
 
 ## How Verve renders a page
 
@@ -76,7 +76,7 @@ See the full flag and API reference in [docs/verve-cli.md](docs/verve-cli.md).
 
 ### Desktop apps with `@verve/electron`
 
-The `electron` executable runs the main process and each renderer on separate Rust threads. Each isolate has its own heap and exchanges messages via structured-clone IPC. See the [compatibility matrix](docs/electron/compat.md) for supported Electron 39 APIs and known gaps.
+The `electron` executable runs the main process and each renderer on separate Rust threads by default. [Packaging with `renderer-process`](docs/electron/README.md) gives each document a child process of the same executable. Each isolate has its own heap and exchanges messages via structured-clone IPC. See the [compatibility matrix](docs/electron/compat.md) for supported Electron 39 APIs and known gaps.
 
 A single lightweight executable (including JIT v2 and N-API v10) implementing Electron 39.2.0's APIs (`app`, `BrowserWindow`, `webContents`, `webFrameMain`, `ipcMain`/`ipcRenderer`, `contextBridge`, `preload`, `protocol`, `session`, `net`, `dialog`, `Menu`, `Tray`, `clipboard`, `shell`, `screen`, `nativeTheme`, `nativeImage`, `safeStorage`, `globalShortcut`, `Notification`, `utilityProcess`, Electron fuses, and `.asar` integrity validation).
 
@@ -141,6 +141,9 @@ cargo build --locked --release -p verve --bin verve --features jit
 
 # Build the drop-in Electron 39 binary (with JIT v2)
 cargo build --locked --release -p verve-gpui --bin electron --features jit
+
+# Optional Electron build with a separate process per document
+cargo build --locked --release -p verve-gpui --bin electron --features jit,renderer-process
 
 # Run tests
 cargo test --locked

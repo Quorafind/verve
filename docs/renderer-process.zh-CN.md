@@ -1,22 +1,29 @@
-# 独立网页渲染进程（实验）
+# 独立网页渲染进程
 
-默认构建继续使用进程内文档线程。需要从任务管理器结束某个标签，或者验证网页渲染崩溃后的行为时，编译 `renderer-process`。无需安装或分发额外的渲染程序。
+GPUI 默认构建和 Rune 的两个 Cargo 别名都启用 `renderer-process`。每个已加载的普通网页使用独立的渲染进程。宿主通过同一份可执行文件启动子进程，无需分发额外的渲染程序。
 
 ## 构建与使用
 
-从仓库根目录选择一个前端。使用不同的输出目录保留两种构建，以免覆盖用于比较的文件。
+从仓库根目录选择一个前端。两条命令都生成带 JIT 的发布程序。
 
 ```powershell
 # GPUI
-cargo build --locked --release -p verve-browser --features jit,renderer-process --bin verve-browser --target-dir target/desktop-isolated
+cargo build --locked --release -p verve-browser --features jit --bin verve-browser
 
 # Rune
-cargo build --locked --release -p verve-browser --no-default-features --features rune,web,devtools,jit,renderer-process --bin verve-browser-rune --target-dir target/rune-isolated
+cargo browser-rune
+```
+
+需要复现单进程行为时，显式关闭默认特性，保留原前端的其余功能。用独立目录避免覆盖主构建。
+
+```powershell
+cargo build --locked --release -p verve-browser --no-default-features --features gpui,web,gpu-video,devtools,jit --bin verve-browser --target-dir target/desktop-local
+cargo build --locked --release -p verve-browser --no-default-features --features rune,web,devtools,jit --bin verve-browser-rune --target-dir target/rune-local
 ```
 
 在 Windows 上验证隔离时，用两个普通网页和临时数据。避免在有未保存内容的标签上做故障测试。
 
-1. 从目标目录的 `release` 启动浏览器，分别打开两个网页。
+1. 从 `target/release` 启动默认构建的浏览器，分别打开两个网页。
 2. 在页面空白处右键，查看 `Copy Renderer PID` 后的数字。也可在任务管理器「详细信息」中显示 PID 和命令行，检查 `--verve-renderer --tab-id=N --generation=M`。标签号与 PID 是两种编号。
 3. 核对当前 PID 后只结束该子进程。窗口应移除对应的普通标签，另一个标签仍能操作。结束整个应用组或浏览器主进程会关闭窗口。
 
@@ -35,14 +42,14 @@ cargo build --locked --release -p verve-browser --no-default-features --features
 
 - 复用原有的延迟加载、后台冻结、受保护标签与丢弃规则。释放后台图块、字体整形和掩码缓存，保留恢复绘制需要的字体编号。
 - 共享 HTTP 请求与预连接由宿主选路。页面不会通过 IPC 收到代理地址、认证信息或绕行列表。开启共享传输且宿主检测到代理时，子进程在首次需要本地套接字配置时才探测，页面和 Worker 共享一次结果。若两次探测之间系统设置改变，宿主与本地 WebSocket 可能读到不同配置。禁用共享传输时沿用启动时探测。
-- 启用 JIT 时，实验版每个受支持的渲染子进程最多使用一个后台优化编译线程。前台脚本、网页 Worker 和宿主的并发配置不变。后台编译排队可能延后热点代码的优化。
+- 启用 JIT 时，每个受支持的渲染子进程最多使用一个后台优化编译线程。前台脚本、网页 Worker 和宿主的并发配置不变。后台编译排队可能延后热点代码的优化。
 - 传递可见像素、命中信息、编辑状态和宿主需要的 DOM 子集。每条连接只允许一帧在途，连续帧在编码前合并。未变化的图块保留原像素，纯色块只传颜色。绘制命令不变时，按静态位图的实际变化范围重画。动图、矢量、变换或范围不确定时保留完整绘制路径。
 - 帧协议 VRP9 会在像素数超过 131,072的视口上尝试无损压缩。对至少 16 KiB 的整图块或裁边区域，每行用一个掩码标记与上一行相同的 16 像素组。首行和不满一组的行尾完整传输。编码后若大于原字节数的一半，则沿用原路径。宿主先核对整帧的图块位置、尺寸、行掩码和数据长度，校验通过后才更新像素。
 - 横排文字替换时，用新旧字形掩码的并集决定重绘区，包含超出排版框的墨迹和抗锯齿边缘。局部刷新时先在整帧坐标中取整，再减去局部原点。圆角子组保留自己的坐标。仅换色或改变裁剪时，同一串文字只需测量一次。比较阶段每帧最多额外查询 512 个字形掩码。超出预算、缺少掩码、文字旋转或圆角组内的文字变化会触发整帧绘制。
 - 同一轮的导航、标题和冻结通知按顺序一起交付，独立于像素帧回执。帧、观察结果和事件共用一次从空到非空的宿主唤醒。收件箱最多保留 4096 条、16 MiB 待处理事件。超限、版本不符或连接中断都会结束对应连接。
 - Rune 直接复用 RGBA 图块和原有纹理句柄。CPU 合成已带底色的整页图块时省去重复铺底，避免圆角边缘被二次混合。桌面检查模式只传文字与绘制统计，按请求在子进程截取选中的帧。脚本等待 `page-ready` 时也会等按下和松开产生的帧回执，连续移动仍可合并。
-- GPUI 直接复用 BGRA 图块，按可见区域更新。Windows 实验构建对小图使用更紧凑的纹理图集。字体和大图沿用原规格。
-- Windows 的实验构建（未启用分配跟踪时）选择 [Segment Heap](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype)，在清理缓存时用 [HeapSetInformation](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsetinformation) 提示系统回收空闲堆空间。
+- GPUI 直接复用 BGRA 图块，按可见区域更新。Windows 独立渲染模式对小图使用更紧凑的纹理图集。字体和大图沿用原规格。
+- Windows 独立渲染模式（未启用分配跟踪时）选择 [Segment Heap](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype)，在清理缓存时用 [HeapSetInformation](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsetinformation) 提示系统回收空闲堆空间。
 - 进程映像、独立堆、线程栈和启动期的帧交接仍有成本。比较时以整个进程树为准。已有部分场景超出单进程基线。详见[资源实测](renderer-process-performance.zh-CN.md)和[专项复测说明](../scripts/browser-bench/README.md#独立渲染进程)。
 
 ## 插件兼容范围
