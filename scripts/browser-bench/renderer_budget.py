@@ -1,4 +1,4 @@
-"""离线核对同源两版的成对资源差，不启动浏览器。
+"""离线核对两个版本的成对资源差，不启动浏览器。
 
 从 target/renderer-process/<label>/summary.json 读取已通过校验的三轮以上负载对照。
 默认列出增量和缺失项，--all 展开全部，--check 遇到任意正的配对差时返回 1。
@@ -306,6 +306,10 @@ def groups(result, *, diagnostics=False):
         raise ValueError("仅支持窗口映像诊断，显存诊断需使用 GPUI")
     runs = result["runs"]
     desktop = "normal_close" in result
+    # 旧版脚本只能生成单进程基线，保留这些已核验过的历史记录。
+    baseline_isolated = result.get("baseline_renderer_process", False)
+    if type(baseline_isolated) is not bool or (desktop and baseline_isolated):
+        raise ValueError("基线进程模式无效")
     scenarios = (("table", "github-inline", "modules") if isinstance(runs, list) else
                  ("button", "cards", "gallery") if desktop else ("cards", "gallery"))
     if result.get("scenario", scenarios[0]) not in scenarios:
@@ -358,8 +362,8 @@ def groups(result, *, diagnostics=False):
                 job = row.get("job", {}) if tabs else row
                 if tabs and (type(job.get("active")) is not int or job["active"] != 0):
                     raise ValueError("存在未退出进程或缺少退出记录")
-                if (type(job.get("process_count")) is not int or
-                        job["process_count"] != (1 + count if mode == "isolated" else 1)):
+                expected = 1 + count if mode == "isolated" or baseline_isolated else 1
+                if type(job.get("process_count")) is not int or job["process_count"] != expected:
                     raise ValueError("Job 进程数与负载不符")
                 check_cpu(job.get("cpu_ms"), [job.get("user_ms"), job.get("kernel_ms")], "全程")
                 if not tabs:
@@ -384,45 +388,50 @@ def github_report(baseline, isolated, show_all=False):
     """两套公开首页结果按轮号对齐。动态资源可能不同，正差需在固定输入复核。"""
     from github_report import usable
 
-    for data, mode in ((baseline, False), (isolated, True)):
+    baseline_isolated = baseline.get("renderer_process")
+    if type(baseline_isolated) is not bool or isolated.get("renderer_process") is not True:
+        raise ValueError("公开首页需要明确的基线进程模式，候选必须为独立渲染进程")
+    for data in (baseline, isolated):
         if (not usable(data) or data["status"] != "complete" or data["rounds"] < 3 or
-                data["reduced_motion"] or data.get("renderer_process") is not mode or
+                data["reduced_motion"] or
                 data.get("process_stats") is not True or data.get("process_samples") is not True):
-            raise ValueError("公开首页需要按单进程、隔离顺序提供至少三轮默认动效和完整采样")
+            raise ValueError("公开首页需要至少三轮默认动效和完整采样")
     if any(baseline[key] != isolated[key] for key in ("platform", "fixture_sha256", "target", "rounds")):
         raise ValueError("公开首页的平台、固定样本、离线变更目标或轮数不同")
     pairs = []
     for a, b in zip(baseline["live"], isolated["live"], strict=True):
         pair = {"baseline": a["process_stats"], "isolated": b["process_stats"]}
         for role, row in pair.items():
-            expected = 1 if role == "baseline" else 3
+            expected = 3 if role == "isolated" or baseline_isolated else 1
             if type(row.get("process_count")) is not int or row["process_count"] != expected:
                 raise ValueError("公开首页两访进程数不符")
             check_parts(row)
             check_trace(row)
         pairs.append(pair)
     data = [metric(pairs, name, path) for name, path in measurements({}, None)]
-    code, text = format_report("GitHub 公开首页", [(None, len(pairs), data)], show_all)
+    code, text = format_report("GitHub 公开首页", [(None, len(pairs), data)], show_all, baseline_isolated)
     return code, text + "\n联网两组按轮号对齐。动态内容和网络会变化，差额须用固定输入复核。\n"
 
 
 def report(label, result, show_all=False, *, diagnostics=False):
-    return format_report(label, groups(result, diagnostics=diagnostics), show_all)
+    return format_report(label, groups(result, diagnostics=diagnostics), show_all,
+                         result.get("baseline_renderer_process", False))
 
 
-def format_report(label, comparisons, show_all):
+def format_report(label, comparisons, show_all, baseline_isolated):
     lines = []
     status = 0
+    base = "隔离基线" if baseline_isolated else "单进程基线"
     for tabs, rounds, data in comparisons:
         suffix = f" · {tabs} 页" if tabs else ""
         higher = sum(row.increased for row in data)
         missing = sum(row.missing for row in data)
         status = max(status, 2 if missing else 1 if higher else 0)
-        lines += [f"## {label}{suffix}", "",
+        lines += [f"## {label}{suffix}（{base}与隔离候选）", "",
                   f"{rounds} 对样本，{len(data)} 项中 {higher} 项增加，{missing} 项缺失或采样不足。", ""]
         if not show_all and not (higher or missing):
             continue
-        lines += ["| 指标 | 单进程 | 隔离 | 配对差 | 增加轮数 |", "|---|---:|---:|---:|---:|"]
+        lines += [f"| 指标 | {base} | 隔离候选 | 配对差 | 增加轮数 |", "|---|---:|---:|---:|---:|"]
         for row in data:
             if row.missing:
                 lines.append(f"| {row.name} | – | – | 不可比 | – |")
@@ -449,7 +458,7 @@ def main():
     for name in [*args.labels, *(args.github_pair or [])]:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
             parser.error("无效的结果目录名")
-    print("# 渲染进程资源核对\n\nCPU 单位为毫秒，内存为 MiB。两版分列中位数，配对差为隔离减单进程的中位数。"
+    print("# 渲染进程资源核对\n\nCPU 单位为毫秒，内存为 MiB。两版分列中位数，配对差为候选减基线的中位数。"
           "各阶段存在交叠，不相加抵消。正差只标记本次样本，需复测确认原因。\n")
     if args.diagnostics:
         print("仅比较映像和显存诊断。多进程共享页已包含在去重驻留中，另见原始报告。"

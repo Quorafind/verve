@@ -28,7 +28,7 @@ def example(name="baseline", value=12):
                         event=[0, 1], list=[0, 1], full=0)
                 for k in SCENES},
         verified={"resize": 7, "mutate": 6}, fixture_sha256="abc", target="p #2",
-        errors=[], reduced_motion=False,
+        errors=[], reduced_motion=False, renderer_process=True,
     )
 
 
@@ -68,6 +68,54 @@ class ReportTests(unittest.TestCase):
         rows = report.splitlines()
         self.assertIn("-33.3%", next(r for r in rows if r.startswith("| 宽高同变 |")))
         self.assertNotIn("-33.3%", next(r for r in rows if r.startswith("| 仅改外观 |")))
+
+    def test_automatic_online_baseline_requires_matching_process_mode(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for label, mode in [("old", None), ("local", False), ("isolated", True)]:
+                folder = root / label
+                folder.mkdir()
+                data = example(label)
+                if mode is None:
+                    del data["renderer_process"]
+                else:
+                    data["renderer_process"] = mode
+                (folder / "summary.json").write_text(json.dumps(data), encoding="utf-8")
+                if mode is None:
+                    self.assertIsNone(baseline_for(root / "new", None))
+                    self.assertEqual(baseline_for(root / "new", None, offline=True)["label"], label)
+            self.assertEqual(baseline_for(root / "new", None)["label"], "isolated")
+            self.assertEqual(baseline_for(root / "new", None, renderer_process=False)["label"], "local")
+            old = baseline_for(root / "new", "old")
+            self.assertIn("未记录进程模式", make_report(example(), old))
+            selected = baseline_for(root / "new", "local")
+            report = make_report(dict(example(), rebuilt=False, process_stats=False), selected)
+            self.assertIn("独立渲染进程", report)
+            self.assertIn("未核验进程数", report)
+            self.assertIn("`local`（单进程）", report)
+
+    def test_default_renderer_and_explicit_single_process_build(self):
+        with TemporaryDirectory() as directory:
+            for flags, isolated in [([], True), (["--renderer-process"], True), (["--single-process"], False)]:
+                with self.subTest(flags=flags), patch.object(sys, "argv", ["github_home.py", *flags]):
+                    self.assertIs(runner.options().renderer_process, isolated)
+            with (patch.object(sys, "argv", ["github_home.py", "--single-process", "--renderer-process"]),
+                  patch.object(sys, "stderr"), self.assertRaises(SystemExit)):
+                runner.options()
+            with patch.object(sys, "argv", ["github_home.py", "--single-process", "--offline",
+                                            "--label", "local", "--data-dir", directory]):
+                args = runner.options()
+            with (patch.object(runner, "fingerprint", return_value={}),
+                  patch.object(runner, "measure_engine"), patch("builtins.print"),
+                  patch.object(runner, "execute") as execute):
+                self.assertEqual(runner.run(args), 0)
+            command = execute.call_args.args[2]
+            self.assertIn("--no-default-features", command)
+            enabled = {item for i, arg in enumerate(command) if arg == "--features"
+                       for item in command[i + 1].split(",")}
+            self.assertEqual(enabled, {"verve-browser/jit", "verve-browser/gpui", "verve-browser/web",
+                                       "verve-browser/gpu-video", "verve-browser/devtools",
+                                       "verve-layout/default"})
 
     def test_incomplete_or_corrupt_runs_never_replace_baseline(self):
         with TemporaryDirectory() as directory:
@@ -182,6 +230,7 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(int(output), stats["host_pid"])
             self.assertEqual(error.strip(), "诊断".encode().hex())
             self.assertEqual(stats["process_count"], 3)
+            self.assertGreater(stats["job_faults"], 0)
             self.assertGreaterEqual(stats["children_cpu_ms"], 120)
             self.assertAlmostEqual(stats["cpu_ms"], stats["host_cpu_ms"] + stats["children_cpu_ms"])
             self.assertAlmostEqual(stats["cpu_ms"], stats["kernel_ms"] + stats["user_ms"])
@@ -258,6 +307,7 @@ subprocess.Popen([sys.executable, '-I', '-B', '-c', {child!r}],
         stats = dict(cpu_ms=64, host_cpu_ms=24, process_count=3,
                      peak_commit_bytes=8 * 2**20, wall_ms=2000,
                      samples=dict(visits=[row, dict(row, cpu_ms=4, user_ms=3, kernel_ms=1,
+                                                   host_cpu_ms=1.75, host_kernel_ms=0.25,
                                                    memory_comparable=False, max_memory_interval_ms=146,
                                                    job_peak_commit_bytes=7 * 2**20)],
                                   tail=dict(row, cpu_ms=None)))
@@ -267,11 +317,13 @@ subprocess.Popen([sys.executable, '-I', '-B', '-c', {child!r}],
         self.assertIn("| 1 | 复访 | 4.00 | 3.00 | 1.00 | 不可估 | 不可估 | 9 | 43.00 | 146.00 | 不可比 |", report)
         self.assertIn("| 1 | 截图及退出 | 不可估 |", report)
         self.assertIn("| 146.00 | 不可比 | 7.00 |", report)
+        self.assertIn("| 7.00 | 缺失 | 1.75 | 0.25 |", report)
+        self.assertIn("| 7.00 | 缺失 |", report)
 
     def test_build_flag_and_accounting_belong_to_each_pair_of_visits(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            with patch.object(sys, "argv", ["github_home.py", "--renderer-process",
+            with patch.object(sys, "argv", ["github_home.py",
                                             "--data-dir", str(root), "--label", "pair",
                                             "--rounds", "1"]):
                 args = runner.options()
@@ -300,6 +352,7 @@ subprocess.Popen([sys.executable, '-I', '-B', '-c', {child!r}],
                 execute.assert_called_once()
             command = execute.call_args.args[2]
             self.assertIn("verve-browser/renderer-process", command)
+            self.assertNotIn("--no-default-features", command)
             self.assertIn("verve-browser/jit", command)
             self.assertNotIn("verve-browser/renderer-process", runner.CARGO)
             result = json.loads((root / "runs/pair/summary.json").read_text(encoding="utf-8"))

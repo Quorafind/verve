@@ -71,7 +71,8 @@ def usable(data: dict) -> bool:
         return False
 
 
-def baseline_for(folder: Path, label: str | None, *, offline=False, reduced=False) -> dict | None:
+def baseline_for(folder: Path, label: str | None, *, offline=False, reduced=False,
+                 renderer_process=True) -> dict | None:
     parent = folder.parent
     if label:
         candidates = [parent / label / "summary.json"]
@@ -85,7 +86,8 @@ def baseline_for(folder: Path, label: str | None, *, offline=False, reduced=Fals
             continue
         if not usable(data) or data.get("label") != path.parent.name:
             continue
-        if label or offline or (data["status"] == "complete" and data["reduced_motion"] == reduced):
+        if label or offline or (data["status"] == "complete" and data["reduced_motion"] == reduced
+                                and data.get("renderer_process") is renderer_process):
             return data
     if label:
         raise ValueError(f"找不到完整可用的基线 {label}")
@@ -242,6 +244,18 @@ def extended_tables(data: dict) -> list[str]:
     return lines
 
 
+def render_mode(data: dict) -> str:
+    if data.get("renderer_process") is True:
+        mode = "独立渲染进程"
+    elif data.get("renderer_process") is False:
+        mode = "单进程"
+    else:
+        return "未记录进程模式"
+    if data.get("rebuilt") is False and not data.get("process_stats"):
+        mode += "，复用已有程序，未核验进程数"
+    return mode
+
+
 def make_report(data: dict, baseline: dict | None) -> str:
     state = {"incomplete": "未完成", "offline": "仅离线，缺少联网复测", "complete": "已完成"}
     motion = "减少动效" if data["reduced_motion"] else "默认动效"
@@ -250,8 +264,11 @@ def make_report(data: dict, baseline: dict | None) -> str:
         f"**{state[data['status']]}**　{' / '.join(data['platform'])}　{data['utc']}",
         "", "耗时单位为毫秒。变化为本次减基线，正数表示变慢。",
     ]
+    if data["live"]:
+        lines.append(f"本次联网模式为{render_mode(data)}。")
     if baseline:
-        lines.append(f"对照基线为 `{baseline['label']}`。")
+        mode = f"（{render_mode(baseline)}）" if baseline["live"] else "（仅离线）"
+        lines.append(f"对照基线为 `{baseline['label']}`{mode}。")
     if data["errors"]:
         lines += ["", "**缺失或无效的数据**", ""] + ["- " + str(err) for err in data["errors"]]
         baseline = None

@@ -53,7 +53,7 @@ def label(value: str) -> str:
 def options() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--label", type=label, help="结果名称，默认使用本轮 UTC 时间")
-    parser.add_argument("--baseline", type=label, help="指定基线名称，默认读取最近成功的一轮")
+    parser.add_argument("--baseline", type=label, help="指定基线名称，默认读取最近一次同模式的成功测量")
     parser.add_argument("--rounds", type=int, choices=range(1, 11), default=3,
                         help="联网进程数，每个进程访问两次，默认 3")
     parser.add_argument("--offline", action="store_true", help="只测已有本地样本，构建也不联网")
@@ -62,8 +62,12 @@ def options() -> argparse.Namespace:
     parser.add_argument("--fixture", type=Path, help="改用已有的可信内联 HTML 片段")
     parser.add_argument("--target-dir", type=Path, default=TARGET, help="Cargo 产物目录")
     parser.add_argument("--no-build", action="store_true", help="复用已有的 release 二进制文件")
-    parser.add_argument("--renderer-process", action="store_true",
-                        help="构建独立渲染进程实验版，搭配 --no-build 时声明已有产物的模式")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--renderer-process", dest="renderer_process", action="store_true",
+                      help="使用默认的独立渲染进程，--no-build 时声明已有程序为该模式")
+    mode.add_argument("--single-process", dest="renderer_process", action="store_false",
+                      help="显式对照旧单进程版，--no-build 时声明已有程序为单进程")
+    parser.set_defaults(renderer_process=True)
     parser.add_argument("--process-stats", action="store_true",
                         help="Windows 10+ 统计每轮两次访问合计的进程树 CPU 和峰值提交量")
     parser.add_argument("--process-samples", action="store_true",
@@ -168,7 +172,7 @@ class WindowsJob:
         self.exit_code = api("GetExitCodeProcess", b, h, p)
         self.times = api("GetProcessTimes", b, h, p, p, p, p)
 
-    def spawn(self, job, folder, cmd, stdout, stderr):
+    def spawn(self, job, folder, cmd, stdout, stderr, *, detached=False):
         import msvcrt
 
         with ExitStack() as stack:
@@ -193,7 +197,8 @@ class WindowsJob:
             process = ProcessInfo()
             line = ct.create_unicode_buffer(subprocess.list2cmdline(cmd))
             extended_startupinfo_present = 0x80000
-            checked(self.create(cmd[0], line, None, None, True, WINDOW_FLAGS | extended_startupinfo_present,
+            flags = subprocess.DETACHED_PROCESS if detached else WINDOW_FLAGS
+            checked(self.create(cmd[0], line, None, None, True, flags | extended_startupinfo_present,
                                 None, str(folder), ct.byref(info), ct.byref(process)))
             self.close(process.thread)
             return process
@@ -236,7 +241,7 @@ class WindowsJob:
             host = times[2].value + times[3].value
             stats.update(
                 host_pid=main.pid, process_count=usage.total, wall_ms=round(elapsed * 1000, 3),
-                spawn_ms=round(spawn_ms, 3),
+                spawn_ms=round(spawn_ms, 3), job_faults=usage.faults,
                 **cpu_accounting(usage, host),
                 peak_commit_bytes=memory.peak_job, peak_process_commit_bytes=memory.peak_process,
             )
@@ -357,6 +362,11 @@ def fingerprint(programs: dict[str, Path]) -> dict[str, str]:
 
 
 def process_report(data: dict) -> str:
+    def faults(row):
+        if row.get("job_faults_regressed"):
+            return "计数回退"
+        return "缺失" if row.get("job_faults") is None else str(row["job_faults"])
+
     mode = "独立渲染进程" if data["renderer_process"] else "进程内渲染"
     if not data["rebuilt"]:
         mode += "（复用产物，模式由命令行声明）"
@@ -367,8 +377,9 @@ def process_report(data: dict) -> str:
         "不等同于工作集或各进程峰值之和。",
         "整树取 Job 原值，宿主取 GetProcessTimes。两者独立记账，后代按差值估算。"
         "单进程无后代，多进程差值为负时无法估算。", "",
-        "| 轮次 | 进程数 | 耗时 ms | 整树 CPU ms | 宿主 CPU ms | 后代 CPU ms | 峰值提交 MiB |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "Job 缺页包含软缺页，不能据此推算磁盘读取次数。", "",
+        "| 轮次 | 进程数 | 耗时 ms | 整树 CPU ms | 宿主 CPU ms | 后代 CPU ms | 峰值提交 MiB | Job 缺页次数 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     notes = []
     for sample in data["live"]:
@@ -380,7 +391,7 @@ def process_report(data: dict) -> str:
             notes.append(f"第 {sample['round']} 轮整树与宿主 CPU 原始差值为 {delta:+.4f} ms。")
         lines.append(f"| {sample['round']} | {row['process_count']} | {row['wall_ms']:.2f} | "
                      f"{row['cpu_ms']:.2f} | {row['host_cpu_ms']:.2f} | {children} | "
-                     f"{row['peak_commit_bytes'] / 2**20:.2f} |")
+                     f"{row['peak_commit_bytes'] / 2**20:.2f} | {faults(row)} |")
     if notes:
         lines.extend(["", *notes])
     if data.get("process_samples"):
@@ -392,10 +403,11 @@ def process_report(data: dict) -> str:
                       "短峰及后代单独收尾时的峰值可能漏采。"
                       "分段误差受实际采样间隔影响，整轮以表中的最终 Job 记录为准。", "",
                       "标为不可比的阶段内存保留在原始数据中。只读到 CPU 的轮询不会缩短内存采样间隔。"
-                      "末列为截至阶段结束的 Job 累计峰值，包含启动开销，复访末仍含首访。", "",
+                      "Job 累计峰值包含启动开销，复访末仍含首访。缺页按阶段计数，收尾含后代退出。", "",
                       "| 轮次 | 阶段 | CPU ms | 用户态 ms | 内核态 ms | 专用提交 MiB | 私有工作集 MiB | 内存样本 | "
-                      "最长轮询 ms | 内存最长间隔 ms | 内存覆盖 | Job 累计峰值 MiB |",
-                      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |"])
+                      "最长轮询 ms | 内存最长间隔 ms | 内存覆盖 | Job 累计峰值 MiB | Job 缺页次数 | "
+                      "宿主 CPU ms | 宿主内核态 ms |",
+                      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |"])
 
         def cell(value, scale=1):
             return "不可估" if value is None else f"{value / scale:.2f}"
@@ -414,13 +426,16 @@ def process_report(data: dict) -> str:
                              f"{cell(peaks.get('peak_private_bytes'), 2**20)} | "
                              f"{cell(peaks.get('peak_private_working_set_bytes'), 2**20)} | "
                              f"{row['samples']} | {cell(row['max_interval_ms'])} | "
-                             f"{cell(row.get('max_memory_interval_ms'))} | {coverage} | {cell(cumulative, 2**20)} |")
+                             f"{cell(row.get('max_memory_interval_ms'))} | {coverage} | "
+                             f"{cell(cumulative, 2**20)} | {faults(row)} | "
+                             f"{cell(row.get('host_cpu_ms'))} | {cell(row.get('host_kernel_ms'))} |")
     return "\n".join(lines) + "\n"
 
 
 def run(args: argparse.Namespace) -> int:
     folder = args.data_dir / "runs" / args.label
-    baseline = baseline_for(folder, args.baseline, offline=args.offline, reduced=args.reduce_motion)
+    baseline = baseline_for(folder, args.baseline, offline=args.offline, reduced=args.reduce_motion,
+                            renderer_process=args.renderer_process)
     folder.mkdir(parents=True, exist_ok=False)
     print(f"GitHub 首页复测  {folder}", flush=True)
     release = args.target_dir / "release"
@@ -444,6 +459,11 @@ def run(args: argparse.Namespace) -> int:
             command = CARGO + ["--target-dir", str(args.target_dir)]
             if args.renderer_process:
                 command += ["--features", "verve-browser/renderer-process"]
+            else:
+                # --no-default-features 同时作用于两个包，保留原基线的网页能力和布局 SVG。
+                command += ["--no-default-features", "--features",
+                            "verve-browser/gpui,verve-browser/web,verve-browser/gpu-video,"
+                            "verve-browser/devtools,verve-layout/default"]
             if args.extended:
                 command += ["--example", "position_bench"]
             execute(folder, "build", command + (["--offline"] if args.offline else []), build=True)

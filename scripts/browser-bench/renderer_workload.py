@@ -22,6 +22,7 @@ import threading
 from time import perf_counter, sleep
 
 import renderer_gallery as gallery
+from renderer_background import background_windows
 from github_home import JobAccounting, JobLimits, WindowsJob
 from renderer_process import (
     TARGET, Handler, ThreadingHTTPServer, Windows, check, digest, handshake, phase_cpu, pixel, png_rows, sample_pixels,
@@ -58,16 +59,18 @@ def image_metrics(key="idle", label="静置"):
 class BrowserJob:
     """创建时加入匿名 Job，保留进程句柄供 Rune 握手和各阶段测量使用。"""
 
-    def __init__(self, stack, folder, cmd, out, err):
+    def __init__(self, stack, folder, cmd, out, err, *, detached=False):
         self.api = WindowsJob()
         self.job = check(self.api.create_job(None, None))
         stack.callback(self.api.close, self.job)
         self.args = cmd
         self.started = perf_counter()
-        main = self.api.spawn(self.job, folder, cmd, out, err)
+        main = self.api.spawn(self.job, folder, cmd, out, err, detached=detached)
         self.spawn_ms = round((perf_counter() - self.started) * 1000, 3)
         self.pid, self.handle = main.pid, main.process
         stack.callback(self.api.close, self.handle)
+        if not detached and "--headless" not in cmd and "--check" not in cmd:
+            stack.enter_context(background_windows(self.pid))
         self.returncode = None
 
     def poll(self):
@@ -496,6 +499,12 @@ def metric_cells(rounds, key, scale):
     return [first, later, center(new), center(old), center(delta)]
 
 
+def comparison_note(result):
+    if result.get("baseline_renderer_process"):
+        return "两版均启用独立渲染进程。隔离列为本次候选，对照列为基线。"
+    return "隔离列为独立渲染进程，对照列为单进程。"
+
+
 def report(result):
     settle, idle = (LONG_SETTLE, LONG_IDLE) if result.get("long_idle") else (SETTLE, IDLE)
     lines = [
@@ -514,7 +523,8 @@ def report(result):
         f"动画采样峰取各进程同轮样本之和的最大值。每次等候信号请求超时 {SAMPLE_WAIT * 1000:g} ms，"
         "实际间隔按采样完成时刻计算，受调度影响，可能遗漏短峰。峰值时间相对动画放行时刻，"
         "负数表示放行前的样本，最后一次采样在收到完成信号后，重复峰取第一次。", "",
-        "首轮与后续列按隔离 / 对照排列。首轮指该标签数第一次运行，两版均新启进程，未清系统缓存。"
+        comparison_note(result) if "baseline" in result.get("sha256", {}) else "本次仅测独立渲染进程，未指定对照。",
+        "首轮与后续列按隔离 / 对照排列。首轮指该标签数第一次运行，每次均新启进程，未清系统缓存。"
         "后续列只取剩余轮次的中位数。全样本列包括首轮，差值为每轮隔离版减对照版后取中位数。", "",
     ]
     if result.get("image_stats"):
@@ -572,10 +582,16 @@ def report(result):
     return "\n".join(lines)
 
 
+def baseline_option(parser):
+    parser.add_argument("--baseline-renderer-process", action="store_true",
+                        help="对照程序也启用了独立渲染进程，默认要求对照为单进程")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser", type=Path, required=True, help="启用 renderer-process 的 Rune")
-    parser.add_argument("--baseline", type=Path, help="关闭 renderer-process 的同源 Rune")
+    parser.add_argument("--baseline", type=Path, help="Rune 对照程序")
+    baseline_option(parser)
     parser.add_argument("--tabs", nargs="+", type=int, choices=range(1, 9), default=[1, 2, 4])
     parser.add_argument("--scenario", choices=("cards", "gallery"), default="cards")
     parser.add_argument("--image-stats", action="store_true", help="静置末额外采集 PE 映像驻留诊断")
@@ -583,6 +599,8 @@ def main():
     parser.add_argument("--rounds", type=int, choices=range(1, 11))
     parser.add_argument("--label", default=datetime.now(timezone.utc).strftime("workload-%Y%m%dT%H%M%S-%fZ"))
     args = parser.parse_args()
+    if args.baseline_renderer_process and not args.baseline:
+        parser.error("--baseline-renderer-process 需要 --baseline")
     if os.name != "nt" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", args.label):
         parser.error("请在 Windows 上使用 1 至 64 位字母数字、下划线或连字符名称")
     variants = {"isolated": args.browser.resolve(strict=True)}
@@ -595,6 +613,7 @@ def main():
     (folder / "fixture.html").write_text(fixture, encoding="utf-8")
     hashes = {name: digest(path) for name, path in variants.items()}
     result = {"status": "incomplete", "sha256": hashes, "long_idle": args.long_idle,
+              "baseline_renderer_process": args.baseline_renderer_process,
               "fixture_sha256": digest(folder / "fixture.html"),
               "sample_wait_ms": SAMPLE_WAIT * 1000, "image_stats": args.image_stats, "runs": {}}
     if images:
@@ -615,7 +634,8 @@ def main():
                 for mode in reversed(variants) if index % 2 else variants:
                     run_dir = folder / f"tabs-{tabs}-{index + 1:02}-{mode}"
                     row = pair[mode] = {}
-                    run(win, variants[mode], tabs, mode == "isolated", run_dir, row,
+                    isolated = mode == "isolated" or args.baseline_renderer_process
+                    run(win, variants[mode], tabs, isolated, run_dir, row,
                         fixture=fixture, images=images, image_stats=args.image_stats, long_idle=args.long_idle)
                     observed = row["viewport_rect"], row["pixels"]
                     if reference is not None and observed != reference:

@@ -14,6 +14,24 @@ import renderer_samples as samples
 
 
 class SampleTests(unittest.TestCase):
+    def test_host_counters_follow_job_boundaries_without_replacing_job_totals(self):
+        rows = [(40, (10000, 6000), None), (40, (20000, 9000), None), (20, (31000, 11000), None)]
+        host = [(5000, 4000), (9000, 8000), (10000, 8000)]
+        trace = samples.report(rows, [(1, 1), (2, 2)], 0, 0, host_cpu=host)
+        samples.finish(trace, dict(cpu_ms=5.1, user_ms=3.7, kernel_ms=1.4))
+        stages = [*trace["visits"], trace["tail"]]
+        self.assertEqual([row["host_cpu_ms"] for row in stages], [0.9, 0.8, 0.1])
+        self.assertEqual([row["host_user_ms"] for row in stages], [0.5, 0.4, 0.1])
+        self.assertEqual([row["host_kernel_ms"] for row in stages], [0.4, 0.4, 0.0])
+        self.assertEqual([row["kernel_ms"] for row in stages], [0.6, 0.3, 0.5])
+        for incomplete in [None, host[:-1], [host[0], (9000, 3999), host[-1]]]:
+            row = samples.report(rows, [(1, 1), (2, 2)], 0, 0, host_cpu=incomplete)["visits"][1]
+            self.assertIsNone(row["host_cpu_ms"])
+            self.assertEqual(row["cpu_ms"], 1.3)
+        partial = samples.report(rows, [(1, 1)], 0, 0, host_cpu=host)
+        self.assertIsNone(partial["visits"][1]["host_cpu_ms"])
+        self.assertIsNone(partial["tail"]["host_cpu_ms"])
+
     def test_markers_need_complete_lines_and_exact_prefix(self):
         stream = io.BytesIO()
         reader = samples.markers(stream)
@@ -56,6 +74,23 @@ class SampleTests(unittest.TestCase):
         self.assertEqual([row["cpu_ms"] for row in [first, again, result["tail"]]], [15, 5, 3])
         self.assertEqual(result["tail"]["samples"], 0)
         self.assertEqual(result["skipped_samples"], 0)
+
+    def test_job_faults_include_descendants_and_reject_regression(self):
+        rows = [(40, i, None) for i in range(1, 6)]
+        for values, total, expected in [
+            ([1, 5, 5, 5, 6], 8, [5, 0, 3]),
+            ([1, 5, 2, 7, 8], 9, [5, None, 2]),
+            ([1, 5, 6, 7, 9], 8, [5, 2, None]),
+        ]:
+            trace = samples.report(rows, [(1, 2), (2, 4)], 0, 1, job_faults=values)
+            stats = dict(cpu_ms=6, job_faults=total)
+            samples.finish(trace, stats)
+            self.assertEqual([r["job_faults"] for r in [*trace["visits"], trace["tail"]]], expected)
+            self.assertEqual(stats.get("job_faults_regressed", False), None in expected)
+            self.assertEqual(stats["job_faults"], None if None in expected else total)
+        trace = samples.report(rows, [(1, 2), (2, 2)], 0, 1, job_faults=values)
+        samples.finish(trace, dict(cpu_ms=6, job_faults=12))
+        self.assertIsNone(trace["tail"]["job_faults"])
 
     def test_job_peak_keeps_startup_and_stops_before_the_marker_tick(self):
         rows = [(180, 10, None), (40, 20, (4, 2)), (40, 30, (5, 3)), (8, 35, None)]
@@ -220,6 +255,8 @@ time.sleep(.18)
             for stage in [*result["visits"], result["tail"]]:
                 self.assertTrue(stage["available"])
                 self.assertGreaterEqual(stage["cpu_ms"], 0)
+                self.assertGreaterEqual(stage["host_cpu_ms"], 0)
+                self.assertAlmostEqual(stage["host_cpu_ms"], stage["host_user_ms"] + stage["host_kernel_ms"])
                 self.assertGreater(stage["samples"], 0)
                 self.assertGreater(stage["peak_private_bytes"], 0)
 

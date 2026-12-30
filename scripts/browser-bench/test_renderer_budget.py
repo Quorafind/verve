@@ -89,6 +89,34 @@ def github_results():
 
 
 class GitHubBudgetTests(unittest.TestCase):
+    def test_two_isolated_builds_require_matching_job_counts(self):
+        before, after = github_results()
+        before["renderer_process"] = True
+        with self.assertRaisesRegex(ValueError, "进程数"):
+            budget.github_report(before, after)
+        for row in before["live"]:
+            row["process_stats"]["process_count"] = 3
+        code, text = budget.github_report(before, after, show_all=True)
+        self.assertEqual(code, 0)
+        self.assertIn("隔离基线", text)
+        del before["renderer_process"]
+        with self.assertRaises(ValueError):
+            budget.github_report(before, after)
+
+    def test_isolated_baseline_for_fixed_visits_and_rune(self):
+        for data in (check_result(), window_result(False)):
+            data["baseline_renderer_process"] = True
+            with self.assertRaisesRegex(ValueError, "进程数"):
+                budget.report("test", data)
+            window = isinstance(data["runs"], dict)
+            for pair in data["runs"]["4"] if window else data["runs"]:
+                job = pair["baseline"]["job"] if window else pair["baseline"]
+                job["process_count"] = 5 if window else 3
+            self.assertIn("隔离基线", budget.report("test", data, show_all=True)[1])
+            data["baseline_renderer_process"] = 1
+            with self.assertRaises(ValueError):
+                budget.report("test", data)
+
     def test_online_visits_use_their_own_cpu_and_peak_boundaries(self):
         before, after = github_results()
         for run in after["live"]:

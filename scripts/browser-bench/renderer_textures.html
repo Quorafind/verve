@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>texture check pending</title>
+<canvas id="gpu" width="96" height="96"></canvas>
+<script>
+"use strict";
+// 四张独立的 RGBA8 纹理。上传数组可回收，纹理一直保留至页面退出。
+const gl = document.getElementById("gpu").getContext("webgl2");
+const textures = [];
+const target = gl.TEXTURE_2D;
+const fbo = gl.createFramebuffer();
+function verify(texture, level, value) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, target, texture, level);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw Error("bad FBO");
+  const pixel = new Uint8Array(4);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+  for (const channel of pixel) if (channel !== value) throw Error("wrong texture pixel");
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  if (gl.getError() !== gl.NO_ERROR) throw Error("WebGL error");
+}
+function upload() {
+  const data = new Uint8Array(2048 * 2048 * 4);
+  for (let i = 0; i < 4; ++i) {
+    const texture = gl.createTexture();
+    textures.push(texture);
+    gl.bindTexture(target, texture);
+    data.fill(40 + i * 50);
+    gl.texImage2D(target, 0, gl.RGBA, 2048, 2048, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    gl.generateMipmap(target);
+    verify(texture, 11, 40 + i * 50);
+  }
+}
+upload();
+window.retainedTextures = textures;
+for (let i = 0; i < textures.length; ++i) {
+  verify(textures[i], 0, 40 + i * 50);
+  verify(textures[i], 11, 40 + i * 50);
+}
+gl.clearColor(0.15, 0.5, 0.25, 1);
+gl.clear(gl.COLOR_BUFFER_BIT);
+document.title = "textures verified";
+</script>

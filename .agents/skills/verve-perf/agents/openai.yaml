@@ -1,0 +1,4 @@
+interface:
+  display_name: "Verve 性能定位"
+  short_description: "用时间线和火焰图定位首屏等待、脚本、同步布局和动效瓶颈"
+  default_prompt: "使用 $verve-perf 从可见的卡顿区间入手，对照 Verve Console 首访、复访和离线样本，用证据定位等待原因，保留正常动效。"
