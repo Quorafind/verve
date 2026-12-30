@@ -879,7 +879,7 @@ fn classify_value(val: &JsValue) -> ElementValueClass {
 #[inline]
 #[must_use]
 pub fn value_to_element_traced(val: &JsValue) -> TracedValue {
-    TracedValue::from_js_value(val.clone())
+    TracedValue::from_js_value_ref(val)
 }
 
 /// Returns `true` if `desc` is a standard writable, enumerable, configurable data descriptor.

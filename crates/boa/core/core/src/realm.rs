@@ -225,6 +225,15 @@ impl Realm {
         self.inner.global_object.to_js_object()
     }
 
+    /// 只供 JIT 在无 GC 区间比对全局对象身份。返回值不持有根，
+    /// 可能发生移动回收的操作之后必须从 Realm 重新读取。
+    #[inline]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn global_object_cell_ptr(&self) -> boa_heap::CellPtr {
+        self.inner.global_object.cell_ptr()
+    }
+
     pub(crate) fn global_this(&self) -> JsObject {
         self.inner.global_this.to_js_object()
     }
@@ -354,5 +363,33 @@ impl Realm {
     pub(crate) fn addr(&self) -> *const () {
         let ptr: *const _ = &raw const *self.inner;
         ptr.cast()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Context;
+
+    #[test]
+    fn jit_global_identity_survives_realm_switch_and_moving_gc() {
+        let mut ctx = Context::default();
+        let original = ctx.global_object();
+        let other = ctx
+            .create_realm_with_this(Some(original.clone()))
+            .expect("create realm with shared globalThis");
+        let first = ctx.enter_realm(other);
+        let second = ctx.global_object();
+
+        ctx.heap_mut().set_move_all(true);
+        ctx.heap_mut().set_verify_on_gc(true);
+        ctx.collect_heap();
+        assert_eq!(ctx.realm().global_this().cell_ptr(), original.cell_ptr());
+        assert_ne!(original.cell_ptr(), second.cell_ptr());
+        assert_eq!(ctx.realm().global_object_cell_ptr(), second.cell_ptr());
+
+        let other = ctx.enter_realm(first);
+        ctx.collect_heap();
+        assert_eq!(ctx.realm().global_object_cell_ptr(), original.cell_ptr());
+        assert_eq!(other.global_object_cell_ptr(), second.cell_ptr());
     }
 }

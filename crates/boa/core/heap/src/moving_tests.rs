@@ -179,6 +179,98 @@ fn gc_at<T: crate::HeapCell>(ptr: CellPtr, no_gc: crate::NoGc<'_>) -> crate::Gc<
 // ---------------------------------------------------------------------------
 
 #[test]
+fn internal_visitors_preserve_observable_edges_and_pin_sets() {
+    use crate::{EphemeronValueSlot, WeakSlot, raw::ephemeron_value_slot_ref, weak_slot_ref};
+
+    let drops = Rc::new(Cell::new(0usize));
+    let mut heap = Heap::new();
+    let a = heap.alloc_managed_raw(MovableNode::new(1, &drops, None));
+    let b = heap.alloc_managed_raw(MovableNode::new(2, &drops, None));
+    let slot = Cell::new(raw_obj(b));
+    let number = Cell::new(RawValue::from_i32(42));
+    let key = WeakSlot::new(Some(a));
+    let value = WeakSlot::new(Some(b));
+    let boxed = EphemeronValueSlot::new(raw_obj(b));
+    let key = weak_slot_ref(&key);
+    let value = weak_slot_ref(&value);
+    let boxed = ephemeron_value_slot_ref(&boxed);
+
+    for (mut visitor, direct, slots) in [
+        (Visitor::new(), true, true),
+        (Visitor::marking(), false, false),
+        (Visitor::relocating(), false, true),
+    ] {
+        // 模拟逐对象标记和记忆集扫描。clear 不能重置访问模式。
+        for all in [false, true] {
+            visitor.visit_cell(a);
+            visitor.visit_raw_value_slot(raw_value_slot_ref(&slot));
+            visitor.visit_raw_value_slot(raw_value_slot_ref(&number));
+            visitor.visit_raw_value(raw_obj(a));
+            visitor.visit_weak_slot(key);
+            visitor.visit_ephemeron(a, b);
+            visitor.visit_ephemeron_slots(key, value);
+            visitor.visit_ephemeron_value(key, boxed);
+            assert_eq!(visitor.cells(), &[a, b, a]);
+            assert_eq!(visitor.readonly_cells, [a, a, a, b]);
+            assert_eq!(visitor.weak_slots, [key]);
+            assert!(visitor.saw_weak_or_ephemeron);
+            assert_eq!(visitor.ephemerons, [(a, b); 3]);
+            assert_eq!(visitor.ephemeron_slots, [(key, value)]);
+            assert_eq!(visitor.ephemeron_value_slots.len(), 1);
+            assert_eq!(visitor.ephemeron_value_slots[0].1, boxed);
+            if direct {
+                assert_eq!(visitor.direct_cells, [a, a]);
+            } else {
+                assert_eq!(visitor.direct_cells.capacity(), 0);
+            }
+            if slots {
+                assert_eq!(
+                    visitor.value_slots,
+                    [raw_value_slot_ref(&slot), raw_value_slot_ref(&number)]
+                );
+            } else {
+                assert_eq!(visitor.value_slots.capacity(), 0);
+            }
+            visitor.clear(all);
+            assert!(visitor.cells().is_empty());
+            assert!(visitor.direct_cells.is_empty() && visitor.value_slots.is_empty());
+            assert_eq!(visitor.readonly_cells.is_empty(), all);
+            assert_eq!(visitor.ephemerons.is_empty(), all);
+            assert_eq!(visitor.weak_slots.is_empty(), all);
+            visitor.clear(true);
+        }
+    }
+}
+
+#[test]
+fn reusable_root_visitor_reads_slots_again_and_keeps_direct_roots_pinned() {
+    let drops = Rc::new(Cell::new(0usize));
+    let mut heap = Heap::new();
+    heap.set_move_all(true);
+    heap.set_verify_on_gc(true);
+    let pinned = heap.alloc_managed_raw(MovableNode::new(1, &drops, None));
+    let movable = heap.alloc_managed_raw(MovableNode::new(2, &drops, None));
+    let slot = Cell::new(RawValue::from_i32(7));
+    let mut roots = Visitor::new();
+    roots.visit_cell(pinned);
+    roots.visit_raw_value_slot(raw_value_slot_ref(&slot));
+    assert_eq!(roots.cells(), &[pinned]);
+
+    // 槽在登记后才变成对象，不能用登记时的强边列表替代读取槽。
+    slot.set(raw_obj(movable));
+    heap.collect_minor_with_roots_visitor(&roots);
+    let promoted = CellPtr::from_gc_raw_value(slot.get()).expect("promoted");
+    assert_ne!(promoted, movable);
+    assert!(heap.is_live(pinned) && heap.is_live(promoted));
+
+    heap.collect_with_roots_visitor(&roots);
+    let relocated = CellPtr::from_gc_raw_value(slot.get()).expect("relocated");
+    assert_ne!(relocated, promoted);
+    assert!(heap.is_live(pinned) && heap.is_live(relocated));
+    assert_eq!(drops.get(), 0);
+}
+
+#[test]
 fn raw_value_slot_ref_header_and_readonly_implicit_pin_protection() {
     let hdr = CellHeader::new(&PERM_HOLDER_SHAPE);
     assert!(!hdr.is_forwarded());

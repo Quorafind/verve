@@ -191,7 +191,7 @@ pub(crate) fn try_enter_t2(
     if (flags & feedback_flags::NO_SPECULATION) == 0
         && let Some(base) = base_code_cell
     {
-        let cur_global = frame.realm.global_object().cell_ptr();
+        let cur_global = frame.realm.global_object_cell_ptr();
         if let Some(shared_opt) = try_reuse_shared_opt_code(base, cur_global) {
             FeedbackVector::set_optimized_code(fb_cell, Some(shared_opt));
             jit_state_mut(context).baseline.record_t2_entry(false);
@@ -214,6 +214,18 @@ pub(crate) fn try_enter_t2(
     let opt_cell = compile_and_install_t2(context, fb_cell, base_code_cell)?;
     jit_state_mut(context).baseline.record_t2_entry(false);
     runtime::execute_opt_frame(context, opt_cell)
+}
+
+/// 当前帧的函数槽可能不存在。仅在无 GC 的身份检查中使用该地址。
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+fn active_function_cell(context: &Context) -> Option<CellPtr> {
+    let frame = context.vm.frames.last()?;
+    context
+        .vm
+        .stack
+        .get_slot_checked(frame.function_index())?
+        .as_cell_ptr()
 }
 
 /// Returns a shareable whole-function `OptCode` anchored on `base_code_cell` if it is valid for
@@ -576,27 +588,20 @@ fn compile_and_install_t2(
         && meta.global_env_len.is_none()
         && built.expected_fn.is_none()
         && !cb.has_function_scope()
-        && context
-            .vm
-            .frames
-            .last()
-            .filter(|f| f.function_index() < context.vm.stack.len())
-            .and_then(|f| context.vm.stack.get_function(f))
-            .is_some_and(|fn_obj| {
-                let fn_cell = fn_obj.cell_ptr();
-                let Some(top_bits) = boa_core::object::cell::cell_function_context(fn_cell)
-                    .and_then(CellPtr::to_raw_value)
-                    .map(RawValue::to_bits)
-                else {
-                    return false;
-                };
-                boa_core::object::cell::cell_function_direct_info(fn_cell, meta.env_stack_idx)
-                    .is_some_and(|(fn_global, env_clean, env_bits)| {
-                        env_clean
-                            && fn_global == context.vm.frame().realm.global_object().cell_ptr()
-                            && env_bits == top_bits
-                    })
-            });
+        && active_function_cell(context).is_some_and(|fn_cell| {
+            let Some(top_bits) = boa_core::object::cell::cell_function_context(fn_cell)
+                .and_then(CellPtr::to_raw_value)
+                .map(RawValue::to_bits)
+            else {
+                return false;
+            };
+            boa_core::object::cell::cell_function_direct_info(fn_cell, meta.env_stack_idx)
+                .is_some_and(|(fn_global, env_clean, env_bits)| {
+                    env_clean
+                        && fn_global == context.vm.frame().realm.global_object_cell_ptr()
+                        && env_bits == top_bits
+                })
+        });
     meta.flags = meta
         .flags
         .with(OptMetaFlags::ENV_IS_TOP_CTX, env_is_top_ctx);
@@ -738,7 +743,7 @@ pub(super) fn compile_callee_t2_sync(
     use boa_core::vm::feedback::FeedbackCell;
 
     let callee_root = TempRoot::new(callee_cell);
-    let cur_global = context.vm.frame().realm.global_object().cell_ptr();
+    let cur_global = context.vm.frame().realm.global_object_cell_ptr();
     let (cb, fn_global, env_clean) = cell_function_inline_info(callee_root.cell_ptr())?;
     if fn_global != cur_global
         || !env_clean

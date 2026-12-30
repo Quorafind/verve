@@ -130,7 +130,7 @@ pub(in crate::vm) fn try_load_own_register(
 
 #[inline(always)]
 pub fn write_cell_slot(cell: CellPtr, index: u32, in_object: bool, val: &JsValue) -> bool {
-    let raw = TracedValue::from_js_value(val.clone());
+    let raw = TracedValue::from_js_value_ref(val);
     if in_object {
         cell_set_inobject(cell, index as usize, raw);
         return true;

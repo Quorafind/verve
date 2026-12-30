@@ -5,8 +5,10 @@ use crate::expression::operator::assign::{AssignOp, AssignTarget};
 use crate::pattern::{ArrayPattern, ArrayPatternElement, Pattern};
 use crate::visitor::{VisitWith, Visitor, VisitorMut};
 use crate::{Span, Spanned};
-use boa_interner::{Interner, Sym, ToInternedString};
+use boa_interner::{Interner, ToInternedString};
 use core::ops::ControlFlow;
+
+use super::pattern_identifier;
 
 /// An array is an ordered collection of data (either primitive or object depending upon the
 /// language).
@@ -68,19 +70,17 @@ impl ArrayLiteral {
             };
             match expr {
                 Expression::Identifier(ident) => {
-                    if strict && *ident == Sym::ARGUMENTS {
-                        return None;
-                    }
-
                     bindings.push(ArrayPatternElement::SingleName {
-                        ident: *ident,
+                        ident: pattern_identifier(*ident, strict)?,
                         default_init: None,
                     });
                 }
                 Expression::Spread(spread) => {
                     match spread.target() {
                         Expression::Identifier(ident) => {
-                            bindings.push(ArrayPatternElement::SingleNameRest { ident: *ident });
+                            bindings.push(ArrayPatternElement::SingleNameRest {
+                                ident: pattern_identifier(*ident, strict)?,
+                            });
                         }
                         Expression::PropertyAccess(access) => {
                             bindings.push(ArrayPatternElement::PropertyAccessRest {
@@ -107,10 +107,11 @@ impl ArrayLiteral {
                     }
                     match assign.lhs() {
                         AssignTarget::Identifier(ident) => {
+                            let ident = pattern_identifier(*ident, strict)?;
                             let mut init = assign.rhs().clone();
-                            init.set_anonymous_function_definition_name(ident);
+                            init.set_anonymous_function_definition_name(&ident);
                             bindings.push(ArrayPatternElement::SingleName {
-                                ident: *ident,
+                                ident,
                                 default_init: Some(init),
                             });
                         }

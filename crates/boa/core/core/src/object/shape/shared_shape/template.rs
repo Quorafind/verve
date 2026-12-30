@@ -232,7 +232,7 @@ impl ObjectTemplate {
         );
         for (i, val) in named.iter().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
-            slot_arr.set(i as u32, TracedValue::from_js_value(val.clone()));
+            slot_arr.set(i as u32, TracedValue::from_js_value_ref(val));
         }
         let slot_root = TempRoot::new(slot_arr.cell_ptr());
 
@@ -608,7 +608,7 @@ enum PackedSlot {
 impl PackedSlot {
     fn to_traced(&self) -> TracedValue {
         match self {
-            Self::Value(v) => TracedValue::from_js_value(v.clone()),
+            Self::Value(v) => TracedValue::from_js_value_ref(v),
             Self::Cell(root) => TracedValue::from_cell_ptr(root.cell_ptr()),
         }
     }

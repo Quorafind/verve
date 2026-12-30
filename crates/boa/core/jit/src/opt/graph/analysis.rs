@@ -580,6 +580,7 @@ pub(in crate::opt) fn instr_reg_rw(
         Instruction::SetAccumulator { src } => (rb(src), acc),
         Instruction::SetRegisterFromAccumulator { dst } => (acc, rb(dst)),
         Instruction::PushFromRegister { src }
+        | Instruction::ValueNotNullOrUndefined { src }
         | Instruction::SetName { src, .. }
         | Instruction::SetNameByLocator { src }
         | Instruction::PutLexicalValue { src, .. }
