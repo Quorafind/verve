@@ -5,8 +5,8 @@ use verve::boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
 use verve::native::{self, arg, js_text, text_of};
 
 use crate::api::bridge::{
-    current_ext, current_last_error, define_getter, finish_call, js_to_json, json_to_js,
-    make_event, make_port_object, take_callback,
+    current_ext, current_last_error, define_getter, finish_async_json_call, finish_call,
+    js_to_json, json_to_js, make_event, make_port_object, take_callback,
 };
 use crate::id::ExtensionId;
 use crate::ipc::PortDescriptor;
@@ -38,6 +38,7 @@ pub fn build(context: &mut Context, is_content_script: bool) -> JsResult<JsObjec
                 ("openOptionsPage", 0, runtime_open_options_page),
                 ("reload", 0, runtime_reload),
                 ("getContexts", 1, runtime_get_contexts),
+                ("setUninstallURL", 1, runtime_set_uninstall_url),
             ],
         )?;
         rt.set(
@@ -87,10 +88,19 @@ pub fn build(context: &mut Context, is_content_script: bool) -> JsResult<JsObjec
     Ok(rt)
 }
 
-/// Builds the legacy MV2 `chrome.extension` compatibility object (`getURL`, `inIncognitoContext`).
+/// Builds the legacy MV2 `chrome.extension` compatibility object (`getURL`, `inIncognitoContext`,
+/// `isAllowedFileSchemeAccess`, `isAllowedIncognitoAccess`).
 pub fn build_extension_compat(context: &mut Context) -> JsResult<JsObject> {
     let obj = native::object(context);
-    native::exports(context, &obj, &[("getURL", 1, runtime_get_url)])?;
+    native::exports(
+        context,
+        &obj,
+        &[
+            ("getURL", 1, runtime_get_url),
+            ("isAllowedFileSchemeAccess", 1, extension_is_allowed_false),
+            ("isAllowedIncognitoAccess", 1, extension_is_allowed_false),
+        ],
+    )?;
     obj.set(
         js_string!("inIncognitoContext"),
         JsValue::from(false),
@@ -98,6 +108,15 @@ pub fn build_extension_compat(context: &mut Context) -> JsResult<JsObject> {
         context,
     )?;
     Ok(obj)
+}
+
+fn extension_is_allowed_false(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (_, cb) = take_callback(args);
+    finish_call(context, cb, Ok(JsValue::from(false)))
 }
 
 fn runtime_last_error(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -156,6 +175,15 @@ fn runtime_send_message(_: &JsValue, args: &[JsValue], context: &mut Context) ->
     let (rest, cb) = take_callback(args);
     let (target_id, msg_val) = parse_send_message_args(rest, &ext.id, context)?;
     let payload = js_to_json(&msg_val, context)?;
+    if ext.router.is_remote() {
+        let router = std::sync::Arc::clone(&ext.router);
+        let sender = ext.sender.clone();
+        return finish_async_json_call(context, cb, move || {
+            router
+                .send_runtime_message(&target_id, sender, payload)
+                .map(Some)
+        });
+    }
     let outcome = ext
         .router
         .send_runtime_message(&target_id, ext.sender.clone(), payload)
@@ -246,4 +274,31 @@ fn runtime_get_contexts(_: &JsValue, args: &[JsValue], context: &mut Context) ->
     })]);
     let js = json_to_js(&ctx_info, context)?;
     finish_call(context, cb, Ok(js))
+}
+
+fn runtime_set_uninstall_url(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (rest, cb) = take_callback(args);
+    let outcome = (|| {
+        let raw = arg(rest, 0);
+        if raw.is_undefined() || raw.is_null() {
+            return Ok(JsValue::undefined());
+        }
+        let text = text_of(&raw, context).map_err(|e| e.to_string())?;
+        if !text.is_empty() {
+            let parsed =
+                url::Url::parse(&text).map_err(|_| format!("Invalid uninstall URL '{text}'."))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(format!(
+                    "Uninstall URL must use http or https scheme, got '{}'.",
+                    parsed.scheme()
+                ));
+            }
+        }
+        Ok(JsValue::undefined())
+    })();
+    finish_call(context, cb, outcome)
 }

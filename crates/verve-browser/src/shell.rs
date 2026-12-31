@@ -8,6 +8,8 @@ pub mod commands;
 pub use verve_browser_components as components;
 #[cfg(feature = "devtools")]
 pub mod console;
+#[cfg(feature = "devtools")]
+pub mod console_inspect;
 pub mod context_menu;
 pub mod default_browser;
 pub mod desk;

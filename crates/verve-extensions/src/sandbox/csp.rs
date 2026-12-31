@@ -87,7 +87,7 @@ impl ExtensionCsp {
 
     /// Returns whether executing a script from `url` is allowed given the extension's own origin.
     pub fn allows_script_url(&self, url: &Url, own_origin: &str) -> bool {
-        let same_origin = url.origin().ascii_serialization() == own_origin;
+        let same_origin = effective_origin(url) == own_origin;
         if self.manifest_version == ManifestVersion::V3
             && self.context_kind != SandboxContextKind::SandboxedPage
         {
@@ -160,8 +160,17 @@ fn parse_directives(raw: &str) -> BTreeMap<String, Vec<String>> {
     map
 }
 
+fn effective_origin(url: &Url) -> String {
+    if url.scheme() == "chrome-extension"
+        && let Some(host) = url.host_str()
+    {
+        return format!("chrome-extension://{}", host.to_ascii_lowercase());
+    }
+    url.origin().ascii_serialization()
+}
+
 fn source_list_matches(sources: &[String], url: &Url, own_origin: &str) -> bool {
-    let url_origin = url.origin().ascii_serialization();
+    let url_origin = effective_origin(url);
     for src in sources {
         let lower = src.to_ascii_lowercase();
         match lower.as_str() {
@@ -172,7 +181,9 @@ fn source_list_matches(sources: &[String], url: &Url, own_origin: &str) -> bool 
                 }
             }
             "*" => {
-                if matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
+                if url_origin == own_origin
+                    || matches!(url.scheme(), "http" | "https" | "ws" | "wss")
+                {
                     return true;
                 }
             }

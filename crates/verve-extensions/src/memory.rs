@@ -199,6 +199,21 @@ impl ExtensionManager {
         id: &ExtensionId,
         aggressive: bool,
     ) -> Result<ExtensionMemorySnapshot, SandboxError> {
+        let bg = {
+            let map = self
+                .inner
+                .extensions
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let ext = map
+                .get(id)
+                .ok_or_else(|| SandboxError::Terminated(format!("Unknown extension '{id}'.")))?;
+            ext.background.as_ref().map(Arc::clone)
+        };
+        let compacted = match bg {
+            Some(bg) => Some(bg.compact_memory(aggressive)?),
+            None => None,
+        };
         let mut map = self
             .inner
             .extensions
@@ -207,8 +222,7 @@ impl ExtensionManager {
         let ext = map
             .get_mut(id)
             .ok_or_else(|| SandboxError::Terminated(format!("Unknown extension '{id}'.")))?;
-        if let Some(bg) = &ext.background {
-            let (js_after, _) = bg.compact_memory(aggressive)?;
+        if let Some((js_after, _)) = compacted {
             ext.memory.record_js_heap(js_after);
             ext.memory.js_compactions += 1;
         }
@@ -237,7 +251,7 @@ impl ExtensionManager {
                 continue;
             }
             let reclaimed = self.snapshot_for(ext).worker_rss_bytes;
-            if let Some(mut bg) = ext.background.take() {
+            if let Some(bg) = ext.background.take() {
                 bg.terminate();
             }
             ext.memory.worker_suspended = true;
@@ -258,18 +272,46 @@ impl ExtensionManager {
     ///    runaway background worker if it still exceeds `limit_bytes` so the browser stays safe.
     /// 4. Suspends idle MV3 service workers when `quota.idle_suspend_after > 0`.
     pub fn enforce_memory_limits(&self) -> Vec<MemoryEnforcementAction> {
-        let mut actions = Vec::new();
         let threshold_pct = self.inner.quota.compact_threshold_percent;
-        {
+        let candidates: Vec<_> = {
+            let map = self
+                .inner
+                .extensions
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            map.values()
+                .filter_map(|ext| {
+                    if !ext.enabled {
+                        return None;
+                    }
+                    let bg = ext.background.as_ref().map(Arc::clone)?;
+                    let before = self.snapshot_for(ext);
+                    let pressure =
+                        classify_pressure(before.total_bytes, before.limit_bytes, threshold_pct);
+                    (pressure != MemoryPressureLevel::Normal)
+                        .then(|| (ext.id.clone(), bg, before, pressure))
+                })
+                .collect()
+        };
+
+        let mut actions = Vec::new();
+        for (id, bg, before, pressure) in candidates {
+            let aggressive = matches!(
+                pressure,
+                MemoryPressureLevel::Critical | MemoryPressureLevel::Exceeded
+            );
+            let compact_res = bg.compact_memory(aggressive).ok();
             let mut map = self
                 .inner
                 .extensions
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            for ext in map.values_mut() {
-                if let Some(action) = self.enforce_one_extension(ext, threshold_pct) {
-                    actions.push(action);
-                }
+            let Some(ext) = map.get_mut(&id) else {
+                continue;
+            };
+            if let Some(action) = self.apply_enforcement_result(ext, before, pressure, compact_res)
+            {
+                actions.push(action);
             }
         }
         if !self.inner.quota.idle_suspend_after.is_zero() {
@@ -278,61 +320,43 @@ impl ExtensionManager {
         actions
     }
 
-    fn enforce_one_extension(
+    fn apply_enforcement_result(
         &self,
         ext: &mut ManagedExtension,
-        threshold_pct: u8,
+        before: ExtensionMemorySnapshot,
+        pressure: MemoryPressureLevel,
+        compact_res: Option<(u64, Option<u64>)>,
     ) -> Option<MemoryEnforcementAction> {
-        if !ext.enabled || ext.background.is_none() {
+        if let Some((js_after, _)) = compact_res {
+            ext.memory.record_js_heap(js_after);
+            ext.memory.js_compactions += 1;
+        } else if pressure != MemoryPressureLevel::Exceeded {
             return None;
         }
-        let before = self.snapshot_for(ext);
-        let pressure = classify_pressure(before.total_bytes, before.limit_bytes, threshold_pct);
-        match pressure {
-            MemoryPressureLevel::Normal => None,
-            MemoryPressureLevel::Compact | MemoryPressureLevel::Critical => {
-                let aggressive = pressure == MemoryPressureLevel::Critical;
-                let (js_after, _) = ext.background.as_ref()?.compact_memory(aggressive).ok()?;
-                ext.memory.record_js_heap(js_after);
-                ext.memory.js_compactions += 1;
-                let after = self.snapshot_for(ext);
-                Some(MemoryEnforcementAction::Compacted {
-                    extension_id: ext.id.clone(),
-                    aggressive,
-                    before_bytes: before.total_bytes,
-                    after_bytes: after.total_bytes,
-                })
+        let after = self.snapshot_for(ext);
+        let aggressive = matches!(
+            pressure,
+            MemoryPressureLevel::Critical | MemoryPressureLevel::Exceeded
+        );
+        if pressure == MemoryPressureLevel::Exceeded && after.total_bytes > after.limit_bytes {
+            if let Some(bg) = ext.background.take() {
+                bg.terminate();
             }
-            MemoryPressureLevel::Exceeded => {
-                if let Some(bg) = &ext.background
-                    && let Ok((js_after, _)) = bg.compact_memory(true)
-                {
-                    ext.memory.record_js_heap(js_after);
-                    ext.memory.js_compactions += 1;
-                }
-                let after = self.snapshot_for(ext);
-                if after.total_bytes > after.limit_bytes {
-                    if let Some(mut bg) = ext.background.take() {
-                        bg.terminate();
-                    }
-                    ext.memory.worker_suspended = true;
-                    ext.memory.record_js_heap(0);
-                    ext.memory.oom_terminations += 1;
-                    Some(MemoryEnforcementAction::TerminatedOom {
-                        extension_id: ext.id.clone(),
-                        observed_bytes: after.total_bytes,
-                        limit_bytes: after.limit_bytes,
-                    })
-                } else {
-                    Some(MemoryEnforcementAction::Compacted {
-                        extension_id: ext.id.clone(),
-                        aggressive: true,
-                        before_bytes: before.total_bytes,
-                        after_bytes: after.total_bytes,
-                    })
-                }
-            }
+            ext.memory.worker_suspended = true;
+            ext.memory.record_js_heap(0);
+            ext.memory.oom_terminations += 1;
+            return Some(MemoryEnforcementAction::TerminatedOom {
+                extension_id: ext.id.clone(),
+                observed_bytes: after.total_bytes,
+                limit_bytes: after.limit_bytes,
+            });
         }
+        Some(MemoryEnforcementAction::Compacted {
+            extension_id: ext.id.clone(),
+            aggressive,
+            before_bytes: before.total_bytes,
+            after_bytes: after.total_bytes,
+        })
     }
 
     /// Ensures `id`'s background worker is running, transparently waking a suspended MV3 service

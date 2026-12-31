@@ -41,6 +41,7 @@ use crate::storage::{ExtensionStorage, StorageChangedEvent};
 /// extensions active on one page.
 pub struct ContentScriptHost {
     tab_id: u64,
+    doc_generation: u64,
     url: String,
     /// Dedicated isolated `WorldId` allocated lazily per extension on this document.
     worlds: HashMap<ExtensionId, WorldId>,
@@ -62,6 +63,7 @@ impl ContentScriptHost {
     pub fn new(tab_id: u64, url: impl Into<String>) -> Self {
         Self {
             tab_id,
+            doc_generation: 1,
             url: url.into(),
             worlds: HashMap::new(),
             contexts: HashMap::new(),
@@ -82,6 +84,7 @@ impl ContentScriptHost {
 
     /// Updates the committed URL and clears world/pending state for a fresh document.
     pub fn reset_for_document(&mut self, runtime: &mut Runtime, url: impl Into<String>) {
+        self.doc_generation = self.doc_generation.saturating_add(1);
         self.url = url.into();
         for (_, world) in self.worlds.drain() {
             verve::discard_world(runtime.context(), world);
@@ -345,6 +348,7 @@ impl ContentScriptHost {
                 ..Default::default()
             }),
             frame_id: Some(0),
+            document_id: Some(format!("doc-{}-{}", self.tab_id, self.doc_generation)),
             url: Some(self.url.clone()),
             origin: url::Url::parse(&self.url)
                 .ok()

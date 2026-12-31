@@ -96,6 +96,12 @@ pub trait ExtensionHost: Send + Sync {
         "en-US".to_owned()
     }
 
+    /// Returns `true` when this host proxies operations over an out-of-process IPC boundary so
+    /// tab-targeting calls (`scripting.*`) should run off the worker JS thread.
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     /// Browser accept-languages list (`chrome.i18n.getAcceptLanguages`).
     fn accept_languages(&self) -> Vec<String> {
         vec!["en-US".to_owned(), "en".to_owned()]

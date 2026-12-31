@@ -130,6 +130,8 @@ pub struct MessageSender {
     pub tab: Option<TabSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -542,6 +544,10 @@ impl IpcMessageRouter {
 }
 
 impl crate::api::bridge::MessageRouter for IpcMessageRouter {
+    fn is_remote(&self) -> bool {
+        true
+    }
+
     fn send_runtime_message(
         &self,
         target: &ExtensionId,

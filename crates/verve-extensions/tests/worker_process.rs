@@ -114,6 +114,12 @@ fn main() {
         });
     }
     out_of_process_extension_worker_and_ipc_content_scripts_work_end_to_end();
+    if let Ok(dir) = std::env::var("VERVE_DARKREADER_DIR") {
+        let zip = std::path::PathBuf::from(dir).join("darkreader-chrome-mv3.zip");
+        if zip.is_file() {
+            real_darkreader_out_of_process_worker(&zip);
+        }
+    }
     println!("worker_process: ok");
 }
 
@@ -259,12 +265,13 @@ fn drain_port_replies(
     runtime: &mut Runtime,
 ) {
     for _ in 0..40 {
+        runtime.run_due();
         let drained: Vec<PortPacket> = pending_ports.lock().unwrap().drain(..).collect();
         for pkt in drained {
             cs_host.deliver_port_routed(runtime, &pkt);
         }
-        let port_text = eval_text(runtime, "port");
-        if !port_text.is_empty() {
+        runtime.run_due();
+        if !eval_text(runtime, "port").is_empty() && !eval_text(runtime, "msg").is_empty() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(15));
@@ -299,4 +306,110 @@ fn eval_text(runtime: &mut Runtime, el: &str) -> String {
         .as_string()
         .unwrap()
         .to_std_string_lossy()
+}
+
+fn real_darkreader_out_of_process_worker(zip_path: &std::path::Path) {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = Arc::new(verve_extensions::InMemoryExtensionHost::new());
+    let tab = host
+        .create_tab(verve_extensions::TabCreateProps {
+            url: Some("https://example.com/article".to_owned()),
+            active: Some(true),
+            window_id: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    host.set_tab_message_handler(Arc::new(move |tab_id, msg| {
+        let _ = tx.send((tab_id, msg));
+        Ok(Value::Null)
+    }));
+
+    let mgr = ExtensionManager::new(
+        host,
+        Some(tmp.path().join("profile")),
+        verve_extensions::ResourceQuota::default(),
+        None,
+    );
+    mgr.set_worker_executable(std::env::current_exe().unwrap());
+    let summary = mgr.install_from_path(zip_path).unwrap();
+    let worker_pid = mgr
+        .background_pid(&summary.id)
+        .expect("Dark Reader worker PID");
+    assert_ne!(worker_pid, std::process::id());
+
+    let ui_reply = mgr
+        .route_runtime_message(
+            &summary.id,
+            MessageSender {
+                id: Some(summary.id.as_str().to_owned()),
+                url: Some(summary.id.url_for("ui/popup/index.html")),
+                origin: Some(summary.id.origin()),
+                ..Default::default()
+            },
+            json!({ "type": "ui-bg-get-data", "id": 1 }),
+        )
+        .unwrap();
+    assert_eq!(ui_reply["data"]["isEnabled"], json!(true));
+
+    verify_oop_darkreader_page(&mgr, tab.id, &rx);
+}
+
+fn verify_oop_darkreader_page(
+    mgr: &ExtensionManager,
+    tab_id: u64,
+    rx: &std::sync::mpsc::Receiver<(u64, verve_extensions::ExtensionMessage)>,
+) {
+    let page = Url::parse("https://example.com/article").unwrap();
+    let mut rt = Runtime::new_web();
+    let doc = verve_dom::install(&mut rt, DomOptions::default()).unwrap();
+    doc.load_html(
+        &mut rt,
+        page.as_str(),
+        "<!doctype html><html><head><style>html,body{background:#fff;color:#111;}</style></head><body><h1>Bright</h1></body></html>",
+    );
+    let mut cs_host = ContentScriptHost::new(tab_id, page.as_str());
+    cs_host.set_ipc_client(Arc::new(TestIpcClient {
+        mgr: mgr.clone(),
+        tab_id,
+        url: page.as_str().to_owned(),
+    }));
+    for (bundle, _) in mgr.content_scripts_for_url(&page) {
+        cs_host.schedule_bundle(bundle, None);
+    }
+    for stage in [
+        RunAt::DocumentStart,
+        RunAt::DocumentEnd,
+        RunAt::DocumentIdle,
+    ] {
+        for res in cs_host.run_stage(&mut rt, stage) {
+            res.unwrap();
+        }
+        rt.run_due();
+    }
+    let mut delivered = 0usize;
+    for _ in 0..30 {
+        while let Ok((_tid, msg)) = rx.try_recv() {
+            delivered += 1;
+            let _ = cs_host.deliver_message(&mut rt, &msg);
+        }
+        rt.run_due();
+        let count = rt
+            .eval("document.querySelectorAll('style.darkreader').length")
+            .unwrap()
+            .as_number()
+            .unwrap_or(0.0);
+        if delivered > 0 && count >= 5.0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let mode = rt
+        .eval("document.documentElement.getAttribute('data-darkreader-mode') || ''")
+        .unwrap()
+        .as_string()
+        .unwrap()
+        .to_std_string_lossy();
+    assert!(delivered >= 1);
+    assert_eq!(mode, "dynamic");
 }

@@ -365,6 +365,9 @@ pub(crate) fn require_tab_host_access(ext: &ExtensionContext, tab_id: u64) -> Re
         .as_deref()
         .ok_or_else(|| format!("Tab {tab_id} has no injectable URL."))?;
     let parsed = Url::parse(raw_url).map_err(|e| format!("Invalid tab URL: {e}"))?;
+    if parsed.scheme() == "chrome-extension" {
+        return Err("Cannot access a chrome-extension:// URL.".to_owned());
+    }
     ext.require_host(&parsed, Some(tab_id))
 }
 

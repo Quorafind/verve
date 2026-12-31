@@ -7,7 +7,8 @@ use verve::boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
 use verve::native::{self, arg, js_text, text_of};
 
 use crate::api::bridge::{
-    ExtensionContext, current_ext, finish_call, js_to_json, json_to_js, take_callback,
+    ExtensionContext, current_ext, finish_async_json_call, finish_call, js_to_json, json_to_js,
+    take_callback,
 };
 use crate::api::tabs::{parse_tab_id, require_tab_host_access};
 use crate::ipc::{CssInjection, DynamicScriptInjection, RegisteredContentScript};
@@ -45,7 +46,7 @@ fn scripting_execute_script(
 ) -> JsResult<JsValue> {
     let ext = current_ext(context)?;
     let (rest, cb) = take_callback(args);
-    let outcome = ext.require_api(ApiPermission::Scripting).and_then(|()| {
+    let prep = ext.require_api(ApiPermission::Scripting).and_then(|()| {
         let spec = arg(rest, 0);
         let Some(spec_obj) = spec.as_object() else {
             return Err("scripting.executeScript requires an injection object.".to_owned());
@@ -54,31 +55,53 @@ fn scripting_execute_script(
         require_tab_host_access(&ext, tab_id)?;
         let world = extract_world(&spec_obj, context);
         let payload = extract_script_payload(&ext, &spec_obj, context)?;
-        let injection = DynamicScriptInjection {
-            extension_id: ext.id.clone(),
-            manifest_raw: ext.manifest.raw.clone(),
-            permissions: ext.policy.capabilities.snapshot().permissions,
-            world,
-            files: payload.files,
-            func_source: payload.func_source,
-            args: payload.args,
-            ui_locale: ext.i18n.ui_language().to_owned(),
-            i18n_messages: ext.i18n.resolved_messages(),
-        };
-        let results = ext.host.execute_script_in_tab(tab_id, injection)?;
-        let wrapped: Vec<Value> = results
-            .into_iter()
-            .map(|r| serde_json::json!({ "frameId": 0, "result": r }))
-            .collect();
-        json_to_js(&Value::Array(wrapped), context).map_err(|e| e.to_string())
+        Ok((
+            tab_id,
+            DynamicScriptInjection {
+                extension_id: ext.id.clone(),
+                manifest_raw: ext.manifest.raw.clone(),
+                permissions: ext.policy.capabilities.snapshot().permissions,
+                world,
+                files: payload.files,
+                func_source: payload.func_source,
+                args: payload.args,
+                ui_locale: ext.i18n.ui_language().to_owned(),
+                i18n_messages: ext.i18n.resolved_messages(),
+            },
+        ))
     });
+    let (tab_id, injection) = match prep {
+        Ok(p) => p,
+        Err(err) => return finish_call(context, cb, Err(err)),
+    };
+    if ext.host.is_remote() {
+        let host = std::sync::Arc::clone(&ext.host);
+        return finish_async_json_call(context, cb, move || {
+            let results = host.execute_script_in_tab(tab_id, injection)?;
+            let wrapped: Vec<Value> = results
+                .into_iter()
+                .map(|r| serde_json::json!({ "frameId": 0, "result": r }))
+                .collect();
+            Ok(Some(Value::Array(wrapped)))
+        });
+    }
+    let outcome = ext
+        .host
+        .execute_script_in_tab(tab_id, injection)
+        .and_then(|results| {
+            let wrapped: Vec<Value> = results
+                .into_iter()
+                .map(|r| serde_json::json!({ "frameId": 0, "result": r }))
+                .collect();
+            json_to_js(&Value::Array(wrapped), context).map_err(|e| e.to_string())
+        });
     finish_call(context, cb, outcome)
 }
 
 fn scripting_insert_css(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let ext = current_ext(context)?;
     let (rest, cb) = take_callback(args);
-    let outcome = ext.require_api(ApiPermission::Scripting).and_then(|()| {
+    let prep = ext.require_api(ApiPermission::Scripting).and_then(|()| {
         let spec = arg(rest, 0);
         let Some(spec_obj) = spec.as_object() else {
             return Err("scripting.insertCSS requires an injection object.".to_owned());
@@ -86,7 +109,7 @@ fn scripting_insert_css(_: &JsValue, args: &[JsValue], context: &mut Context) ->
         let tab_id = extract_target_tab_id(&spec_obj, context)?;
         require_tab_host_access(&ext, tab_id)?;
         let (key, css, user_origin) = extract_css_spec(&ext, &spec_obj, context)?;
-        ext.host.insert_css_in_tab(
+        Ok((
             tab_id,
             CssInjection {
                 extension_id: ext.id.clone(),
@@ -94,16 +117,29 @@ fn scripting_insert_css(_: &JsValue, args: &[JsValue], context: &mut Context) ->
                 css,
                 user_origin,
             },
-        )?;
-        Ok(JsValue::undefined())
+        ))
     });
+    let (tab_id, css_inj) = match prep {
+        Ok(p) => p,
+        Err(err) => return finish_call(context, cb, Err(err)),
+    };
+    if ext.host.is_remote() {
+        let host = std::sync::Arc::clone(&ext.host);
+        return finish_async_json_call(context, cb, move || {
+            host.insert_css_in_tab(tab_id, css_inj).map(|()| None)
+        });
+    }
+    let outcome = ext
+        .host
+        .insert_css_in_tab(tab_id, css_inj)
+        .map(|()| JsValue::undefined());
     finish_call(context, cb, outcome)
 }
 
 fn scripting_remove_css(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let ext = current_ext(context)?;
     let (rest, cb) = take_callback(args);
-    let outcome = ext.require_api(ApiPermission::Scripting).and_then(|()| {
+    let prep = ext.require_api(ApiPermission::Scripting).and_then(|()| {
         let spec = arg(rest, 0);
         let Some(spec_obj) = spec.as_object() else {
             return Err("scripting.removeCSS requires an injection object.".to_owned());
@@ -111,9 +147,23 @@ fn scripting_remove_css(_: &JsValue, args: &[JsValue], context: &mut Context) ->
         let tab_id = extract_target_tab_id(&spec_obj, context)?;
         require_tab_host_access(&ext, tab_id)?;
         let (key, _, _) = extract_css_spec(&ext, &spec_obj, context)?;
-        ext.host.remove_css_in_tab(tab_id, &ext.id, &key)?;
-        Ok(JsValue::undefined())
+        Ok((tab_id, key))
     });
+    let (tab_id, key) = match prep {
+        Ok(p) => p,
+        Err(err) => return finish_call(context, cb, Err(err)),
+    };
+    if ext.host.is_remote() {
+        let host = std::sync::Arc::clone(&ext.host);
+        let ext_id = ext.id.clone();
+        return finish_async_json_call(context, cb, move || {
+            host.remove_css_in_tab(tab_id, &ext_id, &key).map(|()| None)
+        });
+    }
+    let outcome = ext
+        .host
+        .remove_css_in_tab(tab_id, &ext.id, &key)
+        .map(|()| JsValue::undefined());
     finish_call(context, cb, outcome)
 }
 

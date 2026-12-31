@@ -345,3 +345,72 @@ fn build_chrome_setting(context: &mut Context, default_val: Value) -> JsResult<J
     )?;
     Ok(obj)
 }
+
+/// Builds `chrome.dom` (`openOrClosedShadowRoot`), exposed to both content scripts and extension
+/// pages.
+pub fn build_dom(context: &mut Context) -> JsResult<JsObject> {
+    let obj = native::object(context);
+    native::exports(
+        context,
+        &obj,
+        &[("openOrClosedShadowRoot", 1, dom_open_or_closed_shadow_root)],
+    )?;
+    Ok(obj)
+}
+
+fn dom_open_or_closed_shadow_root(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(el) = arg(args, 0).as_object() else {
+        return Ok(JsValue::null());
+    };
+    let root = el.get(js_string!("shadowRoot"), context)?;
+    if root.is_undefined() {
+        Ok(JsValue::null())
+    } else {
+        Ok(root)
+    }
+}
+
+/// Builds `chrome.fontSettings` (`getFontList`), gated by the `"fontSettings"` manifest
+/// permission.
+pub fn build_font_settings(context: &mut Context) -> JsResult<JsObject> {
+    let obj = native::object(context);
+    native::exports(
+        context,
+        &obj,
+        &[("getFontList", 0, font_settings_get_font_list)],
+    )?;
+    Ok(obj)
+}
+
+fn font_settings_get_font_list(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let ext = current_ext(context)?;
+    let (_, cb) = take_callback(args);
+    let outcome = (|| {
+        ext.require_api(crate::sandbox::ApiPermission::FontSettings)?;
+        let fonts = json!([
+            { "fontId": "Arial", "displayName": "Arial" },
+            { "fontId": "Courier New", "displayName": "Courier New" },
+            { "fontId": "Georgia", "displayName": "Georgia" },
+            { "fontId": "Helvetica", "displayName": "Helvetica" },
+            { "fontId": "Inter", "displayName": "Inter" },
+            { "fontId": "Menlo", "displayName": "Menlo" },
+            { "fontId": "Roboto", "displayName": "Roboto" },
+            { "fontId": "SF Pro", "displayName": "SF Pro" },
+            { "fontId": "Times New Roman", "displayName": "Times New Roman" },
+            { "fontId": "Verdana", "displayName": "Verdana" },
+            { "fontId": "sans-serif", "displayName": "sans-serif" },
+            { "fontId": "serif", "displayName": "serif" },
+            { "fontId": "monospace", "displayName": "monospace" },
+        ]);
+        json_to_js(&fonts, context).map_err(|e| e.to_string())
+    })();
+    finish_call(context, cb, outcome)
+}

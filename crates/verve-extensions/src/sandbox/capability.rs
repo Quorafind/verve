@@ -36,6 +36,7 @@ pub enum ApiPermission {
     Downloads,
     ClipboardRead,
     ClipboardWrite,
+    FontSettings,
     Custom(String),
 }
 
@@ -64,6 +65,7 @@ impl ApiPermission {
             "downloads" => Self::Downloads,
             "clipboardRead" => Self::ClipboardRead,
             "clipboardWrite" => Self::ClipboardWrite,
+            "fontSettings" => Self::FontSettings,
             other => Self::Custom(other.to_owned()),
         }
     }
@@ -92,6 +94,7 @@ impl ApiPermission {
             Self::Downloads => "downloads",
             Self::ClipboardRead => "clipboardRead",
             Self::ClipboardWrite => "clipboardWrite",
+            Self::FontSettings => "fontSettings",
             Self::Custom(name) => name.as_str(),
         }
     }

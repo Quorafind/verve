@@ -1,6 +1,7 @@
 //! 页面线程只负责唤醒。先接收完整的一批事件，再操作可能改变标签顺序的 UI。
 
 use rune::Tx;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use verve_browser::page_guest::TabAction;
 use verve_browser::shell::commands::Mode;
@@ -101,17 +102,29 @@ impl Browser {
     }
 
     fn poll_extensions_memory(&mut self) {
+        static SWEEP_BUSY: AtomicBool = AtomicBool::new(false);
         let now = Instant::now();
         if now < self.ext_memory_due {
             return;
         }
         self.ext_memory_due = now + std::time::Duration::from_secs(5);
-        for cookies in std::iter::once(&self.cookies).chain(self.profiles.values()) {
-            let exts = cookies.extensions();
-            if !exts.is_empty() {
-                let _ = exts.manager().enforce_memory_limits();
-            }
+        let managers: Vec<_> = std::iter::once(&self.cookies)
+            .chain(self.profiles.values())
+            .map(|cookies| cookies.extensions())
+            .filter(|exts| !exts.is_empty())
+            .map(|exts| exts.manager())
+            .collect();
+        if managers.is_empty() || SWEEP_BUSY.swap(true, Ordering::AcqRel) {
+            return;
         }
+        let _ = std::thread::Builder::new()
+            .name("verve-ext-mem-sweep".to_owned())
+            .spawn(move || {
+                for mgr in managers {
+                    let _ = mgr.enforce_memory_limits();
+                }
+                SWEEP_BUSY.store(false, Ordering::Release);
+            });
     }
 
     fn poll_pages(&mut self, tx: &mut Tx) -> PageUpdates {

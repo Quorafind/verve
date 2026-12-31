@@ -420,7 +420,7 @@ fn reader_loop(
                 let _ = thread::Builder::new()
                     .name(format!("ext-rpc-{id}"))
                     .spawn(move || {
-                        let reply = dispatch_worker_rpc(&rpc_state.ext, req);
+                        let reply = dispatch_worker_rpc(&rpc_state.ext, *req);
                         rpc_state.send_frame(&HostFrame::RpcReply { id, reply });
                     });
             }
@@ -689,6 +689,9 @@ fn require_tab_host(ext: &ExtensionContext, tab_id: u64) -> Result<(), String> {
         return Err(format!("Tab {tab_id} has no URL."));
     };
     let parsed = url::Url::parse(raw).map_err(|e| format!("Invalid tab URL: {e}"))?;
+    if parsed.scheme() == "chrome-extension" {
+        return Err("Cannot access a chrome-extension:// URL.".to_owned());
+    }
     ext.require_host(&parsed, Some(tab_id))
 }
 

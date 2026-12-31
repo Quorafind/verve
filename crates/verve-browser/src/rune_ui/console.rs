@@ -1,22 +1,33 @@
-//! 仅用于当前普通窗口的底部本机控制台。输入只交给用户选中的活动页。
+//! 仅用于当前普通窗口的底部本机控制台与检查面板（Console / Storage / Cache / Files）。
+//! 输入只交给用户选中的活动页；缓存/站点清理在后台线程执行，不阻塞 UI。
 
-use rune::{El, Ime, Tx};
 use std::sync::Arc;
-use std::time::Instant;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rune::{ClipboardContent, El, Ime, Tx};
 use verve_browser::{
     address_bar::AddressKeyOutcome,
     diag::{self, DiagEntry, LocalConsole, Verdict},
     page_guest::ConsoleEval,
     shell::{
-        console::{ConsoleState, PANEL_HEIGHT},
+        browsing_data::{Data as ClearData, Source as DataSource, Task as DataTask},
+        console::{ConsoleFilter, ConsoleState, ConsoleTab, FilesSection, StorageSection},
+        console_inspect::{
+            self, CacheSnapshot, FilesSnapshot, PAGE_INSPECT_SCRIPT, PageInspectPayload,
+            StorageSnapshot, format_bytes, parse_page_inspect, remove_storage_key_script,
+        },
         keys::{ConsoleShortcut, KeyInput},
         line::{LineEditor, LineUpdate},
     },
 };
+use verve_extensions::{ExtensionId, StorageAreaKind};
 
 use super::{browser::Browser, events::Clipboard, line};
 
+mod tabs_view;
 mod view;
+
 pub(super) fn panel(s: &Browser) -> Option<El> {
     let height = s.console_height();
     (height > 0.).then(|| view::panel(s, height))
@@ -29,20 +40,44 @@ struct PendingEval {
     eval: ConsoleEval,
 }
 
+struct PendingInspect {
+    tab_id: u64,
+    generation: u64,
+    eval: ConsoleEval,
+}
+
+struct PendingAction {
+    label: &'static str,
+    worker: JoinHandle<Result<&'static str, String>>,
+}
+
 #[derive(Default)]
 pub(super) struct Console {
     profile: Option<u64>,
     log: Option<Arc<LocalConsole>>,
     pending: Vec<PendingEval>,
-    state: ConsoleState,
+    inspect_pending: Option<PendingInspect>,
+    action_pending: Option<PendingAction>,
+    page_inspect: Option<PageInspectPayload>,
+    inspected_tab: Option<(u64, u64, String)>,
+    pub(super) storage: StorageSnapshot,
+    pub(super) cache: CacheSnapshot,
+    pub(super) files: FilesSnapshot,
+    pub(super) state: ConsoleState,
     focused: bool,
     revision: u64,
-    entries: Vec<DiagEntry>,
-    browser_count: usize,
-    page_count: usize,
-    // 相对最新日志的偏移行数。
-    offset: usize,
-    wheel: f32,
+    pub(super) entries: Vec<DiagEntry>,
+    pub(super) browser_count: usize,
+    pub(super) page_count: usize,
+    // 相对最新日志的偏移行数（Console 标签页专用）。
+    pub(super) offset: usize,
+    pub(super) wheel: f32,
+    // Storage / Cache / Files / Preview 的独立顶部滚动偏移。
+    pub(super) storage_scroll: usize,
+    pub(super) cache_scroll: usize,
+    pub(super) files_scroll: usize,
+    pub(super) preview_scroll: usize,
+    pub(super) tab_wheel: f32,
 }
 
 impl Console {
@@ -56,19 +91,23 @@ impl Console {
         }
         // 不复用旧环，也不把修订号归零。A → B → A 后，A 的旧粘贴回调仍然失效。
         let open = self.state.open;
+        let tab = self.state.tab;
+        let expanded = self.state.expanded;
         *self = Self {
             profile: Some(profile),
             revision: self.revision.wrapping_add(1),
             ..Self::default()
         };
         self.state.open = open;
+        self.state.tab = tab;
+        self.state.expanded = expanded;
     }
 
     fn height(&self, window_height: f32, little: bool, fullscreen: bool) -> f32 {
         if !self.state.open || fullscreen || little {
             return 0.;
         }
-        (window_height * 0.45).min(PANEL_HEIGHT)
+        self.state.preferred_height(window_height)
     }
 
     fn snapshot(&mut self) {
@@ -84,12 +123,12 @@ impl Console {
         self.follow();
     }
 
-    fn follow(&mut self) {
+    pub(super) fn follow(&mut self) {
         self.offset = 0;
         self.wheel = 0.;
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.pending.clear();
         if let Some(log) = &self.log {
             log.clear();
@@ -97,9 +136,27 @@ impl Console {
         self.snapshot();
     }
 
+    pub(super) fn reset_tab_scroll(&mut self) {
+        match self.state.tab {
+            ConsoleTab::Console => self.follow(),
+            ConsoleTab::Storage => self.storage_scroll = 0,
+            ConsoleTab::Cache => self.cache_scroll = 0,
+            ConsoleTab::Files => self.files_scroll = 0,
+        }
+        self.tab_wheel = 0.;
+    }
+
     fn wake_for_deadline(&self, tx: &mut Tx) {
-        if let Some(due) = self.pending.iter().map(|p| p.eval.deadline()).min() {
+        let mut earliest = self.pending.iter().map(|p| p.eval.deadline()).min();
+        if let Some(inspect) = &self.inspect_pending {
+            let d = inspect.eval.deadline();
+            earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+        }
+        if let Some(due) = earliest {
             tx.wake_after(due.saturating_duration_since(Instant::now()));
+        }
+        if self.action_pending.is_some() {
+            tx.wake_after(Duration::from_millis(24));
         }
     }
 
@@ -130,6 +187,13 @@ impl Console {
         self.state.reset_history_cursor();
         self.revision = self.revision.wrapping_add(1);
     }
+
+    pub(super) fn filter_count(&self, filter: ConsoleFilter) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| filter.matches(entry))
+            .count()
+    }
 }
 
 impl Browser {
@@ -149,6 +213,7 @@ impl Browser {
         }
         self.console.log = Some(log);
         self.console.snapshot();
+        self.refresh_console_inspector(true);
     }
 
     pub(super) fn console_height(&self) -> f32 {
@@ -169,7 +234,7 @@ impl Browser {
         self.console.revision = self.console.revision.wrapping_add(1);
     }
 
-    fn focus_console(&mut self) {
+    pub(super) fn focus_console(&mut self) {
         self.dismiss_popups();
         self.cancel_switcher();
         self.close_prompt();
@@ -193,12 +258,185 @@ impl Browser {
         self.focus_console();
     }
 
-    fn close_console(&mut self) {
+    pub(super) fn close_console(&mut self) {
         self.console.state.open = false;
         self.console.pending.clear();
+        self.console.inspect_pending = None;
         self.console.entries.clear();
         self.console.log = None;
         self.focus_page();
+    }
+
+    pub(super) fn select_console_tab(&mut self, tab: ConsoleTab) {
+        self.console.state.tab = tab;
+        self.console.reset_tab_scroll();
+        if tab != ConsoleTab::Console {
+            self.refresh_console_inspector(true);
+        }
+    }
+
+    pub(super) fn select_storage_section(&mut self, section: StorageSection) {
+        self.console.state.storage_section = section;
+        self.console.storage_scroll = 0;
+        self.console.tab_wheel = 0.;
+    }
+
+    pub(super) fn select_files_section(&mut self, section: FilesSection) {
+        self.console.state.files_section = section;
+        self.console.files_scroll = 0;
+        self.console.tab_wheel = 0.;
+    }
+
+    pub(super) fn toggle_console_expand(&mut self) {
+        self.console.state.expanded = !self.console.state.expanded;
+    }
+
+    pub(super) fn copy_console_logs(&mut self) {
+        let filter = self.console.state.filter;
+        let mut out = String::new();
+        for entry in self.console.entries.iter().filter(|e| filter.matches(e)) {
+            out.push_str(&format!(
+                "[{}] ({}) tab={} {}\n",
+                entry.verdict.as_str(),
+                entry.kind,
+                entry.tab_id,
+                entry.message
+            ));
+        }
+        if out.is_empty() {
+            self.toast("No console entries to copy");
+            return;
+        }
+        self.pending_clipboard = Some(ClipboardContent::new(out));
+        self.toast("Copied console logs to clipboard");
+    }
+
+    pub(super) fn refresh_console_inspector(&mut self, probe_page: bool) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let tab = self.current();
+        let tab_id = tab.session.id();
+        let generation = tab.session.generation();
+        let url = tab.session.url().to_owned();
+        let title = tab.session.title().to_owned();
+        let is_internal = tab.session.internal_page().is_some();
+        let profile_id = self.workspace.current().profile;
+
+        let tab_changed =
+            self.console.inspected_tab.as_ref() != Some(&(tab_id, generation, url.clone()));
+        if tab_changed {
+            self.console.page_inspect = None;
+            self.console.inspected_tab = Some((tab_id, generation, url.clone()));
+        }
+
+        let page_ref = self.console.page_inspect.as_ref();
+        self.console.storage = console_inspect::collect_storage(&self.cookies, &url, page_ref);
+        self.console.cache = console_inspect::collect_cache(&self.cookies, self.locations.as_ref());
+        let existing_preview = self.console.files.preview.clone();
+        self.console.files = console_inspect::collect_files(
+            &self.cookies,
+            self.locations.as_ref(),
+            profile_id,
+            &url,
+            &title,
+            page_ref,
+            existing_preview,
+        );
+
+        if probe_page && !is_internal {
+            let eval = self
+                .current()
+                .session
+                .eval_console(PAGE_INSPECT_SCRIPT.to_owned(), None);
+            self.console.inspect_pending = Some(PendingInspect {
+                tab_id,
+                generation,
+                eval,
+            });
+        }
+    }
+
+    pub(super) fn remove_console_cookie(&mut self, url: String, name: String) {
+        if console_inspect::remove_cookie(&self.cookies, &url, &name) {
+            self.toast(format!("Removed cookie '{name}'"));
+            self.refresh_console_inspector(false);
+        }
+    }
+
+    pub(super) fn remove_console_storage_key(&mut self, is_session: bool, key: String) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let script = remove_storage_key_script(is_session, &key);
+        let _ = self.current().session.eval_console(script, None);
+        self.toast(format!("Removed key '{key}'"));
+        self.refresh_console_inspector(true);
+    }
+
+    pub(super) fn clear_extension_storage(&mut self, ext_id: ExtensionId) {
+        let mgr = self.cookies.extensions().manager();
+        let storage = mgr.storage();
+        let _ = storage.clear_area(&ext_id, StorageAreaKind::Local);
+        let _ = storage.clear_area(&ext_id, StorageAreaKind::Session);
+        self.toast("Cleared extension local & session storage");
+        self.refresh_console_inspector(false);
+    }
+
+    pub(super) fn clear_console_data(&mut self, data: ClearData) {
+        if self.console.action_pending.is_some() {
+            return;
+        }
+        let profile = self.workspace.current().profile;
+        let source = DataSource {
+            workspace: &self.workspace,
+            locations: self.locations.as_ref(),
+            timeline: self.timeline.as_ref(),
+            cookies: &self.cookies,
+        };
+        let work = DataTask::Clear(data).prepare(profile, &source);
+        let wake = self.wake.clone();
+        let label = match data {
+            ClearData::Cache => "Clear cache",
+            ClearData::Site => "Clear site data",
+            ClearData::History => "Clear history",
+        };
+        let worker = thread::spawn(move || {
+            let result = work();
+            wake();
+            result
+        });
+        self.console.action_pending = Some(PendingAction { label, worker });
+    }
+
+    pub(super) fn compact_console_extensions(&mut self) {
+        let mgr = self.cookies.extensions().manager();
+        let mut compacted = 0usize;
+        for ext in mgr.list() {
+            if ext.enabled && mgr.compact_extension(&ext.id, true).is_ok() {
+                compacted += 1;
+            }
+        }
+        self.toast(format!("Compacted {compacted} extension worker(s)"));
+        self.refresh_console_inspector(false);
+    }
+
+    pub(super) fn suspend_console_extensions(&mut self) {
+        let mgr = self.cookies.extensions().manager();
+        let actions = mgr.suspend_idle_workers(Duration::ZERO);
+        self.toast(format!("Suspended {} MV3 worker(s)", actions.len()));
+        self.refresh_console_inspector(false);
+    }
+
+    pub(super) fn preview_console_extension_file(&mut self, ext_id: ExtensionId, rel_path: String) {
+        let preview = console_inspect::preview_extension_file(&self.cookies, &ext_id, &rel_path);
+        self.console.files.preview = Some(preview);
+        self.console.preview_scroll = 0;
+    }
+
+    pub(super) fn close_console_file_preview(&mut self) {
+        self.console.files.preview = None;
+        self.console.preview_scroll = 0;
     }
 
     pub(super) fn poll_console(&mut self, tx: &mut Tx) -> bool {
@@ -206,18 +444,82 @@ impl Browser {
             self.blur_console();
             self.sync_focus();
         }
+        let mut changed = false;
         self.console.receive(self.workspace.current().profile, tx);
-        if self.console_height() > 0.
-            && self
+        changed |= self.poll_console_inspect(tx);
+        changed |= self.poll_console_action(tx);
+
+        if self.console_height() > 0. {
+            if self.console.state.tab != ConsoleTab::Console && !self.tabs.is_empty() {
+                let tab = self.current();
+                let key = (
+                    tab.session.id(),
+                    tab.session.generation(),
+                    tab.session.url().to_owned(),
+                );
+                if self.console.inspected_tab.as_ref() != Some(&key) {
+                    self.refresh_console_inspector(true);
+                    changed = true;
+                }
+            }
+            if self
                 .console
                 .log
                 .as_ref()
                 .is_some_and(|log| self.console.state.last_seq != log.latest_seq())
+            {
+                self.console.snapshot();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn poll_console_inspect(&mut self, tx: &mut Tx) -> bool {
+        let Some(pending) = self.console.inspect_pending.take() else {
+            return false;
+        };
+        let Some(result) = pending.eval.try_result() else {
+            self.console.inspect_pending = Some(pending);
+            self.console.wake_for_deadline(tx);
+            return false;
+        };
+        let active_matches = self.tabs.get(self.active).is_some_and(|t| {
+            t.session.id() == pending.tab_id && t.session.generation() == pending.generation
+        });
+        if active_matches
+            && let Ok(raw) = result
+            && let Some(payload) = parse_page_inspect(&raw)
         {
-            self.console.snapshot();
+            self.console.page_inspect = Some(payload);
+            self.refresh_console_inspector(false);
             return true;
         }
         false
+    }
+
+    fn poll_console_action(&mut self, tx: &mut Tx) -> bool {
+        let finished = self
+            .console
+            .action_pending
+            .as_ref()
+            .is_some_and(|job| job.worker.is_finished());
+        if !finished {
+            if self.console.action_pending.is_some() {
+                self.console.wake_for_deadline(tx);
+            }
+            return false;
+        }
+        let Some(job) = self.console.action_pending.take() else {
+            return false;
+        };
+        match job.worker.join() {
+            Ok(Ok(msg)) => self.toast(msg),
+            Ok(Err(err)) => self.toast(err),
+            Err(_) => self.toast(format!("{} failed unexpectedly", job.label)),
+        }
+        self.refresh_console_inspector(true);
+        true
     }
 
     // 异步剪贴板回调需同时命中原窗口焦点、文档、Profile 和未变更的输入位置。
@@ -332,7 +634,7 @@ impl Browser {
         c.revision = c.revision.wrapping_add(1);
     }
 
-    fn submit_console(&mut self, raw: &str) {
+    pub(super) fn submit_console(&mut self, raw: &str) {
         let line = raw.trim();
         if line.is_empty() || self.is_little() || !self.window_active || self.tabs.is_empty() {
             return;
@@ -349,57 +651,185 @@ impl Browser {
             self.console.clear();
             return;
         }
-        let session = &self.current().session;
-        let emit =
-            |v, kind: &str, msg: &str| log.emit_repl(v, kind, session.id(), session.url(), msg);
-        let output = |msg: &str| emit(Verdict::Info, "repl_out", msg);
+        let tab_id = self.current().session.id();
+        let tab_url = self.current().session.url().to_owned();
         if let Some(cmd) = line.strip_prefix(':') {
-            emit(Verdict::Info, "repl_in", line);
-            match cmd.trim().to_ascii_lowercase().as_str() {
-                "" | "help" => output(":tabs · :mem · :clear · :help"),
-                "mem" => output(&diag::process_private_mb().map_or_else(
-                    || "Process memory unavailable".to_owned(),
-                    |mb| format!("Private memory {mb:.1} MB"),
-                )),
-                "tabs" => {
-                    let scope = self.model();
-                    for (i, tab) in self
-                        .tabs
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| scope.tab_in_scope(*i))
-                    {
-                        let mark = if i == self.active { "*" } else { "" };
-                        let url = tab.session.url();
-                        output(&format!(
-                            "{mark}tab={} {}",
-                            tab.session.id(),
-                            &url[..url.floor_char_boundary(512)]
-                        ));
-                    }
-                }
-                _ => emit(
-                    Verdict::Page,
-                    "repl_err",
-                    "Unknown local command. Try :help.",
-                ),
-            }
+            log.emit_repl(Verdict::Info, "repl_in", tab_id, &tab_url, line);
+            self.run_console_command(cmd.trim(), &log, tab_id, &tab_url);
         } else {
-            emit(Verdict::Info, "repl_in", &format!("> {line}"));
+            log.emit_repl(
+                Verdict::Info,
+                "repl_in",
+                tab_id,
+                &tab_url,
+                &format!("> {line}"),
+            );
             let pending = PendingEval {
-                tab_id: session.id(),
-                url: session.url().to_owned(),
-                eval: session.eval_console(line.to_owned(), None),
+                tab_id,
+                url: tab_url,
+                eval: self.current().session.eval_console(line.to_owned(), None),
             };
             self.console.pending.push(pending);
         }
         self.console.snapshot();
+    }
+
+    fn run_console_command(&mut self, cmd: &str, log: &LocalConsole, tab_id: u64, tab_url: &str) {
+        let out = |msg: &str| log.emit_repl(Verdict::Info, "repl_out", tab_id, tab_url, msg);
+        match cmd.to_ascii_lowercase().as_str() {
+            "" | "help" => out(
+                ":tabs · :mem · :ext · :storage · :cache · :files · :compact · :clear-cache · :clear · :help",
+            ),
+            "mem" => self.emit_memory_summary(log, tab_id, tab_url),
+            "tabs" => self.emit_tabs_summary(log, tab_id, tab_url),
+            "ext" => self.emit_extension_summary(log, tab_id, tab_url),
+            "storage" => {
+                self.select_console_tab(ConsoleTab::Storage);
+                let st = &self.console.storage;
+                out(&format!(
+                    "Storage ({}) · cookies={} localStorage={} sessionStorage={} extensions={}",
+                    st.origin,
+                    st.cookies.len(),
+                    st.local_storage.len(),
+                    st.session_storage.len(),
+                    st.extensions.len()
+                ));
+            }
+            "cache" => {
+                self.select_console_tab(ConsoleTab::Cache);
+                let ca = &self.console.cache;
+                out(&format!(
+                    "Cache · HTTP {} ({} files) · JS code {} ({} files) · Extensions {}",
+                    format_bytes(ca.http_disk_bytes),
+                    ca.http_disk_files,
+                    format_bytes(ca.code_cache_bytes),
+                    ca.code_cache_files,
+                    ca.extensions.len()
+                ));
+            }
+            "files" => {
+                self.select_console_tab(ConsoleTab::Files);
+                let fi = &self.console.files;
+                out(&format!(
+                    "Files · page assets={} · extension files={} · data paths={}",
+                    fi.page_resources.len(),
+                    fi.extension_files.len(),
+                    fi.browser_paths.len()
+                ));
+            }
+            "compact" => {
+                self.compact_console_extensions();
+                out("Triggered GC compaction for enabled extension workers.");
+            }
+            "clear-cache" => {
+                self.clear_console_data(ClearData::Cache);
+                out("Clearing HTTP and JS code cache in background...");
+            }
+            _ => log.emit_repl(
+                Verdict::Page,
+                "repl_err",
+                tab_id,
+                tab_url,
+                "Unknown local command. Try :help.",
+            ),
+        }
+    }
+
+    fn emit_memory_summary(&self, log: &LocalConsole, tab_id: u64, tab_url: &str) {
+        let proc_mb = diag::process_private_mb().or_else(|| {
+            verve_extensions::sandbox::os::current_process_memory_bytes()
+                .filter(|&b| b > 0)
+                .map(|b| b as f64 / (1024.0 * 1024.0))
+        });
+        let proc_mem = proc_mb.map_or_else(
+            || "Process RAM unavailable".to_owned(),
+            |mb| format!("Process private RAM {mb:.1} MB"),
+        );
+        let ext_bytes: u64 = self
+            .cookies
+            .extensions()
+            .manager()
+            .memory_snapshots()
+            .iter()
+            .map(|s| s.total_bytes)
+            .sum();
+        log.emit_repl(
+            Verdict::Info,
+            "repl_out",
+            tab_id,
+            tab_url,
+            &format!("{proc_mem} · Extensions {}", format_bytes(ext_bytes)),
+        );
+    }
+
+    fn emit_tabs_summary(&self, log: &LocalConsole, tab_id: u64, tab_url: &str) {
+        let scope = self.model();
+        for (i, tab) in self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| scope.tab_in_scope(*i))
+        {
+            let mark = if i == self.active { "*" } else { "" };
+            let url = tab.session.url();
+            log.emit_repl(
+                Verdict::Info,
+                "repl_out",
+                tab_id,
+                tab_url,
+                &format!(
+                    "{mark}tab={} {}",
+                    tab.session.id(),
+                    &url[..url.floor_char_boundary(512)]
+                ),
+            );
+        }
+    }
+
+    fn emit_extension_summary(&self, log: &LocalConsole, tab_id: u64, tab_url: &str) {
+        let mgr = self.cookies.extensions().manager();
+        let list = mgr.list();
+        if list.is_empty() {
+            log.emit_repl(
+                Verdict::Info,
+                "repl_out",
+                tab_id,
+                tab_url,
+                "No Chrome extensions loaded.",
+            );
+            return;
+        }
+        for ext in list {
+            let state = if !ext.enabled {
+                "disabled"
+            } else if ext.worker_suspended {
+                "idle"
+            } else {
+                "active"
+            };
+            log.emit_repl(
+                Verdict::Info,
+                "repl_out",
+                tab_id,
+                tab_url,
+                &format!(
+                    "{} v{} (MV{}) · {} / {} · {}",
+                    ext.name,
+                    ext.version,
+                    ext.manifest_version as u32,
+                    format_bytes(ext.memory_bytes),
+                    format_bytes(ext.memory_limit_bytes),
+                    state
+                ),
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use verve_browser::shell::console::{PANEL_HEIGHT, PANEL_HEIGHT_EXPANDED};
 
     #[test]
     fn uncollected_console_replies_do_not_survive_clear_close_or_profile_switch() {
@@ -458,6 +888,8 @@ mod tests {
         assert_eq!(console.height(800., true, false), 0.);
         assert_eq!(console.height(800., false, false), PANEL_HEIGHT);
         assert_eq!(console.height(400., false, false), 180.);
+        console.state.expanded = true;
+        assert_eq!(console.height(800., false, false), PANEL_HEIGHT_EXPANDED);
         console.state.open = false;
     }
 }

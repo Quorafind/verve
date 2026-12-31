@@ -9,7 +9,9 @@ use verve::boa_engine::heap::HeapObj;
 use verve::boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
 use verve::native::{self, arg, closure, type_error};
 
-use crate::api::bridge::{Capture, WebRequestSubscription, current_ext, js_to_json, with_bridge};
+use crate::api::bridge::{
+    Capture, WebRequestSubscription, current_ext, js_to_json, with_bridge, with_bridge_mut,
+};
 use crate::match_pattern::MatchPatternSet;
 use crate::sandbox::ApiPermission;
 
@@ -102,9 +104,8 @@ fn web_req_add(
         ext.require_api(ApiPermission::WebRequestBlocking)
             .map_err(native::error)?;
     }
-    let listener_index = with_bridge(cx, |bridge| {
-        let mut events = bridge.events.borrow_mut();
-        let list = events.entry(name.0.to_owned()).or_default();
+    let listener_index = with_bridge_mut(cx, |bridge| {
+        let list = bridge.events.entry(name.0.to_owned()).or_default();
         let idx = list.len();
         list.push(HeapObj::from_js_object(callback.clone()));
         idx
@@ -131,9 +132,8 @@ fn web_req_remove(
 ) -> JsResult<JsValue> {
     let ext = current_ext(cx)?;
     if let Some(callback) = arg(args, 0).as_object() {
-        let removed_idx = with_bridge(cx, |bridge| {
-            let mut events = bridge.events.borrow_mut();
-            let list = events.get_mut(name.0)?;
+        let removed_idx = with_bridge_mut(cx, |bridge| {
+            let list = bridge.events.get_mut(name.0)?;
             let pos = list
                 .iter()
                 .position(|h| JsObject::equals(&h.to_js_object(), &callback))?;
@@ -161,7 +161,7 @@ fn web_req_has(
         .as_object()
         .and_then(|cb| {
             with_bridge(cx, |bridge| {
-                bridge.events.borrow().get(name.0).is_some_and(|list| {
+                bridge.events.get(name.0).is_some_and(|list| {
                     list.iter()
                         .any(|h| JsObject::equals(&h.to_js_object(), &cb))
                 })
@@ -180,7 +180,6 @@ fn web_req_has_any(
     let any = with_bridge(cx, |bridge| {
         bridge
             .events
-            .borrow()
             .get(name.0)
             .is_some_and(|list| !list.is_empty())
     })

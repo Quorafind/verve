@@ -136,6 +136,10 @@ pub struct SandboxPolicy {
     pub csp: ExtensionCsp,
     pub quota: ResourceQuota,
     pub os_policy: OsSandboxPolicy,
+    /// When `true` (set inside the OS-sandboxed `--verve-extension` subprocess with no direct
+    /// network socket), outbound `http`/`https` requests fail fast in the JS filter instead of
+    /// hanging inside OS-blocked DNS resolution.
+    pub block_direct_network: bool,
 }
 
 impl SandboxPolicy {
@@ -157,6 +161,7 @@ impl SandboxPolicy {
             csp,
             quota,
             os_policy,
+            block_direct_network: false,
         })
     }
 
@@ -175,6 +180,7 @@ impl SandboxPolicy {
             csp,
             quota: self.quota.clone(),
             os_policy: self.os_policy.clone(),
+            block_direct_network: self.block_direct_network,
         })
     }
 }

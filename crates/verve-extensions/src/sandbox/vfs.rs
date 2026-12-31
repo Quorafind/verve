@@ -166,6 +166,33 @@ impl ExtensionVfs {
         })
     }
 
+    /// Lists up to `limit` files stored inside this extension's confined VFS as sorted
+    /// `(relative_path, byte_size)` pairs (used by DevTools Files inspection).
+    pub fn list_files(&self, limit: usize) -> Vec<(String, u64)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        match &self.backing {
+            Backing::Memory(map) => {
+                for (path, bytes) in map.iter() {
+                    out.push((path.clone(), bytes.len() as u64));
+                }
+            }
+            Backing::Directory(root) => {
+                collect_vfs_dir_files(root, root, limit.saturating_mul(4).max(256), &mut out);
+            }
+            Backing::Remote(_) => {}
+        }
+        out.sort_by(|a, b| {
+            vfs_display_rank(&a.0)
+                .cmp(&vfs_display_rank(&b.0))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        out.truncate(limit);
+        out
+    }
+
     /// Resolves a `chrome-extension://<id>/<path>` URL with MIME typing and
     /// `web_accessible_resources` authorization against `gate`.
     pub fn serve_url(
@@ -273,5 +300,45 @@ fn decode_nibble(b: u8) -> Result<u8, SandboxError> {
         _ => Err(SandboxError::VfsViolation(
             "Invalid percent-encoding hex digit.".to_owned(),
         )),
+    }
+}
+
+fn vfs_display_rank(path: &str) -> u8 {
+    if path == "manifest.json" {
+        0
+    } else if path.starts_with("_locales/") {
+        2
+    } else {
+        1
+    }
+}
+
+fn collect_vfs_dir_files(root: &Path, dir: &Path, limit: usize, out: &mut Vec<(String, u64)>) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for path in children {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_vfs_dir_files(root, &path, limit, out);
+        } else if meta.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+            && let Some(text) = rel.to_str()
+        {
+            out.push((text.replace('\\', "/"), meta.len()));
+        }
     }
 }

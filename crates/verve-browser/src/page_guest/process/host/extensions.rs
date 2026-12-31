@@ -271,9 +271,15 @@ impl HostExtensionBridge {
     }
 
     fn authoritative_sender(&self, ext_id: &ExtensionId, committed_url: &str) -> MessageSender {
-        let origin = Url::parse(committed_url)
-            .ok()
-            .map(|u| u.origin().ascii_serialization());
+        let origin = Url::parse(committed_url).ok().map(|u| {
+            if u.scheme() == "chrome-extension"
+                && let Some(host) = u.host_str()
+            {
+                format!("chrome-extension://{}", host.to_ascii_lowercase())
+            } else {
+                u.origin().ascii_serialization()
+            }
+        });
         MessageSender {
             id: Some(ext_id.as_str().to_owned()),
             tab: Some(TabSnapshot {
@@ -283,6 +289,7 @@ impl HostExtensionBridge {
                 ..Default::default()
             }),
             frame_id: Some(0),
+            document_id: Some(format!("doc-{}-0", self.tab_id)),
             url: Some(committed_url.to_owned()),
             origin,
         }

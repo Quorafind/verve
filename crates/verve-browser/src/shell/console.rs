@@ -4,9 +4,90 @@ use crate::diag::{DiagEntry, Verdict};
 
 /// Default height of the bottom-docked DevTools console panel.
 pub const PANEL_HEIGHT: f32 = 280.;
+/// Comfortable expanded height when inspecting Storage, Cache, or Files tables.
+pub const PANEL_HEIGHT_EXPANDED: f32 = 420.;
 
 /// Maximum number of console commands retained for `Up`/`Down` history recall.
 const MAX_HISTORY: usize = 100;
+
+/// Top-level panels inside the embedded DevTools console drawer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConsoleTab {
+    #[default]
+    Console,
+    Storage,
+    Cache,
+    Files,
+}
+
+impl ConsoleTab {
+    pub const ALL: [Self; 4] = [Self::Console, Self::Storage, Self::Cache, Self::Files];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Console => "Console",
+            Self::Storage => "Storage",
+            Self::Cache => "Cache",
+            Self::Files => "Files",
+        }
+    }
+}
+
+/// Sub-sections inside the DevTools Storage tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StorageSection {
+    #[default]
+    Cookies,
+    LocalStorage,
+    SessionStorage,
+    IndexedDb,
+    Extensions,
+}
+
+impl StorageSection {
+    pub const ALL: [Self; 5] = [
+        Self::Cookies,
+        Self::LocalStorage,
+        Self::SessionStorage,
+        Self::IndexedDb,
+        Self::Extensions,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cookies => "Cookies",
+            Self::LocalStorage => "localStorage",
+            Self::SessionStorage => "sessionStorage",
+            Self::IndexedDb => "IndexedDB",
+            Self::Extensions => "Extensions",
+        }
+    }
+}
+
+/// Sub-sections inside the DevTools Files tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FilesSection {
+    #[default]
+    PageResources,
+    ExtensionFiles,
+    BrowserPaths,
+}
+
+impl FilesSection {
+    pub const ALL: [Self; 3] = [
+        Self::PageResources,
+        Self::ExtensionFiles,
+        Self::BrowserPaths,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PageResources => "Page",
+            Self::ExtensionFiles => "Extensions",
+            Self::BrowserPaths => "Data Paths",
+        }
+    }
+}
 
 /// Filter tabs displayed in the DevTools header bar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,6 +125,10 @@ impl ConsoleFilter {
 #[derive(Clone, Debug, Default)]
 pub struct ConsoleState {
     pub open: bool,
+    pub tab: ConsoleTab,
+    pub storage_section: StorageSection,
+    pub files_section: FilesSection,
+    pub expanded: bool,
     pub filter: ConsoleFilter,
     pub input: UrlEditor,
     history: Vec<String>,
@@ -53,6 +138,16 @@ pub struct ConsoleState {
 }
 
 impl ConsoleState {
+    /// Target drawer height in logical pixels clamped to the window height.
+    pub fn preferred_height(&self, window_height: f32) -> f32 {
+        let target = if self.expanded {
+            PANEL_HEIGHT_EXPANDED
+        } else {
+            PANEL_HEIGHT
+        };
+        let ratio = if self.expanded { 0.62 } else { 0.45 };
+        (window_height * ratio).min(target)
+    }
     pub fn push_history(&mut self, line: &str) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -228,5 +323,22 @@ mod tests {
         assert!(st.history_next());
         assert_eq!(st.input.text(), "draft()");
         assert!(!st.history_next());
+    }
+
+    #[test]
+    fn tabs_sections_and_preferred_height_behave_consistently() {
+        assert_eq!(ConsoleTab::ALL.len(), 4);
+        assert_eq!(ConsoleTab::Storage.label(), "Storage");
+        assert_eq!(ConsoleTab::Cache.label(), "Cache");
+        assert_eq!(ConsoleTab::Files.label(), "Files");
+        assert_eq!(StorageSection::ALL.len(), 5);
+        assert_eq!(FilesSection::ALL.len(), 3);
+
+        let mut st = ConsoleState::default();
+        assert_eq!(st.tab, ConsoleTab::Console);
+        assert_eq!(st.preferred_height(800.), PANEL_HEIGHT);
+        assert_eq!(st.preferred_height(400.), 180.);
+        st.expanded = true;
+        assert_eq!(st.preferred_height(800.), PANEL_HEIGHT_EXPANDED);
     }
 }

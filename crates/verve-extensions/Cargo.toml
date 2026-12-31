@@ -7,7 +7,7 @@ description = "Chrome-compatible browser extension APIs and multi-layer extensio
 publish = false
 
 [dependencies]
-verve = { path = "../verve", default-features = false }
+verve = { path = "../verve", default-features = false, features = ["web-crypto"] }
 boa_engine = { version = "=0.22.0", default-features = false }
 boa_heap = { workspace = true }
 verve-dom = { path = "../verve-dom", default-features = false, optional = true }

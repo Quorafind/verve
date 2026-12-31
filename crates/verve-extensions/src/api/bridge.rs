@@ -1,9 +1,8 @@
 //! GC-traced per-realm extension state (`RealmBridge`), Chrome Event objects, dual
 //! callback/Promise return helpers, `chrome.runtime.lastError`, and JSON/JS value conversion.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -132,6 +131,12 @@ pub trait MessageRouter: Send + Sync {
 
     /// Requests extension reload (`chrome.runtime.reload`).
     fn reload_extension(&self, extension_id: &ExtensionId);
+
+    /// Returns `true` when this router crosses an out-of-process IPC boundary so callers should
+    /// execute `sendMessage` asynchronously without blocking the active JS thread.
+    fn is_remote(&self) -> bool {
+        false
+    }
 }
 
 /// Fallback no-op router for standalone sandbox evaluations without a manager.
@@ -269,17 +274,21 @@ impl ExtensionContext {
 
 /// GC-traced state stored in `context.realm().host_defined()` — automatically per-world and
 /// collected cleanly when a world is discarded.
+///
+/// Mutate `events` and `ports` exclusively via [`with_bridge_mut`] (`Realm::host_defined_mut`),
+/// which invokes Boa's generational GC write barrier (`mark_dirty`) so nursery `HeapObj` edges
+/// inserted into an old-generation realm are traced and forwarded across minor GC cycles.
 #[derive(Trace, JsData)]
 pub struct RealmBridge {
     #[boa_heap(ignore)]
     pub ext: Arc<ExtensionContext>,
     /// Event name (e.g. `"runtime.onMessage"`) -> registered JS listener functions.
-    pub events: RefCell<HashMap<String, Vec<HeapObj>>>,
+    pub events: HashMap<String, Vec<HeapObj>>,
     /// Open `Port` JS objects keyed by `port_id`.
-    pub ports: RefCell<HashMap<u64, HeapObj>>,
+    pub ports: HashMap<u64, HeapObj>,
     /// Current `chrome.runtime.lastError` message (scoped to callback invocations).
     #[boa_heap(ignore)]
-    pub last_error: RefCell<Option<String>>,
+    pub last_error: Option<String>,
 }
 
 impl RealmBridge {
@@ -287,9 +296,9 @@ impl RealmBridge {
     pub fn attach(context: &mut Context, ext: Arc<ExtensionContext>) {
         let bridge = Self {
             ext,
-            events: RefCell::new(HashMap::new()),
-            ports: RefCell::new(HashMap::new()),
-            last_error: RefCell::new(None),
+            events: HashMap::new(),
+            ports: HashMap::new(),
+            last_error: None,
         };
         context.realm().host_defined_mut().insert(bridge);
     }
@@ -305,22 +314,29 @@ pub fn current_ext(context: &Context) -> JsResult<Arc<ExtensionContext>> {
         .ok_or_else(|| type_error("Chrome extension API called outside an extension realm."))
 }
 
-/// Executes a closure with the current realm's [`RealmBridge`].
+/// Executes a closure with read-only access to the current realm's [`RealmBridge`].
 pub fn with_bridge<R>(context: &Context, f: impl FnOnce(&RealmBridge) -> R) -> Option<R> {
     let host = context.realm().host_defined();
     host.get::<RealmBridge>().map(f)
 }
 
+/// Executes a closure with mutable access to the current realm's [`RealmBridge`], triggering
+/// Boa's generational GC write barrier (`Realm::host_defined_mut` -> `mark_dirty`).
+pub fn with_bridge_mut<R>(context: &Context, f: impl FnOnce(&mut RealmBridge) -> R) -> Option<R> {
+    let mut host = context.realm().host_defined_mut();
+    host.get_mut::<RealmBridge>().map(f)
+}
+
 /// Sets or clears `chrome.runtime.lastError` in the active realm.
 pub fn set_last_error(context: &Context, message: Option<String>) {
-    let _ = with_bridge(context, |bridge| {
-        *bridge.last_error.borrow_mut() = message;
+    let _ = with_bridge_mut(context, |bridge| {
+        bridge.last_error = message;
     });
 }
 
 /// Reads `chrome.runtime.lastError` in the active realm.
 pub fn current_last_error(context: &Context) -> Option<String> {
-    with_bridge(context, |bridge| bridge.last_error.borrow().clone()).flatten()
+    with_bridge(context, |bridge| bridge.last_error.clone()).flatten()
 }
 
 /// Builds a Chrome-style Event object (`addListener`, `removeListener`, `hasListener`,
@@ -372,9 +388,8 @@ fn event_add_listener(
     let Some(func) = cb.as_object().filter(|o| o.is_callable()) else {
         return Err(type_error("Event listener must be a function."));
     };
-    let _ = with_bridge(cx, |bridge| {
-        let mut events = bridge.events.borrow_mut();
-        let list = events.entry(name.0.to_owned()).or_default();
+    let _ = with_bridge_mut(cx, |bridge| {
+        let list = bridge.events.entry(name.0.to_owned()).or_default();
         if !list
             .iter()
             .any(|existing| JsObject::equals(&existing.to_js_object(), &func))
@@ -392,8 +407,8 @@ fn event_remove_listener(
     cx: &mut Context,
 ) -> JsResult<JsValue> {
     if let Some(func) = arg(args, 0).as_object() {
-        let _ = with_bridge(cx, |bridge| {
-            if let Some(list) = bridge.events.borrow_mut().get_mut(name.0) {
+        let _ = with_bridge_mut(cx, |bridge| {
+            if let Some(list) = bridge.events.get_mut(name.0) {
                 list.retain(|existing| !JsObject::equals(&existing.to_js_object(), &func));
             }
         });
@@ -411,7 +426,7 @@ fn event_has_listener(
         .as_object()
         .and_then(|func| {
             with_bridge(cx, |bridge| {
-                bridge.events.borrow().get(name.0).is_some_and(|list| {
+                bridge.events.get(name.0).is_some_and(|list| {
                     list.iter()
                         .any(|existing| JsObject::equals(&existing.to_js_object(), &func))
                 })
@@ -430,7 +445,6 @@ fn event_has_any(
     let any = with_bridge(cx, |bridge| {
         bridge
             .events
-            .borrow()
             .get(name.0)
             .is_some_and(|list| !list.is_empty())
     })
@@ -443,7 +457,6 @@ pub fn event_listeners(context: &Context, event_name: &str) -> Vec<JsObject> {
     with_bridge(context, |bridge| {
         bridge
             .events
-            .borrow()
             .get(event_name)
             .map(|list| list.iter().map(HeapObj::to_js_object).collect())
             .unwrap_or_default()
@@ -521,7 +534,6 @@ pub fn dispatch_runtime_message_async(
             ],
             context,
         );
-        let _ = context.run_jobs();
         if sender_slot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -545,8 +557,12 @@ pub fn dispatch_runtime_message_async(
         }
     }
     if !waiting_async {
+        // Unblock the sender BEFORE pumping microtasks queued by the listener (e.g. Dark Reader's
+        // `TabManager.onMessage` queuing `.then(() => chrome.tabs.sendMessage(tabId, ...))`), so
+        // cross-process message round-trips cannot deadlock against the waiting caller.
         deliver_reply(&sender_slot, Ok(Value::Null));
     }
+    let _ = context.run_jobs();
 }
 
 fn deliver_reply(slot: &ReplySlot, res: Result<Value, String>) {
@@ -558,7 +574,6 @@ fn deliver_reply(slot: &ReplySlot, res: Result<Value, String>) {
 /// Resolves an already-settled listener `Promise` immediately (returning `true`), or hooks
 /// `.then(onFulfilled, onRejected)` for a pending `Promise` (returning `false`).
 fn resolve_promise_reply(promise: &JsPromise, slot: &ReplySlot, context: &mut Context) -> bool {
-    let _ = context.run_jobs();
     match promise.state() {
         verve::boa_engine::builtins::promise::PromiseState::Fulfilled(v) => {
             deliver_reply(slot, js_to_json(&v, context).map_err(|e| e.to_string()));
@@ -661,8 +676,8 @@ pub fn make_port_object(context: &mut Context, descriptor: &PortDescriptor) -> J
         0,
         |_, _, pid: &Capture<u64>, cx| {
             let ext = current_ext(cx)?;
-            let _ = with_bridge(cx, |bridge| {
-                bridge.ports.borrow_mut().remove(&pid.0);
+            let _ = with_bridge_mut(cx, |bridge| {
+                bridge.ports.remove(&pid.0);
             });
             let _ = ext
                 .router
@@ -674,46 +689,40 @@ pub fn make_port_object(context: &mut Context, descriptor: &PortDescriptor) -> J
     port.set(js_string!("postMessage"), post, false, context)?;
     port.set(js_string!("disconnect"), disconnect, false, context)?;
 
-    let _ = with_bridge(context, |bridge| {
+    let _ = with_bridge_mut(context, |bridge| {
         bridge
             .ports
-            .borrow_mut()
             .insert(port_id, HeapObj::from_js_object(port.clone()));
     });
     Ok(port)
 }
 
 #[derive(Trace, JsData)]
-struct PortEventListeners(RefCell<Vec<HeapObj>>);
+struct PortEventListeners(Vec<HeapObj>);
 
 fn make_port_event(context: &mut Context) -> JsResult<JsObject> {
     let proto = context.intrinsics().constructors().object().prototype();
-    let ev = JsObject::from_proto_and_data_in(
-        proto,
-        PortEventListeners(RefCell::new(Vec::new())),
-        context.heap_mut(),
-    );
+    let ev =
+        JsObject::from_proto_and_data_in(proto, PortEventListeners(Vec::new()), context.heap_mut());
     let add = function(context, "addListener", 1, |this, args, _| {
         let Some(obj) = this.as_object() else {
             return Err(type_error("Invalid port event target."));
         };
-        let Some(data) = obj.downcast_ref::<PortEventListeners>() else {
+        let Some(mut data) = obj.downcast_mut::<PortEventListeners>() else {
             return Err(type_error("Invalid port event target."));
         };
         let Some(cb) = arg(args, 0).as_object().filter(|o| o.is_callable()) else {
             return Err(type_error("Listener must be a function."));
         };
-        data.0.borrow_mut().push(HeapObj::from_js_object(cb));
+        data.0.push(HeapObj::from_js_object(cb));
         Ok(JsValue::undefined())
     });
     let remove = function(context, "removeListener", 1, |this, args, _| {
         if let Some(obj) = this.as_object()
-            && let Some(data) = obj.downcast_ref::<PortEventListeners>()
+            && let Some(mut data) = obj.downcast_mut::<PortEventListeners>()
             && let Some(cb) = arg(args, 0).as_object()
         {
-            data.0
-                .borrow_mut()
-                .retain(|x| !JsObject::equals(&x.to_js_object(), &cb));
+            data.0.retain(|x| !JsObject::equals(&x.to_js_object(), &cb));
         }
         Ok(JsValue::undefined())
     });
@@ -725,7 +734,6 @@ fn make_port_event(context: &mut Context) -> JsResult<JsObject> {
                 let cb = arg(args, 0).as_object()?;
                 Some(
                     data.0
-                        .borrow()
                         .iter()
                         .any(|x| JsObject::equals(&x.to_js_object(), &cb)),
                 )
@@ -749,11 +757,7 @@ pub fn dispatch_port_packet(context: &mut Context, packet: &PortPacket) {
         }
         PortPacket::Message { port_id, payload } => {
             let port = with_bridge(context, |bridge| {
-                bridge
-                    .ports
-                    .borrow()
-                    .get(port_id)
-                    .map(HeapObj::to_js_object)
+                bridge.ports.get(port_id).map(HeapObj::to_js_object)
             })
             .flatten();
             if let Some(port) = port
@@ -768,12 +772,8 @@ pub fn dispatch_port_packet(context: &mut Context, packet: &PortPacket) {
             }
         }
         PortPacket::Disconnect { port_id } => {
-            let port = with_bridge(context, |bridge| {
-                bridge
-                    .ports
-                    .borrow_mut()
-                    .remove(port_id)
-                    .map(|h| h.to_js_object())
+            let port = with_bridge_mut(context, |bridge| {
+                bridge.ports.remove(port_id).map(|h| h.to_js_object())
             })
             .flatten();
             if let Some(port) = port {
@@ -792,7 +792,7 @@ fn fire_port_event(context: &mut Context, port: &JsObject, field: &str, args: &[
     };
     let listeners: Vec<JsObject> = ev_obj
         .downcast_ref::<PortEventListeners>()
-        .map(|d| d.0.borrow().iter().map(HeapObj::to_js_object).collect())
+        .map(|d| d.0.iter().map(HeapObj::to_js_object).collect())
         .unwrap_or_default();
     for cb in listeners {
         let _ = cb.call(&JsValue::undefined(), args, context);
@@ -827,6 +827,167 @@ pub fn finish_call(
         Ok(val) => Ok(JsPromise::resolve(val, context)?.into()),
         Err(msg) => Ok(JsPromise::reject(native::error(&msg), context)?.into()),
     }
+}
+
+type AsyncOutcome = Result<Option<Value>, String>;
+
+#[derive(Trace)]
+struct AsyncCallState {
+    #[boa_heap(ignore)]
+    rx: Mutex<Option<mpsc::Receiver<AsyncOutcome>>>,
+    #[boa_heap(ignore)]
+    timer_id: Arc<AtomicU32>,
+    cb: Option<HeapObj>,
+    resolve: Option<HeapObj>,
+    reject: Option<HeapObj>,
+}
+
+fn poll_async_call(
+    _: &JsValue,
+    _: &[JsValue],
+    state: &AsyncCallState,
+    cx: &mut Context,
+) -> JsResult<JsValue> {
+    let outcome = {
+        let mut guard = state.rx.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rx) = guard.as_ref() else {
+            return Ok(JsValue::undefined());
+        };
+        match rx.try_recv() {
+            Ok(res) => {
+                *guard = None;
+                res
+            }
+            Err(mpsc::TryRecvError::Empty) => return Ok(JsValue::undefined()),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                *guard = None;
+                Err("Extension IPC worker disconnected.".to_owned())
+            }
+        }
+    };
+    let tid = state.timer_id.swap(0, Ordering::AcqRel);
+    if tid != 0 {
+        verve::clear_timer(cx, tid);
+    }
+    settle_async_outcome(cx, state, outcome);
+    Ok(JsValue::undefined())
+}
+
+fn settle_async_outcome(
+    cx: &mut Context,
+    state: &AsyncCallState,
+    outcome: Result<Option<Value>, String>,
+) {
+    if let Some(cb) = &state.cb {
+        let cb_obj = cb.to_js_object();
+        match outcome {
+            Ok(opt) => {
+                let js = match opt {
+                    Some(v) => json_to_js(&v, cx).unwrap_or_else(|_| JsValue::undefined()),
+                    None => JsValue::undefined(),
+                };
+                set_last_error(cx, None);
+                let _ = cb_obj.call(&JsValue::undefined(), &[js], cx);
+            }
+            Err(msg) => {
+                set_last_error(cx, Some(msg));
+                let _ = cb_obj.call(&JsValue::undefined(), &[], cx);
+                set_last_error(cx, None);
+            }
+        }
+        return;
+    }
+    match outcome {
+        Ok(opt) => {
+            if let Some(resolve) = &state.resolve {
+                let js = match opt {
+                    Some(v) => json_to_js(&v, cx).unwrap_or_else(|_| JsValue::undefined()),
+                    None => JsValue::undefined(),
+                };
+                let _ = resolve
+                    .to_js_object()
+                    .call(&JsValue::undefined(), &[js], cx);
+            }
+        }
+        Err(msg) => {
+            if let Some(reject) = &state.reject {
+                let err = native::error(&msg)
+                    .into_opaque(cx)
+                    .unwrap_or_else(|_| js_text(&msg));
+                let _ = reject
+                    .to_js_object()
+                    .call(&JsValue::undefined(), &[err], cx);
+            }
+        }
+    }
+}
+
+/// Executes a blocking cross-process Chrome API call off the JS isolate thread and settles its
+/// returned `Promise` (or invokes `callback` with `chrome.runtime.lastError`) on the event loop,
+/// preventing bidirectional `sendMessage <-> executeScript` deadlocks across processes.
+pub fn finish_async_json_call(
+    context: &mut Context,
+    callback: Option<JsObject>,
+    work: impl FnOnce() -> Result<Option<Value>, String> + Send + 'static,
+) -> JsResult<JsValue> {
+    let set_interval = context
+        .global_object()
+        .get(js_string!("setInterval"), context)
+        .ok()
+        .and_then(|v| v.as_object())
+        .filter(|o| o.is_callable());
+    let Some(set_interval) = set_interval else {
+        let outcome = work().and_then(|opt| match opt {
+            Some(v) => json_to_js(&v, context).map_err(|e| e.to_string()),
+            None => Ok(JsValue::undefined()),
+        });
+        return finish_call(context, callback, outcome);
+    };
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    let waker = verve::realm_waker(context);
+    let _ = std::thread::Builder::new()
+        .name("verve-ext-async-ipc".to_owned())
+        .spawn(move || {
+            let _ = tx.send(work());
+            waker();
+        });
+
+    let timer_id = Arc::new(AtomicU32::new(0));
+    let (ret_val, cb_obj, resolve_obj, reject_obj) = if let Some(cb) = callback {
+        (
+            JsValue::undefined(),
+            Some(HeapObj::from_js_object(cb)),
+            None,
+            None,
+        )
+    } else {
+        let (promise, resolvers) = JsPromise::new_pending(context);
+        (
+            JsValue::from(promise),
+            None,
+            Some(HeapObj::from_js_object(resolvers.resolve.into())),
+            Some(HeapObj::from_js_object(resolvers.reject.into())),
+        )
+    };
+
+    let state = AsyncCallState {
+        rx: Mutex::new(Some(rx)),
+        timer_id: Arc::clone(&timer_id),
+        cb: cb_obj,
+        resolve: resolve_obj,
+        reject: reject_obj,
+    };
+    let poll_fn = closure(context, "__extAsyncPoll", 0, poll_async_call, state);
+    if let Ok(id_val) = set_interval.call(
+        &JsValue::undefined(),
+        &[poll_fn.into(), JsValue::from(4)],
+        context,
+    ) && let Some(num) = id_val.as_number()
+    {
+        timer_id.store(num as u32, Ordering::Release);
+    }
+    Ok(ret_val)
 }
 
 /// Extracts an optional trailing callback function from `args`.

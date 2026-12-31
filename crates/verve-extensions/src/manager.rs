@@ -33,8 +33,8 @@ use crate::package::{LoadedPackage, PackageFormat, load_package};
 use crate::sandbox::background::{BackgroundEvent, BackgroundIsolate};
 use crate::sandbox::worker_process::ExtensionWorkerProcess;
 use crate::sandbox::{
-    ExtensionSandbox, ExtensionVfs, ResourceQuota, SandboxContextKind, SandboxError,
-    SandboxMetrics, SandboxMetricsSnapshot, SandboxPolicy, ServedResource,
+    ExtensionVfs, ResourceQuota, SandboxContextKind, SandboxError, SandboxMetrics,
+    SandboxMetricsSnapshot, SandboxPolicy, ServedResource,
 };
 use crate::storage::{ExtensionStorage, StorageChangedEvent};
 
@@ -194,9 +194,9 @@ impl BackgroundRuntime {
         }
     }
 
-    pub(crate) fn terminate(&mut self) {
+    pub(crate) fn terminate(&self) {
         match self {
-            Self::InProcess(iso) => iso.terminate(),
+            Self::InProcess(iso) => iso.interrupt_and_stop(),
             Self::OutOfProcess(proc) => proc.terminate(),
         }
     }
@@ -208,7 +208,7 @@ pub(crate) struct ManagedExtension {
     pub(crate) format: PackageFormat,
     pub(crate) enabled: bool,
     pub(crate) context: Arc<ExtensionContext>,
-    pub(crate) background: Option<BackgroundRuntime>,
+    pub(crate) background: Option<Arc<BackgroundRuntime>>,
     pub(crate) memory: ExtensionMemoryState,
 }
 
@@ -470,7 +470,7 @@ impl ExtensionManager {
         &self,
         context: Arc<ExtensionContext>,
         reason: Option<&str>,
-    ) -> Result<BackgroundRuntime, String> {
+    ) -> Result<Arc<BackgroundRuntime>, String> {
         let worker_cfg = self
             .inner
             .worker_executable
@@ -481,11 +481,11 @@ impl ExtensionManager {
             let refs: Vec<&str> = prefix.iter().map(String::as_str).collect();
             let proc = ExtensionWorkerProcess::spawn_with_prefix_args(&exe, &refs, context, reason)
                 .map_err(|e| e.to_string())?;
-            return Ok(BackgroundRuntime::OutOfProcess(proc));
+            return Ok(Arc::new(BackgroundRuntime::OutOfProcess(proc)));
         }
         let iso = BackgroundIsolate::spawn(context, self.inner.transport.clone(), reason)
             .map_err(|e| e.to_string())?;
-        Ok(BackgroundRuntime::InProcess(iso))
+        Ok(Arc::new(BackgroundRuntime::InProcess(iso)))
     }
 
     /// Returns the shared [`DnrEngine`] (can be bridged into Verve's [`verve::browser_net::RequestFilter`]).
@@ -808,7 +808,7 @@ impl ExtensionManager {
                     ext.memory.worker_suspended = false;
                     ext.memory.touch();
                 }
-            } else if let Some(mut bg) = ext.background.take() {
+            } else if let Some(bg) = ext.background.take() {
                 bg.terminate();
                 ext.memory.worker_suspended = true;
                 ext.memory.record_js_heap(0);
@@ -827,7 +827,7 @@ impl ExtensionManager {
         let Some(ext) = map.get_mut(id) else {
             return Err(format!("Unknown extension '{id}'."));
         };
-        if let Some(mut bg) = ext.background.take() {
+        if let Some(bg) = ext.background.take() {
             bg.terminate();
         }
         if ext.enabled && ext.context.manifest.background.is_some() {
@@ -852,7 +852,7 @@ impl ExtensionManager {
         let Some(mut ext) = removed else {
             return Err(format!("Unknown extension '{id}'."));
         };
-        if let Some(mut bg) = ext.background.take() {
+        if let Some(bg) = ext.background.take() {
             bg.terminate();
         }
         self.inner.dnr.unregister_extension(id);
@@ -890,20 +890,22 @@ impl ExtensionManager {
     ) -> Result<Value, SandboxError> {
         self.ensure_background_awake(id)
             .map_err(SandboxError::Terminated)?;
-        let map = self
-            .inner
-            .extensions
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let ext = map
-            .get(id)
-            .ok_or_else(|| SandboxError::Terminated(format!("Unknown extension '{id}'.")))?;
-        let bg = ext.background.as_ref().ok_or_else(|| {
-            SandboxError::Terminated(format!(
-                "Extension '{id}' has no running background isolate."
-            ))
-        })?;
-        let timeout = ext.context.policy.quota.max_turn_duration;
+        let (bg, timeout) = {
+            let map = self
+                .inner
+                .extensions
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let ext = map
+                .get(id)
+                .ok_or_else(|| SandboxError::Terminated(format!("Unknown extension '{id}'.")))?;
+            let bg = ext.background.as_ref().map(Arc::clone).ok_or_else(|| {
+                SandboxError::Terminated(format!(
+                    "Extension '{id}' has no running background isolate."
+                ))
+            })?;
+            (bg, ext.context.policy.quota.max_turn_duration)
+        };
         bg.eval_with_timeout(label, source, timeout)
     }
 
@@ -915,7 +917,7 @@ impl ExtensionManager {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         map.get(id)
-            .and_then(|ext| ext.background.as_ref())
+            .and_then(|ext| ext.background.as_deref())
             .map(BackgroundRuntime::take_events)
             .unwrap_or_default()
     }
@@ -1124,39 +1126,41 @@ impl ExtensionManager {
         payload: Value,
     ) -> Result<Value, String> {
         self.ensure_background_awake(target)?;
-        let map = self
-            .inner
-            .extensions
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let ext = map
-            .get(target)
-            .filter(|e| e.enabled)
-            .ok_or_else(|| format!("Extension '{target}' is not installed or disabled."))?;
-        let sender_ext = sender
-            .id
-            .as_deref()
-            .and_then(|s| ExtensionId::parse(s).ok());
-        let sender_url = sender.url.as_deref().and_then(|u| Url::parse(u).ok());
-        if !ext
-            .context
-            .policy
-            .capabilities
-            .allows_external_sender(sender_url.as_ref(), sender_ext.as_ref())
-        {
-            return Err(format!(
-                "Extension '{target}' does not accept messages from this sender."
-            ));
-        }
-        let max_bytes = ext.context.policy.quota.max_message_bytes;
-        if serde_json::to_vec(&payload).is_ok_and(|v| v.len() > max_bytes) {
-            return Err(format!("Message exceeds {max_bytes} byte sandbox limit."));
-        }
-        let bg = ext.background.as_ref().ok_or_else(|| {
-            format!(
-                "Could not establish connection. Extension '{target}' has no background receiver."
-            )
-        })?;
+        let bg = {
+            let map = self
+                .inner
+                .extensions
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let ext = map
+                .get(target)
+                .filter(|e| e.enabled)
+                .ok_or_else(|| format!("Extension '{target}' is not installed or disabled."))?;
+            let sender_ext = sender
+                .id
+                .as_deref()
+                .and_then(|s| ExtensionId::parse(s).ok());
+            let sender_url = sender.url.as_deref().and_then(|u| Url::parse(u).ok());
+            if !ext
+                .context
+                .policy
+                .capabilities
+                .allows_external_sender(sender_url.as_ref(), sender_ext.as_ref())
+            {
+                return Err(format!(
+                    "Extension '{target}' does not accept messages from this sender."
+                ));
+            }
+            let max_bytes = ext.context.policy.quota.max_message_bytes;
+            if serde_json::to_vec(&payload).is_ok_and(|v| v.len() > max_bytes) {
+                return Err(format!("Message exceeds {max_bytes} byte sandbox limit."));
+            }
+            ext.background.as_ref().map(Arc::clone).ok_or_else(|| {
+                format!(
+                    "Could not establish connection. Extension '{target}' has no background receiver."
+                )
+            })?
+        };
         let request_id = self.inner.next_request_id.fetch_add(1, Ordering::Relaxed) + 1;
         bg.deliver_message(ExtensionMessage {
             request_id,

@@ -11,7 +11,7 @@
 //!   `action.onClicked`, `contextMenus.onClicked`, `webRequest.*`).
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -32,9 +32,9 @@ use crate::ipc::{
     WebRequestDetails,
 };
 use crate::manifest::BackgroundConfig;
-use crate::sandbox::runtime::build_sandboxed_runtime;
 #[cfg(feature = "dom")]
-use crate::sandbox::runtime::{install_vfs_module_source, install_worker_scope_globals};
+use crate::sandbox::runtime::install_vfs_module_source;
+use crate::sandbox::runtime::{build_sandboxed_runtime, install_worker_scope_globals_at};
 use crate::sandbox::{ExtensionSandbox, SandboxError, SandboxMetrics, SandboxPolicy};
 use crate::storage::StorageChangedEvent;
 
@@ -54,6 +54,73 @@ struct BackgroundGuest {
     live_heap_bytes: Arc<AtomicU64>,
 }
 
+fn background_entry_path(manifest: &crate::manifest::Manifest) -> &str {
+    match &manifest.background {
+        Some(BackgroundConfig::ServiceWorker { path, .. }) => path.as_str(),
+        Some(BackgroundConfig::Page { page, .. }) => page.as_str(),
+        Some(BackgroundConfig::Scripts { scripts, .. }) => {
+            scripts.first().map(String::as_str).unwrap_or("")
+        }
+        None => "",
+    }
+}
+
+fn attach_background_console(runtime: &mut Runtime, events: Arc<Mutex<Vec<BackgroundEvent>>>) {
+    runtime.set_console_sink(Some(Box::new(move |level, text, pos| {
+        let level = format!("{level:?}").to_ascii_lowercase();
+        let message = match pos {
+            Some(p) => format!("{text} ({}:{}:{})", p.file, p.line, p.column),
+            None => text.to_owned(),
+        };
+        events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(BackgroundEvent::Console { level, message });
+    })));
+}
+
+#[cfg(feature = "dom")]
+fn install_background_page_dom(
+    runtime: &mut Runtime,
+    ext: &ExtensionContext,
+    events: &Arc<Mutex<Vec<BackgroundEvent>>>,
+) -> Option<verve_dom::Document> {
+    let Some(BackgroundConfig::Page { page, .. }) = &ext.manifest.background else {
+        return None;
+    };
+    let page_url = ext.id.url_for(page);
+    let options = verve_dom::Options {
+        url: page_url.clone(),
+        loader: Some(Box::new(BackgroundVfsLoader {
+            extension_id: ext.id.clone(),
+            vfs: ext.vfs.clone(),
+            capabilities: ext.policy.capabilities.clone(),
+        })),
+        ..Default::default()
+    };
+    match verve_dom::install(runtime, options) {
+        Ok(doc) => {
+            doc.load_html(
+                runtime,
+                &page_url,
+                "<!doctype html><html><head></head><body></body></html>",
+            );
+            install_vfs_module_source(runtime, &ext.id, ext.vfs.clone());
+            install_worker_scope_globals_at(runtime.context(), &ext.id, page);
+            Some(doc)
+        }
+        Err(err) => {
+            events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(BackgroundEvent::Error(format!(
+                    "Failed to install background page DOM: {err}"
+                )));
+            None
+        }
+    }
+}
+
 impl BackgroundGuest {
     fn new(
         ext: Arc<ExtensionContext>,
@@ -61,59 +128,14 @@ impl BackgroundGuest {
         live_heap_bytes: Arc<AtomicU64>,
     ) -> Self {
         let mut runtime = build_sandboxed_runtime(&ext.policy, ext.vfs.clone(), transport);
+        let entry_path = background_entry_path(&ext.manifest);
+        if !entry_path.is_empty() {
+            install_worker_scope_globals_at(runtime.context(), &ext.id, entry_path);
+        }
         let events = Arc::new(Mutex::new(Vec::new()));
-        let sink_events = Arc::clone(&events);
-        runtime.set_console_sink(Some(Box::new(move |level, text, pos| {
-            let level = format!("{level:?}").to_ascii_lowercase();
-            let message = match pos {
-                Some(p) => format!("{text} ({}:{}:{})", p.file, p.line, p.column),
-                None => text.to_owned(),
-            };
-            sink_events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(BackgroundEvent::Console { level, message });
-        })));
-        // MV2 `background.page` (e.g. classic uBlock Origin `background.html`) expects a real DOM
-        // environment (`window`, `document`, `Element`, `DOMParser`, `XMLHttpRequest`, etc.) with
-        // a VFS-backed `chrome-extension://` loader for `fetch()` and `XMLHttpRequest`.
+        attach_background_console(&mut runtime, Arc::clone(&events));
         #[cfg(feature = "dom")]
-        let dom = if let Some(BackgroundConfig::Page { page, .. }) = &ext.manifest.background {
-            let page_url = ext.id.url_for(page);
-            let options = verve_dom::Options {
-                url: page_url.clone(),
-                loader: Some(Box::new(BackgroundVfsLoader {
-                    extension_id: ext.id.clone(),
-                    vfs: ext.vfs.clone(),
-                    capabilities: ext.policy.capabilities.clone(),
-                })),
-                ..Default::default()
-            };
-            match verve_dom::install(&mut runtime, options) {
-                Ok(doc) => {
-                    doc.load_html(
-                        &mut runtime,
-                        &page_url,
-                        "<!doctype html><html><head></head><body></body></html>",
-                    );
-                    // Re-attach VFS ES module loader and relative-fetch resolver after DOM install.
-                    install_vfs_module_source(&mut runtime, &ext.id, ext.vfs.clone());
-                    install_worker_scope_globals(runtime.context(), &ext.id);
-                    Some(doc)
-                }
-                Err(err) => {
-                    events
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(BackgroundEvent::Error(format!(
-                            "Failed to install background page DOM: {err}"
-                        )));
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let dom = install_background_page_dom(&mut runtime, &ext, &events);
         if let Err(err) = install_chrome_api(runtime.context(), Arc::clone(&ext)) {
             events
                 .lock()
@@ -381,7 +403,7 @@ pub struct BackgroundIsolate {
     ext: Arc<ExtensionContext>,
     isolate: Mutex<Isolate<BackgroundGuest>>,
     live_heap_bytes: Arc<AtomicU64>,
-    terminated: bool,
+    terminated: AtomicBool,
 }
 
 impl BackgroundIsolate {
@@ -430,7 +452,7 @@ impl BackgroundIsolate {
             ext,
             isolate: Mutex::new(isolate),
             live_heap_bytes,
-            terminated: false,
+            terminated: AtomicBool::new(false),
         })
     }
 
@@ -438,7 +460,7 @@ impl BackgroundIsolate {
     /// Synchronizes once on the first query if the isolate is still finishing initial boot.
     pub fn heap_live_bytes(&self) -> u64 {
         let cached = self.live_heap_bytes.load(Ordering::Relaxed);
-        if cached > 0 || self.terminated || !self.is_alive() {
+        if cached > 0 || self.terminated.load(Ordering::Acquire) || !self.is_alive() {
             return cached;
         }
         let (tx, rx) = mpsc::sync_channel(1);
@@ -455,7 +477,7 @@ impl BackgroundIsolate {
     /// Forces full GC compaction and allocator pool trimming on the background isolate thread,
     /// returning `(before_heap_bytes, after_heap_bytes)`.
     pub fn compact_memory(&self, aggressive: bool) -> Result<(u64, u64), SandboxError> {
-        if self.terminated || !self.is_alive() {
+        if self.terminated.load(Ordering::Acquire) || !self.is_alive() {
             return Err(SandboxError::Terminated(
                 "Background isolate is not running.".to_owned(),
             ));
@@ -478,7 +500,7 @@ impl BackgroundIsolate {
         source: &str,
         timeout: Duration,
     ) -> Result<Value, SandboxError> {
-        if self.terminated || !self.is_alive() {
+        if self.terminated.load(Ordering::Acquire) || !self.is_alive() {
             return Err(SandboxError::Terminated(
                 "Background isolate is not running.".to_owned(),
             ));
@@ -528,14 +550,14 @@ impl BackgroundIsolate {
         match rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.ext
-                    .metrics
-                    .watchdog_interrupts
-                    .fetch_add(1, Ordering::Relaxed);
-                self.isolate
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .interrupt();
+                let iso = self.isolate.lock().unwrap_or_else(|e| e.into_inner());
+                if iso.busy_for().is_some_and(|d| d >= timeout) {
+                    self.ext
+                        .metrics
+                        .watchdog_interrupts
+                        .fetch_add(1, Ordering::Relaxed);
+                    iso.interrupt();
+                }
                 Err("Extension background message handler timed out.".to_owned())
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -646,6 +668,7 @@ impl BackgroundIsolate {
 
     /// Interrupts and retires the background isolate from a shared reference.
     pub fn interrupt_and_stop(&self) {
+        self.terminated.store(true, Ordering::Release);
         let iso = self.isolate.lock().unwrap_or_else(|e| e.into_inner());
         iso.interrupt();
         iso.retire();
@@ -702,7 +725,7 @@ impl ExtensionSandbox for BackgroundIsolate {
     }
 
     fn is_alive(&self) -> bool {
-        !self.terminated
+        !self.terminated.load(Ordering::Acquire)
             && matches!(
                 self.isolate
                     .lock()
@@ -713,8 +736,7 @@ impl ExtensionSandbox for BackgroundIsolate {
     }
 
     fn terminate(&mut self) {
-        if !self.terminated {
-            self.terminated = true;
+        if !self.terminated.swap(true, Ordering::AcqRel) {
             self.isolate
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

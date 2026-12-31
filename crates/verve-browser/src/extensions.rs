@@ -327,14 +327,18 @@ impl ExtensionHost for BrowserExtensionHost {
     }
 
     fn send_message_to_tab(&self, tab_id: u64, message: ExtensionMessage) -> Result<Value, String> {
-        let dispatch = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .dispatchers
-            .get(&tab_id)
-            .cloned()
-            .ok_or_else(|| format!("Tab {tab_id} has no receiving end."))?;
+        let (push, dispatch) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.push_sinks.get(&tab_id).cloned(),
+                guard.dispatchers.get(&tab_id).cloned(),
+            )
+        };
+        if let Some(sink) = push {
+            sink(HostToRenderer::DeliverMessage(message));
+            return Ok(Value::Null);
+        }
+        let dispatch = dispatch.ok_or_else(|| format!("Tab {tab_id} has no receiving end."))?;
         match dispatch(HostToRenderer::DeliverMessage(message))? {
             RendererReply::MessageReply(res) => res,
             RendererReply::Error(e) => Err(e),

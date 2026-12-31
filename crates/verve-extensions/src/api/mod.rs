@@ -53,6 +53,12 @@ pub fn install_chrome_api(context: &mut Context, ext: Arc<ExtensionContext>) -> 
         context,
     )?;
     chrome.set(js_string!("i18n"), i18n::build(context)?, false, context)?;
+    chrome.set(
+        js_string!("dom"),
+        compat::build_dom(context)?,
+        false,
+        context,
+    )?;
 
     if caps.has_api(&ApiPermission::Storage) {
         chrome.set(
@@ -141,6 +147,14 @@ fn install_privileged_apis(
         chrome.set(
             js_string!("webRequest"),
             web_request::build(context)?,
+            false,
+            context,
+        )?;
+    }
+    if caps.has_api(&ApiPermission::FontSettings) {
+        chrome.set(
+            js_string!("fontSettings"),
+            compat::build_font_settings(context)?,
             false,
             context,
         )?;

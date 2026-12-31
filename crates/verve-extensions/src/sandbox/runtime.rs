@@ -101,12 +101,23 @@ pub(crate) fn install_vfs_module_source(
 
 /// Installs minimal `ServiceWorkerGlobalScope` web globals (`self`, `location`, relative-URL
 /// `fetch()`, and event listener stubs) needed by real MV3 service workers such as uBlock Origin
-/// Lite before any extension script executes.
+/// Lite and Dark Reader before any extension script executes.
 pub(crate) fn install_worker_scope_globals(
     context: &mut Context,
     extension_id: &crate::id::ExtensionId,
 ) {
-    let base_url = extension_id.url_for("");
+    install_worker_scope_globals_at(context, extension_id, "");
+}
+
+/// Same as [`install_worker_scope_globals`], anchored at `entry_path` (e.g.
+/// `"background/index.js"`) so `self.location.href` and relative `fetch("../config/...")` resolve
+/// against the service worker's true directory, matching Chrome MV3.
+pub(crate) fn install_worker_scope_globals_at(
+    context: &mut Context,
+    extension_id: &crate::id::ExtensionId,
+    entry_path: &str,
+) {
+    let base_url = extension_id.url_for(entry_path);
     let escaped = serde_json::to_string(&base_url).unwrap_or_else(|_| "\"\"".to_owned());
     let bootstrap = format!(
         r#"(function(baseUrl) {{
@@ -116,13 +127,12 @@ pub(crate) fn install_worker_scope_globals(
             if (typeof globalThis.ServiceWorkerGlobalScope === 'undefined') {{
                 globalThis.ServiceWorkerGlobalScope = function ServiceWorkerGlobalScope() {{}};
             }}
-            if (typeof globalThis.location === 'undefined') {{
-                try {{
-                    globalThis.location = new URL(baseUrl);
-                }} catch (_) {{}}
-            }}
+            try {{
+                globalThis.location = new URL(baseUrl);
+            }} catch (_) {{}}
             if (typeof globalThis.fetch === 'function') {{
-                const nativeFetch = globalThis.fetch;
+                const nativeFetch = globalThis.__verveNativeFetch || globalThis.fetch;
+                globalThis.__verveNativeFetch = nativeFetch;
                 globalThis.fetch = function(input, init) {{
                     if (typeof input === 'string' && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input)) {{
                         try {{
@@ -219,6 +229,9 @@ impl RequestFilter for ExtensionNetFilter {
     }
 
     fn blocks(&self, url: &Url, _kind: ResourceType) -> bool {
+        if self.policy.block_direct_network && url.scheme() != "chrome-extension" {
+            return true;
+        }
         let own_origin = self.policy.extension_id.origin();
         if !self.policy.capabilities.allows_outbound_url(url) {
             return true;
@@ -284,6 +297,10 @@ impl BrowserNet for ExtensionBrowserNet {
             decide.decide(Decision::Cancel);
             return;
         };
+        if self.policy.block_direct_network && parsed.scheme() != "chrome-extension" {
+            decide.decide(Decision::Cancel);
+            return;
+        }
         let own_origin = self.policy.extension_id.origin();
         if !self.policy.capabilities.allows_outbound_url(&parsed)
             || !self.policy.csp.allows_connect_url(&parsed, &own_origin)

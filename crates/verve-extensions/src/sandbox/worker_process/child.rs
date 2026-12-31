@@ -238,12 +238,13 @@ fn build_worker_context(
 ) -> Result<Arc<ExtensionContext>, String> {
     let manifest_text = serde_json::to_string(&init.manifest_raw).map_err(|e| e.to_string())?;
     let manifest = Manifest::parse(&manifest_text)?;
-    let policy = SandboxPolicy::from_manifest(
+    let mut policy = SandboxPolicy::from_manifest(
         init.extension_id.clone(),
         &manifest,
         SandboxContextKind::BackgroundWorker,
         init.quota.clone(),
     )?;
+    policy.block_direct_network = true;
     let vfs = ExtensionVfs::from_remote(
         init.extension_id.clone(),
         Arc::clone(&bridge) as Arc<dyn RemoteVfsClient>,
@@ -316,7 +317,10 @@ impl ChildBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, tx);
-        if let Err(err) = self.send_frame(&WorkerFrame::Rpc { id, req }) {
+        if let Err(err) = self.send_frame(&WorkerFrame::Rpc {
+            id,
+            req: Box::new(req),
+        }) {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -447,6 +451,10 @@ impl RemoteDnrClient for ChildBridge {
 }
 
 impl MessageRouter for ChildBridge {
+    fn is_remote(&self) -> bool {
+        true
+    }
+
     fn send_runtime_message(
         &self,
         target: &ExtensionId,
@@ -499,6 +507,10 @@ impl MessageRouter for ChildBridge {
 }
 
 impl ExtensionHost for ChildBridge {
+    fn is_remote(&self) -> bool {
+        true
+    }
+
     fn query_tabs(&self, query: &TabQuery) -> Vec<TabSnapshot> {
         match self.call(WorkerToHost::QueryTabs(query.clone())) {
             Ok(WorkerRpcReply::Tabs(t)) => t,

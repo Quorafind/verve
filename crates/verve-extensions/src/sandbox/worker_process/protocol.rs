@@ -89,7 +89,7 @@ pub enum HostToWorkerNotify {
 pub enum WorkerFrame {
     Ready { pid: u32 },
     Reply { id: u64, reply: WorkerCommandReply },
-    Rpc { id: u64, req: WorkerToHost },
+    Rpc { id: u64, req: Box<WorkerToHost> },
 }
 
 /// Replies to [`HostToWorker`] requests.
