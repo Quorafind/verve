@@ -9116,6 +9116,7 @@ dependencies = [
  "naga 29.0.4",
  "pollster 0.4.0",
  "wgpu 29.0.4",
+ "windows",
 ]
 
 [[package]]

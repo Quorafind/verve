@@ -3,6 +3,8 @@
 //! All rendering happens into offscreen textures so each tab isolate can render without owning a
 //! native OS window handle, reading back premultiplied RGBA8 frames once per committed paint.
 
+#[cfg(windows)]
+pub mod dxgi;
 pub mod glsl;
 pub mod surface;
 pub mod webgl;
