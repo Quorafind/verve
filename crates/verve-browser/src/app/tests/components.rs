@@ -41,12 +41,17 @@ fn address_native_paste_uses_event_text_and_requires_focus(cx: &mut TestAppConte
         assert_eq!(input.marked_text_range(w, cx), Some(0..2));
         input.replace_text_in_range(None, "地", w, cx);
     });
-    view.update_in(cx, |b, w, cx| {
-        assert_eq!(b.url_editor.text(), "地.test");
-        b.focus_active_page(w, cx);
+    cx.update(|w, cx| {
+        assert_eq!(view.read(cx).url_editor.text(), "地.test");
+        view.update(cx, |b, cx| b.focus_active_page(w, cx));
+        // 在失焦重绘恢复当前 URL 前投递迟到的粘贴，确保仅靠焦点就能拒绝它。
+        assert!(!focus.is_focused(w));
+        assert!(view.read(cx).url_editor.is_editing());
+        input.paste(ClipboardItem::new_string("ignored".into()), w, cx);
+        assert_eq!(view.read(cx).url_editor.text(), "地.test");
     });
-    cx.update(|w, cx| input.paste(ClipboardItem::new_string("ignored".into()), w, cx));
-    view.read_with(cx, |b, _| assert_eq!(b.url_editor.text(), "地.test"));
+    cx.run_until_parked();
+    view.read_with(cx, |b, _| assert_eq!(b.url_editor.text(), "about:blank"));
 }
 
 #[gpui::test]

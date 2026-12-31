@@ -124,10 +124,46 @@ impl Uploads {
     }
 }
 
+/// 保存宿主核对过的发起源和手势，不将正文或页面地址带入网关状态。
+struct FormNavigation {
+    origin: Option<Url>,
+    target: url::Origin,
+    activated: bool,
+}
+
+impl FormNavigation {
+    fn stamp(&mut self, hop: &mut Hop, url: &Url) {
+        let trustworthy = |url: &Url| match url.host() {
+            _ if url.scheme() == "https" => true,
+            Some(url::Host::Domain(name)) => name == "localhost" || name.ends_with(".localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        // 跨源重定向后即便返回原站也不再恢复发起源。POST 转 GET 后不能沿用 Origin。
+        if url.origin() != self.target {
+            self.origin = None;
+        }
+        hop.headers
+            .retain(|(name, _)| !name.eq_ignore_ascii_case("origin"));
+        if hop.method == "POST" {
+            let origin = self
+                .origin
+                .as_ref()
+                .filter(|from| !trustworthy(from) || trustworthy(url))
+                .map_or_else(|| "null".into(), |from| from.origin().ascii_serialization());
+            hop.headers.push(("Origin".into(), origin));
+        }
+        if self.activated && trustworthy(url) {
+            hop.headers.push(("Sec-Fetch-User".into(), "?1".into()));
+        }
+    }
+}
+
 pub(crate) struct Server {
     tab_id: u64,
     committed_url: String,
-    activated_form: bool,
+    form: Option<FormNavigation>,
     security: FrameSecurityContext,
     on_cross_origin_redirect: Option<Arc<dyn Fn(Url) + Send + Sync>>,
     observed_navigations: Arc<Mutex<HashSet<String>>>,
@@ -180,7 +216,7 @@ impl Server {
         Self {
             tab_id,
             committed_url,
-            activated_form: false,
+            form: None,
             security,
             on_cross_origin_redirect,
             observed_navigations: Arc::new(Mutex::new(observed)),
@@ -196,12 +232,23 @@ impl Server {
         }
     }
 
-    pub(crate) fn activate_form(&mut self) {
-        self.activated_form = true;
+    pub(crate) fn set_form_source(&mut self, source: &verve::browser_net::RequestSource) {
+        let Ok(target) = Url::parse(&self.committed_url) else {
+            return;
+        };
+        let origin = source
+            .origin
+            .as_deref()
+            .and_then(|raw| Url::parse(raw).ok());
+        self.form = Some(FormNavigation {
+            origin,
+            target: target.origin(),
+            activated: source.user_activated,
+        });
     }
 
     pub(crate) fn set_committed_url(&mut self, url: &str) {
-        self.activated_form = false;
+        self.form = None;
         self.committed_url.clear();
         self.committed_url.push_str(url);
         self.security.update_top_level(url);
@@ -284,7 +331,8 @@ impl Server {
                     Some(body) => hop.body = Some(body),
                     None => {}
                 }
-                self.start(service, hop)?;
+                let service = Arc::clone(service);
+                self.start(&service, hop)?;
             }
             Request::Pull(id) => {
                 let remote = self
@@ -342,10 +390,10 @@ impl Server {
         }
     }
 
-    fn start(&self, service: &Arc<NetService>, mut hop: Hop) -> io::Result<()> {
+    fn start(&mut self, service: &Arc<NetService>, mut hop: Hop) -> io::Result<()> {
         let id = hop.id;
-        let reject = |code: &str| {
-            (self.send)(rejected(id, code));
+        let reject = |server: &Self, code: &str| {
+            (server.send)(rejected(id, code));
             Ok(())
         };
         // 1. 普通网页请求 `chrome-extension://` 资源时，在宿主侧按 `web_accessible_resources` 授权并直接返回只读字节。
@@ -355,7 +403,7 @@ impl Server {
             return self.finish_intercept_decision(id, decision);
         }
         let Some(url) = http_url(&hop.url) else {
-            return reject("ERR_INVALID_URL");
+            return reject(self, "ERR_INVALID_URL");
         };
         // 绝不把不可信子进程自报的任意 `MainFrame` 地址写入 `observed_navigations`；
         // 仅当本跳 URL 本身已属于宿主授权的导航链（初始地址或服务端/拦截器重定向目标）时，
@@ -363,11 +411,11 @@ impl Server {
         let authorized_main_frame = hop.resource_type == ResourceType::MainFrame
             && self.has_observed_navigation(url.as_str());
         let Some(route) = preconnect_route(&url, self.proxy.as_ref()) else {
-            return reject("ERR_PROXY_INVALID_CONFIG");
+            return reject(self, "ERR_PROXY_INVALID_CONFIG");
         };
         let (fetch_mode, size) = match self.prepare_hop(&mut hop, &url, authorized_main_frame) {
             Ok(pair) => pair,
-            Err(code) => return reject(code),
+            Err(code) => return reject(self, code),
         };
         // 2. 宿主权威网络拦截：Protection + DNR (Block/Allow/Redirect/ModifyHeaders) + chrome.webRequest。
         let intercept = match intercept_request(
@@ -394,7 +442,7 @@ impl Server {
             .unwrap_or_else(PoisonError::into_inner)
             .register(id, size)?;
         let Some(remote) = remote else {
-            return reject("ENOBUFS");
+            return reject(self, "ENOBUFS");
         };
         let sink = self.build_relay(
             id,
@@ -424,7 +472,7 @@ impl Server {
     }
 
     fn prepare_hop(
-        &self,
+        &mut self,
         hop: &mut Hop,
         url: &Url,
         authorized_main_frame: bool,
@@ -438,9 +486,11 @@ impl Server {
             hop.resource_type,
             &self.security,
         );
-        // 只有宿主核对过手势的顶层表单及其已观测到的重定向链可签发此头。
-        if self.activated_form && authorized_main_frame && !self.security.is_subframe {
-            hop.headers.push(("Sec-Fetch-User".into(), "?1".into()));
+        if authorized_main_frame
+            && !self.security.is_subframe
+            && let Some(form) = &mut self.form
+        {
+            form.stamp(hop, url);
         }
         let size = hop.size().ok_or("ENOBUFS")?;
         if !valid_head(hop) {

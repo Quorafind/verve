@@ -268,7 +268,13 @@ fn a_missing_field_is_named_and_a_form_too_large_is_not_sent() {
         long.starts_with("Too long Too") && long.chars().count() <= 161,
         "{long}"
     );
-    page.run("send.elements[0].value = 'x'.repeat(33 << 20); send.requestSubmit()");
+    // 调试构建中构造并校验 33 MiB 表单可能超出普通脚本的 5 秒预算。
+    page.tab
+        .eval_blocking(
+            "send.elements[0].value = 'x'.repeat(33 << 20); send.requestSubmit()".into(),
+            Duration::from_secs(30),
+        )
+        .expect("submit oversized form");
     assert_eq!(
         notice(&mut page),
         "This form is too large to send. The limit is 32 MB."

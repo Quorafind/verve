@@ -642,8 +642,8 @@ impl Connection {
             config.cookies.clone(),
             Arc::new(move |reply| tx.send(ToPage::Network(reply))),
         );
-        if !is_subframe && load.activated_form() {
-            net.activate_form();
+        if !is_subframe && let Some(source) = load.form_source() {
+            net.set_form_source(source);
         }
         let tx = Arc::clone(self);
         let mut profile = profile::Server::new_with_security(

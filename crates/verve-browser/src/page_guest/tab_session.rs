@@ -1549,8 +1549,8 @@ pub(super) struct Load {
 
 impl Load {
     #[cfg(feature = "renderer-process")]
-    pub(super) fn activated_form(&self) -> bool {
-        self.opening.body.is_some() && self.opening.source.user_activated
+    pub(super) fn form_source(&self) -> Option<&RequestSource> {
+        self.opening.body.as_ref().map(|_| &self.opening.source)
     }
 
     pub(super) fn options(&self, generation: u64) -> IsolateOptions {

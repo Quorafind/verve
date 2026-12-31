@@ -186,7 +186,7 @@ fn server() -> (Server, Receiver<Response>) {
     let server = Server {
         tab_id: 1,
         committed_url: "https://page.example.test/".into(),
-        activated_form: false,
+        form: None,
         security: FrameSecurityContext::top_level("https://page.example.test/"),
         on_cross_origin_redirect: None,
         observed_navigations: Arc::new(Mutex::new(observed)),
@@ -209,7 +209,7 @@ fn server() -> (Server, Receiver<Response>) {
 fn only_an_activated_form_navigation_gets_fetch_user_until_commit() {
     let (mut server, _) = server();
     let url = Url::parse("https://page.example.test/").unwrap();
-    let stamped = |server: &Server, authorized| {
+    let stamped = |server: &mut Server, authorized| {
         let mut hop = get(1, url.as_str());
         hop.resource_type = ResourceType::MainFrame;
         hop.headers.push(("sec-fetch-user".into(), "?1".into()));
@@ -219,12 +219,51 @@ fn only_an_activated_form_navigation_gets_fetch_user_until_commit() {
             .filter(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-user"))
             .count()
     };
-    assert_eq!(stamped(&server, true), 0);
-    server.activate_form();
-    assert_eq!(stamped(&server, false), 0);
-    assert_eq!(stamped(&server, true), 1);
+    assert_eq!(stamped(&mut server, true), 0);
+    server.set_form_source(&verve::browser_net::RequestSource {
+        origin: Some("https://login.example.test".into()),
+        user_activated: true,
+        ..Default::default()
+    });
+    assert_eq!(stamped(&mut server, false), 0);
+    assert_eq!(stamped(&mut server, true), 1);
     server.set_committed_url(url.as_str());
-    assert_eq!(stamped(&server, true), 0);
+    assert_eq!(stamped(&mut server, true), 0);
+}
+
+#[test]
+fn form_origin_is_stamped_for_post_only_and_tainted_by_cross_origin_redirects() {
+    let (mut server, _) = server();
+    let target = "https://page.example.test/";
+    let source = "https://login.example.test";
+    server.set_form_source(&verve::browser_net::RequestSource {
+        origin: Some(source.into()),
+        ..Default::default()
+    });
+    let mut send = |method: &str, raw: &str| {
+        let mut hop = get(1, raw);
+        hop.resource_type = ResourceType::MainFrame;
+        hop.method = method.into();
+        hop.headers
+            .push(("origin".into(), "https://ignored.example".into()));
+        server
+            .prepare_hop(&mut hop, &Url::parse(raw).unwrap(), true)
+            .unwrap();
+        assert!(
+            !hop.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-user"))
+        );
+        hop.headers
+            .into_iter()
+            .filter_map(|(k, v)| k.eq_ignore_ascii_case("origin").then_some(v))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(send("POST", target), [source]);
+    assert_eq!(send("POST", "https://page.example.test/again"), [source]);
+    assert_eq!(send("POST", "https://other.example.test/"), ["null"]);
+    assert_eq!(send("POST", target), ["null"]);
+    assert!(send("GET", target).is_empty());
 }
 
 fn begin(server: &mut Server, listener: &TcpListener, id: u64, credentials: bool) -> TcpStream {

@@ -427,7 +427,11 @@ fn finished_files_open_only_while_they_exist() {
 
 #[test]
 fn desktop_folders_follow_the_users_configuration() {
-    let home = Path::new("/home/u");
+    let home = Path::new(if cfg!(windows) {
+        r"C:\Users\u"
+    } else {
+        "/home/u"
+    });
     let read = |text| disk::xdg_folder(text, home);
     assert_eq!(
         read("XDG_DOWNLOAD_DIR=\"$HOME/下载\"\n"),
@@ -552,8 +556,10 @@ fn after_a_crash_only_flushed_bytes_are_trusted_and_a_busy_part_is_left_alone() 
 
     // 模拟断电：文件里有内容，但没有一个字节确认落盘。
     let part = bench.folder.path().join("a.bin.verve-part");
-    let lost = std::fs::read(&part).unwrap();
+    // Windows 的独占锁也阻止读取。先释放下载句柄，仍用上面保存的停机前日志。
     bench.downloads.shut_down();
+    let lost = std::fs::read(&part).unwrap();
+    assert!(!lost.is_empty());
     let stored = stored.replace("a.bin.verve-part", "b.bin.verve-part");
     std::fs::write(home.path().join("downloads.json"), stored).unwrap();
     std::fs::write(bench.folder.path().join("b.bin.verve-part"), lost).unwrap();
