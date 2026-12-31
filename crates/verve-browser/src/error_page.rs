@@ -110,11 +110,16 @@ pub fn render(url: &str, code: i32, description: &str) -> String {
 /// 渲染子进程异常退出时的恢复页（Sad Tab），保留地址与导航历史并提供单键重启按钮。
 #[cfg(feature = "renderer-process")]
 pub fn render_crashed(url: &str) -> String {
+    let shortcut = crate::shell::components::chord(crate::shell::commands::FEEDBACK_SHORTCUT);
+    let actions = format!(
+        r#"<button autofocus onclick="location.reload()">Reload</button>
+    <p>Before reloading, press <strong>{shortcut}</strong> to copy a feedback report. Nothing is sent.</p>"#
+    );
     render_shell(
         "This tab stopped unexpectedly",
         url,
         "The page's process ended unexpectedly. Reload to start a fresh process while keeping your history.",
-        r#"<button autofocus onclick="location.reload()">Reload</button>"#,
+        &actions,
         "RENDERER_PROCESS_EXITED",
     )
 }
@@ -238,5 +243,11 @@ mod tests {
         assert!(!html.contains("<script>"));
         assert!(html.contains(r#"onclick="location.reload()">Reload</button>"#));
         assert!(html.contains("RENDERER_PROCESS_EXITED"));
+        assert!(html.contains("copy a feedback report. Nothing is sent."));
+        assert!(html.contains(if cfg!(target_os = "macos") {
+            "⇧⌘P"
+        } else {
+            "Ctrl+Shift+P"
+        }));
     }
 }

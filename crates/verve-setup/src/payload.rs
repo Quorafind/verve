@@ -30,7 +30,10 @@ pub struct EmbeddedMeta {
 
 impl EmbeddedMeta {
     pub fn parsed_edition(&self) -> Edition {
-        Edition::parse(&self.edition).unwrap_or(Edition::Gpui)
+        match Edition::standard_for(&self.version) {
+            Edition::Rune => Edition::Rune,
+            Edition::Gpui => Edition::parse(&self.edition).unwrap_or(Edition::Gpui),
+        }
     }
 }
 

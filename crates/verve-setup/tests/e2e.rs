@@ -84,6 +84,37 @@ fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 #[test]
+fn legacy_preview_upgrades_only_with_a_standard_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("upgrade-root");
+    let install = |name: &str, entry: &str| {
+        let archive = dir.path().join(name);
+        fs::write(&archive, build_zip(&[(entry, b"MZ-test")])).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_verve-setup"))
+            .args([
+                "--silent",
+                "--no-launch",
+                "--no-system-integration",
+                "--offline",
+            ])
+            .arg(archive)
+            .arg("--dir")
+            .arg(&target)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let preview = "verve-browser-rune.exe";
+    let standard = "verve-browser-v0.2.4-win32-x64.zip";
+    assert!(install("verve-browser-rune-v0.2.3-win32-x64.zip", preview));
+    assert!(target.join(preview).is_file());
+    assert!(!install(standard, preview));
+    assert!(install(standard, "verve-browser.exe"));
+    assert!(target.join("verve-browser.exe").is_file());
+}
+
+#[test]
 fn offline_zip_install_and_uninstall_roundtrip() {
     let exe = env!("CARGO_BIN_EXE_verve-setup");
     let dir = tempfile::tempdir().expect("tempdir");
@@ -183,10 +214,10 @@ fn online_loopback_release_download_and_sha256_verification() {
     } else {
         "x64"
     };
-    let archive_name = format!("verve-browser-v0.2.1-win32-{arch}.zip");
+    let archive_name = format!("verve-browser-v0.2.4-win32-{arch}.zip");
     let zip_bytes = Arc::new(build_zip(&[(
         "verve-browser.exe",
-        b"MZ-online-verve-0.2.1",
+        b"MZ-online-verve-0.2.4",
     )]));
     let shasums = format!("{} *{archive_name}\n", hex_sha256(&zip_bytes));
 
@@ -194,7 +225,7 @@ fn online_loopback_release_download_and_sha256_verification() {
     listener.set_nonblocking(true).expect("nonblocking");
     let base = format!("http://{}", listener.local_addr().expect("addr"));
     let releases_json = format!(
-        r#"[{{"tag_name":"browser-v0.2.1","draft":false,"prerelease":false,"assets":[
+        r#"[{{"tag_name":"browser-v0.2.4","draft":false,"prerelease":false,"assets":[
             {{"name":"{archive_name}","browser_download_url":"{base}/dl/{archive_name}","size":{}}},
             {{"name":"SHASUMS256.txt","browser_download_url":"{base}/dl/SHASUMS256.txt","size":{}}}
         ]}}]"#,
@@ -240,7 +271,7 @@ fn online_loopback_release_download_and_sha256_verification() {
         );
         assert_eq!(
             fs::read(target.join("verve-browser.exe")).expect("installed browser"),
-            b"MZ-online-verve-0.2.1"
+            b"MZ-online-verve-0.2.4"
         );
     });
 }

@@ -1,6 +1,7 @@
 //! 浏览器进程只持有本次文档的会话、最新可见帧和私有管道。
 //! 收包线程同时负责等待与回收子进程，无轮询、无 UI 线程 wait。
 mod extensions;
+mod feedback;
 mod queue;
 mod receive;
 #[cfg(windows)]
@@ -8,7 +9,7 @@ mod writer;
 
 use std::collections::HashSet;
 use std::io::{self, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,10 +23,11 @@ use super::super::job::{Complete, Job, Reply};
 use super::super::{PageConfig, TabEvent, tab_session::Load};
 use super::frame::ProjectedOverlay;
 use super::wire::{self, BoundedExtBytes, FrameToHost, HostToFrame, Start, ToHost, ToPage};
-use super::{Mode, Observation, ROLE, Settings, frame::Decoder, invalid};
+use super::{Mode, Observation, Settings, frame::Decoder, invalid};
 use crate::extensions::{TabExtensionDispatch, TabPushSink};
 use crate::net::renderer::security::FrameSecurityContext;
 use crate::{cookies::renderer as profile, net::renderer as network};
+use feedback::Source;
 
 type CaptureSender = mpsc::SyncSender<Vec<u8>>;
 
@@ -69,6 +71,7 @@ struct Pipes {
 
 struct Connection {
     stopped: AtomicBool,
+    feedback: feedback::Feedback,
     child: Mutex<Option<Child>>,
     outgoing: queue::Queue,
     incoming: Mutex<Incoming>,
@@ -138,15 +141,19 @@ impl RendererProcess {
             .stack_size(2 * 1024 * 1024)
             .spawn(move || {
                 let guard = Reap(reader);
-                if let Err(error) = guard.0.run(settings, generation, load, config, subframe)
+                if let Err((source, error)) =
+                    guard.0.run(settings, generation, load, config, subframe)
                     && !guard.0.stopped.load(Ordering::Acquire)
                 {
+                    #[cfg(windows)]
+                    guard.0.observe_disconnect(&error);
+                    guard.0.stop_with_failure(Some((source, &error)));
                     eprintln!("verve renderer {id}/{generation} disconnected: {error}");
                 }
             });
         if let Err(error) = result {
+            link.stop_with_failure(Some((Source::ReaderStart, &error)));
             eprintln!("could not start renderer reader: {error}");
-            link.stop();
         }
         process
     }
@@ -159,6 +166,7 @@ impl RendererProcess {
     ) -> Self {
         let link = Arc::new(Connection {
             stopped: AtomicBool::new(false),
+            feedback: feedback::Feedback::default(),
             child: Mutex::default(),
             outgoing: queue::Queue::default(),
             incoming: Mutex::new(Incoming {
@@ -219,7 +227,7 @@ impl RendererProcess {
                 serial
             }
             Err(error) => {
-                self.link.fail(error);
+                self.link.fail(Source::QueueJob, error);
                 0
             }
         }
@@ -417,7 +425,12 @@ struct Reap(Arc<Connection>);
 
 impl Drop for Reap {
     fn drop(&mut self) {
-        self.0.stop();
+        if thread::panicking() {
+            self.0
+                .stop_with_failure(Some((Source::ReaderPanic, &io::ErrorKind::Other.into())));
+        } else {
+            self.0.stop();
+        }
         let child = self
             .0
             .child
@@ -433,12 +446,20 @@ impl Drop for Reap {
 
 impl Connection {
     fn stop(&self) {
+        self.stop_with_failure(None);
+    }
+
+    fn stop_with_failure(&self, failure: Option<(Source, &io::Error)>) {
         {
             // 标记与终止放在同一临界区，避免回收线程抢先取走句柄或重复终止。
             let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.stopped.swap(true, Ordering::AcqRel) {
+            if self.stopped.load(Ordering::Acquire) {
                 return;
             }
+            if let Some((source, error)) = failure {
+                self.remember_failure(source, error, child.as_mut());
+            }
+            self.stopped.store(true, Ordering::Release);
             if let Some(child) = child.as_mut() {
                 // 操作持有的 Child，绝不凭可重用的裸 PID 结束进程。
                 let _ = child.kill();
@@ -452,16 +473,16 @@ impl Connection {
         (self.wake)();
     }
 
-    fn fail(&self, error: io::Error) {
+    fn fail(&self, source: Source, error: io::Error) {
         if !self.stopped.load(Ordering::Acquire) {
+            self.stop_with_failure(Some((source, &error)));
             eprintln!("verve renderer IPC: {error}");
-            self.stop();
         }
     }
 
     fn send(&self, message: ToPage) {
         if let Err(error) = self.outgoing.send(message) {
-            self.fail(error);
+            self.fail(Source::QueueControl, error);
         }
     }
 
@@ -505,13 +526,10 @@ impl Connection {
         let mut child = match super::spare::take(settings) {
             Some(spare) => spare,
             None => verve_page::memory::spawn_renderer(
-                Command::new(&settings.executable)
-                    .arg(ROLE)
+                settings
+                    .renderer_command()
                     .arg(format!("--tab-id={id}"))
-                    .arg(format!("--generation={generation}"))
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit()),
+                    .arg(format!("--generation={generation}")),
             )?,
         };
         let pid = child.id();
@@ -526,6 +544,7 @@ impl Connection {
                 let _ = child.wait();
                 return Ok(None);
             }
+            let _ = self.feedback.pid.set(pid);
             *slot = Some(child);
         }
         Ok(Some(Pipes { pid, input, output }))
@@ -560,13 +579,15 @@ impl Connection {
         load: Load,
         config: PageConfig,
         subframe: Option<SubframeConfig>,
-    ) -> io::Result<()> {
+    ) -> Result<(), (Source, io::Error)> {
         let id = load.tab_id;
         let Some(Pipes {
             pid,
             mut input,
             mut output,
-        }) = self.launch(settings, id, generation)?
+        }) = self
+            .launch(settings, id, generation)
+            .map_err(|e| (Source::Launch, e))?
         else {
             return Ok(());
         };
@@ -683,15 +704,17 @@ impl Connection {
             direct_surfaces,
             remote_frame: remote_frame_ctx,
         };
-        wire::write(&mut input, &ToPage::Start(Box::new(start)))?;
-        match wire::read::<ToHost>(&mut output)? {
+        wire::write(&mut input, &ToPage::Start(Box::new(start)))
+            .map_err(|e| (Source::HandshakeWrite, e))?;
+        match wire::read::<ToHost>(&mut output).map_err(|e| (Source::HandshakeRead, e))? {
             ToHost::Ready {
                 id: tab,
                 generation: gen_id,
                 pid: process,
             } if (tab, gen_id, process) == (id, generation, pid) => {}
-            _ => return Err(invalid("invalid renderer handshake")),
+            _ => return Err((Source::HandshakeRead, invalid("invalid renderer handshake"))),
         }
+        let _ = self.feedback.ready.set(());
         // 子进程已在 Ready 前完成共享内存映射并关闭描述符，宿主立即移除系统命名/临时链接。
         if let Some(shm) = &mut frame_shm {
             shm.unlink();
@@ -704,12 +727,13 @@ impl Connection {
         );
         let tx = Arc::clone(self);
         #[cfg(windows)]
-        writer::start(tx, input)?;
+        writer::start(tx, input).map_err(|e| (Source::WriterStart, e))?;
         #[cfg(not(windows))]
         thread::Builder::new()
             .name(format!("tab-{id}-writer"))
             .stack_size(2 * 1024 * 1024)
-            .spawn(move || tx.write_packets(input))?;
+            .spawn(move || tx.write_packets(input))
+            .map_err(|e| (Source::WriterStart, e))?;
         receive::Inbox::new(
             id,
             pid,
@@ -727,12 +751,15 @@ impl Connection {
             sandbox,
         )
         .read(self, output)
+        .map_err(|e| (Source::Receive, e))
     }
 
     fn write_packets(self: Arc<Self>, mut input: ChildStdin) {
         while let Some(bytes) = self.outgoing.next() {
             if let Err(error) = input.write_all(&bytes) {
-                self.fail(error);
+                #[cfg(windows)]
+                self.observe_disconnect(&error);
+                self.fail(Source::Write, error);
                 break;
             }
         }

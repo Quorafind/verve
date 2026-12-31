@@ -59,13 +59,6 @@ fn main() -> ExitCode {
     let edition = embedded
         .as_ref()
         .map(|p| p.meta.parsed_edition())
-        .or_else(|| {
-            if opts.edition != cli::Edition::Gpui {
-                Some(opts.edition)
-            } else {
-                existing.as_ref().map(|e| e.edition)
-            }
-        })
         .unwrap_or(opts.edition);
 
     if let Some(snap_path) = &opts.snap_path {
@@ -150,6 +143,7 @@ fn build_snapshot_model(
     existing: Option<sys::ExistingInstall>,
 ) -> Model {
     let state = opts.snap_state.as_deref().unwrap_or("ready");
+    let version = opts.version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION"));
     let (screen, expanded, intro_elapsed, work_elapsed) = match state {
         "intro" => (Screen::Ready, false, 0.38, 0.0),
         "options" => (Screen::Ready, true, anim::INTRO_DURATION_SECS, 0.0),
@@ -165,12 +159,9 @@ fn build_snapshot_model(
         ),
         "done" => (
             Screen::Done {
-                version: opts
-                    .version
-                    .clone()
-                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
+                version: version.to_owned(),
                 edition,
-                exe_path: install_dir.join(edition.exe_name()),
+                exe_path: install_dir.join(edition.exe_name(version)),
                 registered_default_browser: true,
             },
             false,

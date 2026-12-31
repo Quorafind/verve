@@ -76,7 +76,7 @@ mod tests {
         browser.focus_address();
         let mut rt = Runtime::new(
             browser,
-            crate::view::window,
+            crate::rune_ui::view::window,
             (900., 360.),
             Env::new(false, 1.),
         );
@@ -104,7 +104,7 @@ mod tests {
 
         let mut rt = Runtime::new(
             last_address_row(360.),
-            crate::view::window,
+            crate::rune_ui::view::window,
             (900., 360.),
             Env::new(false, 1.),
         );
@@ -190,7 +190,12 @@ mod tests {
         for height in [360., 198.] {
             let browser = last_address_row(height);
             let size = browser.window_size;
-            let mut rt = Runtime::new(browser, crate::view::window, size, Env::new(false, 1.));
+            let mut rt = Runtime::new(
+                browser,
+                crate::rune_ui::view::window,
+                size,
+                Env::new(false, 1.),
+            );
             rt.frame(0.);
             rt.update(|b, tx| {
                 assert!(b.shortcut(BrowserShortcut::FocusAddress, tx));
@@ -217,7 +222,7 @@ mod tests {
             );
             let mut rt = Runtime::new(
                 browser,
-                crate::view::window,
+                crate::rune_ui::view::window,
                 (900., height),
                 Env::new(false, 1.),
             );

@@ -125,6 +125,9 @@ fn popovers_fit_small_windows_and_library_has_all_previous_entries() {
         let [_, y, _, height] = menu.docked_bounds(244., (1200., 800.), Dock::Top);
         assert!(y + height < 766.);
         if kind == MenuKind::Library {
+            assert!(menu.entries.iter().any(|entry| {
+                entry.key == "copy-feedback-report" && entry.action == Action::CopyFeedbackReport
+            }));
             for key in [
                 "settings",
                 "archive",

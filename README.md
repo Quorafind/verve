@@ -15,7 +15,7 @@ Verve loads pages, runs JavaScript, lays out text and images, and composites the
 
 Download the `verve-browser-v…` archive for your operating system and architecture (x64 or arm64) from [browser releases](https://github.com/Quorafind/verve/releases?q=browser-v). Extract it, then open `verve-browser.exe` on Windows, open `Verve Browser.app` on macOS, or run `./verve-browser` on Linux. For macOS versions up to 0.2.2, run `./verve-browser` from the extracted archive.
 
-Windows also has online and offline installers. To try Rune on Windows x64, extract `verve-browser-rune-v…-win32-x64.zip` and run `verve-browser-rune.exe`.
+**Browser 0.2.4 opens the Rune interface by default.** The standard archives and both Windows installers (online and offline) include it. Press **F12** (**⌥⌘I** on macOS) to open Verve Console. Select **Elements** to inspect the DOM and computed styles, or use **Network**, **Storage**, **Cache** and **Files** to inspect page resources.
 
 The macOS packages for [Browser 0.2.3](https://github.com/Quorafind/verve/releases/tag/browser-v0.2.3) and [Electron 39.2.0-verve.8](https://github.com/Quorafind/verve/releases/tag/electron-v39.2.0-verve.8) are signed with Developer ID and notarized by Apple. If you downloaded an earlier copy, download the `darwin` archive for your Mac again and verify it against the updated `SHASUMS256.txt`. Files ending in `.bak` are backups from before notarization.
 
@@ -28,14 +28,26 @@ verve-browser --check verve://start --web-fonts --screenshot start.png
 
 To try the engine without installing anything, [edit HTML, CSS, and JavaScript in the playground](https://verve.rs/#sandbox). It runs a WebAssembly build locally in your current browser.
 
-**Browser 0.2.3** uses shared GPU textures on supported Windows devices to composite video and WebGL and WebGPU canvases in top-level pages. It falls back to page tiles when the device or visual effects require it. **Electron 39.2.0-verve.8** fixes a crash that could occur when opening a window on macOS. See the [changelog](CHANGELOG.md).
+### Capture a performance or crash report
+
+Open **F12 → Performance** (**Perf** in narrow panels) to see a snapshot of the active tab. Select **Refresh** to update the numbers without reloading the page, or **Copy report** to copy the report.
+
+When a tab stalls or shows **This tab stopped unexpectedly**, copy its report **before reloading**. Press **Ctrl+Shift+P** (**⇧⌘P** on macOS), choose **Library → Copy Feedback Report**, or search for `>feedback` in the command bar. Paste the report into a text editor and review it before sharing. Verve copies it to the clipboard without uploading it. The report omits URLs, page titles, typed text and console output.
+
+The report shows navigation milestones, input and frame delays, completed phases that took at least 50 ms, and any available renderer exit details. To check a public URL twice in a fresh session, save both reports from standard output. This starts a new visit and cannot recover an earlier tab's state.
+
+```sh
+verve-browser --check https://example.org/ --web-fonts --feedback --repeat-once > feedback.txt
+```
+
+See the [report field guide (Chinese)](docs/browser-feedback.md) and the [changelog](CHANGELOG.md).
 
 ### Chrome extensions in Rune
 
-**Browser 0.2.3** adds support for compatible **Chrome Manifest V2 and V3 extensions** in the [Windows x64 Rune build](https://github.com/Quorafind/verve/releases/download/browser-v0.2.3/verve-browser-rune-v0.2.3-win32-x64.zip). Start Rune with `--load-extension` and the path to an unpacked extension folder, a ZIP archive or a CRX file.
+Start `verve-browser` with `--load-extension` and the path to a compatible **Chrome Manifest V2 or V3 extension**. You can use an unpacked folder, a ZIP archive or a CRX file. For example, in PowerShell from the extracted browser directory, replace `my-extension.zip` with your extension's filename.
 
 ```powershell
-.\verve-browser-rune.exe --load-extension ".\my-extension.zip"
+.\verve-browser.exe --load-extension ".\my-extension.zip"
 ```
 
 Compatibility varies by extension. Tests cover the dynamic theme in [Dark Reader](crates/verve-extensions/tests/darkreader_compat.rs), filtering rules in [uBlock Origin Lite](crates/verve-extensions/tests/ublock_compat.rs) and background startup in [uBlock Origin](crates/verve-extensions/tests/ublock_compat.rs).
@@ -49,9 +61,9 @@ cargo build --locked --release -p verve-browser --bin verve-browser --features j
 ./target/release/verve-browser https://verve.rs
 ```
 
-GPUI is the default frontend. To try Rune, run `cargo browser-rune` for a release build or `cargo browser-window --demo --cpu --snap target/window.png` for an offline window capture. See the [GUI guide](docs/browser-gui.zh-CN.md) for the shared browser controls and window tests.
+Run `cargo browser-window --demo --cpu --snap target/window.png` for an offline Rune window capture. Developers can still build the standalone `verve-browser-rune` target with `cargo browser-rune`. See the [GUI guide](docs/browser-gui.zh-CN.md) for shared browser controls and window tests.
 
-The default desktop build and Rune aliases use [`renderer-process`](docs/renderer-process.zh-CN.md). Each loaded external document runs in a separate process. Ending a page process closes its ordinary tab. The feature isolates crashes and provides no OS permission sandbox. You can still build the in-process version explicitly.
+The default desktop build uses [`renderer-process`](docs/renderer-process.zh-CN.md). Each loaded external document runs in a separate process. If a tab's renderer exits unexpectedly, you can reload the tab and keep its history. You can still build the in-process version explicitly.
 
 ## How Verve renders a page
 
@@ -196,7 +208,7 @@ docs/                      User guides, compatibility matrix, JIT & architecture
 
 ## Browser, desktop app, and CLI benchmarks
 
-> These measurements apply only to the versions shown. Browser 0.2.3 and Electron 39.2.0-verve.8 require separate benchmarks.
+> These measurements apply only to the versions shown. Browser 0.2.4 and Electron 39.2.0-verve.8 require separate benchmarks.
 
 The tables below report **Verve Browser v0.2.0** (per-document `renderer-process` + JIT v2), **Verve Electron** desktop apps, and the **Verve CLI** vs Node.js. See the [browser benchmark guide](scripts/browser-bench/README.md) and [renderer-process measurements](docs/renderer-process-performance.zh-CN.md) for methodology, single-process comparisons, and trade-offs.
 

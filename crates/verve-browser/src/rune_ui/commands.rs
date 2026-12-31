@@ -1,7 +1,7 @@
 //! 命令栏、标题栏、侧栏和全局快捷键统一使用同一组操作。
 use verve_browser::page_guest::Opening;
 use verve_browser::protection::Settings as Rules;
-use verve_browser::shell::commands::{Action, Name, Section};
+use verve_browser::shell::commands::{Action, FEEDBACK_COPIED, Name, Section};
 use verve_browser::shell::journal::CopyKind;
 use verve_browser::shell::navigation::{Navigation, copy_url};
 use verve_browser::url_bar::START_URL;
@@ -82,6 +82,13 @@ impl Browser {
                 } else {
                     "This address can't be copied."
                 });
+            }
+            Action::CopyFeedbackReport => {
+                if let Some(tab) = self.tabs.get(self.active) {
+                    let report = tab.session.feedback_report();
+                    self.pending_clipboard = Some(rune::ClipboardContent::new(report));
+                    self.toast(FEEDBACK_COPIED);
+                }
             }
             Action::Find => self.open_find(),
             Action::FindNext(forward) => self.find_next(forward),
@@ -175,4 +182,20 @@ impl Browser {
             self.focus_page();
         }
     }
+}
+
+#[cfg(all(test, feature = "renderer-process"))]
+#[test]
+fn feedback_copies_the_crash_report_without_reload() {
+    let mut browser = Browser::new(None, false, None).unwrap();
+    browser.open("about:blank".into(), true);
+    browser.renderer_exited(browser.active);
+    browser.command(Action::CopyFeedbackReport);
+    let clipboard = browser.pending_clipboard.take().expect("local report");
+    assert_eq!(
+        clipboard.text().lines().next(),
+        Some("Verve Browser feedback v1")
+    );
+    assert!(clipboard.text().contains("state=renderer_exited"));
+    assert!(browser.current().session.is_crashed());
 }

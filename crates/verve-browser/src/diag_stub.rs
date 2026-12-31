@@ -5,19 +5,9 @@ use std::sync::Arc;
 
 use verve::Level;
 
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase {
-    Idle = 0,
-    JsTimer = 1,
-    JsLoad = 2,
-    Frame = 3,
-    Input = 4,
-    BrowserLayout = 5,
-    BrowserMedia = 6,
-    BrowserSweep = 7,
-    BrowserPublish = 8,
-}
+#[path = "diag_phase.rs"]
+mod phase;
+pub use phase::Phase;
 
 pub struct TabWatch;
 

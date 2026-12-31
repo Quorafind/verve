@@ -78,13 +78,19 @@ pub fn select_release(
         } else if rel.prerelease {
             continue;
         }
-        let archive_name = edition.archive_name(ver, arch);
+        let standard = Edition::standard_for(ver);
+        let selected = if requested_version.is_some() {
+            edition
+        } else {
+            standard
+        };
+        let archive_name = selected.archive_name(ver, arch);
         let Some(asset) = rel
             .assets
             .iter()
             .find(|a| a.name.eq_ignore_ascii_case(&archive_name))
         else {
-            if requested_version.is_some() {
+            if requested_version.is_some() || standard == Edition::Rune {
                 return Err(format!(
                     "release {} does not include asset '{archive_name}'",
                     rel.tag_name
@@ -456,6 +462,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn upgrades_both_editions_without_falling_back_to_preview() {
+        let releases = r#"[
+            {"tag_name":"browser-v0.2.4","draft":false,"prerelease":false,"assets":[
+                {"name":"verve-browser-v0.2.4-win32-x64.zip","browser_download_url":"https://example/standard.zip","size":10}
+            ]},
+            {"tag_name":"browser-v0.2.3","draft":false,"prerelease":false,"assets":[
+                {"name":"verve-browser-rune-v0.2.3-win32-arm64.zip","browser_download_url":"https://example/preview.zip","size":10}
+            ]}
+        ]"#;
+        for edition in [Edition::Gpui, Edition::Rune] {
+            let plan = select_release(releases, edition, "x64", None).unwrap();
+            assert_eq!(plan.archive_name, "verve-browser-v0.2.4-win32-x64.zip");
+            assert!(select_release(releases, edition, "arm64", None).is_err());
+        }
+    }
+
+    #[test]
     fn selects_latest_browser_release_skipping_electron_and_drafts() {
         let payload = r#"[
             {"tag_name":"electron-v39.2.0-verve.6","draft":false,"prerelease":false,"assets":[]},
@@ -476,7 +499,7 @@ mod tests {
             Some("https://example/SHASUMS256.txt")
         );
 
-        let rune = select_release(payload, Edition::Rune, "x64", None).expect("rune plan");
+        let rune = select_release(payload, Edition::Rune, "x64", Some("0.2.1")).expect("rune plan");
         assert_eq!(rune.archive_name, "verve-browser-rune-v0.2.1-win32-x64.zip");
         assert_eq!(rune.archive_url, "https://example/rune.zip");
     }

@@ -86,7 +86,7 @@ fn favorite(s: &Browser, t: Theme, f: &Favorite, index: Option<usize>, width: f3
     let active = index.is_some_and(|i| s.model().sidebar_active(i));
     let name = favorite_label(f);
     let image = if f.url == START_URL {
-        crate::icons::logo(Logo::Mark, t.brand(), 0, 20.)
+        crate::rune_ui::icons::logo(Logo::Mark, t.brand(), 0, 20.)
     } else if let Some(page) = InternalPage::parse(&f.url) {
         let symbol = if page == InternalPage::Flags {
             Icon::Sparkles

@@ -167,6 +167,15 @@ impl Browser {
         true
     }
 
+    /// macOS 通过系统事件交付链接。与命令行的 --external 共用校验，
+    /// 避免把非网页地址当成搜索词、内部路由或启动参数。
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn open_system_url(&mut self, raw: &str, _: &mut Tx) {
+        if let Some(url) = verve_browser::shell::inbox::external_url(raw) {
+            self.open_little(url);
+        }
+    }
+
     pub(super) fn open_little(&mut self, url: String) {
         // 收件箱一次可交付多个链接。即使等待期间切换账号，也不能重读当前 Cookie。
         let request = self.little_request(url);
@@ -446,6 +455,42 @@ pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
 mod tests {
     use super::*;
     use verve_dom::CookieBackend;
+
+    #[test]
+    fn system_url_events_only_enqueue_valid_web_links_in_order() {
+        let mut browser = Browser::new(None, false, None).unwrap();
+        let mut tx = Tx::default();
+        // 模拟上一个小窗还在创建，检查待处理请求，不实际创建原生窗口。
+        let (_send, result) = mpsc::channel();
+        browser.little.pending = Some(Pending {
+            result,
+            window: None,
+            transfer: None,
+        });
+        for raw in [
+            "--control",
+            "search words",
+            "file:///local",
+            "verve://start",
+            "https://user@example.org/",
+            "https://example.org/\n",
+        ] {
+            browser.open_system_url(raw, &mut tx);
+        }
+        assert!(browser.little.queue.is_empty());
+        browser.open_system_url("https://EXAMPLE.org", &mut tx);
+        browser.open_system_url("http://example.org/path?q=1#here", &mut tx);
+        let urls: Vec<_> = browser
+            .little
+            .queue
+            .iter()
+            .map(|r| r.url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            ["https://example.org/", "http://example.org/path?q=1#here"]
+        );
+    }
 
     #[test]
     fn batch_keeps_the_original_profile_and_cookie_jar_in_order_after_failure() {

@@ -1,4 +1,4 @@
-//! 仅用于当前普通窗口的底部本机控制台与检查面板（Console / Storage / Cache / Files）。
+//! 普通窗口内的本机控制台、页面检查和性能快照。
 //! 输入只交给用户选中的活动页；缓存/站点清理在后台线程执行，不阻塞 UI。
 
 use std::sync::Arc;
@@ -31,6 +31,7 @@ use verve_extensions::{ExtensionId, StorageAreaKind};
 use super::{browser::Browser, events::Clipboard, line};
 
 mod inspect_view;
+mod performance;
 mod tabs_view;
 mod view;
 
@@ -78,6 +79,7 @@ pub(super) struct Console {
     action_pending: Option<PendingAction>,
     page_inspect: Option<PageInspectPayload>,
     inspected_tab: Option<(u64, u64, String)>,
+    performance: Option<performance::Snapshot>,
     pub(super) storage: StorageSnapshot,
     pub(super) cache: CacheSnapshot,
     pub(super) files: FilesSnapshot,
@@ -206,6 +208,7 @@ impl Console {
                 self.styles_scroll = 0;
             }
             ConsoleTab::Network => self.network_scroll = 0,
+            ConsoleTab::Performance => {} // 刷新快照时同时重置滚动位置。
             ConsoleTab::Storage => self.storage_scroll = 0,
             ConsoleTab::Cache => self.cache_scroll = 0,
             ConsoleTab::Files => self.files_scroll = 0,
@@ -280,7 +283,7 @@ impl Browser {
         }
         self.console.log = Some(log);
         self.console.snapshot();
-        self.refresh_console_inspector(true);
+        self.select_console_tab(self.console.state.tab);
     }
 
     pub(super) fn console_visible(&self) -> bool {
@@ -308,7 +311,9 @@ impl Browser {
     }
 
     pub(super) fn console_focused(&self) -> bool {
-        self.console.focused && self.console_visible()
+        self.console.focused
+            && self.console.state.tab != ConsoleTab::Performance
+            && self.console_visible()
     }
 
     pub(super) fn blur_console(&mut self) {
@@ -345,6 +350,7 @@ impl Browser {
         self.console.state.open = false;
         self.console.pending.clear();
         self.console.inspect_pending = None;
+        self.console.performance = None;
         self.console.entries.clear();
         self.console.log = None;
         self.focus_page();
@@ -353,8 +359,15 @@ impl Browser {
     pub(super) fn select_console_tab(&mut self, tab: ConsoleTab) {
         self.console.state.tab = tab;
         self.console.reset_tab_scroll();
-        if tab != ConsoleTab::Console {
-            self.refresh_console_inspector(true);
+        self.console.performance = None;
+        match tab {
+            ConsoleTab::Console => {}
+            ConsoleTab::Performance => {
+                // 性能面板只读取宿主记录，不能再向可能卡住的页面发送检查脚本。
+                self.console.inspect_pending = None;
+                self.refresh_performance();
+            }
+            _ => self.refresh_console_inspector(true),
         }
     }
 
@@ -532,7 +545,7 @@ impl Browser {
     }
 
     pub(super) fn refresh_console_inspector(&mut self, probe_page: bool) {
-        if self.tabs.is_empty() {
+        if self.tabs.is_empty() || self.console.state.tab == ConsoleTab::Performance {
             return;
         }
         let tab = self.current();
@@ -670,6 +683,9 @@ impl Browser {
         changed |= self.poll_console_action(tx);
 
         if self.console_visible() {
+            if self.console.state.tab == ConsoleTab::Performance {
+                return self.sync_performance() || changed;
+            }
             if self.console.state.tab != ConsoleTab::Console && !self.tabs.is_empty() {
                 let tab = self.current();
                 let key = (
@@ -911,7 +927,7 @@ impl Browser {
         };
         match head.as_str() {
             "" | "help" => out(
-                ":dock <left|bottom|top|right> · :dom · :net · :storage · :cache · :files · :ext · :mem · :tabs · :find <text> · :compact · :clear-cache · :clear",
+                ":dock <left|bottom|top|right> · :dom · :net · :perf · :storage · :cache · :files · :ext · :mem · :tabs · :find <text> · :compact · :clear-cache · :clear",
             ),
             "dock" => {
                 if let Some(dock) = ConsoleDock::parse(arg) {
@@ -933,6 +949,7 @@ impl Browser {
             "dom" | "elements" | "net" | "network" | "storage" | "cache" | "files" => {
                 self.switch_tab_from_command(&head, log, tab_id, tab_url);
             }
+            "perf" | "performance" => self.select_console_tab(ConsoleTab::Performance),
             "mem" => self.emit_memory_summary(log, tab_id, tab_url),
             "tabs" => self.emit_tabs_summary(log, tab_id, tab_url),
             "ext" => self.emit_extension_summary(log, tab_id, tab_url),

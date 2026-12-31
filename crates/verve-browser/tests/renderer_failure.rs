@@ -44,7 +44,15 @@ fn failed_start_never_runs_untrusted_document_in_browser_or_restarts() {
     assert!(!tab.is_loading());
     assert!(tab.renderer_pid().is_none());
     assert!(tab.poll().1.is_empty());
+    let failure = tab.feedback_report();
+    assert!(failure.contains("state=renderer_exited"), "{failure}");
+    assert!(failure.contains("ipc_phase=launch"), "{failure}");
+    assert!(!failure.contains("missing-renderer"));
+    assert!(!failure.contains("should never run"));
+    tab.show_crashed_page();
+    assert_eq!(tab.feedback_report(), failure);
     tab.navigate(START_URL.into(), false);
+    assert!(!tab.feedback_report().contains("state=renderer_exited"));
     assert!(tab.renderer_pid().is_none());
     assert_eq!(
         tab.eval_blocking("document.URL".into(), Duration::from_secs(3))

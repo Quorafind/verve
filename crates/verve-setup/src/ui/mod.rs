@@ -67,7 +67,7 @@ mod win_gui {
     };
 
     use crate::anim::BrandAnimator;
-    use crate::cli::{Edition, Lang};
+    use crate::cli::Lang;
     use crate::install::{self, InstallConfig, InstallResult, Progress};
     use crate::theme::{Palette, Strings};
     use crate::ui::canvas::{self, FontKind, TextAlign, TextDraw};
@@ -330,14 +330,6 @@ mod win_gui {
                 ControlId::ToggleOptions => {
                     self.model.options_expanded = !self.model.options_expanded;
                     self.resize_for_model();
-                }
-                ControlId::EditionGpui => {
-                    self.model.edition = Edition::Gpui;
-                    self.invalidate();
-                }
-                ControlId::EditionRune => {
-                    self.model.edition = Edition::Rune;
-                    self.invalidate();
                 }
                 ControlId::BrowseDir => {
                     if let Some(dir) = sys::browse_for_folder(self.hwnd) {

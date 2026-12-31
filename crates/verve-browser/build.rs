@@ -13,6 +13,8 @@ fn main() {
         println!("cargo:rerun-if-changed=build/window_imports.rs");
         #[cfg(feature = "rune")]
         println!("cargo:rustc-link-arg-bin=verve-browser-rune=/STACK:8388608");
+        #[cfg(all(feature = "rune", feature = "gpui"))]
+        println!("cargo:rustc-link-arg-bin=verve-browser=/STACK:8388608");
         #[cfg(all(feature = "renderer-process", feature = "gpui"))]
         window_imports::delay_window_imports("verve-browser");
         #[cfg(all(feature = "renderer-process", feature = "rune"))]

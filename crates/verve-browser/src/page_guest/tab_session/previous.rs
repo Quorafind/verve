@@ -17,6 +17,7 @@ use crate::url_bar::START_URL;
 /// 已从标签上取下、仍在后台存活的文档。
 pub(super) struct Previous {
     renderer: Renderer,
+    feedback: super::feedback::Feedback,
     /// 隐藏时用的可见性序号。页面会忽略更小的序号，恢复显示必须接着往后数。
     epoch: u64,
     generation: u64,
@@ -58,8 +59,10 @@ impl TabSession {
             visible: false,
             epoch: self.freeze.epoch,
         });
+        self.feedback.pause();
         self.previous = Some(Previous {
             renderer,
+            feedback: std::mem::take(&mut self.feedback),
             epoch: self.freeze.epoch,
             generation: self.generation,
             history: self.history.clone(),
@@ -89,6 +92,7 @@ impl TabSession {
         self.reset_document();
         self.loading = false;
         if let Some(previous) = previous {
+            self.feedback = previous.feedback;
             self.generation = previous.generation;
             self.history = previous.history;
             self.visit = previous.visit;

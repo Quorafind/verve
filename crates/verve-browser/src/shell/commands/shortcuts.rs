@@ -100,6 +100,14 @@ impl KeyInput<'_> {
     /// 在工作区及开发者工具的保留键之后处理全屏和侧栏。
     pub fn window_shortcut(self, fullscreen: bool) -> Option<BrowserShortcut> {
         use BrowserShortcut::*;
+        // 主窗口和轻量窗口都能复制。长按时不反复覆盖剪贴板。
+        if self.accel() && self.shift && !self.alt && self.key.eq_ignore_ascii_case("p") {
+            return Some(if self.held {
+                Consume
+            } else {
+                Command(Action::CopyFeedbackReport)
+            });
+        }
         if self.accel()
             && !self.alt
             && !self.shift

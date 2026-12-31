@@ -34,6 +34,7 @@ pub struct Menu {
     pub items: &'static [Item],
 }
 
+use super::commands::{FEEDBACK_LABEL, FEEDBACK_SHORTCUT};
 use Item::{Press, Separator};
 
 pub const MENUS: &[Menu] = &[
@@ -75,6 +76,7 @@ pub const MENUS: &[Menu] = &[
             Press("Select All", "Ctrl+A"),
             Separator,
             Press("Copy Page URL", "Ctrl+Shift+C"),
+            Press(FEEDBACK_LABEL, FEEDBACK_SHORTCUT),
             Separator,
             Press("Find in Page…", "Ctrl+F"),
             Press("Find Next", "Ctrl+G"),

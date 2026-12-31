@@ -176,7 +176,7 @@ fn folder(s: &Browser, t: Theme, i: usize, count: usize) -> El {
 
 pub(super) fn site_symbol(url: &str, title: &str, dark: bool, size: f32) -> El {
     let (letter, color) = match site_badge(url, title, dark) {
-        SiteBadge::Artwork(index) => return crate::icons::quick_link(index, size),
+        SiteBadge::Artwork(index) => return crate::rune_ui::icons::quick_link(index, size),
         SiteBadge::Letter(letter, color) => (letter, color),
     };
     el().size(size, size)
@@ -296,7 +296,12 @@ pub(super) fn leading(s: &Browser, t: Theme, i: usize, selected: bool, allow_res
     } else if session.is_loading() {
         Icon::Clock
     } else if session.url() == START_URL {
-        return crate::icons::logo(verve_browser::shell::brand::Logo::Mark, t.brand(), 0, 16.);
+        return crate::rune_ui::icons::logo(
+            verve_browser::shell::brand::Logo::Mark,
+            t.brand(),
+            0,
+            16.,
+        );
     } else if session.url().starts_with("https://") || session.url().starts_with("http://") {
         return site_symbol(session.url(), session.title(), s.dark.get(), 16.);
     } else if session.is_discarded() || session.is_frozen() {

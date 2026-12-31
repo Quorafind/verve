@@ -1,6 +1,5 @@
-//! 可选 Rune 宿主。只通过 verve_browser 的公共接口使用壳层与页面会话。
+//! 标准浏览器与独立开发入口共用的 Rune 窗口。
 #![forbid(unsafe_code)]
-#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod address;
 mod appearance;
@@ -56,8 +55,8 @@ use verve_browser::{locations, workspace};
 use browser::Browser;
 
 const SIZE: (f32, f32) = (1200., 800.);
-const HELP: &str = "Verve Browser · Rune (experimental)
-Usage: verve-browser-rune [URL | --demo] [--dark] [--cpu] [Rune options]
+pub(super) const HELP: &str = "Verve Browser · Rune
+Usage: verve-browser [URL ... | --demo] [--dark] [--cpu] [Rune options]
 
   --demo            Open the built-in offline interaction sample
   --in-memory       Start a temporary workspace
@@ -74,8 +73,8 @@ Usage: verve-browser-rune [URL | --demo] [--dark] [--cpu] [Rune options]
   --help, -h        Show this help
   --version, -V     Print the version
 
-Example: verve-browser-rune --demo --cpu --snap garden.png
-Interactive windows use a separate Rune profile. Demo and tooling runs default to memory.";
+Example: verve-browser --demo --cpu --snap garden.png
+Demo and tooling runs default to memory.";
 
 #[derive(Default)]
 struct Options {
@@ -98,6 +97,8 @@ impl Options {
             match arg.as_str() {
                 "--cpu" => options.cpu = true,
                 "--dark" => options.dark = true,
+                // 标准入口在启动任何辅助线程之前已处理该开关。
+                "--jitless" if !super::RUNE_PREVIEW => {}
                 "--demo" => {
                     options.demo = true;
                     options.launch.urls.push(demo_url());
@@ -126,7 +127,7 @@ impl Options {
                     }
                 },
             }
-            if options.launch.urls.len() > 1 {
+            if options.demo && options.launch.urls.len() > 1 {
                 return Err("Please specify one startup URL or --demo.".to_owned());
             }
         }
@@ -165,7 +166,12 @@ impl Options {
         // 日常截屏、脚本和演示不读写交互窗口的会话。
         self.launch
             .data_root(self.demo || !self.rune.is_empty(), || {
-                workspace::default_data_dir().map(|dir| dir.with_file_name("Browser-Rune"))
+                let dir = workspace::default_data_dir()?;
+                Some(if super::RUNE_PREVIEW {
+                    dir.with_file_name("Browser-Rune")
+                } else {
+                    dir
+                })
             })
     }
 
@@ -226,7 +232,8 @@ fn run() -> Result<(), String> {
         Err(e) if options.launch.data_dir.is_some() => return Err(e.to_string()),
         Err(_) => None,
     };
-    let url = options.launch.urls.pop();
+    let mut urls = options.launch.urls.into_iter();
+    let url = urls.next();
     let mut browser = if options.launch.little {
         let url = url.unwrap_or_else(|| START_URL.into());
         if root.as_deref().is_some_and(|dir| inbox::forward(dir, &url)) {
@@ -240,6 +247,7 @@ fn run() -> Result<(), String> {
         Browser::new(url, options.dark, root)?
     };
     browser.startup_extensions = options.launch.extensions;
+    browser.additional_urls = urls.collect();
     if let Some(error) = locations::startup_error() {
         browser.toast(error);
     }
@@ -307,19 +315,24 @@ fn browser_app(browser: Browser) -> rune::App<Browser> {
             app = app.transparent(true);
         }
     }
+    #[cfg(target_os = "macos")]
+    let app = app.on_open_url(Browser::open_system_url);
     app
 }
 
-fn main() -> ExitCode {
-    #[cfg(all(windows, feature = "renderer-process"))]
-    verve_browser::system_heap::init();
-    #[cfg(feature = "renderer-process")]
-    if let Some(code) = verve_browser::page_guest::process::worker_entry(|| {
-        let fonts = std::sync::Arc::new(fonts::RuneFonts::new()?);
-        Ok((fonts.clone(), fonts))
-    }) {
-        return code;
-    }
+#[cfg(feature = "renderer-process")]
+pub(super) fn renderer_fonts() -> Result<
+    (
+        std::sync::Arc<dyn verve_layout::TextMeasurer>,
+        std::sync::Arc<dyn verve_webview::screenshot::GlyphRaster>,
+    ),
+    String,
+> {
+    let fonts = std::sync::Arc::new(fonts::RuneFonts::new()?);
+    Ok((fonts.clone(), fonts))
+}
+
+pub(super) fn start() -> ExitCode {
     verve_browser::terminal::attach_parent_console();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -355,6 +368,10 @@ mod tests {
         assert_eq!(opts.rune, ["--snap", "example.png", "--scale", "1"]);
         assert!(options(&["--snap", "empty.png"]).launch.urls.is_empty());
         assert!(Options::parse(["--demo".into(), "other".into()]).is_err());
+        assert_eq!(
+            options(&["example.org", "example.com"]).launch.urls.len(),
+            2
+        );
         let url = options(&["--demo"]).launch.urls.remove(0);
         assert!(url.starts_with("data:text/html"));
         assert!(!url.contains(['#', '+']));

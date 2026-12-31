@@ -4,6 +4,22 @@ All notable changes to **Verve** (`verve` CLI, Verve `electron` runtime, and `ve
 
 ---
 
+## [browser v0.2.4] — 2026-12-31
+
+### English
+
+- **Rune is now the default desktop interface** in the standard `verve-browser` archives and Windows installers. Press **F12** to inspect the DOM in **Elements**, view **Network**, **Storage**, **Cache** and **Files**, or run JavaScript in **Console**. Start the same executable with `--load-extension` to load compatible Chrome Manifest V2 and V3 extensions from a folder, ZIP or CRX.
+- **Performance** shows a snapshot of the active tab's loading milestones, input and frame delays, and completed slow phases of at least 50 ms. **Refresh** updates the snapshot without reloading the page.
+- **Copy Feedback Report** copies a local report with no URL, title, typed text or console output. If the renderer exits, copy the available exit and IPC details **before reloading** with **Ctrl+Shift+P** (**⇧⌘P** on macOS). To print a fresh report from the command line, run `verve-browser --check https://example.org/ --feedback`.
+
+### 简体中文
+
+- **标准版默认使用 Rune**。各平台压缩包和 Windows 安装程序都可直接使用。按 **F12** 打开 **Elements** 检查 DOM，也可查看 **Network**、**Storage**、**Cache**、**Files** 或在 **Console** 运行 JavaScript。标准程序支持用 `--load-extension` 从目录、ZIP 或 CRX 加载部分 Chrome Manifest V2 和 V3 扩展。
+- **Performance** 显示当前标签页的加载里程碑、输入和帧延迟，以及已完成且耗时至少 50 毫秒的阶段。点 **Refresh** 更新快照，网页会保持原样。
+- **快速反馈**只把报告复制到剪贴板，省略网址、标题、输入文字和控制台内容。若标签页渲染进程异常退出，请先按 **Ctrl+Shift+P**（macOS 为 **⇧⌘P**）复制可获取的退出和进程间通信信息，再重新加载。使用 `verve-browser --check https://example.org/ --feedback` 可重新访问网页并打印报告。详见[快速反馈与报告解读](docs/browser-feedback.md)。
+
+---
+
 ## [browser v0.2.3 / electron v39.2.0-verve.8] — 2026-12-31
 
 ### English

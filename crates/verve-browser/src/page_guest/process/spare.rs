@@ -5,12 +5,12 @@
 //! 不携带任何站点 URL、Cookie、Profile 或扩展上下文。被标签认领后立即在后台补充下一个备用进程；
 //! 宿主退出时 `stdin` 管道关闭，空闲备用进程收到 EOF 后自行退出，不留孤儿进程。
 
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread;
 
-use super::{Mode, ROLE, SPARE, Settings};
+use super::{Mode, SPARE, Settings};
 
 struct SparePool {
     ready: Mutex<Option<Child>>,
@@ -65,14 +65,7 @@ pub(super) fn warm(settings: &'static Settings) {
         .name("spare-renderer-warm".into())
         .stack_size(512 * 1024)
         .spawn(move || {
-            let child = verve_page::memory::spawn_renderer(
-                Command::new(&settings.executable)
-                    .arg(ROLE)
-                    .arg(SPARE)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit()),
-            );
+            let child = verve_page::memory::spawn_renderer(settings.renderer_command().arg(SPARE));
             if let Ok(mut child) = child {
                 let alive = matches!(child.try_wait(), Ok(None));
                 if alive {

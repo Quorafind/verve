@@ -453,7 +453,7 @@ mod tests {
         browser.open(url, true);
         let mut rt = Runtime::new(
             browser,
-            crate::view::window,
+            crate::rune_ui::view::window,
             (960., 640.),
             Env::new(false, 1.),
         );

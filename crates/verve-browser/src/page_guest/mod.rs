@@ -49,6 +49,7 @@ use self::lifecycle::HIBERNATE_DELAY;
 #[cfg(feature = "gpui")]
 pub(crate) use self::lifecycle::mem_dump_enabled;
 use crate::cookies::BrowserCookies;
+use crate::diag::Phase;
 use crate::error_page::{self, DISALLOWED_SCHEME};
 use crate::url_bar::{START_URL, is_allowed_navigation, start_page_html};
 
@@ -160,6 +161,40 @@ pub enum TabEvent {
     },
     /// 页内查找的结果，页面内容变化后可能再次报告。
     Found(verve_page::FindReport),
+    /// 仅传已完成的慢阶段。无页面内容，也不需要单独开启控制台。
+    SlowPhase {
+        phase: Phase,
+        elapsed_ms: u32,
+    },
+}
+
+/// 常规路径只读单调时钟，复用已有的可选看门狗和批量事件通道。
+#[must_use]
+struct PhaseTimer {
+    phase: Phase,
+    start: Instant,
+    _watch: Option<crate::diag::PhaseGuard>,
+}
+
+impl PhaseTimer {
+    #[inline]
+    fn finish(self, page: &mut WebPageGuest) -> Duration {
+        let elapsed = self.start.elapsed();
+        record_slow_phase(&mut page.pending_events, self.phase, elapsed);
+        elapsed
+    }
+}
+
+#[inline]
+fn record_slow_phase(events: &mut Vec<TabEvent>, phase: Phase, elapsed: Duration) {
+    // 反馈数据不应挤占导航和输入事件的预算。事件积压时只保留本批前几次。
+    if elapsed < Duration::from_millis(50) || events.len() >= 64 {
+        return;
+    }
+    events.push(TabEvent::SlowPhase {
+        phase,
+        elapsed_ms: u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX),
+    });
 }
 
 /// 渲染进程报告的下载。地址和名称都来自网页，由宿主重新校验。
@@ -496,6 +531,15 @@ impl Drop for WebPageGuest {
 }
 
 impl WebPageGuest {
+    #[inline]
+    fn begin_phase(&self, phase: Phase) -> PhaseTimer {
+        PhaseTimer {
+            phase,
+            start: Instant::now(),
+            _watch: crate::diag::enter(&self.diag, phase),
+        }
+    }
+
     /// Constructs a clean, zero-trust web page guest with Node globals stripped and native media enabled.
     pub fn new(config: PageConfig) -> Self {
         Self::new_with_media(config, default_media_backend())
@@ -868,7 +912,7 @@ impl WebPageGuest {
             diag.set_url(url);
         }
         self.partition.set(url);
-        let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::JsLoad);
+        let phase = self.begin_phase(Phase::JsLoad);
         if let Some(events) = &self.local_profile_events {
             events.set_url(url);
         }
@@ -885,6 +929,7 @@ impl WebPageGuest {
             (self.document).navigate_initial_as(&mut self.runtime, url, navigation, |_| {});
         }
         self.collect_load_events();
+        phase.finish(self);
     }
 
     #[cfg(test)]
@@ -1166,4 +1211,52 @@ fn browser_code_cache_dir_from(
             .or_else(|| abs(home).map(|h| h.join(".cache/verve")))?
     };
     Some(base.join("browser-code-cache"))
+}
+
+#[cfg(test)]
+mod slow_phase_tests {
+    use super::*;
+
+    #[test]
+    fn slow_phase_threshold_and_bounds() {
+        let mut events = Vec::new();
+        record_slow_phase(&mut events, Phase::Input, Duration::from_micros(49_999));
+        assert_eq!(events.capacity(), 0);
+        record_slow_phase(&mut events, Phase::JsTimer, Duration::from_millis(50));
+        record_slow_phase(&mut events, Phase::BrowserLayout, Duration::MAX);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                TabEvent::SlowPhase {
+                    phase: Phase::JsTimer,
+                    elapsed_ms: 50,
+                },
+                TabEvent::SlowPhase {
+                    phase: Phase::BrowserLayout,
+                    elapsed_ms: u32::MAX,
+                }
+            ]
+        ));
+        events.resize(64, TabEvent::LoadStarted);
+        record_slow_phase(&mut events, Phase::Frame, Duration::from_millis(100));
+        assert_eq!(events.len(), 64);
+    }
+
+    #[cfg(feature = "renderer-process")]
+    #[test]
+    fn slow_phase_round_trips_without_text() {
+        let event = TabEvent::SlowPhase {
+            phase: Phase::BrowserPublish,
+            elapsed_ms: 84,
+        };
+        let bytes = postcard::to_allocvec(&event).unwrap();
+        assert!(bytes.len() <= 7);
+        assert!(matches!(
+            postcard::from_bytes::<TabEvent>(&bytes).unwrap(),
+            TabEvent::SlowPhase {
+                phase: Phase::BrowserPublish,
+                elapsed_ms: 84,
+            }
+        ));
+    }
 }

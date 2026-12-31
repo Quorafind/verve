@@ -66,16 +66,18 @@ pub enum ConsoleTab {
     Console,
     Elements,
     Network,
+    Performance,
     Storage,
     Cache,
     Files,
 }
 
 impl ConsoleTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Console,
         Self::Elements,
         Self::Network,
+        Self::Performance,
         Self::Storage,
         Self::Cache,
         Self::Files,
@@ -86,6 +88,7 @@ impl ConsoleTab {
             Self::Console => "Console",
             Self::Elements => "Elements",
             Self::Network => "Network",
+            Self::Performance => "Performance",
             Self::Storage => "Storage",
             Self::Cache => "Cache",
             Self::Files => "Files",
@@ -505,7 +508,9 @@ mod tests {
 
     #[test]
     fn tabs_sections_and_preferred_height_behave_consistently() {
-        assert_eq!(ConsoleTab::ALL.len(), 6);
+        assert_eq!(ConsoleTab::ALL.len(), 7);
+        assert!(ConsoleTab::ALL.contains(&ConsoleTab::Performance));
+        assert_eq!(ConsoleTab::Performance.label(), "Performance");
         assert_eq!(ConsoleTab::Elements.label(), "Elements");
         assert_eq!(ConsoleTab::Network.label(), "Network");
         assert_eq!(ConsoleTab::Storage.label(), "Storage");

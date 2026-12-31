@@ -36,8 +36,6 @@ pub enum ControlId {
     Close,
     PrimaryAction,
     ToggleOptions,
-    EditionGpui,
-    EditionRune,
     BrowseDir,
     CheckDesktop,
     CheckDefaultBrowser,
@@ -144,17 +142,6 @@ impl Model {
         let card_y = 394.0;
         let inner_x = pad + 16.0;
         let inner_w = content_w - 32.0;
-        if self.embedded.is_none() {
-            let half = (inner_w - 8.0) * 0.5;
-            out.push(HitRegion {
-                id: ControlId::EditionGpui,
-                rect: Rect::new(inner_x, card_y + 34.0, half, 32.0),
-            });
-            out.push(HitRegion {
-                id: ControlId::EditionRune,
-                rect: Rect::new(inner_x + half + 8.0, card_y + 34.0, half, 32.0),
-            });
-        }
         out.push(HitRegion {
             id: ControlId::BrowseDir,
             rect: Rect::new(inner_x + inner_w - 64.0, card_y + 92.0, 64.0, 30.0),

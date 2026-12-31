@@ -13,6 +13,12 @@ mod allocator;
 #[cfg(all(windows, feature = "renderer-process", not(feature = "alloc-trace")))]
 use verve_browser::system_heap as allocator;
 mod check;
+#[cfg(feature = "rune")]
+#[path = "rune_ui/main.rs"]
+mod rune_ui;
+
+#[cfg(feature = "rune")]
+const RUNE_PREVIEW: bool = false;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -53,7 +59,7 @@ const USAGE: &str =
     "usage: verve-browser [--data-dir <dir> | --in-memory] [--console] [--control] [--control-file <path>] [--jitless] [url ...]
        verve-browser [--data-dir <dir> | --in-memory] --little [url-or-search]
        verve-browser [--data-dir <dir> | --in-memory] --external <http(s)-url>
-       verve-browser --check <url> [--screenshot <path>] [--layout-trace <new-path>] [--viewport <width>x<height>] [--timeout <secs>] [--timings] [--web-fonts] [--reduce-motion] [--settle-ms <ms>] [--repeat-once] [--console] [--jitless]
+       verve-browser --check <url> [--screenshot <path>] [--layout-trace <new-path>] [--viewport <width>x<height>] [--timeout <secs>] [--timings] [--feedback] [--web-fonts] [--reduce-motion] [--settle-ms <ms>] [--repeat-once] [--console] [--jitless]
        verve-browser --version";
 
 fn timeout_arg(args: &mut impl Iterator<Item = String>) -> Option<Duration> {
@@ -89,6 +95,7 @@ impl CheckArgs {
                 self.url = Some(url);
             }
             "--timings" => self.options.timings = true,
+            "--feedback" => self.options.feedback = true,
             "--web-fonts" => self.options.web_fonts = true,
             "--reduce-motion" => self.options.reduce_motion = true,
             "--viewport" => {
@@ -297,10 +304,33 @@ fn run_check(
     code
 }
 
+// 普通窗口、扩展、外链和截窗走 Rune。原有 GPUI 调试控制与无头检查保持原协议。
+#[cfg(feature = "rune")]
+fn rune_window(args: &[String]) -> bool {
+    !args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--check"
+                | "--control"
+                | "--control-file"
+                | "--console"
+                | "--version"
+                | "-v"
+                | "-V"
+                | "--help"
+                | "-h"
+        )
+    })
+}
+
 fn main() -> ExitCode {
     allocator::init();
     #[cfg(feature = "renderer-process")]
     if let Some(code) = verve_browser::page_guest::process::worker_entry(|| {
+        #[cfg(feature = "rune")]
+        if verve_browser::page_guest::process::uses_rune_fonts() {
+            return rune_ui::renderer_fonts();
+        }
         // 子进程只排版和栅格化。窗口、事件循环、GPU 设备由浏览器持有。
         let system = gpui_platform::current_text_system();
         let text = std::sync::Arc::new(gpui::TextSystem::new(system.clone()));
@@ -314,7 +344,15 @@ fn main() -> ExitCode {
     if std::env::var_os("VERVE_TRACE_STARTUP").is_some_and(|v| !v.is_empty() && v != "0") {
         verve::timing::enable(|_| {});
     }
-    let mode = parse_args(std::env::args().skip(1));
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(feature = "rune")]
+    if rune_window(&args) {
+        if args.iter().any(|arg| arg == "--jitless") {
+            disable_jit_for_process();
+        }
+        return rune_ui::start();
+    }
+    let mode = parse_args(args.into_iter());
     #[cfg(feature = "renderer-process")]
     if matches!(mode, Mode::Gui { .. } | Mode::Check { .. }) {
         let Ok(exe) = std::env::current_exe() else {
@@ -348,6 +386,8 @@ fn run_mode(mode: Mode) -> ExitCode {
         Mode::Help => {
             attach_parent_console();
             println!("{USAGE}");
+            #[cfg(feature = "rune")]
+            println!("\n{}", rune_ui::HELP);
             ExitCode::SUCCESS
         }
         Mode::Invalid(reason) => {
@@ -494,6 +534,36 @@ mod tests {
         ] {
             assert!(matches!(parse(args), Mode::Invalid(_)), "{args:?}");
         }
+    }
+
+    #[test]
+    #[cfg(feature = "rune")]
+    fn feedback_and_rune_choose_the_right_host() {
+        for flags in [
+            &[][..],
+            &["--demo", "--cpu"],
+            &["--load-extension", "ext"],
+            &["--jitless", "example.com"],
+            &["--external", "https://example.org"],
+        ] {
+            assert!(rune_window(
+                &flags.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+            ));
+        }
+        for option in [
+            "--check",
+            "--console",
+            "--control",
+            "--control-file",
+            "--version",
+            "--help",
+        ] {
+            assert!(!rune_window(&[option.to_owned()]));
+        }
+        assert!(matches!(parse(&["--feedback"]), Mode::Invalid(_)));
+        assert!(
+            matches!(parse(&["--check", "example.org", "--feedback"]), Mode::Check{options,..} if options.feedback)
+        );
     }
 
     #[test]

@@ -36,7 +36,7 @@ pub(super) fn data(content: &ClipboardContent) -> ClipboardData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser::Browser;
+    use crate::rune_ui::browser::Browser;
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
     use std::time::{Duration, Instant};
 
@@ -76,7 +76,12 @@ mod tests {
         browser.focus_page();
         let held = rune::clipboard::memory();
         let size = browser.window_size;
-        let mut rt = Runtime::new(browser, crate::view::window, size, Env::new(false, 1.));
+        let mut rt = Runtime::new(
+            browser,
+            crate::rune_ui::view::window,
+            size,
+            Env::new(false, 1.),
+        );
         rt.use_clipboard(&held);
         settle(&mut rt, "document.readyState", "complete");
         rt.update(|browser, _| {

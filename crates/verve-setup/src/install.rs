@@ -77,7 +77,6 @@ pub fn run_install(
 struct AcquiredArchive {
     zip_path: PathBuf,
     version: String,
-    edition: Edition,
 }
 
 fn acquire_archive(
@@ -103,7 +102,6 @@ fn acquire_archive(
         }
         return Ok(AcquiredArchive {
             zip_path: local_zip.clone(),
-            edition: cfg.edition,
             version: cfg
                 .version
                 .clone()
@@ -131,7 +129,6 @@ fn acquire_archive(
         return Ok(AcquiredArchive {
             zip_path: extracted_zip,
             version: embedded.meta.version.clone(),
-            edition: embedded.meta.parsed_edition(),
         });
     }
 
@@ -214,7 +211,6 @@ fn download_and_verify_online(
     Ok(AcquiredArchive {
         zip_path: downloaded_zip,
         version: plan.version,
-        edition: cfg.edition,
     })
 }
 
@@ -226,7 +222,6 @@ fn run_install_inner(
 ) -> Result<InstallResult, String> {
     let acquired = acquire_archive(cfg, work_dir, cancel, report)?;
     let resolved_version = acquired.version;
-    let resolved_edition = acquired.edition;
 
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".to_owned());
@@ -251,15 +246,17 @@ fn run_install_inner(
     })
     .map_err(|err| format!("failed to extract archive: {err}"))?;
 
-    let expected_exe_name = resolved_edition.exe_name();
-    let actual_exe_name = if stage_dir.join(expected_exe_name).is_file() {
-        expected_exe_name
-    } else if stage_dir.join(Edition::Gpui.exe_name()).is_file() {
-        Edition::Gpui.exe_name()
-    } else if stage_dir.join(Edition::Rune.exe_name()).is_file() {
-        Edition::Rune.exe_name()
+    // 只从本次解压的文件判断入口，升级时忽略旧安装目录中的预览版。
+    let standard = Edition::standard_for(&resolved_version);
+    let (resolved_edition, actual_exe_name) = if stage_dir.join(Edition::STANDARD_EXE).is_file() {
+        (standard, Edition::STANDARD_EXE)
+    } else if standard == Edition::Gpui && stage_dir.join(Edition::PREVIEW_EXE).is_file() {
+        (Edition::Rune, Edition::PREVIEW_EXE)
     } else {
-        return Err(format!("archive does not contain '{expected_exe_name}'"));
+        return Err(format!(
+            "archive does not contain '{}'",
+            Edition::STANDARD_EXE
+        ));
     };
 
     if cancel.load(Ordering::Relaxed) {
@@ -541,6 +538,7 @@ mod tests {
         let mut stages = Vec::new();
         let res = run_install(&cfg, &cancel, |p| stages.push(p.stage)).expect("install");
         assert_eq!(res.version, "0.2.1");
+        assert_eq!(res.edition, Edition::Gpui);
         assert_eq!(
             fs::read(install_dir.join("verve-browser.exe")).expect("installed exe"),
             b"MZ-verve-binary-v0.2.1"

@@ -6,7 +6,7 @@ use gpui::{Context, KeyDownEvent, Window};
 
 use super::BrowserWindow;
 use crate::page_guest::Opening;
-use crate::shell::commands::{BrowserShortcut, CommandEvent};
+use crate::shell::commands::{BrowserShortcut, CommandEvent, FEEDBACK_COPIED};
 use crate::shell::journal::CopyKind;
 use crate::shell::palette::PaletteEvent;
 use crate::ui::theme::BrowserTheme;
@@ -224,6 +224,13 @@ impl BrowserWindow {
             }
             Action::Elements => self.copy_page(CopyKind::Elements, cx),
             Action::CopyUrl => self.copy_active_url(cx),
+            Action::CopyFeedbackReport => {
+                if let Some(tab) = self.tabs.get(self.active) {
+                    let report = tab.session.borrow().feedback_report();
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(report));
+                    self.toast(FEEDBACK_COPIED, cx);
+                }
+            }
             Action::Find => self.open_find(window, cx),
             Action::FindNext(forward) => self.find_next(forward, window, cx),
             Action::Zoom(step) => self.zoom_page(self.active, step, cx),

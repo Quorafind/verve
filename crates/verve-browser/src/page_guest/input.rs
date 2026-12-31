@@ -8,6 +8,7 @@ use verve_page::{DragInput, PageInput, PointerKind, dispatch_person_input, live_
 
 use super::opening::{FORM_TOO_LARGE, MAX_FORM, Opening};
 use super::{PageDownload, TabEvent, WebPageGuest};
+use crate::diag::Phase;
 use crate::downloads::{MAX_PAGE_FILE, PageFile};
 use crate::error_page;
 
@@ -96,13 +97,21 @@ impl WebPageGuest {
                 dy,
                 target,
                 smooth,
-            } => self.handle_wheel(&pointer, (dx, dy), target, smooth),
+            } => {
+                let phase = self.begin_phase(Phase::Input);
+                self.handle_wheel(&pointer, (dx, dy), target, smooth);
+                phase.finish(self);
+            }
             PageInput::Focus(on) => self.document.set_window_focus(&mut self.runtime, on),
             PageInput::Visibility(drawn) => {
                 self.set_tab_visibility(drawn, self.lifecycle.visibility_epoch);
             }
             PageInput::Frame { .. } => self.handle_frame(),
-            PageInput::Drag(drag) => self.handle_drag(drag),
+            PageInput::Drag(drag) => {
+                let phase = self.begin_phase(Phase::Input);
+                self.handle_drag(drag);
+                phase.finish(self);
+            }
             PageInput::ClipboardContents { call, data } => {
                 self.document
                     .settle_clipboard(&mut self.runtime, call, &data);
@@ -182,11 +191,12 @@ impl WebPageGuest {
 
     fn handle_frame(&mut self) {
         if !self.document.is_hidden() && self.lifecycle.resume_turn != super::ResumeTurn::Thawed {
-            let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::Frame);
+            let phase = self.begin_phase(Phase::Frame);
             self.layout
-                .glide(&mut self.runtime, &self.document, Instant::now());
+                .glide(&mut self.runtime, &self.document, phase.start);
             let now = verve::now(self.runtime.context());
             self.document.frame(&mut self.runtime, now);
+            phase.finish(self);
         }
     }
 
@@ -209,7 +219,7 @@ impl WebPageGuest {
     }
 
     fn handle_person_input(&mut self, input: PageInput) {
-        let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::Input);
+        let phase = self.begin_phase(Phase::Input);
         let moves_caret = matches!(
             input,
             PageInput::Key { down: true, .. }
@@ -228,6 +238,7 @@ impl WebPageGuest {
         if before.is_some_and(|before| before != self.document.field_mark()) {
             self.layout.follow_caret(&mut self.runtime, &self.document);
         }
+        phase.finish(self);
     }
 
     pub(super) fn collect_load_events(&mut self) {
@@ -309,8 +320,8 @@ impl WebPageGuest {
     }
 
     pub(super) fn serve_media(&mut self) {
-        let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::BrowserMedia);
-        self.media.next_due = self.media.backend.tick(Instant::now());
+        let phase = self.begin_phase(Phase::BrowserMedia);
+        self.media.next_due = self.media.backend.tick(phase.start);
         let (activity, _) = pump_media(
             &self.document,
             &mut self.runtime,
@@ -333,6 +344,7 @@ impl WebPageGuest {
             self.media.said_keep_alive = keep_alive;
             self.pending_events.push(TabEvent::KeepAlive(keep_alive));
         }
+        phase.finish(self);
     }
 
     pub(super) fn collect_requests(&mut self) {

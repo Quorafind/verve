@@ -40,6 +40,24 @@ fn renderer_exit_shows_sad_tab_for_visible_split_and_last_tab_without_losing_his
 }
 
 #[gpui::test]
+fn feedback_shortcut_copies_the_exit_report_without_reloading(cx: &mut TestAppContext) {
+    let (view, cx) = open_test_browser(vec!["about:blank".into()], cx);
+    view.update_in(cx, |b, w, cx| {
+        let tab = &b.tabs[b.active];
+        let id = tab.id;
+        let generation = tab.session.borrow().generation();
+        b.renderer_exited(id, generation, w, cx);
+    });
+    cx.simulate_keystrokes("secondary-shift-p");
+    let report = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+    assert_eq!(report.lines().next(), Some("Verve Browser feedback v1"));
+    assert!(report.contains("state=renderer_exited"));
+    view.read_with(cx, |b, _| {
+        assert!(b.tabs[b.active].session.borrow().is_crashed());
+    });
+}
+
+#[gpui::test]
 fn renderer_exit_from_another_space_discards_without_changing_focus(cx: &mut TestAppContext) {
     let (view, cx) = open_test_browser(vec!["about:blank".into()], cx);
     view.update_in(cx, |b, w, cx| {

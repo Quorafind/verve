@@ -17,6 +17,10 @@ pub use shortcuts::BrowserShortcut;
 
 pub use crate::url_bar::InternalPage as Section;
 
+pub(crate) const FEEDBACK_LABEL: &str = "Copy Feedback Report";
+pub(crate) const FEEDBACK_SHORTCUT: &str = "Ctrl+Shift+P";
+pub const FEEDBACK_COPIED: &str = "Report copied locally. Nothing sent.";
+
 #[derive(Default)]
 pub struct CommandBar {
     mode: Option<Mode>,
@@ -85,6 +89,7 @@ pub enum Action {
     Boosts,
     Save,
     CopyUrl,
+    CopyFeedbackReport,
     Find,
     /// 跳到下一处匹配，为假时跳到上一处。
     FindNext(bool),

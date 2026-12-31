@@ -7,6 +7,7 @@ use verve::isolate::{Guest, InterruptHandle, Outbox};
 use verve_page::PageView;
 
 use super::{LoadingSweep, ResumeTurn, TabEvent, WebPageGuest};
+use crate::diag::Phase;
 
 /// Hidden tabs throttle script timers (`setTimeout`/`setInterval`) to 1 Hz.
 const HIDDEN_BEAT: Duration = Duration::from_secs(1);
@@ -644,14 +645,11 @@ impl WebPageGuest {
     }
 
     fn prepare_frame_layout(&mut self) -> f64 {
-        let start = verve_dom::img_trace::enabled().then(Instant::now);
-        {
-            let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::BrowserLayout);
-            self.document.commit_canvases();
-            self.document.ensure_layout();
-            self.document.route_load_requests(&mut self.runtime);
-        }
-        start.map_or(0., |t| t.elapsed().as_secs_f64() * 1000.)
+        let phase = self.begin_phase(Phase::BrowserLayout);
+        self.document.commit_canvases();
+        self.document.ensure_layout();
+        self.document.route_load_requests(&mut self.runtime);
+        phase.finish(self).as_secs_f64() * 1000.
     }
 
     fn sync_publish_update(
@@ -723,7 +721,7 @@ impl WebPageGuest {
             && !self.document.is_hidden();
         if !resume_first_frame {
             self.drain_local_profile_events();
-            let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::JsTimer);
+            let phase = self.begin_phase(Phase::JsTimer);
             if self.document.is_hidden() && self.lifecycle.timers_ran.elapsed() < HIDDEN_BEAT {
                 self.runtime.run_due_free();
                 self.runtime.run_workers();
@@ -735,10 +733,12 @@ impl WebPageGuest {
                 self.runtime.run_microtasks();
                 self.lifecycle.timers_ran = Instant::now();
             }
+            phase.finish(self);
         }
         {
-            let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::JsLoad);
+            let phase = self.begin_phase(Phase::JsLoad);
             self.document.pump_loads(&mut self.runtime);
+            phase.finish(self);
         }
         self.serve_media();
         self.collect_load_events();
@@ -746,11 +746,12 @@ impl WebPageGuest {
         // intersection observers hear of changes once it is shown, rather than laying the page
         // out again every beat in the background (which also undid hibernation).
         if !self.document.is_hidden() {
-            let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::BrowserLayout);
+            let phase = self.begin_phase(Phase::BrowserLayout);
             self.document.deliver_layout(&mut self.runtime);
             if let Some(report) = self.find.refresh(&self.document, &mut self.layout) {
                 self.pending_events.push(TabEvent::Found(report));
             }
+            phase.finish(self);
         }
         self.note_layout_use();
         if self.document.is_hidden() && (self.images.pending() > 0 || self.images.release_due()) {
@@ -767,11 +768,12 @@ impl WebPageGuest {
         if self.lifecycle.frozen || resume_first_frame {
             return;
         }
-        let now = Instant::now();
         {
-            let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::BrowserSweep);
+            let phase = self.begin_phase(Phase::BrowserSweep);
+            let now = phase.start;
             let previous = self.lifecycle.last_sweep;
             self.sweep_after_turn(now, now.duration_since(work_started), pressure);
+            phase.finish(self);
             if self.lifecycle.last_sweep != previous
                 && std::env::var_os("VERVE_TRACE_RECLAIM").is_some()
             {
@@ -904,8 +906,9 @@ impl Guest for WebPageGuest {
         let forced =
             std::mem::take(&mut self.publish.needs_publish) || !self.publish.has_published_snapshot;
         let ack = std::mem::take(&mut self.publish.ack_pending);
-        let _pub_phase = crate::diag::enter(&self.diag, crate::diag::Phase::BrowserPublish);
         let lay_ms = self.prepare_frame_layout();
+        // 布局已单独计时，避免一次卡顿同时算进布局和发布。
+        let phase = self.begin_phase(Phase::BrowserPublish);
         self.layout.follow_focus(&mut self.runtime, &self.document);
         self.layout
             .show_selection(&mut self.runtime, &self.document);
@@ -952,7 +955,7 @@ impl Guest for WebPageGuest {
                     .or_else(|| self.document.caret_rect())
             })
             .flatten();
-        wanted.then(|| PageView {
+        let view = wanted.then(|| PageView {
             applied,
             update,
             wants_frame,
@@ -963,7 +966,9 @@ impl Guest for WebPageGuest {
             images,
             videos: Arc::clone(&self.media.published_videos),
             open_select,
-        })
+        });
+        phase.finish(self);
+        view
     }
 
     fn merge_pending_view(newer: &mut PageView, older: &mut PageView) {

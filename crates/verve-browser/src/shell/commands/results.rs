@@ -1,6 +1,6 @@
 //! 只为通过作用域筛选的候选项借用标题和地址。匹配时不克隆会话快照。
 
-use super::{Action, Mode, Name, Section, Step, TabInfo, Tabs};
+use super::{Action, FEEDBACK_LABEL, FEEDBACK_SHORTCUT, Mode, Name, Section, Step, TabInfo, Tabs};
 use crate::shell::app_menu::CLEAR_DATA;
 use crate::shell::components::chord;
 use crate::shell::icons::ChromeIcon as Icon;
@@ -814,6 +814,15 @@ impl<T: CommandTab> Tabs<'_, T> {
             &shortcut("Shift+C"),
             Action::CopyUrl,
         );
+        if self.tabs.get(self.active).is_some() {
+            list.push(
+                Icon::Copy,
+                FEEDBACK_LABEL,
+                "Quick feedback · Local performance and crash diagnostics",
+                &chord(FEEDBACK_SHORTCUT),
+                Action::CopyFeedbackReport,
+            );
+        }
         for (title, key, step) in [
             ("Zoom in", "=", Step::In),
             ("Zoom out", "-", Step::Out),

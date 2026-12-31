@@ -64,6 +64,49 @@ fn new_pane_accepts_shifted_punctuation_on_windows_and_other_hosts() {
 }
 
 #[test]
+fn feedback_shortcut_and_search_choose_the_same_local_action() {
+    let press = KeyInput {
+        shift: true,
+        ..ctrl("p")
+    };
+    for fullscreen in [false, true] {
+        assert_eq!(
+            press.window_shortcut(fullscreen),
+            Some(Command(Action::CopyFeedbackReport))
+        );
+    }
+    let held = KeyInput {
+        held: true,
+        ..press
+    };
+    assert_eq!(held.window_shortcut(false), Some(Consume));
+    assert_eq!(ctrl("p").window_shortcut(false), None);
+    assert_eq!(KeyInput { alt: true, ..press }.window_shortcut(false), None);
+    let w = Workspace::default();
+    let tabs = [tab(&w, 1, "Example")];
+    let s = scope(&w, &tabs);
+    assert_eq!(s.desk_shortcut(press), None);
+    for query in [">feedback", ">quick feedback", ">performance", ">crash"] {
+        let (rows, actions) = s.results(Mode::Search, query);
+        assert_eq!(
+            actions.first(),
+            Some(&Action::CopyFeedbackReport),
+            "{query}"
+        );
+        assert_eq!(
+            rows[0].hint,
+            crate::shell::components::chord(FEEDBACK_SHORTCUT)
+        );
+    }
+    assert!(
+        !scope(&w, &[])
+            .results(Mode::Search, ">feedback")
+            .1
+            .contains(&Action::CopyFeedbackReport)
+    );
+}
+
+#[test]
 fn close_keys_target_one_tab_and_leave_alt_f4_to_the_system() {
     use crate::shell::keys::LittleShortcut;
     let w = Workspace::default();

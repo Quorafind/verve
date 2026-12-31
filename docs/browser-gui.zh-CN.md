@@ -1,22 +1,26 @@
 # 浏览器 GUI 接入指南
 
-浏览器默认使用 GPUI。独立的 `verve-browser-rune` 是第二个真实宿主，
-用 Rune 创建工具栏、侧栏和窗口。两端的日常构建都使用[独立网页渲染进程](renderer-process.zh-CN.md)。
-普通启动时它使用独立的 `Browser-Rune` 数据目录。离线截图和演示默认不写入用户会话。
+从 0.2.4 起，标准程序 `verve-browser` 默认使用 Rune 创建工具栏、侧栏和窗口。
+各平台的标准包都提供 Rune 界面，无需另找预览包。日常构建启用[独立网页渲染进程](renderer-process.zh-CN.md)。
+离线截图和演示默认不写入用户会话。开发者仍可从源码单独构建 `verve-browser-rune`。
+
+按 **F12** 打开 Verve Console。选择 **Elements** 查看 DOM 树和计算样式，选择
+**Performance** 查看当前标签页的性能快照。遇到标签页异常退出时，先按 **Ctrl+Shift+P**
+（macOS 为 **⇧⌘P**）复制[反馈报告](browser-feedback.md)，再重新加载网页。
 
 在主窗口按 `Ctrl+Shift+U` 可调整双侧栏、顶部标签和各组按钮。
 [自定义浏览器与 Electron 窗口](browser-components.zh-CN.md) 说明拖放、工作区恢复和可选的主进程 API。
 
-## 使用 Windows x64 压缩包
+## 使用 Windows 标准压缩包
 
-解压后双击 `verve-browser-rune.exe` 可直接使用。与 GPUI 一样，Windows 普通启动
+解压后双击 `verve-browser.exe` 可直接使用。Windows 普通启动
 只显示浏览器窗口。在解压目录打开 PowerShell 可运行以下命令，不需要 Rust、网络
 或桌面点击。`| Out-Host` 让 PowerShell 等到图形程序退出，返回后可以直接读取图片。
 
 ```powershell
-.\verve-browser-rune.exe --demo --cpu --scale 1 --snap demo.png | Out-Host
-.\verve-browser-rune.exe --demo --cpu --scale 1 --script examples/rune-split.json --at 1.5 --snap split.png | Out-Host
-.\verve-browser-rune.exe --demo --cpu --scale 1 --script examples/rune-input.json --at 1.5 --snap input.png --tree input.json | Out-Host
+.\verve-browser.exe --demo --cpu --scale 1 --snap demo.png | Out-Host
+.\verve-browser.exe --demo --cpu --scale 1 --script examples/rune-split.json --at 1.5 --snap split.png | Out-Host
+.\verve-browser.exe --demo --cpu --scale 1 --script examples/rune-input.json --at 1.5 --snap input.png --tree input.json | Out-Host
 ```
 
 第二条命令会在右侧打开设置，再点击左栏的网页。第三条命令检查网页输入，
@@ -122,8 +126,8 @@ cargo browser-window --demo --cpu --snap target/window.png
 cargo browser-rune
 target/release/verve-browser-rune.exe --demo
 
-# 在默认配置上追加 Rune，同时生成两个浏览器
-cargo build --locked -p verve-browser --features rune
+# 同时构建标准程序和独立 Rune 开发版本
+cargo build --locked -p verve-browser --features rune --bin verve-browser --bin verve-browser-rune
 ```
 
 两条 Cargo 别名定义在 [config.toml](../.cargo/config.toml)。
@@ -131,9 +135,8 @@ cargo build --locked -p verve-browser --features rune
 `browser-rune` 只生成 `target/release/verve-browser-rune`（Windows 后缀为 `.exe`）。
 两个别名都启用 `devtools`，可以按 F12 验证本地控制台。要测试精简的 Rune 宿主，
 使用 `cargo build --locked -p verve-browser --no-default-features --features rune,renderer-process --bin verve-browser-rune`。
-同时构建时不要用 `--bin verve-browser` 限定单一产物。手动运行
-[浏览器发布工作流](../.github/workflows/browser-release.yml) 时也可勾选 `rune`，
-额外生成独立的 Windows x64 ZIP、校验清单和演示截图。该选项默认关闭。
+[浏览器发布工作流](../.github/workflows/browser-release.yml) 分发标准程序。
+从 0.2.4 起，Windows x64 无需再下载单独的 Rune ZIP。
 
 首次解析依赖时，Cargo 需要能访问
 [Rune 源码](https://github.com/anomalyco/rune/tree/fe9b5cfd5409a32d66958d3ecad4645197ae2c75)
@@ -242,8 +245,9 @@ Rune 跟随平台处理，Windows 保留原生最大化按钮命中，macOS 保�
 
 ## 会话、渲染与差异
 
-- 单独运行可执行文件会恢复上次的工作区。默认目录是 GPUI 数据目录的同级目录
-  `Browser-Rune`。不要指定另一个浏览器正在使用的目录。工作区被锁定时会提示并降级到内存。
+- 常规启动会恢复上次的工作区。标准程序沿用浏览器的数据目录，单独编译的
+  `verve-browser-rune` 使用同级的 `Browser-Rune`。不要指定另一个浏览器正在使用的目录。
+  工作区被锁定时会提示并降级到内存。
 - `--demo`、`--in-memory` 和 Rune 工具参数默认使用内存。显式传入 `--data-dir DIR`
   可用独立目录复测持久化，不能和 `--in-memory` 同时使用。
 - [RuneFonts](../crates/verve-browser/src/rune_ui/fonts.rs) 在专用线程调用系统排版引擎。

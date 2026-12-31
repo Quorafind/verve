@@ -2,6 +2,97 @@
 
 use std::process::Command;
 
+#[cfg(feature = "rune")]
+#[test]
+fn standard_window_exposes_performance_and_refreshes_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"[
+        {"t":0.05,"type":"move","key":"page-ready","wait_s":10},
+        {"t":0.1,"type":"key","name":"F12"},
+        {"t":0.25,"type":"move","key":"devtools-panel","wait_s":5},
+        {"t":0.36,"type":"click","key":"devtools-tab-Performance","hold":0.04,"wait_s":5},
+        {"t":0.6,"type":"move","key":"devtools-performance-panel","wait_s":5},
+        {"t":0.9,"type":"click","key":"devtools-performance-refresh","hold":0.04,"wait_s":5}
+    ]"#;
+    std::fs::write(dir.path().join("perf.json"), script).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_verve-browser"))
+        .current_dir(dir.path())
+        .args([
+            "--demo",
+            "--in-memory",
+            "--cpu",
+            "--scale",
+            "1",
+            "--size",
+            "1500x900",
+            "--script",
+            "perf.json",
+            "--at",
+            "1.5",
+            "--tree",
+            "tree.json",
+            "--snap",
+            "window.png",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tree: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("tree.json")).unwrap()).unwrap();
+    for key in [
+        "devtools-performance-panel",
+        "devtools-performance-refresh",
+        "devtools-performance-copy",
+    ] {
+        assert!(
+            tree["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|el| el["key"] == key),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn feedback_report_has_no_address_title_or_document_text() {
+    let out = Command::new(env!("CARGO_BIN_EXE_verve-browser"))
+        .args([
+            "--check",
+            "data:text/html,<title>secret-title</title><p>private-data</p>",
+            "--feedback",
+            "--repeat-once",
+            "--settle-ms",
+            "100",
+            "--timeout",
+            "6",
+        ])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        out.status.success(),
+        "{text} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(text.matches("Verve Browser feedback v1").count(), 2);
+    assert_eq!(text.matches("completed_slow_phases").count(), 2);
+    for private in [
+        "data:text",
+        "secret-title",
+        "private-data",
+        "title=",
+        "url=",
+    ] {
+        assert!(!text.contains(private), "{text}");
+    }
+}
+
 #[test]
 fn delayed_content_uses_the_requested_viewport_and_does_not_overwrite_a_trace() {
     let dir = tempfile::tempdir().expect("temporary check directory");

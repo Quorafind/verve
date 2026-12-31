@@ -11,7 +11,7 @@ pub mod zoom;
 
 use std::io;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, OnceLock};
 use verve_layout::TextMeasurer;
 use verve_webview::screenshot::GlyphRaster;
@@ -26,6 +26,7 @@ pub(super) use worker::media::deferred;
 
 const ROLE: &str = "--verve-renderer";
 const SPARE: &str = "--spare";
+const RUNE_FONTS: &str = "VERVE_RENDERER_RUNE_FONTS";
 type Fonts = (Arc<dyn TextMeasurer>, Arc<dyn GlyphRaster>);
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
 
@@ -41,6 +42,41 @@ pub enum Mode {
 pub(super) struct Settings {
     executable: PathBuf,
     mode: Mode,
+}
+
+impl Settings {
+    /// 备用进程在读到第一份文档之前就会创建字体引擎。两种启动方式必须做同样的选择，
+    /// 且仅在渲染子进程的命令上指定，不能影响宿主随后启动的其他程序。
+    fn renderer_command(&self) -> Command {
+        let mut command = Command::new(&self.executable);
+        command
+            .arg(ROLE)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        if self.mode == Mode::Rune {
+            command.env(RUNE_FONTS, "1");
+        } else {
+            command.env_remove(RUNE_FONTS);
+        }
+        command
+    }
+}
+
+/// 供同一可执行文件的渲染器入口在创建字体工厂时选择与宿主相同的后端。
+pub fn uses_rune_fonts() -> bool {
+    std::env::var_os(RUNE_FONTS).as_deref() == Some("1".as_ref())
+}
+
+/// 反馈报告只标明实际启用的宿主模式，不携带程序路径或命令行。
+pub fn backend_label() -> &'static str {
+    match settings().map(|s| s.mode) {
+        Some(Mode::Rune) => "rune",
+        Some(Mode::Desktop) => "gpui",
+        Some(Mode::Check { .. }) => "check",
+        Some(Mode::Headless) => "headless",
+        None => "local",
+    }
 }
 
 pub(super) fn settings() -> Option<&'static Settings> {
@@ -122,4 +158,35 @@ pub fn worker_entry(fonts: impl FnOnce() -> Result<Fonts, String>) -> Option<Exi
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn renderer_font_choice_is_scoped_to_rune_children() {
+        for mode in [
+            Mode::Rune,
+            Mode::Desktop,
+            Mode::Check { capture_tab: None },
+            Mode::Headless,
+        ] {
+            let command = Settings {
+                executable: "verve-browser".into(),
+                mode,
+            }
+            .renderer_command();
+            assert!(command.get_args().eq([OsStr::new(ROLE)]));
+            // 非 Rune 子进程必须主动屏蔽外部同名变量，不能让环境决定字体。
+            let marker = command
+                .get_envs()
+                .find(|(key, _)| *key == OsStr::new(RUNE_FONTS));
+            assert_eq!(
+                marker.unwrap().1,
+                (mode == Mode::Rune).then_some(OsStr::new("1"))
+            );
+        }
+    }
 }

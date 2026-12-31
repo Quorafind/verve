@@ -42,28 +42,9 @@ const WATCHDOG_INTERVAL: Duration = Duration::from_millis(200);
 /// Wait window after requesting a JS stack sample so running JS hits its next safe-point.
 const SAMPLE_WAIT: Duration = Duration::from_millis(25);
 
-/// Execution phase of a browser tab isolate, used for zero-cost lock-free watchdog attribution.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase {
-    Idle = 0,
-    /// Executing JS timers, workers, or microtasks.
-    JsTimer = 1,
-    /// Pumping DOM/script loads (network response + script compilation/evaluation).
-    JsLoad = 2,
-    /// Running `Document::frame` (CSS animations, `requestAnimationFrame`, layout observers).
-    Frame = 3,
-    /// Dispatching user input (`click`, `keydown`, `wheel`, `drag`) and JS event handlers.
-    Input = 4,
-    /// Computing styles, box layout, display list, or image synchronization.
-    BrowserLayout = 5,
-    /// Pumping native media decoding / MSE commands.
-    BrowserMedia = 6,
-    /// Running GC sweep, detached-DOM reclamation, or background hibernation.
-    BrowserSweep = 7,
-    /// Publishing a rendered frame / syncing images & canvases to the UI shell.
-    BrowserPublish = 8,
-}
+#[path = "diag_phase.rs"]
+mod phase;
+pub use phase::Phase;
 
 impl Phase {
     fn from_u8(raw: u8) -> Self {
@@ -77,21 +58,6 @@ impl Phase {
             7 => Self::BrowserSweep,
             8 => Self::BrowserPublish,
             _ => Self::Idle,
-        }
-    }
-
-    /// Stable machine-readable phase identifier written into JSONL diagnostics.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::JsTimer => "js::timers_and_microtasks",
-            Self::JsLoad => "dom::pump_loads",
-            Self::Frame => "dom::frame_or_animation",
-            Self::Input => "dom::input_dispatch",
-            Self::BrowserLayout => "browser::layout",
-            Self::BrowserMedia => "browser::media",
-            Self::BrowserSweep => "browser::gc_sweep",
-            Self::BrowserPublish => "browser::publish",
         }
     }
 

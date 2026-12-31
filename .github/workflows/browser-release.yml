@@ -1,9 +1,8 @@
 name: Verve Browser release
 
-# Builds the standalone `verve-browser` multi-tab web browser (zero Electron dependencies) with
-# JIT v2 across six platforms, runs offline headless smoke verification (`--version`,
-# `verve://start`, `data:` page, and `--jitless`), packs platform archives + `SHASUMS256.txt`,
-# and creates a GitHub Release when triggered by a `browser-v*` tag push.
+# Builds the Rune browser on six targets, checks the CLI and the offline demo frame,
+# then packages the archives, Windows installers and checksums. Only browser-v* tags
+# trigger Developer ID signing, Apple notarization and a public GitHub release.
 
 on:
   push:
@@ -12,13 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Browser release version without leading 'browser-v' (e.g. 0.2.3)"
+        description: "Browser release version without leading 'browser-v' (e.g. 0.2.4)"
         required: true
-        default: "0.2.3"
-      rune:
-        description: "Also build and verify the standalone Rune Windows x64 artifact"
-        type: boolean
-        default: true
+        default: "0.2.4"
 
 permissions:
   contents: read
@@ -98,13 +93,13 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev libvulkan1 mesa-vulkan-drivers pkg-config xvfb xauth
       - name: Install Rosetta (macOS x64 on arm64 runner)
         if: matrix.platform == 'darwin' && matrix.arch == 'x64'
         run: /usr/sbin/softwareupdate --install-rosetta --agree-to-license || true
-      - name: Build verve-browser (with JIT)
+      - name: Build verve-browser (Rune and JIT)
         shell: bash
-        run: cargo build --locked --release -p verve-browser --bin verve-browser --features jit --target ${{ matrix.target }}
+        run: cargo build --locked --release -p verve-browser --bin verve-browser --features rune,jit --target ${{ matrix.target }}
       # Build and smoke test without credentials. Release signing runs on a fresh Mac.
       - name: Bundle Verve Browser.app (macOS)
         if: matrix.platform == 'darwin'
@@ -117,6 +112,7 @@ jobs:
       - name: Offline headless smoke verification
         if: matrix.smoke
         shell: bash
+        timeout-minutes: 3
         run: |
           exe="target/${{ matrix.target }}/release/${{ matrix.exe }}"
           if [ "${{ matrix.platform }}" = darwin ]; then
@@ -130,13 +126,68 @@ jobs:
           "$exe" --check verve://start --timeout 15
           "$exe" --check "data:text/html,<title>ok</title><h1>hello</h1>" --timeout 15
           "$exe" --jitless --check verve://start --timeout 15
+          feedback=$("$exe" --check verve://start --feedback --timeout 15)
+          header=${feedback%%$'\n'*}
+          if [[ "${header%$'\r'}" != 'Verve Browser feedback v1' || "$feedback" == *'://'* ]]; then
+            echo "::error::invalid feedback header or unexpected URL in the report"
+            exit 1
+          fi
+      - name: Verify the Rune demo on Linux and macOS
+        if: matrix.platform != 'win32' && matrix.smoke
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          if [ "${{ matrix.platform }}" = darwin ]; then
+            browser=("bundle/Verve Browser.app/Contents/MacOS/verve-browser")
+          else
+            browser=(xvfb-run -a "target/${{ matrix.target }}/release/verve-browser")
+          fi
+          "${browser[@]}" --demo --cpu --scale 1 --size 1200x800 --tree rune.json --snap rune.png
+          python3 - <<'PY'
+          import json
+          import struct
+          from pathlib import Path
+
+          png = Path("rune.png").read_bytes()
+          if png[:8] != b"\x89PNG\r\n\x1a\n" or struct.unpack(">II", png[16:24]) != (1200, 800):
+              raise SystemExit("Expected a 1200x800 PNG")
+          elements = json.loads(Path("rune.json").read_text(encoding="utf-8"))["elements"]
+          if not any(e.get("key") == "page-title:Verve Garden" for e in elements):
+              raise SystemExit("Rune demo page was not loaded")
+          PY
+      - name: Verify the Rune demo in the standard Windows executable
+        if: matrix.platform == 'win32' && matrix.smoke
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $exe = './target/${{ matrix.target }}/release/verve-browser.exe'
+          # 图形子系统通过管道同步等待进程并保留重定向输出。
+          & $exe --demo --cpu --scale 1 --size 1200x800 --snap rune.png | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'Rune snapshot failed' }
+          Add-Type -AssemblyName System.Drawing
+          $frame = [System.Drawing.Bitmap]::new((Resolve-Path -LiteralPath rune.png).Path)
+          try {
+            if ($frame.RawFormat.Guid -ne [System.Drawing.Imaging.ImageFormat]::Png.Guid -or
+                $frame.Width -ne 1200 -or $frame.Height -ne 800) {
+              throw 'Expected a 1200x800 PNG'
+            }
+            # 与 tests/rune.rs 一致，检查网页中的色块，排除仅绘制窗口外框的首帧。
+            $journal = $frame.GetPixel(526, 557)
+            if ($journal.G -le $journal.R -or $journal.B -le $journal.R) {
+              throw 'Rune demo page was not rendered'
+            }
+          } finally {
+            $frame.Dispose()
+          }
       - name: Stage archive files
         shell: bash
         run: |
           mkdir -p stage
           cp LICENSE-MIT LICENSE-APACHE README.md README.zh-CN.md stage/
-          mkdir -p stage/assets/verve-icons
+          mkdir -p stage/assets/verve-icons stage/docs stage/examples
           cp assets/verve-icons/verve-bw-mark-{black,white}.svg stage/assets/verve-icons/
+          cp docs/browser-gui.zh-CN.md docs/browser-feedback.md stage/docs/
+          cp crates/verve-browser/tests/fixtures/rune-{input,split}.json stage/examples/
           case "${{ matrix.platform }}" in
             darwin) ditto "bundle/Verve Browser.app" "stage/Verve Browser.app" ;;
             linux) cp assets/verve-icons/verve.png stage/verve-browser.png ;;
@@ -156,11 +207,12 @@ jobs:
         shell: pwsh
         run: |
           cargo build --locked --release -p verve-setup --target ${{ matrix.target }}
+          if ($LASTEXITCODE -ne 0) { throw "Setup build failed with exit code $LASTEXITCODE" }
           $stub = "target/${{ matrix.target }}/release/verve-setup.exe"
           $online = "VerveBrowserSetup-v$env:VERSION-win32-${{ matrix.arch }}.exe"
           $offline = "VerveBrowserSetup-v$env:VERSION-win32-${{ matrix.arch }}-offline.exe"
           Copy-Item -LiteralPath $stub -Destination $online
-          & ./scripts/pack-offline-setup.ps1 -Stub $stub -Zip $env:ARCHIVE -Version $env:VERSION -Edition gpui -Out $offline
+          & ./scripts/pack-offline-setup.ps1 -Stub $stub -Zip $env:ARCHIVE -Version $env:VERSION -Edition rune -Out $offline
           $onlineSize = (Get-Item -LiteralPath $online).Length
           $offlineSize = (Get-Item -LiteralPath $offline).Length
           "$online : $onlineSize bytes" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
@@ -204,70 +256,6 @@ jobs:
             VerveBrowserSetup-v${{ needs.meta.outputs.version }}-win32-${{ matrix.arch }}-offline.exe
           if-no-files-found: error
 
-  rune:
-    name: Rune (win32-x64)
-    needs: meta
-    if: github.event_name == 'push' || inputs.rune
-    runs-on: windows-latest
-    env:
-      VERSION: ${{ needs.meta.outputs.version }}
-      ARCHIVE: verve-browser-rune-v${{ needs.meta.outputs.version }}-win32-x64.zip
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - run: cargo browser-rune
-      - name: Verify Rune version and offline demo frame
-        shell: pwsh
-        timeout-minutes: 2
-        run: |
-          $exe = './target/release/verve-browser-rune.exe'
-          # Windows 图形子系统通过管道同步等待进程，并保留重定向输出。
-          $actual = (& $exe --version | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or $actual -cne "Verve Browser $env:VERSION (Rune)") {
-            throw "Unexpected Rune version: $actual"
-          }
-          & $exe --demo --cpu --scale 1 --snap rune.png | Out-Host
-          if ($LASTEXITCODE -ne 0) { throw 'Rune snapshot failed' }
-          Add-Type -AssemblyName System.Drawing
-          $frame = [System.Drawing.Bitmap]::new((Resolve-Path -LiteralPath rune.png).Path)
-          try {
-            if ($frame.RawFormat.Guid -ne [System.Drawing.Imaging.ImageFormat]::Png.Guid -or
-                $frame.Width -ne 1200 -or $frame.Height -ne 800) {
-              throw 'Expected a 1200x800 PNG'
-            }
-            # 与 tests/rune.rs 一致，检查网页中的色块，排除仅绘制窗口外框的首帧。
-            $journal = $frame.GetPixel(526, 557)
-            if ($journal.G -le $journal.R -or $journal.B -le $journal.R) {
-              throw 'Rune demo page was not rendered'
-            }
-          } finally {
-            $frame.Dispose()
-          }
-      - name: Pack Rune zip and checksum
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path stage/docs, stage/examples, stage/assets/verve-icons | Out-Null
-          Copy-Item -LiteralPath 'assets/verve-icons/verve-bw-mark-black.svg', 'assets/verve-icons/verve-bw-mark-white.svg' -Destination stage/assets/verve-icons
-          Copy-Item -LiteralPath 'target/release/verve-browser-rune.exe', 'LICENSE-MIT', 'LICENSE-APACHE', 'README.md', 'README.zh-CN.md' -Destination stage
-          Copy-Item -LiteralPath 'docs/browser-gui.zh-CN.md' -Destination stage/docs
-          Copy-Item -LiteralPath 'crates/verve-browser/tests/fixtures/rune-input.json', 'crates/verve-browser/tests/fixtures/rune-split.json' -Destination stage/examples
-          Compress-Archive -Path stage/* -DestinationPath $env:ARCHIVE
-          $hash = (Get-FileHash -LiteralPath $env:ARCHIVE -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash *$env:ARCHIVE" | Set-Content -LiteralPath SHASUMS256.txt -Encoding ascii
-      - uses: actions/upload-artifact@v4
-        with:
-          # 独立产物不匹配下方六平台清单的 browser-*。
-          name: rune-win32-x64
-          path: |
-            ${{ env.ARCHIVE }}
-            SHASUMS256.txt
-            rune.png
-          if-no-files-found: error
-          compression-level: 0
-
   sign-macos:
     needs: [meta, build]
     if: needs.meta.outputs.is_tag == 'true'
@@ -283,26 +271,19 @@ jobs:
 
   package:
     name: Build checksums
-    needs: [meta, build, rune, sign-macos]
+    needs: [meta, build, sign-macos]
     if: >-
       !cancelled() && needs.build.result == 'success' &&
-      (needs.rune.result == 'success' || needs.rune.result == 'skipped') &&
       (needs.sign-macos.result == 'success' || needs.meta.outputs.is_tag == 'false')
     runs-on: ubuntu-22.04
     env:
       VERSION: ${{ needs.meta.outputs.version }}
-      INCLUDE_RUNE: ${{ needs.rune.result == 'success' }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           pattern: browser-*
           path: assets
           merge-multiple: true
-      - uses: actions/download-artifact@v4
-        if: needs.rune.result == 'success'
-        with:
-          name: rune-win32-x64
-          path: rune-assets
       - name: Verify platform archives and generate checksums
         run: |
           cd assets
@@ -316,11 +297,6 @@ jobs:
             "$prefix-darwin-x64.tar.gz" "$prefix-darwin-arm64.tar.gz"
             "$prefix-linux-x64.tar.gz" "$prefix-linux-arm64.tar.gz"
           )
-          if [ "$INCLUDE_RUNE" = true ]; then
-            rune_archive="verve-browser-rune-v${VERSION}-win32-x64.zip"
-            cp "../rune-assets/$rune_archive" "$rune_archive"
-            archives+=("$rune_archive")
-          fi
           for archive in "${archives[@]}"; do
             if [ ! -s "$archive" ]; then
               echo "::error::missing or empty platform archive: $archive"
@@ -334,7 +310,6 @@ jobs:
           name: browser-release-assets
           path: |
             assets/verve-browser-v*
-            assets/verve-browser-rune-v*
             assets/VerveBrowserSetup-v*
             assets/SHASUMS256.txt
           if-no-files-found: error
@@ -371,23 +346,23 @@ jobs:
           notes=$(cat <<'EOF'
           ## Verve Browser
 
-          - On supported Windows GPUs, top-level pages now composite video, WebGL and WebGPU canvases across processes. Paused video and static drawings stay visible when the browser switches to software rendering.
-          - Pause and resume supported downloads, search within a page and save zoom levels per site. Address completion, paste and form sign-in redirects have been improved. Windows setup opens the browser only when you ask it to.
-          - Cross-origin web frames can run in separate renderer processes. Keyboard input and navigation follow the focused frame.
-          - Mac users get a Verve Browser app with native menus and Dock download progress. Keep site data uses a key in Keychain.
-          - The Windows x64 Rune build can load compatible unpacked extensions with `--load-extension`. Dock Verve Console on any edge and inspect elements, network requests, storage, caches and files.
+          - Rune now powers the standard `verve-browser` window on Windows, macOS and Linux. Open Verve Console with **F12** and use **Elements** to inspect the DOM and styles. Network, Storage, Cache and Files are in the same panel.
+          - Open **F12 → Performance** (**Perf** in narrow panels) to see a snapshot of the active tab. Use **Refresh** to update the snapshot or **Copy report** to copy it.
+          - If a tab is slow or stops unexpectedly, press **Ctrl+Shift+P** (**⌘⇧P** on macOS) before reloading, or choose **Library → Copy Feedback Report**. The report includes loading milestones, slow rendering phases and available renderer exit details. It only goes to your clipboard. Review it before sharing.
+          - For a fresh command-line check, run `verve-browser --check https://example.org --feedback`. This prints a report for the new visit and omits the page address and title.
+          - Load a compatible Chrome Manifest V2 or V3 extension at startup with `--load-extension` and the path to an unpacked folder, ZIP or CRX file. Compatibility varies by extension.
 
-          Choose the archive matching your operating system and CPU. The separate Rune build is for Windows x64. Verify downloads with `SHASUMS256.txt`.
+          Download the archive for your operating system and CPU, or choose the online or offline Windows installer. Verify downloads with `SHASUMS256.txt`. The macOS apps are signed with Developer ID and notarized by Apple.
 
           ## 更新说明
 
-          - Windows 顶层网页可在支持的显卡上跨进程合成视频、WebGL 和 WebGPU 画布。切换到软件绘制时，暂停的视频和静态画布仍可见。
-          - 支持暂停和继续下载、页内查找及按站点记住缩放比例。改进了地址补全、粘贴和表单登录跳转。Windows 安装后仅在勾选时打开浏览器。
-          - 跨源网页子帧可在独立进程中运行，键盘输入和导航会送到对应子帧。
-          - macOS 压缩包提供 Verve Browser 应用、系统菜单和程序坞下载进度。开启「保留站点数据」后，密钥保存在钥匙串中。
-          - Windows x64 Rune 版可用 `--load-extension` 加载兼容的解压扩展。Verve Console 可停靠在窗口四边，查看元素、网络请求、存储、缓存和文件。
+          - Windows、macOS 和 Linux 的标准版 `verve-browser` 默认使用 Rune 窗口。按 **F12** 打开 Verve Console，在 **Elements** 查看 DOM 树和样式，还可以检查网络请求、存储、缓存和文件。
+          - 打开 **F12 → Performance**（窄面板显示 **Perf**）查看当前标签页的性能快照。点击 **Refresh** 更新快照，点击 **Copy report** 复制报告。
+          - 标签页卡顿或意外退出时，在重新加载前按 **Ctrl+Shift+P**（macOS 为 **⌘⇧P**），也可以选择 **Library → Copy Feedback Report**。报告记录加载时间点、耗时较长的渲染阶段及已知的进程退出信息。报告只复制到本机剪贴板，分享前请先检查内容。
+          - 在命令行运行 `verve-browser --check https://example.org --feedback` 可重新访问网页并打印这次访问的报告。报告省略网页地址和标题。
+          - 启动时用 `--load-extension` 指定扩展目录、ZIP 或 CRX 文件，可加载部分 Chrome Manifest V2 和 V3 扩展。具体功能取决于扩展的兼容情况。
 
-          请按操作系统和处理器架构选择压缩包。独立的 Rune 版本适用于 Windows x64。下载后可用 `SHASUMS256.txt` 校验文件。
+          请按操作系统和处理器架构选择压缩包。Windows 也提供在线和离线安装器。下载后可用 `SHASUMS256.txt` 校验。macOS 应用已使用 Developer ID 签名并通过 Apple 公证。
           EOF
           )
           tag_ref="refs/tags/$TAG"

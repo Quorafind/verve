@@ -8984,7 +8984,7 @@ dependencies = [
 
 [[package]]
 name = "verve-browser"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "arc-swap",
  "async-channel",
@@ -9229,7 +9229,7 @@ dependencies = [
 
 [[package]]
 name = "verve-setup"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "crc32fast",
  "embed-resource",

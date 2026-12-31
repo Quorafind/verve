@@ -52,6 +52,19 @@ fn space_and_theme_menus_follow_their_own_docks(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn feedback_menu_copies_a_report_for_the_active_tab(cx: &mut TestAppContext) {
+    let (view, cx) = open_test_browser(vec!["about:blank".into()], cx);
+    click(cx, "sidebar-library");
+    click(cx, "copy-feedback-report");
+    let report = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+    assert_eq!(report.lines().next(), Some("Verve Browser feedback v1"));
+    view.read_with(cx, |b, _| {
+        assert!(b.sidebar_menu.is_none());
+        assert_eq!(b.tabs.len(), 1);
+    });
+}
+
+#[gpui::test]
 fn sidebar_actions_use_the_same_commands_as_the_palette(cx: &mut TestAppContext) {
     let (view, cx) = open_test_browser(vec!["about:blank".into()], cx);
     click(cx, "sidebar-create");

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 /// Browser frontend edition to install.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Edition {
-    #[default]
     Gpui,
+    #[default]
     Rune,
 }
 
@@ -26,19 +26,30 @@ impl Edition {
         }
     }
 
-    pub fn exe_name(self) -> &'static str {
-        match self {
-            Self::Gpui => "verve-browser.exe",
-            Self::Rune => "verve-browser-rune.exe",
+    // 0.2.4 起标准包改用 Rune，仅旧版独立预览包使用 -rune 后缀。
+    pub fn standard_for(version: &str) -> Self {
+        let mut parts = version.split(['.', '-', '+']);
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("0"), Some("0" | "1"), _)
+            | (Some("0"), Some("2"), Some("0" | "1" | "2" | "3")) => Self::Gpui,
+            _ => Self::Rune,
         }
     }
 
-    /// Expected GitHub Release archive name for Windows x64 / arm64.
-    pub fn archive_name(self, version: &str, arch: &str) -> String {
-        match self {
-            Self::Gpui => format!("verve-browser-v{version}-win32-{arch}.zip"),
-            Self::Rune => format!("verve-browser-rune-v{version}-win32-{arch}.zip"),
+    pub const STANDARD_EXE: &str = "verve-browser.exe";
+    pub const PREVIEW_EXE: &str = "verve-browser-rune.exe";
+
+    pub fn exe_name(self, version: &str) -> &'static str {
+        if self == Self::Rune && Self::standard_for(version) == Self::Gpui {
+            Self::PREVIEW_EXE
+        } else {
+            Self::STANDARD_EXE
         }
+    }
+
+    pub fn archive_name(self, version: &str, arch: &str) -> String {
+        let stem = self.exe_name(version).trim_end_matches(".exe");
+        format!("{stem}-v{version}-win32-{arch}.zip")
     }
 }
 
@@ -94,7 +105,7 @@ impl Default for CliOptions {
             desktop_shortcut: true,
             register_default_browser: true,
             skip_system_integration: false,
-            edition: Edition::Gpui,
+            edition: Edition::Rune,
             version: None,
             install_dir: None,
             offline_zip: None,
@@ -120,6 +131,7 @@ impl CliOptions {
         S: Into<String>,
     {
         let mut opts = Self::default();
+        let mut explicit_edition = false;
         let mut iter = args.into_iter().map(Into::into);
         while let Some(arg) = iter.next() {
             match arg.as_str() {
@@ -137,6 +149,7 @@ impl CliOptions {
                 "--dark" => opts.dark_override = Some(true),
                 "--light" => opts.dark_override = Some(false),
                 "--edition" => {
+                    explicit_edition = true;
                     let val = next_arg(&mut iter, "--edition requires a value (gpui | rune)")?;
                     opts.edition = Edition::parse(&val).ok_or_else(|| {
                         format!("unknown edition '{val}' (expected gpui or rune)")
@@ -190,6 +203,14 @@ impl CliOptions {
                 other => return Err(format!("unrecognized option: {other}")),
             }
         }
+        let standard = opts
+            .version
+            .as_deref()
+            .map(Edition::standard_for)
+            .unwrap_or_default();
+        if !explicit_edition || standard == Edition::Rune {
+            opts.edition = standard;
+        }
         Ok(opts)
     }
 
@@ -201,7 +222,7 @@ impl CliOptions {
          \n\
          OPTIONS:\n\
            --silent, -s              Run unattended without opening a window\n\
-           --edition <gpui|rune>     Choose GPUI (default) or Rune edition\n\
+           --edition <gpui|rune>     Select edition only for versions before 0.2.4 (now Rune)\n\
            --version <semver>        Install a specific browser-v<semver> release\n\
            --dir <path>              Custom installation directory\n\
            --offline <zip>           Install from a local archive instead of downloading\n\
@@ -263,6 +284,27 @@ mod tests {
     #[test]
     fn rejects_invalid_edition() {
         assert!(CliOptions::parse(["--edition", "chromium"]).is_err());
+    }
+
+    #[test]
+    fn defaults_to_standard_rune_and_honors_pinned_legacy_versions() {
+        assert_eq!(
+            CliOptions::parse(["--edition", "gpui"]).unwrap().edition,
+            Edition::Rune
+        );
+        assert_eq!(
+            CliOptions::parse(["--version", "0.2.3"]).unwrap().edition,
+            Edition::Gpui
+        );
+        for version in ["0.2.4", "0.2.10", "1.0.0"] {
+            for edition in [Edition::Gpui, Edition::Rune] {
+                assert_eq!(edition.exe_name(version), "verve-browser.exe");
+                assert_eq!(
+                    edition.archive_name(version, "arm64"),
+                    format!("verve-browser-v{version}-win32-arm64.zip")
+                );
+            }
+        }
     }
 
     #[test]

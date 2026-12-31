@@ -1,19 +1,19 @@
 # Packs a standalone offline Verve Browser installer by appending a release ZIP archive
-# and signed `VRVSETUP1` footer trailer to a compiled `verve-setup.exe` stub (zero rebuild).
+# and a `VRVSETUP1` trailer containing the payload SHA-256 to a compiled `verve-setup.exe` stub.
 #
 # Usage:
 #   scripts/pack-offline-setup.ps1 `
 #       -Stub target/release/verve-setup.exe `
-#       -Zip verve-browser-v0.2.1-win32-x64.zip `
-#       -Version 0.2.1 `
-#       -Edition gpui `
-#       -Out VerveBrowserSetup-v0.2.1-win32-x64-offline.exe
+#       -Zip verve-browser-v0.2.4-win32-x64.zip `
+#       -Version 0.2.4 `
+#       -Edition rune `
+#       -Out VerveBrowserSetup-v0.2.4-win32-x64-offline.exe
 
 param(
     [Parameter(Mandatory = $true)][string]$Stub,
     [Parameter(Mandatory = $true)][string]$Zip,
     [Parameter(Mandatory = $true)][string]$Version,
-    [ValidateSet("gpui", "rune")][string]$Edition = "gpui",
+    [ValidateSet("gpui", "rune")][string]$Edition = "rune",
     [Parameter(Mandatory = $true)][string]$Out
 )
 

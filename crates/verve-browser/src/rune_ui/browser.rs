@@ -200,6 +200,7 @@ pub(super) struct Browser {
     pub hover_due: Option<f64>,
     pub swipe: verve_browser::shell::panes::Swipe,
     pub startup_extensions: Vec<PathBuf>,
+    pub additional_urls: Vec<String>,
     pub ext_memory_due: Instant,
 }
 
@@ -275,6 +276,7 @@ impl Browser {
             hover_due: None,
             swipe: Default::default(),
             startup_extensions: Vec::new(),
+            additional_urls: Vec::new(),
             ext_memory_due: Instant::now() + Duration::from_secs(5),
         };
         if let Some(root) = root {
@@ -333,6 +335,9 @@ impl Browser {
         }
         if let Some(url) = self.startup.take() {
             self.open(url, true);
+            for url in std::mem::take(&mut self.additional_urls) {
+                self.open(url, true);
+            }
         } else {
             self.show_space();
         }

@@ -635,7 +635,7 @@ fn draw_ready(
     }
 }
 
-fn draw_edition_selector(
+fn draw_edition(
     pm: &mut Pixmap,
     texts: &mut Vec<TextDraw>,
     model: &Model,
@@ -654,46 +654,27 @@ fn draw_edition_selector(
         font: FontKind::Ui,
         multiline: false,
     });
-    let half = (row.w - 8.0) * 0.5;
-    for (edition, cid, label, x) in [
-        (Edition::Gpui, ControlId::EditionGpui, s.edition_gpui, row.x),
-        (
-            Edition::Rune,
-            ControlId::EditionRune,
-            s.edition_rune,
-            row.x + half + 8.0,
-        ),
-    ] {
-        let r = Rect::new(x, row.y + 22.0, half, 32.0);
-        let selected = model.edition == edition;
-        let hovered = model.hovered == Some(cid);
-        let bg = if selected {
-            p.primary_bg
-        } else if hovered {
-            p.surface_hover
-        } else {
-            p.surface_subtle
-        };
-        let fg = if selected {
-            p.primary_fg
-        } else {
-            p.ink_secondary
-        };
-        fill_round_rect(pm, scale, r, 8.0, bg, 255);
-        if !selected {
-            stroke_round_rect(pm, scale, r, 8.0, 1.0, p.rule, 255);
-        }
-        texts.push(TextDraw {
-            rect: r,
-            text: label.to_owned(),
-            size_pt: 12.0,
-            weight: if selected { 600 } else { 500 },
-            color: fg,
-            align: TextAlign::Center,
-            font: FontKind::Ui,
-            multiline: false,
-        });
-    }
+    let label = |edition| match edition {
+        Edition::Gpui => s.edition_gpui,
+        Edition::Rune => s.edition_rune,
+    };
+    let target = label(model.edition);
+    let text = match &model.existing {
+        Some(old) => format!("v{} · {} → {target}", old.version, label(old.edition)),
+        None => format!("Verve Browser · {target}"),
+    };
+    let rect = Rect::new(row.x, row.y + 22.0, row.w, 32.0);
+    fill_round_rect(pm, scale, rect, 8.0, p.surface_subtle, 255);
+    texts.push(TextDraw {
+        rect,
+        text,
+        size_pt: 12.0,
+        weight: 600,
+        color: p.ink,
+        align: TextAlign::Center,
+        font: FontKind::Ui,
+        multiline: false,
+    });
 }
 
 fn draw_location_row(
@@ -760,7 +741,7 @@ fn draw_options_card(
 
     let ix = card.x + 16.0;
     let iw = card.w - 32.0;
-    draw_edition_selector(
+    draw_edition(
         pm,
         texts,
         model,

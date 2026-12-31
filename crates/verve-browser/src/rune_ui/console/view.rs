@@ -13,7 +13,7 @@ use verve_browser::{
 use super::super::icons::icon;
 use super::super::line::{self, Line, Look};
 use super::super::view::label;
-use super::{Browser, Console, inspect_view, tabs_view};
+use super::{Browser, Console, inspect_view, performance, tabs_view};
 
 pub(super) const HANDLE_H: f32 = 6.;
 pub(super) const HANDLE_W: f32 = 6.;
@@ -110,6 +110,7 @@ fn tab_icon(tab: ConsoleTab) -> Icon {
         ConsoleTab::Console => Icon::Terminal,
         ConsoleTab::Elements => Icon::Layers,
         ConsoleTab::Network => Icon::Globe,
+        ConsoleTab::Performance => Icon::History,
         ConsoleTab::Storage => Icon::Archive,
         ConsoleTab::Cache => Icon::Clock,
         ConsoleTab::Files => Icon::Folder,
@@ -121,6 +122,7 @@ fn tab_short_label(tab: ConsoleTab) -> &'static str {
         ConsoleTab::Console => "Console",
         ConsoleTab::Elements => "DOM",
         ConsoleTab::Network => "Net",
+        ConsoleTab::Performance => "Perf",
         ConsoleTab::Storage => "Store",
         ConsoleTab::Cache => "Cache",
         ConsoleTab::Files => "Files",
@@ -232,8 +234,8 @@ fn tab_button(tab: ConsoleTab, active: bool, count: Option<usize>) -> El {
 
 fn compact_tab_button(tab: ConsoleTab, active: bool, width: f32) -> El {
     let indicator = Color::srgb(if active { BLUE } else { BAR_COLOR });
-    let show_text = width >= 360. || active;
-    let text = if width >= 500. {
+    let show_text = width >= 440. || active || tab == ConsoleTab::Performance;
+    let text = if width >= 620. {
         tab.label()
     } else {
         tab_short_label(tab)
@@ -342,6 +344,7 @@ fn header_controls(s: &Browser, c: &Console, width: f32, compact: bool) -> El {
     let mut controls = row().center_y().gap(4.);
     if !compact
         && width >= 1220.
+        && c.state.tab != ConsoleTab::Performance
         && let Some(active_tab) = s.tabs.get(s.active)
     {
         let raw = active_tab.session.url();
@@ -362,10 +365,10 @@ fn header_controls(s: &Browser, c: &Console, width: f32, compact: bool) -> El {
     } else {
         width >= 960. || c.browser_count > 0 || c.page_count > 0
     };
-    if show_counts {
+    if show_counts && c.state.tab != ConsoleTab::Performance {
         controls = controls.child(counts_badge(c));
     }
-    if c.state.tab != ConsoleTab::Console {
+    if !matches!(c.state.tab, ConsoleTab::Console | ConsoleTab::Performance) {
         controls = controls.child(
             header_icon_btn(
                 "devtools-btn-refresh",
@@ -401,7 +404,7 @@ fn header_controls(s: &Browser, c: &Console, width: f32, compact: bool) -> El {
 }
 
 fn header(s: &Browser, c: &Console, width: f32) -> (El, f32) {
-    if width >= 760. {
+    if width >= 960. {
         let mut bar = row()
             .w_full()
             .h(BAR)
@@ -662,7 +665,7 @@ fn logs(c: &Console, height: f32, width: f32) -> El {
 
 fn prompt(c: &Console, focused: bool) -> El {
     const HINT: &str =
-        "Evaluate JavaScript or :help (:dom · :net · :storage · :cache · :files · :find)";
+        "Evaluate JavaScript or :help (:dom · :net · :perf · :storage · :cache · :files · :find)";
     let border_color = if focused { 0x3b82f6 } else { BORDER };
     let input = row()
         .key("devtools-input")
@@ -746,6 +749,9 @@ pub(super) fn panel(s: &Browser, width: f32, height: f32, dock: ConsoleDock) -> 
         }
         ConsoleTab::Network => {
             content = content.child(inspect_view::network_panel(c, body_h, inner_w));
+        }
+        ConsoleTab::Performance => {
+            content = content.child(performance::panel(s, body_h, inner_w));
         }
         ConsoleTab::Storage => {
             content = content.child(tabs_view::storage_panel(c, body_h, inner_w));

@@ -60,7 +60,12 @@ mod tests {
         browser.follows_system = follows;
         browser.push_deferred("verve://settings".into(), Tier::Today);
         let size = browser.window_size;
-        let mut rt = Runtime::new(browser, crate::view::window, size, Env::new(true, 1.));
+        let mut rt = Runtime::new(
+            browser,
+            crate::rune_ui::view::window,
+            size,
+            Env::new(true, 1.),
+        );
         rt.frame(0.);
         rt
     }

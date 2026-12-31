@@ -179,6 +179,21 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    /// sent 是分配给作业的序号，不等于写入管道的总数。反馈不能等写线程释放锁。
+    pub(super) fn feedback_snapshot(&self) -> String {
+        let Ok(state) = self.state.try_lock() else {
+            return "queue=unavailable".to_owned();
+        };
+        let (enqueued, applied) = (state.sent, state.applied);
+        let (pending, flight) = (state.jobs.len(), state.flight.len());
+        let (controls, bytes) = (state.controls.len(), state.bytes);
+        drop(state);
+        format!(
+            "jobs_enqueued={enqueued} jobs_applied={applied} jobs_pending={pending} \
+             jobs_in_flight={flight} controls_pending={controls} reserved_bytes={bytes}"
+        )
+    }
+
     fn wake_writer(&self, state: &mut State) {
         // 每个连接只有一个写线程。与 wait 在同一把锁下交接，连续入队只唤醒一次。
         if std::mem::take(&mut state.waiting) {
@@ -313,6 +328,13 @@ mod tests {
     fn pop(queue: &Queue) -> ToPage {
         // 直接检查是否可写，回归时无需等待一个永远不会来的回执。
         queue.try_next().expect("ready packet")
+    }
+
+    #[test]
+    fn feedback_does_not_wait_for_queue_lock() {
+        let queue = Queue::default();
+        let _held = queue.state.lock().expect("hold queue");
+        assert_eq!(queue.feedback_snapshot(), "queue=unavailable");
     }
 
     #[test]

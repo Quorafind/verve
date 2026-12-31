@@ -19,6 +19,7 @@ const SIZE: (u32, u32) = (1280, 800);
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Options {
     pub timings: bool,
+    pub feedback: bool,
     pub web_fonts: bool,
     pub reduce_motion: bool,
     pub repeat: bool,
@@ -167,11 +168,18 @@ pub(super) fn run(
         trace::instant("browser", "observation.end", &[("pass", id)]);
         let elapsed_ms = start.elapsed().as_millis();
         let items = frame.items().unwrap_or(0);
-        report(&tab, &url, elapsed_ms, items);
+        if options.feedback {
+            println!("{}", tab.feedback_report().trim_end());
+        } else {
+            report(&tab, &url, elapsed_ms, items);
+        }
         if options.timings {
             times.print(&tab, id, options.settle.unwrap_or(DEFAULT_SETTLE));
         }
-        tab.flush_and_trace_blocking(Duration::from_secs(2));
+        // 单独请求反馈时，慢页面可能一直不响应。不要再等待它执行诊断任务。
+        if !options.feedback || options.timings {
+            tab.flush_and_trace_blocking(Duration::from_secs(2));
+        }
         verve::js_profile::flush();
         if id == count
             && let Some(path) = &path

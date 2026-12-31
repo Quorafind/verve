@@ -1,6 +1,6 @@
 [package]
 name = "verve-browser"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "A GPU-accelerated web browser built from scratch in Rust, with GPUI and Rune frontends."
@@ -13,7 +13,7 @@ required-features = ["gpui"]
 
 [[bin]]
 name = "verve-browser-rune"
-path = "src/rune_ui/main.rs"
+path = "src/rune_ui/standalone.rs"
 required-features = ["rune"]
 
 [[bin]]
@@ -117,7 +117,7 @@ windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation
 embed-resource = { version = "3", optional = true }
 
 [features]
-default = ["gpui", "web", "gpu-video", "devtools", "renderer-process"]
+default = ["gpui", "rune", "web", "gpu-video", "devtools", "renderer-process"]
 web = ["net-service", "wasm", "gpu", "media"]
 js = ["dep:verve", "verve/oxc-direct"]
 dom = ["js", "dep:verve-dom"]

@@ -1,6 +1,6 @@
 //! 侧栏菜单的项目、按键与主题预览共用一份状态。宿主仅处理焦点和实际绘制。
 use crate::shell::{
-    commands::{Action, Mode, Name, Section},
+    commands::{Action, FEEDBACK_LABEL, Mode, Name, Section},
     components::Dock,
     icons::ChromeIcon as Icon,
     tabs::{TabInfo, Tabs},
@@ -386,6 +386,12 @@ fn library() -> Vec<MenuEntry> {
         )
         .group()
         .shortcut("Ctrl+,"),
+        Item::new(
+            "copy-feedback-report",
+            FEEDBACK_LABEL,
+            Icon::Copy,
+            Action::CopyFeedbackReport,
+        ),
     ]
 }
 

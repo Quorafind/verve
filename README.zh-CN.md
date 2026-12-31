@@ -15,7 +15,7 @@
 
 从[浏览器发布页](https://github.com/Quorafind/verve/releases?q=browser-v) 下载对应系统和架构（x64 或 arm64）的 `verve-browser-v…` 压缩包。解压后，Windows 用户双击 `verve-browser.exe`，macOS 用户打开 `Verve Browser.app`，Linux 用户运行 `./verve-browser`。macOS 0.2.2 及更早版本请运行压缩包中的 `./verve-browser`。
 
-Windows 支持在线和离线安装。Windows x64 用户也可以下载单独的 Rune 压缩包 `verve-browser-rune-v…-win32-x64.zip`，解压后运行 `verve-browser-rune.exe`。
+**Browser 0.2.4 默认使用 Rune 界面**，各平台标准压缩包和 Windows 在线、离线安装程序均已包含。按 **F12**（macOS 可按 **⌥⌘I**）打开 Verve Console。在 **Elements** 查看 DOM 树和计算样式，在 **Network**、**Storage**、**Cache** 和 **Files** 查看网络请求、存储、缓存和文件。
 
 [Browser 0.2.3](https://github.com/Quorafind/verve/releases/tag/browser-v0.2.3) 和 [Electron 39.2.0-verve.8](https://github.com/Quorafind/verve/releases/tag/electron-v39.2.0-verve.8) 的 macOS 包已使用 Developer ID 签名并通过 Apple 公证。如果之前下载过这两个版本，请重新下载对应架构的 `darwin` 压缩包，并用更新后的 `SHASUMS256.txt` 校验。以 `.bak` 结尾的文件是公证前的备份。
 
@@ -28,14 +28,26 @@ verve-browser --check verve://start --web-fonts --screenshot start.png
 
 也可以直接在[在线实验室](https://verve.rs/#sandbox) 修改 HTML、CSS 和 JavaScript，查看实时渲染结果。实验室通过 WebAssembly 在当前浏览器中本地运行 Verve 引擎。
 
-**Browser 0.2.3** 在支持的 Windows 设备上通过 GPU 共享纹理合成顶层网页的视频和 WebGL、WebGPU 画布。设备或页面效果不支持时，浏览器会回退到网页图块渲染。**Electron 39.2.0-verve.8** 修复了在 macOS 上打开窗口时可能发生的崩溃。详见[更新日志](CHANGELOG.md)。
+### 复制卡顿或崩溃报告
+
+打开 **F12 → Performance**（面板较窄时显示 **Perf**）查看当前标签页的性能快照。点 **Refresh** 可以更新数据，网页会保持原样。点 **Copy report** 可复制报告。
+
+遇到页面卡顿或 **This tab stopped unexpectedly** 时，**先复制报告，再刷新**。在出问题的标签页按 **Ctrl+Shift+P**（macOS 为 **⇧⌘P**），也可以选择 **Library → Copy Feedback Report**，或在命令栏搜索 `>feedback`。报告只复制到剪贴板，不会自动上传。报告不含网址、标题、输入文字或控制台内容。分享前请先粘贴到文本编辑器检查。
+
+报告记录加载进度、输入和帧延迟、已完成且耗时至少 50 毫秒的阶段，以及可获取的渲染进程退出信息。要用新会话连续访问同一公开网址两次，并保存两份报告，可以运行以下命令。它会重新访问网页，无法还原先前标签页的现场。
+
+```sh
+verve-browser --check https://example.org/ --web-fonts --feedback --repeat-once > feedback.txt
+```
+
+详见[快速反馈与报告解读](docs/browser-feedback.md)和[更新日志](CHANGELOG.md)。
 
 ### 在 Rune 中使用 Chrome 扩展（插件）
 
-**Browser 0.2.3** 的 [Windows x64 Rune 版](https://github.com/Quorafind/verve/releases/download/browser-v0.2.3/verve-browser-rune-v0.2.3-win32-x64.zip) 新增了对部分 **Chrome Manifest V2 和 V3 扩展**的支持。解压 Rune 后，在其目录下打开 PowerShell，用 `--load-extension` 指定扩展目录、ZIP 或 CRX 文件的路径。
+标准版 `verve-browser` 支持部分 **Chrome Manifest V2 和 V3 扩展**。使用 `--load-extension` 指定解压后的扩展目录、ZIP 或 CRX 文件。以下示例在浏览器解压目录下的 PowerShell 中运行，请将 `my-extension.zip` 换成自己的扩展文件名。
 
 ```powershell
-.\verve-browser-rune.exe --load-extension ".\my-extension.zip"
+.\verve-browser.exe --load-extension ".\my-extension.zip"
 ```
 
 不同扩展的兼容程度有所差异。现有测试覆盖 [Dark Reader 动态深色主题](crates/verve-extensions/tests/darkreader_compat.rs)、[uBlock Origin Lite 过滤规则和 uBlock Origin 后台启动](crates/verve-extensions/tests/ublock_compat.rs)。更多细节见[扩展兼容范围](docs/browser-extensions.md)。
@@ -49,9 +61,9 @@ cargo build --locked --release -p verve-browser --bin verve-browser --features j
 ./target/release/verve-browser https://verve.rs
 ```
 
-默认桌面前端为 GPUI。运行 `cargo browser-rune` 可构建 Rune 发布版，运行 `cargo browser-window --demo --cpu --snap target/window.png` 可离线截取 Rune 整窗。两端共用的浏览器控件和窗口测试见[浏览器 GUI 接入指南](docs/browser-gui.zh-CN.md)。
+运行 `cargo browser-window --demo --cpu --snap target/window.png` 可离线截取 Rune 整窗。开发者仍可通过 `cargo browser-rune` 单独编译 `verve-browser-rune`。共用的浏览器控件和窗口测试见[浏览器 GUI 接入指南](docs/browser-gui.zh-CN.md)。
 
-桌面默认构建和 Rune 别名均启用 [`renderer-process`](docs/renderer-process.zh-CN.md)。每个已加载的外部网页拥有独立渲染进程，结束其中一个进程只关闭对应的普通标签。该特性提供崩溃隔离，不提供系统权限沙箱。仍可显式构建单进程版。
+桌面默认构建启用 [`renderer-process`](docs/renderer-process.zh-CN.md)。每个已加载的外部网页都有独立的渲染进程。标签页渲染进程异常退出后，可以重新加载该标签页并保留浏览历史。仍可显式构建单进程版。
 
 按 `Ctrl+Shift+U` 可将面板拖到左栏、顶部或右栏。Verve Electron 可用 `browser-components` 按窗口挂载控件，详见[布局与主进程接入](docs/browser-components.zh-CN.md)和[离线演示](examples/showcase/electron/06-browser-components/README.md)。
 
@@ -185,7 +197,7 @@ docs/                      用户指南、兼容矩阵、JIT 与架构文档
 
 ## 浏览器、桌面应用与命令行工具基准
 
-> 以下数据仅适用于表中列出的版本。Browser 0.2.3 和 Electron 39.2.0-verve.8 的性能需单独复测。
+> 以下数据仅适用于表中列出的版本。Browser 0.2.4 和 Electron 39.2.0-verve.8 的性能需单独复测。
 
 下方依次列出 **Verve Browser v0.2.0**（默认独立渲染进程 + JIT v2）、**Verve Electron** 桌面应用与 **Verve CLI** 对比 Node.js 的实测数据。完整采样口径、单进程对照与跨进程成本分析见[浏览器基准指南](scripts/browser-bench/README.md)与[独立渲染进程资源实测](docs/renderer-process-performance.zh-CN.md)。
 
@@ -279,3 +291,7 @@ docs/                      用户指南、兼容矩阵、JIT 与架构文档
 欢迎提交 Issue、真实应用兼容性反馈与 Pull Request！请参阅 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [SECURITY.md](SECURITY.md)。
 
 采用 **[MIT](LICENSE-MIT)** 或 **[Apache-2.0](LICENSE-APACHE)** 双重许可，任选其一。
+
+## 友情链接
+
+- [LINUX DO](https://linux.do/)

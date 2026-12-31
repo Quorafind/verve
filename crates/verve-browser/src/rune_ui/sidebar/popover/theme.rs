@@ -1,6 +1,6 @@
 //! 主题面板只修改预览副本，保存时由宿主一次提交到打开面板的空间。
 use super::{Browser, MenuKey, SidebarMenu, Theme, icon, label};
-use crate::glass;
+use crate::rune_ui::glass;
 use rune::{Color, Drag, El, Phase, col, el, row};
 use verve_browser::shell::{icons::ChromeIcon as Icon, sidebar::Slider};
 use verve_browser::workspace::SpaceColor;
@@ -42,7 +42,7 @@ fn header(s: &Browser, t: Theme) -> El {
                 .min_w(0.)
                 .shrink(),
         )
-        .child(crate::view::button(
+        .child(crate::rune_ui::view::button(
             t,
             "theme",
             "Toggle dark appearance",
