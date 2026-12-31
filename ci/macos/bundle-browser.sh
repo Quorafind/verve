@@ -20,8 +20,6 @@ fi
 binary=$1
 out=$2
 root=$(cd "$(dirname "$0")/../.." && pwd)
-identity=${CODESIGN_IDENTITY:--}
-profile=${NOTARY_PROFILE:-}
 bundle_id=${BUNDLE_ID:-io.github.quorafind.verve-browser}
 version=${VERSION:-$("$binary" --version | awk '{ print $2 }')}
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -32,7 +30,7 @@ if [[ ! "$bundle_id" =~ ^[A-Za-z0-9.-]+$ ]]; then
   echo "bundle-browser: invalid bundle identifier '$bundle_id'" >&2
   exit 1
 fi
-if [ -n "$profile" ] && [ "$identity" = "-" ]; then
+if [ -n "${NOTARY_PROFILE:-}" ] && [ "${CODESIGN_IDENTITY:--}" = "-" ]; then
   echo "bundle-browser: notarization needs CODESIGN_IDENTITY" >&2
   exit 1
 fi
@@ -103,18 +101,5 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$app/Contents/Info.plist"
 
-sign=(codesign --force --options runtime --entitlements "$root/ci/macos/allow-jit.entitlements" --sign "$identity")
-# 公证要求可信时间戳，临时签名无法取得。
-[ "$identity" = "-" ] || sign+=(--timestamp)
-"${sign[@]}" "$app"
-codesign --verify --strict --deep --verbose=2 "$app"
-
-if [ -n "$profile" ]; then
-  work=$(mktemp -d)
-  trap 'rm -rf "$work"' EXIT
-  ditto -c -k --keepParent "$app" "$work/browser.zip"
-  xcrun notarytool submit "$work/browser.zip" --keychain-profile "$profile" --wait
-  xcrun stapler staple "$app"
-  spctl --assess --type execute --verbose=2 "$app"
-fi
+bash "$root/ci/macos/sign-app.sh" "$app"
 echo "$app"

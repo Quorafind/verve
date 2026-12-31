@@ -238,8 +238,8 @@ ELECTRON_CUSTOM_DIR=electron-v{{ version }}
   （仓库 `ci/macos/allow-jit.entitlements`）。electron-builder 默认的 `entitlements.mac.plist` 已含该项，文档里提醒
   自定义 entitlements 的用户保留它。
 - CI 用 ad-hoc 签名跑 `ci/macos/jit-probe.sh` 同款验证：签名后的 `Electron.app` 启动并编译热函数。签名在 `assemble-dist` 之后做（那时 `Info.plist` 和占位 Helper 才齐），不签单独的二进制：先签各个 Helper，再签 `Electron.app`。
-- 公证（notarization）由用户自己的打包流程负责；我们的 Release 资产只做 ad-hoc 签名（与官方 zip 一致，官方 zip 是签名过的——
-  记录这一差异，评估是否需要 Developer ID 签名）。
+- 正式标签在独立的 macOS 作业中使用 Developer ID 签名和 Apple 公证。普通手动构建仍使用临时签名。
+  重命名、替换资源或重新打包自己的应用后，分发者需要为自己的最终产物签名和公证。见[签名与验收](../../../ci/macos/README.md)。
 
 ### 11. CI 构建矩阵（`.github/workflows/electron-release.yml`，需新增）
 

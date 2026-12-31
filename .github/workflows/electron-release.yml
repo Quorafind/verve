@@ -169,12 +169,7 @@ jobs:
             --icon assets/verve-icons/verve.icns
       - name: Sign the bundle ad hoc (macOS)
         if: matrix.platform == 'darwin'
-        run: |
-          for helper in dist/Electron.app/Contents/Frameworks/*.app; do
-            codesign --force --options runtime --sign - "$helper"
-          done
-          codesign --force --options runtime --entitlements ci/macos/allow-jit.entitlements --sign - dist/Electron.app
-          codesign --verify --strict --verbose=2 dist/Electron.app
+        run: bash ci/macos/sign-app.sh dist/Electron.app
       - name: Smoke (hello & renderer-process fixtures)
         if: matrix.smoke
         shell: bash
@@ -204,13 +199,29 @@ jobs:
         run: Compress-Archive -Path dist/* -DestinationPath "$env:ASSET"
       - uses: actions/upload-artifact@v4
         with:
-          name: zip-${{ matrix.platform }}-${{ matrix.arch }}${{ env.ARTIFACT_SUFFIX }}
+          name: ${{ matrix.platform == 'darwin' && needs.meta.outputs.is_tag == 'true' && format('unsigned-{0}-{1}', needs.meta.outputs.tag, matrix.arch) || format('zip-{0}-{1}{2}', matrix.platform, matrix.arch, env.ARTIFACT_SUFFIX) }}
           path: ${{ env.ASSET }}
           if-no-files-found: error
 
+  sign-macos:
+    needs: [meta, build]
+    if: needs.meta.outputs.is_tag == 'true'
+    uses: ./.github/workflows/macos-sign.yml
+    with:
+      tag: ${{ needs.meta.outputs.tag }}
+    secrets:
+      BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+      P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+
   publish-dry-run:
     name: Assemble checksums, npm packages & showcase pack
-    needs: [meta, build]
+    needs: [meta, build, sign-macos]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.sign-macos.result == 'success' || needs.meta.outputs.is_tag == 'false')
     runs-on: ubuntu-22.04
     env:
       BUILD: ${{ needs.meta.outputs.build }}

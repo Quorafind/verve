@@ -1,0 +1,84 @@
+name: Sign and notarize macOS archives
+run-name: Sign macOS ${{ inputs.tag }}
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+    secrets:
+      BUILD_CERTIFICATE_BASE64: { required: true }
+      P12_PASSWORD: { required: true }
+      APPLE_ID: { required: true }
+      APPLE_TEAM_ID: { required: true }
+      APPLE_APP_SPECIFIC_PASSWORD: { required: true }
+  # Sign an existing release from main. Only produces Actions artifacts.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing Browser or Electron release tag
+        type: string
+        required: true
+      checksum_sha256:
+        description: Previously verified SHA-256 of this release's SHASUMS256.txt
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    name: Developer ID (${{ matrix.arch }})
+    if: >-
+      (github.event_name == 'push' && github.ref == format('refs/tags/{0}', inputs.tag)) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: macos-15
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    env:
+      TAG: ${{ inputs.tag }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Test signing order and rejection paths without credentials
+        timeout-minutes: 1
+        run: bash ci/macos/test-signing.sh
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: github.event_name == 'push'
+        with:
+          name: unsigned-${{ inputs.tag }}-${{ matrix.arch }}
+          path: incoming
+      - name: Validate source archive and target
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECKSUM_SHA256: ${{ inputs.checksum_sha256 }}
+        run: bash ci/macos/release-archive.sh prepare
+      - name: Sign, notarize and staple
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APP_PATH: ${{ steps.source.outputs.app }}
+        run: bash ci/macos/sign-release.sh "$APP_PATH"
+      - name: Install Rosetta for x64 smoke tests
+        if: matrix.arch == 'x64'
+        run: /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+      - name: Repack, verify Gatekeeper and smoke test the extracted app
+        timeout-minutes: 5
+        run: bash ci/macos/release-archive.sh verify
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.source.outputs.artifact }}
+          path: ${{ steps.source.outputs.archive }}
+          compression-level: 0
+          if-no-files-found: error

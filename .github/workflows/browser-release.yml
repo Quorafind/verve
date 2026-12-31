@@ -105,8 +105,7 @@ jobs:
       - name: Build verve-browser (with JIT)
         shell: bash
         run: cargo build --locked --release -p verve-browser --bin verve-browser --features jit --target ${{ matrix.target }}
-      # Ad hoc signature with allow-jit. Set CODESIGN_IDENTITY and NOTARY_PROFILE here to sign and
-      # notarize with a Developer ID; the script already handles both.
+      # Build and smoke test without credentials. Release signing runs on a fresh Mac.
       - name: Bundle Verve Browser.app (macOS)
         if: matrix.platform == 'darwin'
         run: ci/macos/bundle-browser.sh "target/${{ matrix.target }}/release/verve-browser" bundle
@@ -193,7 +192,7 @@ jobs:
           }
       - uses: actions/upload-artifact@v4
         with:
-          name: browser-${{ matrix.platform }}-${{ matrix.arch }}
+          name: ${{ matrix.platform == 'darwin' && needs.meta.outputs.is_tag == 'true' && format('unsigned-{0}-{1}', needs.meta.outputs.tag, matrix.arch) || format('browser-{0}-{1}', matrix.platform, matrix.arch) }}
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
@@ -269,10 +268,26 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  sign-macos:
+    needs: [meta, build]
+    if: needs.meta.outputs.is_tag == 'true'
+    uses: ./.github/workflows/macos-sign.yml
+    with:
+      tag: ${{ needs.meta.outputs.tag }}
+    secrets:
+      BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+      P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+
   package:
     name: Build checksums
-    needs: [meta, build, rune]
-    if: always() && needs.build.result == 'success' && (needs.rune.result == 'success' || needs.rune.result == 'skipped')
+    needs: [meta, build, rune, sign-macos]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.rune.result == 'success' || needs.rune.result == 'skipped') &&
+      (needs.sign-macos.result == 'success' || needs.meta.outputs.is_tag == 'false')
     runs-on: ubuntu-22.04
     env:
       VERSION: ${{ needs.meta.outputs.version }}
