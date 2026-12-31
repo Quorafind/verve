@@ -187,7 +187,7 @@ jobs:
           cp Performance-Browser.md Performance-Electron.md Performance-CLI.md stage/
           mkdir -p stage/assets/verve-icons stage/docs stage/examples
           cp assets/verve-icons/verve-bw-mark-{black,white}.svg stage/assets/verve-icons/
-          cp docs/browser-gui.zh-CN.md docs/browser-feedback.md stage/docs/
+          cp docs/browser-gui.zh-CN.md docs/browser-feedback.md docs/browser-start.md docs/building.md stage/docs/
           cp crates/verve-browser/tests/fixtures/rune-{input,split}.json stage/examples/
           case "${{ matrix.platform }}" in
             darwin) ditto "bundle/Verve Browser.app" "stage/Verve Browser.app" ;;

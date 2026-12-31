@@ -1,6 +1,6 @@
 # Verve Documentation
 
-Verve is a GPU-accelerated web browser built from scratch in Rust. [Download the browser](https://github.com/Quorafind/verve/releases?q=browser-v), [build it from source](../README.md#building-from-source) or [try the engine online](https://verve.rs/#sandbox).
+Verve is a GPU-accelerated web browser built from scratch in Rust. [Download the browser](https://github.com/Quorafind/verve/releases?q=browser-v), [build it from source](building.md#browser) or [try the engine online](https://verve.rs/#sandbox).
 
 The browser shares its JavaScript engine with the Verve CLI and embedded runtime. Desktop apps and embedded [web views](../crates/verve-webview/) also reuse the page layout and rendering code.
 
@@ -10,6 +10,7 @@ The browser shares its JavaScript engine with the Verve CLI and embedded runtime
 
 ### Browser
 
+- **[Install and use Verve](browser-start.md)** ([中文](browser-start.md#简体中文)) · [Feedback reports](browser-feedback.md) · [Build and embed](building.md)
 - **[Verve 浏览器与 Electron 窗口布局](browser-components.zh-CN.md)** — 在主窗口拖放面板，或按需将原生控件挂到 Electron 窗口。
 - **[Workspaces](browser-workspaces.md)** ([中文指南](browser-workspaces.zh-CN.md)) — Navigate tabs, manage spaces and open split views.
 - **[Automation](browser-automation.md)** — Control the browser and inspect pages from scripts.
