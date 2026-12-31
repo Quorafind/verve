@@ -91,6 +91,18 @@ impl OffscreenSurface {
         self.dirty = false;
     }
 
+    /// 只放弃合成缓存。元素重新接入 DOM 时仍须发布脚本最后绘制的内容。
+    pub(crate) fn detach_presentation(&mut self) {
+        #[cfg(windows)]
+        {
+            self.export = None;
+        }
+        self.release_staging();
+        if self.texture.is_some() {
+            self.mark_dirty();
+        }
+    }
+
     /// Reconfigures format, usage, or alpha mode, dropping the current texture so it reallocates.
     pub fn configure(
         &mut self,

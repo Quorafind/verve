@@ -312,6 +312,11 @@ impl WebGlContext {
         self.flush_pending_with_readback()
     }
 
+    /// 撤销共享表面，保留默认帧缓冲。
+    pub fn detach_presentation(&mut self) {
+        self.surface.detach_presentation();
+    }
+
     /// Returns `(width, height)` if the default framebuffer has un-committed draws or is dirty.
     pub fn dirty_size(&self) -> Option<(u32, u32)> {
         let pending_default = self

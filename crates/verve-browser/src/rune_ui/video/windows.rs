@@ -13,9 +13,28 @@ use super::trace;
 pub(super) struct Texture {
     pub(super) frame: Option<Arc<SharedVideoFrame>>,
     trace_release: Option<(ID3D12Fence, u64, u64)>,
+    fallback_requested: bool,
 }
 
 impl Texture {
+    pub(super) fn check_presentation(&mut self, surface: &NativeSurface, gpu: bool) {
+        // push_shared 的实际导入发生在绘制阶段。静态内容没有下一帧来报告异步错误。
+        if let Some(frame) = &self.frame
+            && !self.fallback_requested
+            && (!gpu || surface.last_error().is_some())
+        {
+            self.fallback_requested = true;
+            frame.disable();
+            if trace() {
+                eprintln!(
+                    "[rune-video] fallback seq={} gpu={gpu} error={:?}",
+                    frame.seq,
+                    surface.last_error()
+                );
+            }
+        }
+    }
+
     pub(super) fn replace(
         &mut self,
         surface: &NativeSurface,

@@ -198,13 +198,10 @@ impl LiveSurfaceManager {
 
     fn set_display_size(&self, _node: NodeId, _width: u32, _height: u32) {
         #[cfg(all(windows, feature = "media"))]
-        {
-            let mut state = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
-            state.pending_sizes.insert(_node, (_width, _height));
-            if let Some(live) = &state.live {
-                live.set_display_size(_node, _width, _height);
-            }
-        }
+        self.windows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_video_size(_node, _width, _height);
     }
 
     #[cfg(all(target_os = "macos", feature = "gpu"))]

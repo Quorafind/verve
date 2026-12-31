@@ -22,8 +22,7 @@ enum Lease {
 
 #[derive(Default)]
 pub(super) struct WindowsSurfaces {
-    pub(super) live: Option<Arc<LiveVideoFrames>>,
-    pub(super) pending_sizes: HashMap<NodeId, (u32, u32)>,
+    live: Option<Arc<LiveVideoFrames>>,
     pub(super) active: HashSet<NodeId>,
     disabled: HashSet<NodeId>,
     last_rev: u64,
@@ -110,10 +109,18 @@ impl WindowsSurfaces {
 
     fn remove(&mut self, node: NodeId) {
         self.last_sent.remove(&node);
-        self.pending_sizes.remove(&node);
         if self.active.remove(&node) {
             // 宿主可能仍在绘制旧帧。只撤销节点，已发租约继续等各自的 Release。
             send(ToHost::LiveSurface(LiveSurfaceEvent::Remove { node }));
+        }
+    }
+
+    pub(super) fn set_video_size(&self, node: NodeId, width: u32, height: u32) {
+        // 画布也使用 Video 绘制命令。只给已发布的视频调整解码目标大小。
+        if self.last_sent.contains_key(&node)
+            && let Some(live) = &self.live
+        {
+            live.set_display_size(node, width, height);
         }
     }
 
@@ -186,9 +193,6 @@ impl LiveSurfaceManager {
                 .windows
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            for (&node, &(w, h)) in &state.pending_sizes {
-                live.set_display_size(node, w, h);
-            }
             state.live = Some(live.clone());
             let weak = weak.clone();
             live.set_waker(Some(Arc::new(move || {
@@ -212,6 +216,9 @@ impl LiveSurfaceManager {
         let remover = Arc::clone(self);
         document.set_dxgi_canvas_hooks(
             Arc::new(move |node, width, height, export| {
+                if verve_page::surface::validate_surface_dimensions(width, height, false).is_err() {
+                    return false;
+                }
                 if !writer
                     .windows
                     .lock()

@@ -83,6 +83,13 @@ pub(super) struct Videos {
 }
 
 impl Videos {
+    #[cfg(all(windows, feature = "media"))]
+    pub(super) fn check_presentation(&mut self, gpu: bool) {
+        for (_, video) in self.surfaces.values_mut() {
+            video.texture.check_presentation(&video.surface, gpu);
+        }
+    }
+
     pub(super) fn update(&mut self, table: VideoFrameTable, removed: &[NodeId]) -> bool {
         table.apply_delta(removed, &mut self.surfaces, |_, frame, previous| {
             let had_surface = previous.is_some();

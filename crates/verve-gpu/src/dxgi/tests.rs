@@ -134,6 +134,16 @@ fn webgl_lease_exhaustion_preserves_pixels_and_dirty_state() {
         gl.clear(COLOR_BUFFER_BIT);
         let replaced = gl.export_dxgi().expect("replace unusable slot");
         assert_eq!(replaced.ready_value(), 1);
+        gl.detach_presentation();
+        let restored = gl.export_dxgi().expect("reattach without new draws");
+        assert_ne!(
+            replaced.texture_handle().as_raw_handle(),
+            restored.texture_handle().as_raw_handle()
+        );
+        assert_eq!(
+            capture(&gpu.device, &restored).expect("reattached WebGL"),
+            [0, 255, 0, 255].repeat(4)
+        );
         gl.resize(4, 2);
         gl.clear(COLOR_BUFFER_BIT);
         assert!(gl.export_dxgi().is_some());
@@ -196,6 +206,14 @@ fn webgpu_bgra_order_orientation_and_opaque_alpha() {
     assert!(engine.export_canvas_dxgi(7).is_none());
     assert_eq!(
         capture(&engine.devices[&device].device, &frame).expect("read DXGI"),
+        [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
+    );
+    engine.detach_presentation(7);
+    let restored = engine
+        .export_canvas_dxgi(7)
+        .expect("reattach without submitting");
+    assert_eq!(
+        capture(&engine.devices[&device].device, &restored).expect("reattached WebGPU"),
         [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
     );
     engine

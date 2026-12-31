@@ -165,8 +165,14 @@ impl GpuStore {
             return false;
         };
         let pixels = match self.webgl.get_mut(&id) {
-            Some(gl) => gl.readback(true),
-            None => self.webgpu.readback_canvas(id, true),
+            Some(gl) => {
+                gl.detach_presentation();
+                gl.readback(true)
+            }
+            None => {
+                self.webgpu.detach_presentation(id);
+                self.webgpu.readback_canvas(id, true)
+            }
         };
         // 宿主已撤销原表面，不再等待下一次脏帧。
         entry.direct_surface = false;
@@ -280,13 +286,18 @@ impl GpuStore {
         let writer = self.direct_writer.clone();
         let remover = self.direct_remover.clone();
         // WebGPU 的脏列表不包含已停止绘制的元素。移出 DOM 也应归还其宿主表面。
-        for entry in self.entries.values_mut() {
-            if entry.direct_surface
+        for (&id, entry) in &mut self.entries {
+            if entry.frame.is_some()
                 && let CanvasOwner::Element(node) = entry.owner
                 && !connected(node)
             {
                 entry.detach(&remover);
                 entry.frame = None;
+                if let Some(gl) = self.webgl.get_mut(&id) {
+                    gl.detach_presentation();
+                } else {
+                    self.webgpu.detach_presentation(id);
+                }
             }
         }
         for (id, w, h) in self.webgpu.dirty_canvas_sizes() {

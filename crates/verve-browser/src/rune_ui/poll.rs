@@ -346,9 +346,13 @@ impl Tab {
             self.paint_needed = true;
         }
         if let Some(videos) = &mut self.live {
-            self.session
+            let changed = self
+                .session
                 .poll_live_videos_delta()
-                .is_some_and(|(frames, removed)| videos.update(frames, &removed))
+                .is_some_and(|(frames, removed)| videos.update(frames, &removed));
+            #[cfg(all(windows, feature = "media"))]
+            videos.check_presentation(gpu);
+            changed
         } else {
             self.session
                 .poll_live_videos()

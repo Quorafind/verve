@@ -111,13 +111,16 @@ fn gpu_video_advances_behind_clipped_page_content() {
     );
     let encoded: String = url::form_urlencoded::byte_serialize(html.as_bytes()).collect();
     let url = format!("data:text/html,{}", encoded.replace('+', "%20"));
-    let win = capture_with_renderer(
-        [url.as_str(), "--settle-ms", "1400"],
-        None,
-        (900, 540),
-        None,
-        Renderer::Gpu,
-    );
+    let render = |renderer| {
+        capture_with_renderer(
+            [url.as_str(), "--settle-ms", "1400"],
+            None,
+            (900, 540),
+            None,
+            renderer,
+        )
+    };
+    let win = render(Renderer::Gpu);
     assert!(win.element("page-gpu-1").is_some());
     if cfg!(feature = "renderer-process") {
         assert!(
@@ -126,6 +129,8 @@ fn gpu_video_advances_behind_clipped_page_content() {
                 && win.trace.contains("[rune-video] nv12 seq=")
                 && !win.trace.contains("[video-texture] readback")
                 && !win.trace.contains("[video-texture] software")
+                && !win.trace.contains("[rune-video] shared-copy")
+                && !win.trace.contains("[rune-video] bytes")
                 && !win.trace.contains("[rune-video] fallback"),
             "missing cross-process video import, repeated playback or release\n{}",
             win.trace
@@ -151,6 +156,12 @@ fn gpu_video_advances_behind_clipped_page_content() {
             );
         }
     }
+    check_video_pixels(&win);
+    check_video_pixels(&render(Renderer::Cpu));
+}
+
+#[cfg(windows)]
+fn check_video_pixels(win: &Window) {
     let [left, top, ..] = win.rect("viewport");
     for (x, y, expected) in [
         (60, 120, [255, 0, 0]),
@@ -183,12 +194,16 @@ fn gpu_video_advances_behind_clipped_page_content() {
 fn gpu_canvases_reach_the_window_and_match_cpu_tiles() {
     let html = r#"<!doctype html><title>Canvas</title>
         <style>html,body{margin:0;background:#eff4ff}canvas,div{position:absolute;top:20px}
-        #gl{left:20px}#wg{left:200px}div{left:90px;top:65px;background:#ee22aa;width:60px;height:40px}</style>
+        #gl{left:20px}#wg{left:200px}div{left:90px;top:65px;background:#ee22aa;width:60px;height:40px}
+        #soft{left:20px;top:180px;opacity:0.5}#front{top:225px}</style>
         <canvas id="gl" width="160" height="128"></canvas>
         <canvas id="wg" width="160" height="128"></canvas><div></div>
+        <canvas id="soft" width="160" height="128"></canvas><div id="front"></div>
         <script>
         const gl = document.getElementById("gl").getContext("webgl2");
         gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+        const soft = document.getElementById("soft").getContext("webgl");
+        soft.clearColor(0, 1, 0, 1); soft.clear(soft.COLOR_BUFFER_BIT);
         (async () => {
           const ctx = document.getElementById("wg").getContext("webgpu");
           const adapter = await navigator.gpu.requestAdapter();
@@ -219,8 +234,9 @@ fn gpu_canvases_reach_the_window_and_match_cpu_tiles() {
         gpu.trace
             .matches("[renderer-surface] import GpuCanvas")
             .count()
-            >= 2
+            >= 3
             && gpu.trace.matches("[rune-video] shared-copy").count() >= 2
+            && gpu.trace.contains("[renderer-surface] release")
             && !gpu.trace.contains("[rune-video] fallback"),
         "{}",
         gpu.trace
@@ -238,6 +254,9 @@ fn gpu_canvases_reach_the_window_and_match_cpu_tiles() {
             (110, 80, [238, 34, 170]),
             (270, 80, [0, 128, 255]),
             (190, 80, [239, 244, 255]),
+            // 遮挡的半透明画布必须主动回到瓦片。脚本只画一次，不能等下一帧。
+            (45, 235, [119, 250, 127]),
+            (110, 240, [238, 34, 170]),
         ] {
             let pixel = window
                 .frame

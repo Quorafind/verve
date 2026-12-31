@@ -941,6 +941,13 @@ impl WebGpuEngine {
         Ok(pixels.map(|p| (size.0, size.1, p)))
     }
 
+    /// 撤销共享表面，不影响页面持有的画布纹理。
+    pub fn detach_presentation(&mut self, id: CanvasContextId) {
+        if let Some(canvas) = self.canvases.get_mut(&id) {
+            canvas.surface.detach_presentation();
+        }
+    }
+
     /// Lists every configured dirty `GPUCanvasContext` with valid non-zero `(width, height)`.
     pub fn dirty_canvas_sizes(&self) -> Vec<(CanvasContextId, u32, u32)> {
         self.canvases

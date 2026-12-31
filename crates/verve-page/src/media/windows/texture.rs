@@ -76,7 +76,7 @@ struct Slot {
 #[derive(Default)]
 struct Reads {
     value: AtomicU64,
-    planes: Mutex<Option<Weak<dyn Send + Sync>>>,
+    planes: Mutex<Vec<Weak<dyn Send + Sync>>>,
 }
 
 impl Reads {
@@ -85,8 +85,8 @@ impl Reads {
             .planes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|p| p.strong_count() > 0)
+            .iter()
+            .any(|p| p.strong_count() > 0)
         {
             // 最后一次跨进程回执之后无法再查询弱引用，该槽只能退役。
             return u64::MAX;
@@ -272,11 +272,14 @@ impl SharedVideoFrame {
 
     /// Rune 的解码平面接口在本次绘制完成后以写入值通知释放。
     pub fn track_decoded<T: Send + Sync + 'static>(&self, planes: Weak<T>) {
-        *self
+        // 标签恢复或设备切换可能重开同一帧，不能丢掉先前仍在绘制的平面。
+        let mut readers = self
             .reads()
             .planes
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(planes);
+            .unwrap_or_else(|e| e.into_inner());
+        readers.retain(|p| p.strong_count() > 0);
+        readers.push(planes);
         self.record_release(self.ready_value());
     }
 
@@ -521,6 +524,9 @@ mod tests {
         let frame = imported(3, result.clone());
         let retained = Arc::new(());
         frame.track_decoded(Arc::downgrade(&retained));
+        let reopened = Arc::new(());
+        frame.track_decoded(Arc::downgrade(&reopened));
+        drop(reopened);
         drop(frame);
         assert_eq!(result.load(Ordering::Acquire), u64::MAX);
     }

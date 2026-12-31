@@ -230,7 +230,9 @@ impl PagePixels {
             // 空白页切换无需临时分配整屏 RGBA 和额外的纹理图集页。
             // 很小的离屏目标继续使用单个位图句柄。
             || (commands.is_empty() && u64::from(width) * u64::from(height) >= 256 * 256)
-            || projected;
+            // GPU 降级时，投影里的直通表面仍可能由窗口持有。先用保留的帧
+            // 绘制软件快照，等网页重新发布普通图块后再复用场景。
+            || (projected && !(has_video && frame.direct.is_some()));
         #[cfg(not(feature = "renderer-process"))]
         let use_scene = frame.gpu;
         if use_scene
@@ -458,7 +460,14 @@ mod tests {
 
     #[test]
     fn direct_video_reports_uncropped_size_and_survives_cpu_handover() {
+        check_video_handover(0);
+        #[cfg(feature = "renderer-process")]
+        check_video_handover(u64::MAX);
+    }
+
+    fn check_video_handover(revision: u64) {
         let list = DisplayList {
+            revision,
             items: vec![verve_layout::PaintItem::Video {
                 node: 7,
                 bounds: Rect::new(-12., 0., 33., 16.),
