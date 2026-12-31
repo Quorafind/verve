@@ -13,7 +13,9 @@
 
 ## 快速上手
 
-从[浏览器发布页](https://github.com/Quorafind/verve/releases?q=browser-v) 下载与操作系统和处理器架构（x64 或 arm64）对应的 `verve-browser-v…` 压缩包。解压后，Windows 用户双击 `verve-browser.exe`，macOS 用户双击 **Verve Browser**，Linux 用户在解压目录运行 `./verve-browser`。0.2.2 及更早的 macOS 压缩包没有应用，请运行其中的 `./verve-browser`。
+从[浏览器发布页](https://github.com/Quorafind/verve/releases?q=browser-v) 下载对应系统和架构（x64 或 arm64）的 `verve-browser-v…` 压缩包。解压后，Windows 用户双击 `verve-browser.exe`，macOS 用户打开 `Verve Browser.app`，Linux 用户运行 `./verve-browser`。macOS 0.2.2 及更早版本请运行压缩包中的 `./verve-browser`。
+
+Windows 支持在线和离线安装。Windows x64 用户也可以下载单独的 Rune 压缩包 `verve-browser-rune-v…-win32-x64.zip`，解压后运行 `verve-browser-rune.exe`。
 
 macOS 版本尚未经过 Apple 公证。如果系统提示无法验证，请先关闭提示，再到 **系统设置 → 隐私与安全性** 选择 **仍要打开**。
 
@@ -26,7 +28,7 @@ verve-browser --check verve://start --web-fonts --screenshot start.png
 
 也可以直接在[在线实验室](https://verve.rs/#sandbox) 修改 HTML、CSS 和 JavaScript，查看实时渲染结果。实验室通过 WebAssembly 在当前浏览器中本地运行 Verve 引擎。
 
-Browser 0.2.2 新增 Windows 在线和离线安装程序。浏览器和 Electron 39.2.0-verve.7 的改动见[更新日志](CHANGELOG.md)。
+**Browser 0.2.3** 在支持的 Windows 设备上通过 GPU 共享纹理合成顶层网页的视频和 WebGL、WebGPU 画布。设备或页面效果不支持时，浏览器会回退到网页图块渲染。**Electron 39.2.0-verve.8** 修复了在 macOS 上打开窗口时可能发生的崩溃。详见[更新日志](CHANGELOG.md)。
 
 ## 从源码构建
 
@@ -173,7 +175,7 @@ docs/                      用户指南、兼容矩阵、JIT 与架构文档
 
 ## 浏览器、桌面应用与命令行工具基准
 
-> 以下为各表所列版本的历史数据。Browser 0.2.2 和 Electron 39.2.0-verve.7 的性能需单独复测。
+> 以下数据仅适用于表中列出的版本。Browser 0.2.3 和 Electron 39.2.0-verve.8 的性能需单独复测。
 
 下方依次列出 **Verve Browser v0.2.0**（默认独立渲染进程 + JIT v2）、**Verve Electron** 桌面应用与 **Verve CLI** 对比 Node.js 的实测数据。完整采样口径、单进程对照与跨进程成本分析见[浏览器基准指南](scripts/browser-bench/README.md)与[独立渲染进程资源实测](docs/renderer-process-performance.zh-CN.md)。
 

@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Browser release version without leading 'browser-v' (e.g. 0.2.2)"
+        description: "Browser release version without leading 'browser-v' (e.g. 0.2.3)"
         required: true
-        default: "0.2.2"
+        default: "0.2.3"
       rune:
         description: "Also build and verify the standalone Rune Windows x64 artifact"
         type: boolean
@@ -356,17 +356,21 @@ jobs:
           notes=$(cat <<'EOF'
           ## Verve Browser
 
-          - Windows users can choose an online installer, an offline installer with the browser included, or a portable ZIP. Both installers support x64 and ARM64.
-          - You can now copy screenshots to the clipboard. The browser also updates how it handles iframe focus and Shadow DOM content.
-          - The style engine skips some repeated checks for CSS `:has()` selectors. Scrolling and script execution can still pause on complex pages.
+          - On supported Windows GPUs, top-level pages now composite video, WebGL and WebGPU canvases across processes. Paused video and static drawings stay visible when the browser switches to software rendering.
+          - Pause and resume supported downloads, search within a page and save zoom levels per site. Address completion, paste and form sign-in redirects have been improved. Windows setup opens the browser only when you ask it to.
+          - Cross-origin web frames can run in separate renderer processes. Keyboard input and navigation follow the focused frame.
+          - Mac users get a Verve Browser app with native menus and Dock download progress. Keep site data uses a key in Keychain.
+          - The Windows x64 Rune build can load compatible unpacked extensions with `--load-extension`. Dock Verve Console on any edge and inspect elements, network requests, storage, caches and files.
 
           Choose the archive matching your operating system and CPU. The separate Rune build is for Windows x64. Verify downloads with `SHASUMS256.txt`.
 
           ## 更新说明
 
-          - Windows x64 和 ARM64 均提供在线安装器、内含浏览器的离线安装器和便携 ZIP 包。
-          - 支持将截图复制到剪贴板，调整了 iframe 焦点处理和 Shadow DOM 内容显示。
-          - 样式引擎会跳过部分重复的 CSS `:has()` 匹配检查。复杂页面在滚动或执行脚本时仍可能卡顿。
+          - Windows 顶层网页可在支持的显卡上跨进程合成视频、WebGL 和 WebGPU 画布。切换到软件绘制时，暂停的视频和静态画布仍可见。
+          - 支持暂停和继续下载、页内查找及按站点记住缩放比例。改进了地址补全、粘贴和表单登录跳转。Windows 安装后仅在勾选时打开浏览器。
+          - 跨源网页子帧可在独立进程中运行，键盘输入和导航会送到对应子帧。
+          - macOS 压缩包提供 Verve Browser 应用、系统菜单和程序坞下载进度。开启「保留站点数据」后，密钥保存在钥匙串中。
+          - Windows x64 Rune 版可用 `--load-extension` 加载兼容的解压扩展。Verve Console 可停靠在窗口四边，查看元素、网络请求、存储、缓存和文件。
 
           请按操作系统和处理器架构选择压缩包。独立的 Rune 版本适用于 Windows x64。下载后可用 `SHASUMS256.txt` 校验文件。
           EOF

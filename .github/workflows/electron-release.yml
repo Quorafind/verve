@@ -17,7 +17,7 @@ on:
       build:
         description: "N of the version 39.2.0-verve.N (a positive whole number)"
         required: true
-        default: "7"
+        default: "8"
       renderer_process:
         description: "Build with per-document renderer processes (default); uncheck for in-process thread fallback"
         type: boolean
@@ -303,16 +303,18 @@ jobs:
           ## Verve Electron
 
           - This build targets the Electron 39.2.0 API. It uses Verve's JavaScript and rendering engines. Check your app's behavior before deploying.
-          - The shared web engine updates CSS `:has()` matching, iframe focus handling and data transfers to workers.
-          - Release builds keep JIT and per-document renderer processes enabled. Process separation does not provide an OS security sandbox.
+          - On macOS, opening a window no longer crashes the app at startup. Apps can control the Dock badge and menu, handle quit requests and return their chosen exit code.
+          - Pages in separate renderer processes now honor zoom settings and keep the window's size and focus across navigation. Failed loads report specific network error codes.
+          - Release builds enable JIT and use a separate renderer process for each document. OS restrictions depend on the platform, sandbox settings and Node integration.
 
           Choose the runtime ZIP for your platform and CPU. The showcase ZIP contains example apps. TypeScript declarations are available in `electron.d.ts`. Verify ZIP downloads with `SHASUMS256.txt`.
 
           ## 更新说明
 
           - 本版以 Electron 39.2.0 API 为兼容目标，使用 Verve 的 JavaScript 引擎和渲染引擎。部署前请验证应用兼容性。
-          - 共享网页引擎调整了 CSS `:has()` 匹配、iframe 焦点处理和 Worker 数据传输。
-          - 正式版继续启用 JIT，并为每个文档使用独立渲染进程。进程隔离不提供操作系统级安全沙箱。
+          - 修复了 macOS 应用启动时打开窗口就崩溃的问题。应用现在可以设置程序坞角标和菜单、处理退出请求并返回指定的退出码。
+          - 独立渲染进程中的页面支持缩放设置，导航后新页面沿用窗口尺寸和焦点状态。页面加载失败时会报告具体的网络错误码。
+          - 正式版启用 JIT，每个文档使用独立的渲染进程。操作系统施加的限制取决于平台、沙箱设置和 Node 集成选项。
 
           请按平台和处理器架构选择运行时 ZIP 包。示例应用在 showcase 压缩包内，TypeScript 类型声明见 `electron.d.ts`。可用 `SHASUMS256.txt` 校验各 ZIP 包。
           EOF

@@ -13,7 +13,9 @@ Verve loads pages, runs JavaScript, lays out text and images, and composites the
 
 ## Quick start
 
-Download the `verve-browser-v…` archive for Windows, macOS, or Linux from [browser releases](https://github.com/Quorafind/verve/releases?q=browser-v). Choose x64 or arm64, extract it, then open `verve-browser.exe` on Windows, **Verve Browser** on macOS or run `./verve-browser` on Linux. The macOS archives up to 0.2.2 contain `./verve-browser` instead of an app.
+Download the `verve-browser-v…` archive for your operating system and architecture (x64 or arm64) from [browser releases](https://github.com/Quorafind/verve/releases?q=browser-v). Extract it, then open `verve-browser.exe` on Windows, open `Verve Browser.app` on macOS, or run `./verve-browser` on Linux. For macOS versions up to 0.2.2, run `./verve-browser` from the extracted archive.
+
+Windows also has online and offline installers. To try Rune on Windows x64, extract `verve-browser-rune-v…-win32-x64.zip` and run `verve-browser-rune.exe`.
 
 If macOS says it could not verify the app, close the message, open **System Settings → Privacy & Security** and choose **Open Anyway**. The macOS build is not notarized yet.
 
@@ -26,7 +28,7 @@ verve-browser --check verve://start --web-fonts --screenshot start.png
 
 To try the engine without installing anything, [edit HTML, CSS, and JavaScript in the playground](https://verve.rs/#sandbox). It runs a WebAssembly build locally in your current browser.
 
-Browser 0.2.2 adds online and offline Windows installers. See the [changelog](CHANGELOG.md) for browser and Electron 39.2.0-verve.7 updates.
+**Browser 0.2.3** uses shared GPU textures on supported Windows devices to composite video and WebGL and WebGPU canvases in top-level pages. It falls back to page tiles when the device or visual effects require it. **Electron 39.2.0-verve.8** fixes a crash that could occur when opening a window on macOS. See the [changelog](CHANGELOG.md).
 
 ## Building from source
 
@@ -184,7 +186,7 @@ docs/                      User guides, compatibility matrix, JIT & architecture
 
 ## Browser, desktop app, and CLI benchmarks
 
-> These measurements apply to the versions shown. Browser 0.2.2 and Electron 39.2.0-verve.7 require separate benchmarks.
+> These measurements apply only to the versions shown. Browser 0.2.3 and Electron 39.2.0-verve.8 require separate benchmarks.
 
 The tables below report **Verve Browser v0.2.0** (per-document `renderer-process` + JIT v2), **Verve Electron** desktop apps, and the **Verve CLI** vs Node.js. See the [browser benchmark guide](scripts/browser-bench/README.md) and [renderer-process measurements](docs/renderer-process-performance.zh-CN.md) for methodology, single-process comparisons, and trade-offs.
 

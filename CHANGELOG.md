@@ -4,10 +4,17 @@ All notable changes to **Verve** (`verve` CLI, Verve `electron` runtime, and `ve
 
 ---
 
-## [Unreleased]
+## [browser v0.2.3 / electron v39.2.0-verve.8] — 2026-12-31
 
 ### English
 
+- **On Windows**, the browser window and the top-level page's renderer can now share GPU textures for video and WebGL, WebGL 2 and WebGPU canvases. Software rendering and out-of-process frames use pixel tiles. If texture sharing fails, paused videos and single-frame drawings stay visible as the page switches back to tiles.
+- **Embedded pages** from other origins over HTTP or HTTPS run in separate renderer processes. The browser routes clicks, keystrokes, dialogs and navigation to the right frame and draws it in the parent page's paint order. If a tab's renderer exits, you can reload the tab without losing its history or split layout.
+- **The address bar** suggests completions as you type using local favorites, open tabs, shortcuts and recent history when enabled. Pasting from the context menu or keyboard respects the current selection and leaves navigation to you.
+- **Sign-in buttons** that submit a hidden form can now take you to the identity provider in the same tab. The browser follows 302 and 303 redirects after a `POST` without resending the form body.
+- **Windows setup** leaves the browser closed after installation by default. Select the launch option or pass `--launch` to open it.
+- **Rune** can load compatible Chrome Manifest V2 and V3 extensions at startup. Pass a folder, ZIP or CRX file to `--load-extension`.
+- **Verve Console in Rune** adds Elements, Network, Storage, Cache and Files panels. Drag the divider to resize the console or dock it on any edge of the page.
 - **Downloads** save files to a folder you choose, with progress, pause and resume in a list opened with **Ctrl+J**. Repeated downloads that a page starts by itself, and files that would arrive over an insecure connection, wait for approval. Each profile keeps its list between launches, and interrupted downloads can continue where the server allows it.
 - **Staying signed in** works on macOS. Turn on **Keep site data** in Settings → Storage to encrypt a profile's cookies and local storage with a key in your Keychain. On Windows and macOS the switch now applies at once, and turning it off deletes the saved copy.
 - **Clear browsing data** in Settings → Storage, or with **Ctrl+Shift+Delete** (**⇧⌘⌫** on macOS): site data and browsing history for one profile, or the web cache for all of them. Each asks before it deletes.
@@ -41,6 +48,13 @@ All notable changes to **Verve** (`verve` CLI, Verve `electron` runtime, and `ve
 
 ### 简体中文
 
+- **Windows 图形合成**在支持的 GPU 上可让顶层网页与浏览器窗口跨进程共享视频和 WebGL、WebGL 2、WebGPU 画布纹理。软件绘制的窗口和独立进程中的子帧使用像素图块。纹理共享失败时，网页会切回图块，暂停的视频和只绘制一次的画布仍能显示。
+- **跨源嵌入网页**通过 HTTP 或 HTTPS 加载时使用独立渲染进程。浏览器把点击、按键、对话框和导航交给对应的子帧，并按父页的绘制顺序显示内容。标签页的渲染进程异常退出后，可以重新加载该标签，保留浏览历史和分屏布局。
+- **地址栏**会在输入时根据本地收藏、已打开的标签和快捷链接提示补全。开启历史记录后，近期访问的网址也会参与补全。使用右键菜单或快捷键粘贴时会按当前选区插入文字，不会自动跳转。
+- **登录按钮**通过隐藏表单提交时，现在能在同一标签页跳转到登录服务商的页面。`POST` 提交后遇到 302 或 303 重定向时，浏览器不会再次发送表单正文。
+- **Windows 安装程序**默认不在安装后自动打开浏览器。如需立即启动，可勾选启动选项或传入 `--launch`。
+- **Rune 扩展**可在启动时通过 `--load-extension` 从文件夹、ZIP 或 CRX 文件加载，支持部分 Chrome Manifest V2 和 V3 扩展。
+- **Rune 版 Verve Console** 新增 Elements、Network、Storage、Cache 和 Files 面板。可以拖动分隔线调整控制台大小，也可以将它停靠在网页任意一边。
 - **下载**会把文件存入你选择的文件夹。按 **Ctrl+J** 打开列表，查看进度、暂停或继续。网页自行反复发起的下载，以及要经过不安全连接的下载，会等你确认。每个 Profile 的列表会保留到下次启动，服务器支持时可以接着下载中断的文件。
 - **保持登录**现在支持 macOS。在设置的 Storage 中打开 **Keep site data**，该 Profile 的 Cookie 和本地存储会用钥匙串中的密钥加密保存。Windows 和 macOS 上，这个开关改为立即生效，关闭时会删除已保存的数据。
 - **清除浏览数据**位于设置的 Storage，也可按 **Ctrl+Shift+Delete**（macOS 为 **⇧⌘⌫**）打开：可以清除单个 Profile 的站点数据或浏览历史，也可以清除所有 Profile 的网页缓存。每一项删除前都会先确认。

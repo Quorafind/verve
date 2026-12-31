@@ -31,7 +31,7 @@ cargo build --locked --release -p verve-gpui --bin electron --no-default-feature
 | 关 | 关 | `--no-default-features --features jit` |
 | 关 | 开 | `--no-default-features --features jit,oxc-direct` |
 
-手动运行只生成工作流产物。各配置沿用相同的平台文件名，例如 `electron-v39.2.0-verve.7-win32-x64.zip`，校验文件为 `SHASUMS256.txt`。请将不同构建的产物分目录保存。
+手动运行只生成工作流产物。各配置沿用相同的平台文件名，例如 `electron-v39.2.0-verve.8-win32-x64.zip`，校验文件为 `SHASUMS256.txt`。请将不同构建的产物分目录保存。
 
 ### 接入与排错
 
