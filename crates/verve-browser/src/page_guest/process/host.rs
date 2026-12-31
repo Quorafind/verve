@@ -532,9 +532,9 @@ impl Connection {
     #[cfg(all(windows, feature = "media"))]
     fn duplicate_dxgi(
         &self,
-        texture: u64,
-        ready: u64,
-        release: u64,
+        texture: usize,
+        ready: usize,
+        release: usize,
     ) -> io::Result<verve_page::surface::windows::ImportedDxgiHandles> {
         let child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
         let child = child
