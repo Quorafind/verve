@@ -106,15 +106,65 @@ fn page() -> Arc<DisplayList> {
 #[test]
 #[ignore = "需要 Windows Media Foundation、D3D11 共享纹理和本地 ffmpeg/libx264"]
 fn gpui_draws_mf_texture_without_video_readback() {
-    draw_video(VideoOutput::Nv12);
-    draw_video(VideoOutput::Bgra);
+    draw_video(VideoOutput::Nv12, false);
+    draw_video(VideoOutput::Bgra, false);
 }
 
-fn draw_video(format: VideoOutput) {
+#[test]
+#[ignore = "需要 Windows Media Foundation、D3D11 共享纹理和本地 ffmpeg/libx264"]
+fn gpui_replays_imported_mf_textures_and_returns_release_values() {
+    draw_video(VideoOutput::Nv12, true);
+    draw_video(VideoOutput::Bgra, true);
+}
+
+fn import_frame(
+    frames: VideoFrameTable,
+    returned: &Arc<std::sync::atomic::AtomicU64>,
+) -> VideoFrameTable {
+    let Some(VideoSample::Texture(frame)) = frames.sample(VIDEO) else {
+        panic!("missing shared texture");
+    };
+    let source = frame.clone();
+    let count = returned.clone();
+    let imported = verve_page::media::SharedVideoFrame::from_imported_handles(
+        frame.seq,
+        frame.width,
+        frame.height,
+        frame.bt601,
+        if frame.is_nv12() {
+            VideoOutput::Nv12
+        } else {
+            VideoOutput::Bgra
+        },
+        frame.texture_handle().try_clone_to_owned().unwrap(),
+        frame.ready_handle().try_clone_to_owned().unwrap(),
+        frame.release_handle().try_clone_to_owned().unwrap(),
+        frame.ready_value(),
+        frame.release_value(),
+        Some(Arc::new(|| panic!("GPUI rejected the imported texture"))),
+        Some(Box::new(move |value| {
+            if value > source.release_value() && value != u64::MAX {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            source.record_release(value);
+        })),
+    );
+    VideoFrameTable::from_samples([(VIDEO, VideoSample::Texture(imported))].into())
+}
+
+fn draw_video(format: VideoOutput, imported: bool) {
+    let returned = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let receive = |frames| {
+        if imported {
+            import_frame(frames, &returned)
+        } else {
+            frames
+        }
+    };
     let mut backend = WindowsMediaBackend::try_new().expect("Windows Media Foundation");
     start(&mut backend, format);
     let mut revision = 0;
-    let frames = decode(&mut backend, &mut revision);
+    let frames = receive(decode(&mut backend, &mut revision));
     let Some(VideoSample::Texture(texture)) = frames.sample(VIDEO) else {
         panic!("the decoder fell back to CPU pixels");
     };
@@ -153,7 +203,7 @@ fn draw_video(format: VideoOutput) {
     drop(texture);
     // 连续切换超过池容量的帧，验证图集淘汰、栅栏与租约不会让播放器停在第四帧。
     for _ in 0..6 {
-        let frames = decode(&mut backend, &mut revision);
+        let frames = receive(decode(&mut backend, &mut revision));
         let Some(VideoSample::Texture(texture)) = frames.sample(VIDEO) else {
             panic!("the decoder fell back to CPU during playback");
         };
@@ -172,6 +222,12 @@ fn draw_video(format: VideoOutput) {
             .capture_screenshot(window.into())
             .expect("draw next video frame");
         assert!(!texture.was_read_back(), "GPUI read back frame {seq}");
+    }
+    if imported {
+        assert!(
+            returned.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "missing GPU release"
+        );
     }
     // 颜色顺序为 BGRA。取远离边缘的色块，以容纳 YUV 转换的舍入误差。
     let width = image.size().width.0 as usize;
@@ -205,7 +261,12 @@ fn nv12_snapshot_is_lazy_and_reuses_the_first_readback() {
         panic!("missing shared texture");
     };
     assert!(texture.is_nv12() && !texture.was_read_back());
+    let remote = import_frame(frames.clone(), &Arc::default());
+    let snapshot = remote.get(VIDEO).expect("imported NV12 snapshot");
+    assert!(Arc::ptr_eq(snapshot, remote.get(VIDEO).unwrap()));
+    assert!(!texture.was_read_back());
     let cpu = frames.get(VIDEO).expect("snapshot");
+    assert_eq!(snapshot.pixels.as_slice(), cpu.pixels.as_slice());
     assert!(texture.was_read_back());
     assert!(Arc::ptr_eq(cpu, frames.get(VIDEO).unwrap()));
     assert_eq!(cpu.seq, texture.seq);

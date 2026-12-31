@@ -29,6 +29,16 @@ use crate::{cookies::renderer as profile, net::renderer as network};
 
 type CaptureSender = mpsc::SyncSender<Vec<u8>>;
 
+fn supports_direct_surfaces(mode: Mode, subframe: bool, has_receiver: bool) -> bool {
+    if subframe || !has_receiver || !matches!(mode, Mode::Desktop | Mode::Rune) {
+        return false;
+    }
+    #[cfg(all(windows, feature = "media"))]
+    return super::super::WINDOW_VIDEO.get().is_some();
+    #[cfg(not(all(windows, feature = "media")))]
+    cfg!(target_os = "macos")
+}
+
 /// Host-authoritative configuration for spawning an out-of-process cross-origin `<iframe>` (OOPIF).
 pub(in crate::page_guest) struct SubframeConfig {
     pub context: verve_dom::RemoteFrameContext,
@@ -644,6 +654,11 @@ impl Connection {
             third_party,
             Arc::new(move |rules| tx.send(ToPage::Profile(0, rules))),
         );
+        let direct_surfaces = supports_direct_surfaces(
+            settings.mode,
+            is_subframe,
+            config.live_videos.is_some() && config.frame_waker.is_some(),
+        );
         let start = Start {
             load,
             generation,
@@ -665,6 +680,7 @@ impl Connection {
             trace: verve_layout::trace::enabled(),
             initial_extensions,
             frame_shm: frame_shm_desc,
+            direct_surfaces,
             remote_frame: remote_frame_ctx,
         };
         wire::write(&mut input, &ToPage::Start(Box::new(start)))?;
@@ -705,6 +721,7 @@ impl Connection {
             ext_bridge,
             frame_shm,
             live_videos,
+            direct_surfaces,
             slot_base,
             is_subframe,
             sandbox,

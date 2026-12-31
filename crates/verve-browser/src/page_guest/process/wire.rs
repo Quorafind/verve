@@ -10,7 +10,7 @@ use super::{frame::FramePacket, invalid};
 use crate::{cookies::renderer as profile, net::renderer as network};
 
 // 版本变动只涉及同一产物的两种角色。为后续能力单独留出版本，未知操作一律拒绝。
-const MAGIC: [u8; 4] = *b"VRP\x0d";
+const MAGIC: [u8; 4] = *b"VRP\x0e";
 pub(super) const MAX_EVENTS: usize = 4096;
 const MAX_CONTROL: usize = 40 * 1024 * 1024;
 const MAX_FRAME: usize = 80 * 1024 * 1024;
@@ -127,6 +127,8 @@ pub(super) struct Start {
     pub initial_extensions: BoundedExtBytes,
     /// Optional OS shared memory region for zero-copy frame pixel transport (opened before sandbox).
     pub frame_shm: Option<verve_page::shm::ShmDescriptor>,
+    /// 仅实际能消费共享纹理的窗口才允许子进程向宿主发布表面。
+    pub direct_surfaces: bool,
     /// Present when this renderer process hosts an out-of-process cross-origin `<iframe>` (OOPIF).
     pub remote_frame: Option<verve_dom::RemoteFrameContext>,
 }
@@ -232,7 +234,7 @@ impl Message for ToHost {
     }
 }
 
-// VRP12 的 postcard 枚举标签。测试用真正的序列化器核对，改动枚举顺序时须同步。
+// postcard 枚举标签。测试用真正的序列化器核对，改动枚举顺序时须同步。
 const NETWORK_CHUNK: &[u8] = &[5, 1]; // ToPage::Network(Response::Chunk)
 const SCREENSHOT: &[u8] = &[5]; // ToHost::Screenshot
 

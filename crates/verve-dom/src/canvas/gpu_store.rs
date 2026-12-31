@@ -27,6 +27,14 @@ pub type DirectGpuSurfaceWriter =
 /// Callback notifying the host that a direct GPU `<canvas>` surface was detached or destroyed.
 pub type DirectGpuSurfaceRemover = Arc<dyn Fn(NodeId) + Send + Sync>;
 
+/// 先由渲染器检查额度和节点状态，再按需提交 GPU 导出，避免禁用后仍执行着色。
+#[cfg(windows)]
+pub type DxgiCanvasWriter = Arc<
+    dyn Fn(NodeId, u32, u32, &mut dyn FnMut() -> Option<Arc<crate::CanvasTexture>>) -> bool
+        + Send
+        + Sync,
+>;
+
 /// Committed offscreen frame metadata owned by a GPU-backed `<canvas>`.
 pub struct GpuCanvasEntry {
     pub owner: CanvasOwner,
@@ -39,6 +47,15 @@ pub struct GpuCanvasEntry {
 }
 
 impl GpuCanvasEntry {
+    fn detach(&mut self, remover: &Option<DirectGpuSurfaceRemover>) {
+        if std::mem::take(&mut self.direct_surface)
+            && let CanvasOwner::Element(node) = self.owner
+            && let Some(remove) = remover
+        {
+            remove(node);
+        }
+    }
+
     pub fn new(owner: CanvasOwner, width: u32, height: u32) -> Self {
         Self {
             owner,
@@ -128,11 +145,39 @@ pub struct GpuStore {
     /// Lookup table for `WebGLUniformLocation` handles.
     pub uniform_locs: HashMap<u32, UniformLocRecord>,
     direct_writer: Option<DirectGpuSurfaceWriter>,
+    #[cfg(windows)]
+    dxgi_writer: Option<DxgiCanvasWriter>,
     direct_remover: Option<DirectGpuSurfaceRemover>,
     next_loc_id: u32,
 }
 
 impl GpuStore {
+    #[cfg(windows)]
+    pub fn set_dxgi_hooks(&mut self, writer: DxgiCanvasWriter, remover: DirectGpuSurfaceRemover) {
+        self.dxgi_writer = Some(writer);
+        self.direct_remover = Some(remover);
+    }
+
+    pub fn fallback(&mut self, node: NodeId) -> bool {
+        let Some((&id, entry)) = self.entries.iter_mut().find(|(_, e)| {
+            e.direct_surface && matches!(e.owner, CanvasOwner::Element(n) if n == node)
+        }) else {
+            return false;
+        };
+        let pixels = match self.webgl.get_mut(&id) {
+            Some(gl) => gl.readback(true),
+            None => self.webgpu.readback_canvas(id, true),
+        };
+        // 宿主已撤销原表面，不再等待下一次脏帧。
+        entry.direct_surface = false;
+        if let Ok(Some((w, h, pixels))) = pixels {
+            entry.publish_pixels(w, h, pixels);
+        } else {
+            entry.frame = None;
+        }
+        true
+    }
+
     /// Installs optional out-of-band direct GPU surface export callbacks (e.g. macOS `IOSurface`
     /// zero-copy host compositing).
     pub fn set_direct_surface_hooks(
@@ -187,6 +232,7 @@ impl GpuStore {
     /// Updates the backing dimensions of GPU canvas `id`.
     pub fn resize(&mut self, id: CanvasId, width: u32, height: u32) {
         if let Some(entry) = self.entries.get_mut(&id) {
+            entry.detach(&self.direct_remover);
             entry.width = width;
             entry.height = height;
             entry.frame = None;
@@ -233,12 +279,31 @@ impl GpuStore {
         let mut repaints = Vec::new();
         let writer = self.direct_writer.clone();
         let remover = self.direct_remover.clone();
+        // WebGPU 的脏列表不包含已停止绘制的元素。移出 DOM 也应归还其宿主表面。
+        for entry in self.entries.values_mut() {
+            if entry.direct_surface
+                && let CanvasOwner::Element(node) = entry.owner
+                && !connected(node)
+            {
+                entry.detach(&remover);
+                entry.frame = None;
+            }
+        }
         for (id, w, h) in self.webgpu.dirty_canvas_sizes() {
             let Some(entry) = self.entries.get_mut(&id) else {
                 continue;
             };
             match entry.owner {
                 CanvasOwner::Element(node) if connected(node) => {
+                    #[cfg(windows)]
+                    if let Some(export) = &self.dxgi_writer
+                        && export(node, w, h, &mut || self.webgpu.export_canvas_dxgi(id))
+                    {
+                        if let Some(node) = entry.publish_direct_surface(w, h) {
+                            repaints.push(node);
+                        }
+                        continue;
+                    }
                     if let Some(ref direct) = writer
                         && direct(node, w, h, &mut |dst, stride| {
                             self.webgpu
@@ -251,20 +316,14 @@ impl GpuStore {
                         if let Some(node) = entry.publish_direct_surface(w, h) {
                             repaints.push(node);
                         }
-                    } else if let Ok(Some((rw, rh, pixels))) =
-                        self.webgpu.readback_canvas(id, false)
-                        && let Some(node) = entry.publish_pixels(rw, rh, pixels)
+                    } else if let Ok(Some((rw, rh, pixels))) = self.webgpu.readback_canvas(id, true)
                     {
+                        entry.detach(&remover);
+                        entry.publish_pixels(rw, rh, pixels);
                         repaints.push(node);
                     }
                 }
-                CanvasOwner::Element(node) => {
-                    if entry.direct_surface
-                        && let Some(ref rem) = remover
-                    {
-                        rem(node);
-                        entry.direct_surface = false;
-                    }
+                CanvasOwner::Element(_) => {
                     entry.frame = None;
                 }
                 CanvasOwner::Offscreen => {}
@@ -278,16 +337,22 @@ impl GpuStore {
                 continue;
             };
             if !connected(node) {
-                if entry.direct_surface
-                    && let Some(ref rem) = remover
-                {
-                    rem(node);
-                    entry.direct_surface = false;
-                }
                 entry.frame = None;
                 continue;
             }
-            if let (Some(direct), Some((w, h))) = (&writer, gl.dirty_size())
+            let Some((w, h)) = gl.dirty_size() else {
+                continue;
+            };
+            #[cfg(windows)]
+            if let Some(export) = &self.dxgi_writer
+                && export(node, w, h, &mut || gl.export_dxgi())
+            {
+                if let Some(node) = entry.publish_direct_surface(w, h) {
+                    repaints.push(node);
+                }
+                continue;
+            }
+            if let Some(direct) = &writer
                 && direct(node, w, h, &mut |dst, stride| {
                     gl.readback_into_bgra_strided(dst, stride)
                         .ok()
@@ -301,10 +366,11 @@ impl GpuStore {
                 continue;
             }
             let t = super::webgl::trace::start();
-            if let Ok(Some((w, h, pixels))) = gl.readback(false) {
+            if let Ok(Some((w, h, pixels))) = gl.readback(true) {
                 if let Some(t) = t {
                     super::webgl::trace::record(t, id, "readback", "canvas", pixels.len());
                 }
+                entry.detach(&remover);
                 if let Some(node) = entry.publish_pixels(w, h, pixels) {
                     repaints.push(node);
                 }
@@ -366,12 +432,8 @@ impl GpuStore {
 
     /// Drops GPU resources owned by canvas `id`.
     pub fn forget(&mut self, id: CanvasId) {
-        if let Some(entry) = self.entries.remove(&id)
-            && entry.direct_surface
-            && let CanvasOwner::Element(node) = entry.owner
-            && let Some(ref remover) = self.direct_remover
-        {
-            remover(node);
+        if let Some(mut entry) = self.entries.remove(&id) {
+            entry.detach(&self.direct_remover);
         }
         self.webgpu.forget_canvas(id);
         self.webgl.remove(&id);

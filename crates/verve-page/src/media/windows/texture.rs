@@ -1,11 +1,11 @@
 //! Media Foundation 的目标纹理同时是窗口采样源。每个槽各有一条写入和一条读取时间线。
 //! 生产者不等窗口线程，只有全部租约归还且 GPU 读取结束后才会复用同一块显存。
 
-use std::os::windows::io::{AsHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use windows::Win32::Foundation::{E_FAIL, GENERIC_ALL};
+use windows::Win32::Foundation::{E_FAIL, GENERIC_ALL, HANDLE};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_FENCE_FLAG_SHARED,
     D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, ID3D11Device5,
@@ -69,9 +69,30 @@ struct Slot {
     ready: Fence,
     release: Fence,
     write: u64,
-    read: AtomicU64,
-    // Rune 可能在 UI 已换帧后重放上一条命令。必须等平面包装本身也释放。
+    reads: Reads,
+}
+
+/// GPUI 每次重画都发信号。Rune 可能在 UI 换帧后重放上一帧的平面。
+#[derive(Default)]
+struct Reads {
+    value: AtomicU64,
     planes: Mutex<Option<Weak<dyn Send + Sync>>>,
+}
+
+impl Reads {
+    fn required(&self) -> u64 {
+        if self
+            .planes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|p| p.strong_count() > 0)
+        {
+            // 最后一次跨进程回执之后无法再查询弱引用，该槽只能退役。
+            return u64::MAX;
+        }
+        self.value.load(Ordering::Acquire)
+    }
 }
 
 impl Slot {
@@ -97,24 +118,14 @@ impl Slot {
             ready: Fence::new(&device)?,
             release: Fence::new(&device)?,
             write: 0,
-            read: AtomicU64::new(0),
-            planes: Mutex::new(None),
+            reads: Reads::default(),
         })
     }
 
     fn reusable(&self) -> bool {
-        if self
-            .planes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|p| p.strong_count() > 0)
-        {
-            return false;
-        }
         // SAFETY: 只查询进度，不在媒体线程等待。MAX 是设备丢失。
         let finished = unsafe { self.release.gpu.GetCompletedValue() };
-        finished != u64::MAX && finished >= self.read.load(Ordering::Acquire)
+        finished != u64::MAX && finished >= self.reads.required()
     }
 }
 
@@ -129,9 +140,9 @@ enum Backing {
         ready: OwnedHandle,
         release: OwnedHandle,
         ready_value: u64,
-        read: AtomicU64,
+        reads: Reads,
         on_disable: Option<Arc<dyn Fn() + Send + Sync>>,
-        on_drop: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
+        on_drop: Option<Box<dyn FnOnce(u64) + Send + Sync>>,
     },
 }
 
@@ -148,10 +159,10 @@ pub struct SharedVideoFrame {
 
 impl Drop for SharedVideoFrame {
     fn drop(&mut self) {
-        if let Backing::Imported { on_drop, .. } = &self.backing
-            && let Some(cb) = on_drop.lock().unwrap_or_else(|e| e.into_inner()).take()
+        if let Backing::Imported { reads, on_drop, .. } = &mut self.backing
+            && let Some(cb) = on_drop.take()
         {
-            cb();
+            cb(reads.required());
         }
     }
 }
@@ -180,8 +191,9 @@ impl SharedVideoFrame {
         ready: OwnedHandle,
         release: OwnedHandle,
         ready_value: u64,
+        release_value: u64,
         on_disable: Option<Arc<dyn Fn() + Send + Sync>>,
-        on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+        on_drop: Option<Box<dyn FnOnce(u64) + Send + Sync>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             seq,
@@ -194,9 +206,12 @@ impl SharedVideoFrame {
                 ready,
                 release,
                 ready_value,
-                read: AtomicU64::new(0),
+                reads: Reads {
+                    value: AtomicU64::new(release_value),
+                    ..Default::default()
+                },
                 on_disable,
-                on_drop: Mutex::new(on_drop),
+                on_drop,
             },
             snapshot: OnceLock::new(),
         })
@@ -233,20 +248,36 @@ impl SharedVideoFrame {
         self.snapshot.get().is_some()
     }
 
+    fn reads(&self) -> &Reads {
+        match &self.backing {
+            Backing::Local { slot, .. } => &slot.reads,
+            Backing::Imported { reads, .. } => reads,
+        }
+    }
+
+    /// 复用同一槽时，宿主须从上次读取的完成值继续递增。
+    pub fn release_value(&self) -> u64 {
+        self.reads().value.load(Ordering::Acquire)
+    }
+
+    /// 在生产者丢弃最后一份租约之前同步宿主的最终读取值。
+    pub fn record_release(&self, value: u64) {
+        self.reads().value.fetch_max(value, Ordering::AcqRel);
+    }
+
     /// D3D11 窗口对同一帧可以绘制多次，每一次都必须排入新的完成信号。
     pub fn reserve_release(&self) -> u64 {
-        match &self.backing {
-            Backing::Local { slot, .. } => slot.read.fetch_add(1, Ordering::AcqRel) + 1,
-            Backing::Imported { read, .. } => read.fetch_add(1, Ordering::AcqRel) + 1,
-        }
+        self.reads().value.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Rune 的解码平面接口在本次绘制完成后以写入值通知释放。
     pub fn track_decoded<T: Send + Sync + 'static>(&self, planes: Weak<T>) {
-        if let Backing::Local { slot, .. } = &self.backing {
-            *slot.planes.lock().unwrap_or_else(|e| e.into_inner()) = Some(planes);
-            slot.read.store(slot.write, Ordering::Release);
-        }
+        *self
+            .reads()
+            .planes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(planes);
+        self.record_release(self.ready_value());
     }
 
     pub fn disable(&self) {
@@ -260,16 +291,63 @@ impl SharedVideoFrame {
         }
     }
 
+    /// 宿主截图按需打开共享资源。只有已完成的 ready 才能排入拷贝，防止失联的
+    /// 子进程让截图设备一直等待。同步映射结束前本帧的强引用会固定生产者的槽。
+    fn read_imported(&self) -> Option<Arc<VideoFrame>> {
+        let (device, ctx) = super::loader::MfLibrary::load()?
+            .create_d3d11_device()
+            .ok()?;
+        let device = device.cast::<ID3D11Device5>().ok()?;
+        let mut ready: Option<ID3D11Fence> = None;
+        let texture: ID3D11Texture2D;
+        let mut desc = Default::default();
+        // SAFETY: 借用的句柄在本方法内始终有效，D3D11 另持有已打开的资源引用。
+        unsafe {
+            device
+                .OpenSharedFence(HANDLE(self.ready_handle().as_raw_handle()), &mut ready)
+                .ok()?;
+            texture = device
+                .OpenSharedResource1(HANDLE(self.texture_handle().as_raw_handle()))
+                .ok()?;
+            texture.GetDesc(&mut desc);
+        }
+        if (desc.Width, desc.Height) != (self.width, self.height)
+            || desc.Format != self.format.format()
+            || desc.ArraySize != 1
+            || desc.MipLevels != 1
+            || desc.SampleDesc.Count != 1
+        {
+            return None;
+        }
+        let ready = ready?;
+        let start = std::time::Instant::now();
+        loop {
+            // SAFETY: 仅查询已打开的栅栏。
+            let done = unsafe { ready.GetCompletedValue() };
+            if done == u64::MAX {
+                return None;
+            }
+            if done >= self.ready_value() {
+                break;
+            }
+            if start.elapsed() >= std::time::Duration::from_millis(32) {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        frame::readback_imported(&device, &ctx, &texture, self, self.format)
+    }
+
     /// 只在截图、软件合成或设备降级时回读。不得持有视频通道的写锁。
     pub fn cpu(&self) -> Option<&Arc<VideoFrame>> {
-        let Backing::Local { gpu, slot, .. } = &self.backing else {
-            return None;
-        };
         self.snapshot
             .get_or_init(|| {
                 if trace() {
                     eprintln!("[video-texture] readback seq={}", self.seq);
                 }
+                let Backing::Local { gpu, slot, .. } = &self.backing else {
+                    return self.read_imported();
+                };
                 frame::readback(
                     gpu,
                     &slot.texture,
@@ -389,5 +467,61 @@ impl Pool {
         }
         self.slots.push(Arc::new(Slot::new(gpu, size, format)?));
         Ok(self.slots.last_mut())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn imported(read: u64, report: Arc<AtomicU64>) -> Arc<SharedVideoFrame> {
+        // 测试租约本身，不向 GPU 提交这些占位句柄。
+        let handle = || std::fs::File::open("NUL").unwrap().into();
+        SharedVideoFrame::from_imported_handles(
+            3,
+            64,
+            64,
+            false,
+            VideoOutput::Nv12,
+            handle(),
+            handle(),
+            handle(),
+            9,
+            read,
+            None,
+            Some(Box::new(move |value| {
+                report.store(value, Ordering::Release)
+            })),
+        )
+    }
+
+    #[test]
+    fn imported_lease_reports_last_replay_only_after_final_reference() {
+        let result = Arc::new(AtomicU64::new(0));
+        let frame = imported(14, result.clone());
+        assert_eq!(frame.reserve_release(), 15);
+        let replay = frame.clone();
+        drop(frame);
+        assert_eq!(result.load(Ordering::Acquire), 0);
+        assert_eq!(replay.reserve_release(), 16);
+        replay.record_release(10);
+        drop(replay);
+        assert_eq!(result.load(Ordering::Acquire), 16);
+    }
+
+    #[test]
+    fn imported_decoded_planes_require_the_ready_value_or_retire_the_slot() {
+        let result = Arc::new(AtomicU64::new(0));
+        let frame = imported(3, result.clone());
+        let planes = Arc::new(());
+        frame.track_decoded(Arc::downgrade(&planes));
+        drop(planes);
+        drop(frame);
+        assert_eq!(result.load(Ordering::Acquire), 9);
+        let frame = imported(3, result.clone());
+        let retained = Arc::new(());
+        frame.track_decoded(Arc::downgrade(&retained));
+        drop(frame);
+        assert_eq!(result.load(Ordering::Acquire), u64::MAX);
     }
 }

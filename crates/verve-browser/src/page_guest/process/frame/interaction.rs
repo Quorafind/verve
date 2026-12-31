@@ -478,7 +478,7 @@ pub(super) struct ExtractedSlots {
     pub underlay_holes: HashSet<NodeId>,
 }
 
-/// 只拆能完整表示为单个槽位的效果组。圆角必须与视频同框，透明度组里的
+/// 只拆能完整表示为单个槽位的效果组。圆角不能被二次裁切，透明度组里的
 /// 边框必须完全在内容之外，否则单独混合子帧会改变背景或其它元素的颜色。
 fn projected_slot(group: &[Command]) -> Option<(ProjectedOverlay, std::ops::Range<usize>)> {
     let (cmd, remove) = match group {
@@ -510,7 +510,7 @@ fn projected_slot(group: &[Command]) -> Option<(ProjectedOverlay, std::ops::Rang
     };
     let Shape::Video {
         bounds,
-        visible,
+        mut visible,
         mut radii,
         node,
         mut alpha,
@@ -523,10 +523,18 @@ fn projected_slot(group: &[Command]) -> Option<(ProjectedOverlay, std::ops::Rang
             bounds: outer,
             radii: corners,
         } => {
-            if bounds != outer {
+            if bounds == outer {
+                radii = std::array::from_fn(|i| radii[i].max(corners[i]));
+            } else if radii == [0.; 4]
+                && bounds.intersection(&outer) == Some(outer)
+                && visible.intersection(&outer) == Some(outer)
+            {
+                // object-fit: cover 或父元素 overflow:hidden。保留完整采样坐标，只裁可见区。
+                visible = outer;
+                radii = corners;
+            } else {
                 return None;
             }
-            radii = std::array::from_fn(|i| radii[i].max(corners[i]));
         }
         Shape::OpacityBegin(opacity) => {
             let (outer, widths, corners) = match group[1].shape {
@@ -597,6 +605,7 @@ impl Overlays {
         let mut frames = Vec::new();
         let mut underlay_holes = HashSet::new();
         let mut remove_indices = Vec::new();
+        let mut flattened = Vec::new();
         for step in paint_steps(commands) {
             let Some((mut entry, remove)) = projected_slot(step.commands) else {
                 continue;
@@ -638,11 +647,30 @@ impl Overlays {
             }
             let step_end = step.prior.len() + step.commands.len();
             let (occluded, needs_backdrop) = check_occluders(&commands[step_end..], shown);
-            if needs_backdrop && is_direct {
+            if is_direct && (needs_backdrop || (occluded && alpha < 0.999)) {
                 continue;
             }
             if occluded {
                 underlay_holes.insert(node);
+                // 圆角组在独立的临时图层上绘制。在那里清空像素无法挖穿父图层，
+                // 还会再次读取视频。把已验证的单表面圆角组展开到原绘制顺序。
+                if matches!(step.commands[0].shape, Shape::RoundedClipBegin { .. }) {
+                    let first = step.prior.len();
+                    flattened.push((
+                        first,
+                        Command {
+                            shape: Shape::Video {
+                                node,
+                                bounds,
+                                visible,
+                                radii,
+                                alpha,
+                            },
+                            clip: entry.clip,
+                        },
+                    ));
+                    remove_indices.extend(first + 1..step_end);
+                }
             } else {
                 remove_indices.extend(remove.map(|i| step.prior.len() + i));
             }
@@ -653,6 +681,9 @@ impl Overlays {
             } else {
                 frames.push(entry);
             }
+        }
+        for (index, cmd) in flattened {
+            commands[index] = cmd;
         }
         if !remove_indices.is_empty() {
             let mut drop_iter = remove_indices.into_iter().peekable();

@@ -119,8 +119,18 @@ fn gpu_video_advances_behind_clipped_page_content() {
         Renderer::Gpu,
     );
     assert!(win.element("page-gpu-1").is_some());
-    // NV12 直通仅适用于进程内文档。两种模式都要检查后续帧、遮挡和圆角像素。
-    if !cfg!(feature = "renderer-process") {
+    if cfg!(feature = "renderer-process") {
+        assert!(
+            win.trace.matches("[renderer-surface] import Video").count() > 4
+                && win.trace.contains("[renderer-surface] release")
+                && win.trace.contains("[rune-video] nv12 seq=")
+                && !win.trace.contains("[video-texture] readback")
+                && !win.trace.contains("[video-texture] software")
+                && !win.trace.contains("[rune-video] fallback"),
+            "missing cross-process video import, repeated playback or release\n{}",
+            win.trace
+        );
+    } else {
         assert!(
             win.trace.contains("[rune-video] nv12 seq=")
                 && win.trace.contains("[rune-video] release seq="),
@@ -159,5 +169,87 @@ fn gpu_video_advances_behind_clipped_page_content() {
                 .all(|(&a, b)| a.abs_diff(b) < 20),
             "video pixel ({x}, {y}): {actual:?}, expected {expected:?}"
         );
+    }
+}
+
+#[cfg(all(
+    windows,
+    feature = "renderer-process",
+    feature = "gpu",
+    feature = "media"
+))]
+#[test]
+#[ignore = "需要 Windows D3D12 适配器和 Rune GPU"]
+fn gpu_canvases_reach_the_window_and_match_cpu_tiles() {
+    let html = r#"<!doctype html><title>Canvas</title>
+        <style>html,body{margin:0;background:#eff4ff}canvas,div{position:absolute;top:20px}
+        #gl{left:20px}#wg{left:200px}div{left:90px;top:65px;background:#ee22aa;width:60px;height:40px}</style>
+        <canvas id="gl" width="160" height="128"></canvas>
+        <canvas id="wg" width="160" height="128"></canvas><div></div>
+        <script>
+        const gl = document.getElementById("gl").getContext("webgl2");
+        gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+        (async () => {
+          const ctx = document.getElementById("wg").getContext("webgpu");
+          const adapter = await navigator.gpu.requestAdapter();
+          const device = await adapter.requestDevice();
+          ctx.configure({device,format:navigator.gpu.getPreferredCanvasFormat(),alphaMode:"opaque"});
+          const encoder = device.createCommandEncoder();
+          const pass = encoder.beginRenderPass({colorAttachments:[{
+            view:ctx.getCurrentTexture().createView(), loadOp:"clear",storeOp:"store",
+            clearValue:{r:0,g:0.5,b:1,a:1}
+          }]});
+          pass.end(); device.queue.submit([encoder.finish()]);
+          document.title="Painted";
+        })();
+        </script>"#;
+    let encoded: String = url::form_urlencoded::byte_serialize(html.as_bytes()).collect();
+    let url = format!("data:text/html,{}", encoded.replace('+', "%20"));
+    let capture = |renderer| {
+        capture_with_renderer(
+            [url.as_str(), "--settle-ms", "1300"],
+            None,
+            (900, 540),
+            None,
+            renderer,
+        )
+    };
+    let gpu = capture(Renderer::Gpu);
+    assert!(
+        gpu.trace
+            .matches("[renderer-surface] import GpuCanvas")
+            .count()
+            >= 2
+            && gpu.trace.matches("[rune-video] shared-copy").count() >= 2
+            && !gpu.trace.contains("[rune-video] fallback"),
+        "{}",
+        gpu.trace
+    );
+    let cpu = capture(Renderer::Cpu);
+    for window in [&gpu, &cpu] {
+        assert!(
+            window.element("page-title:Painted").is_some(),
+            "{}",
+            window.trace
+        );
+        let [left, top, ..] = window.rect("viewport");
+        for (x, y, rgb) in [
+            (45, 75, [255, 0, 0]),
+            (110, 80, [238, 34, 170]),
+            (270, 80, [0, 128, 255]),
+            (190, 80, [239, 244, 255]),
+        ] {
+            let pixel = window
+                .frame
+                .get_pixel(left.round() as u32 + x, top.round() as u32 + y);
+            assert!(
+                pixel.0[..3]
+                    .iter()
+                    .zip(rgb)
+                    .all(|(a, b)| a.abs_diff(b) <= 4),
+                "canvas pixel ({x},{y}) {pixel:?} expected {rgb:?}\n{}",
+                window.trace
+            );
+        }
     }
 }

@@ -2,6 +2,7 @@
 //! 使 `verve-browser-rune` 二进制保持 `#![forbid(unsafe_code)]`。
 #![allow(unsafe_code)]
 
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
 
 #[cfg(all(windows, feature = "media"))]
@@ -9,7 +10,10 @@ mod windows_impl {
     use std::os::windows::io::{AsRawHandle, BorrowedHandle};
     use std::sync::Arc;
 
-    use rune::gpu::win_com::{DxWrapper, ID3D12Device, ID3D12Fence};
+    use rune::gpu::win_com::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, DXGI_FORMAT_NV12, DxWrapper, ID3D12Device, ID3D12Fence,
+        ID3D12Resource,
+    };
     use rune::native_surface::windows::{DecodedPlanes, VideoFences, presenting_device};
     use verve_page::media::SharedVideoFrame;
 
@@ -24,8 +28,21 @@ mod windows_impl {
     /// 在当前 Rune 呈现设备上打开视频纹理及同一时间线上的读写栅栏。
     pub fn open_nv12(frame: &SharedVideoFrame) -> Result<Arc<DecodedPlanes>, String> {
         let device = presenting_device().ok_or("no D3D12 presenting device")?;
+        let resource: ID3D12Resource = open(&device, frame.texture_handle())?;
+        // SAFETY: 打开的 COM 引用覆盖整个查询。不能用渲染进程报告的尺寸直接构造平面。
+        let desc = unsafe { resource.GetDesc() };
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.Format != DXGI_FORMAT_NV12
+            || desc.Width != u64::from(frame.width)
+            || desc.Height != frame.height
+            || desc.MipLevels != 1
+            || desc.DepthOrArraySize != 1
+            || desc.SampleDesc.Count != 1
+        {
+            return Err("invalid shared NV12 texture".into());
+        }
         let planes = Arc::new(DecodedPlanes {
-            resource: open(&device, frame.texture_handle())?,
+            resource,
             size: [frame.width, frame.height],
             fences: Arc::new(VideoFences {
                 ready: open(&device, frame.ready_handle())?,

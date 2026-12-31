@@ -324,6 +324,15 @@ impl WebGlContext {
         Some((self.surface.width(), self.surface.height()))
     }
 
+    /// 导出默认帧缓冲的最新画面。与读回路径使用相同的左上角原点。
+    #[cfg(windows)]
+    pub fn export_dxgi(&mut self) -> Option<std::sync::Arc<crate::dxgi::CanvasTexture>> {
+        self.dirty_size()?;
+        let gpu = self.ensure_gpu()?;
+        self.flush_pending();
+        self.surface.export_dxgi(&gpu.device, &gpu.queue)
+    }
+
     /// Flushes pending draws and writes straight-alpha BGRA8 pixels directly into `dst` (with row
     /// stride `dst_stride`, e.g. a locked cross-process shared surface) with zero `Vec` allocation.
     pub fn readback_into_bgra_strided(

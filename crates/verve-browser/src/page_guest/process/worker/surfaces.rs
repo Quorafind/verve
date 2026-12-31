@@ -1,10 +1,7 @@
-//! 渲染子进程侧跨进程共享表面管理（Windows DXGI 硬件视频 + macOS IOSurface GPU 画布）。
-//! 仅在收到宿主 `Release` / `Disable` 或节点移除后才归还底层表面租约，确保零拷贝安全。
+//! 渲染子进程侧跨进程共享表面管理（Windows DXGI 视频与画布、macOS IOSurface 画布）。
+//! Windows 上只有收到宿主的 Release 后才能归还租约。移除节点只停止发布。
 
-#[cfg(any(
-    all(target_os = "macos", feature = "gpu"),
-    all(windows, feature = "media")
-))]
+#[cfg(all(target_os = "macos", feature = "gpu"))]
 use std::collections::HashMap;
 use std::collections::HashSet;
 #[cfg(all(target_os = "macos", feature = "gpu"))]
@@ -42,50 +39,43 @@ struct MacosSurfaces {
 }
 
 #[cfg(all(windows, feature = "media"))]
-#[derive(Default)]
-struct WindowsSurfaces {
-    live: Option<Arc<verve_page::LiveVideoFrames>>,
-    last_rev: u64,
-    last_sent: HashMap<NodeId, u64>,
-    leases: HashMap<(NodeId, u64), Arc<verve_page::media::SharedVideoFrame>>,
-    pending_sizes: HashMap<NodeId, (u32, u32)>,
-}
+mod windows;
 
 pub(super) struct LiveSurfaceManager {
+    #[cfg(all(target_os = "macos", feature = "gpu"))]
     active_nodes: Mutex<HashSet<NodeId>>,
     #[cfg(any(
-        all(target_os = "macos", feature = "gpu"),
-        all(windows, feature = "media")
+        all(windows, feature = "media"),
+        all(target_os = "macos", feature = "gpu")
     ))]
+    enabled: bool,
+    #[cfg(all(target_os = "macos", feature = "gpu"))]
     disabled_nodes: Mutex<HashSet<NodeId>>,
     #[cfg(all(target_os = "macos", feature = "gpu"))]
     next_seq: AtomicU64,
-    #[cfg(any(
-        all(target_os = "macos", feature = "gpu"),
-        all(windows, feature = "media")
-    ))]
+    #[cfg(all(target_os = "macos", feature = "gpu"))]
     wake: verve::Waker,
     #[cfg(all(target_os = "macos", feature = "gpu"))]
     macos: Mutex<MacosSurfaces>,
     #[cfg(all(windows, feature = "media"))]
-    windows: Mutex<WindowsSurfaces>,
+    windows: Mutex<windows::WindowsSurfaces>,
 }
 
 impl LiveSurfaceManager {
-    pub(super) fn new(_wake: verve::Waker) -> Arc<Self> {
+    pub(super) fn new(_wake: verve::Waker, _enabled: bool) -> Arc<Self> {
         Arc::new(Self {
-            active_nodes: Mutex::default(),
             #[cfg(any(
-                all(target_os = "macos", feature = "gpu"),
-                all(windows, feature = "media")
+                all(windows, feature = "media"),
+                all(target_os = "macos", feature = "gpu")
             ))]
+            enabled: _enabled,
+            #[cfg(all(target_os = "macos", feature = "gpu"))]
+            active_nodes: Mutex::default(),
+            #[cfg(all(target_os = "macos", feature = "gpu"))]
             disabled_nodes: Mutex::default(),
             #[cfg(all(target_os = "macos", feature = "gpu"))]
             next_seq: AtomicU64::new(0),
-            #[cfg(any(
-                all(target_os = "macos", feature = "gpu"),
-                all(windows, feature = "media")
-            ))]
+            #[cfg(all(target_os = "macos", feature = "gpu"))]
             wake: _wake,
             #[cfg(all(target_os = "macos", feature = "gpu"))]
             macos: Mutex::default(),
@@ -95,16 +85,34 @@ impl LiveSurfaceManager {
     }
 
     pub(super) fn active_nodes(&self) -> HashSet<NodeId> {
-        self.active_nodes
+        #[cfg(all(windows, feature = "media"))]
+        return self
+            .windows
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .active
+            .clone();
+        #[cfg(all(target_os = "macos", feature = "gpu"))]
+        return self
+            .active_nodes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        #[cfg(not(any(
+            all(windows, feature = "media"),
+            all(target_os = "macos", feature = "gpu")
+        )))]
+        HashSet::new()
     }
 
     pub(super) fn install_gpu_canvas_hooks(self: &Arc<Self>, _document: &mut verve_dom::Document) {
+        #[cfg(all(windows, feature = "media", feature = "gpu"))]
+        if self.enabled && direct_gpu_surface_enabled() {
+            self.install_dxgi_canvas_hooks(_document);
+        }
         #[cfg(all(target_os = "macos", feature = "gpu"))]
         {
-            if !direct_gpu_surface_enabled() {
+            if !self.enabled || !direct_gpu_surface_enabled() {
                 return;
             }
             let write_mgr = Arc::clone(self);
@@ -119,25 +127,13 @@ impl LiveSurfaceManager {
         }
     }
 
-    #[cfg(all(windows, feature = "media"))]
-    pub(super) fn attach_windows_live(self: &Arc<Self>, live: Arc<verve_page::LiveVideoFrames>) {
-        if direct_video_surface_enabled() {
-            live.request_textures(verve_page::media::VideoOutput::Nv12);
-        }
-        {
-            let mut state = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
-            for (&node, &(w, h)) in &state.pending_sizes {
-                live.set_display_size(node, w, h);
-            }
-            state.live = Some(Arc::clone(&live));
-        }
-        let mgr = Arc::clone(self);
-        live.set_waker(Some(Arc::new(move || mgr.drain_windows_live())));
-    }
-
     pub(super) fn handle_control(&self, ctrl: LiveSurfaceControl) {
         match ctrl {
-            LiveSurfaceControl::Release { node, seq } => self.release_lease(node, seq),
+            LiveSurfaceControl::Release {
+                node,
+                seq,
+                release_value,
+            } => self.release_lease(node, seq, release_value),
             LiveSurfaceControl::Disable { node } => self.disable_node(node),
             LiveSurfaceControl::DisplaySize {
                 node,
@@ -147,7 +143,7 @@ impl LiveSurfaceManager {
         }
     }
 
-    fn release_lease(&self, _node: NodeId, _seq: u64) {
+    fn release_lease(&self, _node: NodeId, _seq: u64, _value: u64) {
         #[cfg(all(target_os = "macos", feature = "gpu"))]
         {
             self.macos
@@ -161,16 +157,17 @@ impl LiveSurfaceManager {
             self.windows
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .leases
-                .remove(&(_node, _seq));
+                .release(_node, _seq, _value);
         }
     }
 
     fn disable_node(&self, _node: NodeId) {
-        #[cfg(any(
-            all(target_os = "macos", feature = "gpu"),
-            all(windows, feature = "media")
-        ))]
+        #[cfg(all(windows, feature = "media"))]
+        self.windows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .disable(_node);
+        #[cfg(all(target_os = "macos", feature = "gpu"))]
         {
             self.disabled_nodes
                 .lock()
@@ -183,38 +180,7 @@ impl LiveSurfaceManager {
             state.rings.remove(&_node);
             state.leases.retain(|&(n, _), _| n != _node);
         }
-        #[cfg(all(windows, feature = "media"))]
-        {
-            let frame = {
-                let mut state = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
-                state.last_sent.remove(&_node);
-                let mut found = None;
-                state.leases.retain(|&(n, _), lease| {
-                    if n == _node {
-                        found = Some(Arc::clone(lease));
-                        false
-                    } else {
-                        true
-                    }
-                });
-                found.or_else(|| {
-                    state.live.as_ref().and_then(|live| {
-                        let table = live.snapshot();
-                        match table.sample(_node) {
-                            Some(verve_page::media::VideoSample::Texture(f)) => Some(Arc::clone(f)),
-                            _ => None,
-                        }
-                    })
-                })
-            };
-            if let Some(frame) = frame {
-                frame.disable();
-            }
-        }
-        #[cfg(any(
-            all(target_os = "macos", feature = "gpu"),
-            all(windows, feature = "media")
-        ))]
+        #[cfg(all(target_os = "macos", feature = "gpu"))]
         {
             let removed = self
                 .active_nodes
@@ -222,6 +188,9 @@ impl LiveSurfaceManager {
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(&_node);
             if removed {
+                super::send(ToHost::LiveSurface(LiveSurfaceEvent::Remove {
+                    node: _node,
+                }));
                 (self.wake)();
             }
         }
@@ -319,109 +288,9 @@ impl LiveSurfaceManager {
             (self.wake)();
         }
     }
-
-    #[cfg(all(windows, feature = "media"))]
-    fn drain_windows_live(&self) {
-        use std::os::windows::io::AsRawHandle;
-
-        let mut events = Vec::new();
-        let mut active_changed = false;
-        let disabled = self
-            .disabled_nodes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let mut state = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(live) = state.live.as_ref().cloned() else {
-            return;
-        };
-        let Some(table) = live.snapshot_if_changed(&mut state.last_rev) else {
-            return;
-        };
-        let mut current_textures = HashSet::new();
-        for (&node, sample) in table.samples_iter() {
-            let verve_page::media::VideoSample::Texture(frame) = sample else {
-                continue;
-            };
-            if disabled.contains(&node) {
-                continue;
-            }
-            if !state.last_sent.contains_key(&node)
-                && state.last_sent.len() >= MAX_LIVE_SURFACES_PER_TAB
-            {
-                continue;
-            }
-            current_textures.insert(node);
-            if state.last_sent.get(&node) == Some(&frame.seq) {
-                continue;
-            }
-            let seq = frame.seq;
-            let format = if frame.is_nv12() {
-                SharedSurfaceFormat::Nv12
-            } else {
-                SharedSurfaceFormat::Bgra8
-            };
-            let desc = SharedSurfaceDescriptor::Dxgi {
-                texture_handle: frame.texture_handle().as_raw_handle() as usize,
-                ready_handle: frame.ready_handle().as_raw_handle() as usize,
-                release_handle: frame.release_handle().as_raw_handle() as usize,
-                ready_value: frame.ready_value(),
-                width: frame.width,
-                height: frame.height,
-                format,
-                bt601: frame.bt601,
-            };
-            evict_oldest_lease(&mut state.leases, node);
-            state.leases.insert((node, seq), Arc::clone(frame));
-            state.last_sent.insert(node, seq);
-            events.push(LiveSurfaceEvent::Present {
-                node,
-                seq,
-                kind: SharedSurfaceKind::Video,
-                desc,
-            });
-        }
-        let stale: Vec<NodeId> = state
-            .last_sent
-            .keys()
-            .copied()
-            .filter(|n| !current_textures.contains(n))
-            .collect();
-        for node in stale {
-            state.last_sent.remove(&node);
-            state.leases.retain(|&(n, _), _| n != node);
-            events.push(LiveSurfaceEvent::Remove { node });
-        }
-        drop(state);
-        {
-            let mut active = self
-                .active_nodes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for event in &events {
-                match event {
-                    LiveSurfaceEvent::Present { node, .. } => {
-                        active_changed |= active.insert(*node);
-                    }
-                    LiveSurfaceEvent::Remove { node } => {
-                        active_changed |= active.remove(node);
-                    }
-                }
-            }
-        }
-        for event in events {
-            super::send(ToHost::LiveSurface(event));
-        }
-        if active_changed {
-            (self.wake)();
-        }
-    }
 }
 
-#[cfg(any(
-    all(target_os = "macos", feature = "gpu"),
-    all(windows, feature = "media")
-))]
+#[cfg(all(target_os = "macos", feature = "gpu"))]
 fn evict_oldest_lease<T>(leases: &mut HashMap<(NodeId, u64), T>, preferred_node: NodeId) {
     while leases.len() >= MAX_LEASES {
         let victim = leases
@@ -439,7 +308,10 @@ fn evict_oldest_lease<T>(leases: &mut HashMap<(NodeId, u64), T>, preferred_node:
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "gpu"))]
+#[cfg(all(
+    feature = "gpu",
+    any(target_os = "macos", all(windows, feature = "media"))
+))]
 fn direct_gpu_surface_enabled() -> bool {
     std::env::var_os("VERVE_DIRECT_GPU_SURFACE").is_none_or(|v| v != "0")
 }

@@ -164,6 +164,7 @@ pub struct Encoder {
     direct_nodes: HashSet<NodeId>,
     remote_frame_nodes: HashSet<NodeId>,
     underlay_holes: HashSet<NodeId>,
+    surface_fallbacks: Vec<NodeId>,
     direct_dirty: bool,
 }
 
@@ -204,6 +205,10 @@ impl Encoder {
             self.direct_nodes = nodes;
             self.direct_dirty = true;
         }
+    }
+
+    pub(super) fn take_surface_fallbacks(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.surface_fallbacks)
     }
 
     /// 同步当前已委派给跨进程 OOPIF 的 `<iframe>` 宿主节点集合。
@@ -393,6 +398,17 @@ impl Encoder {
                     prev_overlays,
                     prev_frames,
                 );
+                if !self.direct_nodes.is_empty() {
+                    // 仍需源像素的可见命令（如滤镜）不能只保留 GPU 占位符。
+                    for cmd in &plan.commands {
+                        if let verve_webview::plan::Shape::Video { node, .. } = cmd.shape
+                            && self.direct_nodes.contains(&node)
+                            && !holes.contains(&node)
+                        {
+                            self.surface_fallbacks.push(node);
+                        }
+                    }
+                }
                 if let Some(next) = next_overlays {
                     self.overlays = Arc::new(next);
                     overlays = Some(self.overlays.clone());

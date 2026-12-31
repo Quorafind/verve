@@ -1021,6 +1021,43 @@ fn remote_slot_preserves_rounding_and_disjoint_border_opacity() {
     let slots = extract(&mut rounded);
     assert_eq!(slots[0].radii, [8.; 4]);
     assert!(rounded.is_empty());
+    let inner = Rect::new(12., 2., 80., 50.);
+    let mut cropped = vec![
+        cmd(Shape::RoundedClipBegin {
+            bounds: inner,
+            radii: [6.; 4],
+        }),
+        video(),
+        cmd(Shape::RoundedClipEnd),
+    ];
+    let slots = extract(&mut cropped);
+    assert_eq!(slots[0].bounds, bounds);
+    assert_eq!(slots[0].visible, inner);
+    assert_eq!(slots[0].radii, [6.; 4]);
+    let mut covered = vec![
+        cmd(Shape::RoundedClipBegin {
+            bounds: inner,
+            radii: [6.; 4],
+        }),
+        video(),
+        cmd(Shape::RoundedClipEnd),
+        video(),
+    ];
+    let slots = Overlays::extract(
+        &mut covered,
+        &HashSet::from([7]),
+        &HashSet::new(),
+        window,
+        None,
+        None,
+    );
+    assert!(slots.underlay_holes.contains(&7));
+    assert_eq!(covered.len(), 1);
+    let Shape::Video { visible, radii, .. } = covered[0].shape else {
+        panic!("expected a top-level hole")
+    };
+    assert_eq!(visible, inner);
+    assert_eq!(radii, [6.; 4]);
 
     let opacity = |width| {
         vec![
