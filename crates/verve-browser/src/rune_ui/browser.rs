@@ -15,6 +15,8 @@ use verve_browser::locations::Locations;
 use verve_browser::page_guest::TabSession;
 use verve_browser::protection;
 use verve_browser::shell::components::Editor;
+#[cfg(feature = "devtools")]
+use verve_browser::shell::console::ConsoleDock;
 use verve_browser::shell::context_menu::PageMenu;
 use verve_browser::shell::frame::FrameScheduler;
 use verve_browser::shell::inbox::Inbox;
@@ -23,7 +25,9 @@ use verve_browser::shell::surface::SoftwareSurface;
 use verve_browser::shell::switcher::Switcher;
 use verve_browser::shell::tabs::{TabInfo, TabMeta, Tabs};
 use verve_browser::timeline::{TimelineWorker, Visit};
-use verve_browser::workspace::{Pin, SavedTab, Tier, Workspace, WorkspaceFile};
+#[cfg(feature = "devtools")]
+use verve_browser::workspace::Tier;
+use verve_browser::workspace::{Pin, SavedTab, Workspace, WorkspaceFile};
 use verve_page::{CompositionEvent, PageInput};
 
 use super::{
@@ -521,27 +525,41 @@ impl Browser {
         }
     }
 
-    pub(super) fn console_open(&self) -> bool {
-        #[cfg(feature = "devtools")]
-        {
-            self.console_height() > 0.
-        }
-        #[cfg(not(feature = "devtools"))]
-        {
-            false
-        }
+    #[cfg(feature = "devtools")]
+    pub(super) fn console_dock(&self) -> Option<ConsoleDock> {
+        self.console_visible().then_some(self.console.state.dock)
     }
 
     pub(super) fn page_corners(&self, index: usize) -> [f32; 4] {
+        #[cfg(feature = "devtools")]
         let mut corners = self.model().page_corners(index);
-        if self.console_open()
+        #[cfg(not(feature = "devtools"))]
+        let corners = self.model().page_corners(index);
+        #[cfg(feature = "devtools")]
+        if let Some(dock) = self.console_dock()
             && self
                 .tabs
                 .get(index)
                 .is_some_and(|tab| !matches!(tab.meta.tier, Tier::Peek { .. }))
         {
-            corners[2] = 0.;
-            corners[3] = 0.;
+            match dock {
+                ConsoleDock::Bottom => {
+                    corners[2] = 0.;
+                    corners[3] = 0.;
+                }
+                ConsoleDock::Top => {
+                    corners[0] = 0.;
+                    corners[1] = 0.;
+                }
+                ConsoleDock::Right => {
+                    corners[1] = 0.;
+                    corners[2] = 0.;
+                }
+                ConsoleDock::Left => {
+                    corners[0] = 0.;
+                    corners[3] = 0.;
+                }
+            }
         }
         corners
     }

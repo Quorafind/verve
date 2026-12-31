@@ -13,7 +13,8 @@ use verve_browser::{
     shell::{
         browsing_data::{Data as ClearData, Source as DataSource, Task as DataTask},
         console::{
-            ConsoleFilter, ConsoleState, ConsoleTab, FilesSection, NetworkFilter, StorageSection,
+            ConsoleDock, ConsoleFilter, ConsoleState, ConsoleTab, FilesSection, NetworkFilter,
+            StorageSection,
         },
         console_inspect::{
             self, CacheSnapshot, DomNodeRow, FilesSnapshot, NetworkRow, PAGE_INSPECT_SCRIPT,
@@ -21,6 +22,7 @@ use verve_browser::{
             preview_inline_text, remove_storage_key_script, scroll_into_view_script,
         },
         keys::{ConsoleShortcut, KeyInput},
+        layout::WindowLayout,
         line::{LineEditor, LineUpdate},
     },
 };
@@ -32,9 +34,21 @@ mod inspect_view;
 mod tabs_view;
 mod view;
 
-pub(super) fn panel(s: &Browser) -> Option<El> {
-    let height = s.console_height();
-    (height > 0.).then(|| view::panel(s, height + 1.))
+pub(super) fn panel(
+    s: &Browser,
+    layout: WindowLayout,
+    card_w: f32,
+    card_h: f32,
+) -> Option<(ConsoleDock, El)> {
+    let dock = s.console_dock()?;
+    let (width, height) = match dock {
+        ConsoleDock::Bottom if layout.tools_height > 0. => (card_w, layout.tools_height + 1.),
+        ConsoleDock::Top if layout.tools_top > 0. => (card_w, layout.tools_top + 1.),
+        ConsoleDock::Left if layout.tools_left > 0. => (layout.tools_left + 1., card_h),
+        ConsoleDock::Right if layout.tools_right > 0. => (layout.tools_right + 1., card_h),
+        _ => return None,
+    };
+    Some((dock, view::panel(s, width, height, dock)))
 }
 
 // 与本地日志同寿命。收件时即使活动页已改变，结果仍属于提交时的页面。
@@ -122,16 +136,26 @@ impl Console {
         }
         // 不复用旧环，也不把修订号归零。A → B → A 后，A 的旧粘贴回调仍然失效。
         let open = self.state.open;
+        let dock = self.state.dock;
         let tab = self.state.tab;
         let expanded = self.state.expanded;
+        let custom_height = self.state.custom_height;
+        let custom_width = self.state.custom_width;
         *self = Self {
             profile: Some(profile),
             revision: self.revision.wrapping_add(1),
             ..Self::default()
         };
         self.state.open = open;
+        self.state.dock = dock;
         self.state.tab = tab;
         self.state.expanded = expanded;
+        self.state.custom_height = custom_height;
+        self.state.custom_width = custom_width;
+    }
+
+    fn is_visible(&self, profile: u64, little: bool, fullscreen: bool) -> bool {
+        self.state.open && self.profile == Some(profile) && !fullscreen && !little
     }
 
     fn height(&self, window_height: f32, little: bool, fullscreen: bool) -> f32 {
@@ -139,6 +163,13 @@ impl Console {
             return 0.;
         }
         self.state.preferred_height(window_height)
+    }
+
+    fn width(&self, available_width: f32, little: bool, fullscreen: bool) -> f32 {
+        if !self.state.open || fullscreen || little {
+            return 0.;
+        }
+        self.state.preferred_width(available_width)
     }
 
     fn snapshot(&mut self) {
@@ -252,16 +283,32 @@ impl Browser {
         self.refresh_console_inspector(true);
     }
 
-    pub(super) fn console_height(&self) -> f32 {
+    pub(super) fn console_visible(&self) -> bool {
+        self.console.is_visible(
+            self.workspace.current().profile,
+            self.is_little(),
+            self.fullscreen,
+        )
+    }
+
+    pub(super) fn console_height_for(&self, window_height: f32) -> f32 {
         if self.console.profile != Some(self.workspace.current().profile) {
             return 0.;
         }
         self.console
-            .height(self.window_size.1, self.is_little(), self.fullscreen)
+            .height(window_height, self.is_little(), self.fullscreen)
+    }
+
+    pub(super) fn console_width_for(&self, available_width: f32) -> f32 {
+        if self.console.profile != Some(self.workspace.current().profile) {
+            return 0.;
+        }
+        self.console
+            .width(available_width, self.is_little(), self.fullscreen)
     }
 
     pub(super) fn console_focused(&self) -> bool {
-        self.console.focused && self.console_height() > 0.
+        self.console.focused && self.console_visible()
     }
 
     pub(super) fn blur_console(&mut self) {
@@ -367,34 +414,60 @@ impl Browser {
         self.console.follow();
     }
 
+    pub(super) fn set_console_dock(&mut self, dock: ConsoleDock) {
+        if self.console.state.dock == dock {
+            return;
+        }
+        self.console.state.dock = dock;
+        self.console.resize_origin = None;
+        self.refresh_visibility();
+    }
+
     pub(super) fn toggle_console_expand(&mut self) {
-        self.console.state.custom_height = None;
+        if self.console.state.dock.is_horizontal() {
+            self.console.state.custom_width = None;
+        } else {
+            self.console.state.custom_height = None;
+        }
         self.console.state.expanded = !self.console.state.expanded;
+        self.refresh_visibility();
     }
 
     pub(super) fn resize_console_drag(&mut self, drag: &Drag) {
+        let dock = self.console.state.dock;
         let win_h = self.window_size.1;
-        if win_h <= 0. {
+        let layout = self.window_layout();
+        let avail_w =
+            layout.content_size(self.window_size).0 + layout.tools_left + layout.tools_right;
+        if (dock.is_vertical() && win_h <= 0.) || (dock.is_horizontal() && avail_w <= 0.) {
             return;
         }
+        let apply = |st: &mut ConsoleState, start: f32| match dock {
+            ConsoleDock::Bottom => st.set_custom_height(start - drag.dy, win_h),
+            ConsoleDock::Top => st.set_custom_height(start + drag.dy, win_h),
+            ConsoleDock::Right => st.set_custom_width(start - drag.dx, avail_w),
+            ConsoleDock::Left => st.set_custom_width(start + drag.dx, avail_w),
+        };
         match drag.phase {
             Phase::Down => {
-                self.console.resize_origin = Some(self.console.height(win_h, false, false));
+                let current = match dock {
+                    ConsoleDock::Bottom => layout.tools_height,
+                    ConsoleDock::Top => layout.tools_top,
+                    ConsoleDock::Left => layout.tools_left,
+                    ConsoleDock::Right => layout.tools_right,
+                };
+                self.console.resize_origin = Some(current);
             }
             Phase::Move => {
-                if let Some(start_h) = self.console.resize_origin {
-                    self.console
-                        .state
-                        .set_custom_height(start_h - drag.dy, win_h);
+                if let Some(start) = self.console.resize_origin {
+                    apply(&mut self.console.state, start);
                 }
             }
             Phase::Up => {
-                if let Some(start_h) = self.console.resize_origin.take()
+                if let Some(start) = self.console.resize_origin.take()
                     && !drag.cancelled()
                 {
-                    self.console
-                        .state
-                        .set_custom_height(start_h - drag.dy, win_h);
+                    apply(&mut self.console.state, start);
                 }
             }
         }
@@ -596,7 +669,7 @@ impl Browser {
         changed |= self.poll_console_inspect(tx);
         changed |= self.poll_console_action(tx);
 
-        if self.console_height() > 0. {
+        if self.console_visible() {
             if self.console.state.tab != ConsoleTab::Console && !self.tabs.is_empty() {
                 let tab = self.current();
                 let key = (
@@ -838,8 +911,16 @@ impl Browser {
         };
         match head.as_str() {
             "" | "help" => out(
-                ":dom · :net · :storage · :cache · :files · :ext · :mem · :tabs · :find <text> · :compact · :clear-cache · :clear",
+                ":dock <left|bottom|top|right> · :dom · :net · :storage · :cache · :files · :ext · :mem · :tabs · :find <text> · :compact · :clear-cache · :clear",
             ),
+            "dock" => {
+                if let Some(dock) = ConsoleDock::parse(arg) {
+                    self.set_console_dock(dock);
+                    out(&format!("Docked console to {}.", dock.label()));
+                } else {
+                    out("Usage: :dock <left|bottom|top|right>");
+                }
+            }
             "find" => {
                 self.console.state.search_query = arg.to_owned();
                 self.console.follow();

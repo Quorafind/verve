@@ -61,7 +61,7 @@ pub const FRAME_PAD: f32 = 8.;
 pub const FRAME_RADIUS: f32 = 12.;
 pub const CONTENT_RADIUS: f32 = FRAME_RADIUS - 1.;
 
-/// 隐藏侧栏时传入 `None`，全屏网页直接占用窗口。工具面板高度由宿主提供。
+/// 隐藏侧栏时传入 `None`，全屏网页直接占用窗口。工具面板尺寸由宿主按停靠边提供。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowLayout {
     pub sidebar: Option<f32>,
@@ -70,6 +70,9 @@ pub struct WindowLayout {
     pub top_extra: f32,
     pub fullscreen: bool,
     pub tools_height: f32,
+    pub tools_top: f32,
+    pub tools_left: f32,
+    pub tools_right: f32,
 }
 
 impl WindowLayout {
@@ -79,8 +82,8 @@ impl WindowLayout {
             (0., 0.)
         } else {
             (
-                self.sidebar.unwrap_or_default() + FRAME_PAD + 1.,
-                TOP_FRAME_HEIGHT + self.top_extra + 1.,
+                self.sidebar.unwrap_or_default() + FRAME_PAD + self.tools_left + 1.,
+                TOP_FRAME_HEIGHT + self.top_extra + self.tools_top + 1.,
             )
         }
     }
@@ -92,14 +95,18 @@ impl WindowLayout {
                 self.sidebar.unwrap_or_default()
                     + self.right_sidebar.unwrap_or_default()
                     + 2. * FRAME_PAD
-                    + 2.,
-                TOP_FRAME_HEIGHT + self.top_extra + FRAME_PAD + 2.,
+                    + 2.
+                    + self.tools_left
+                    + self.tools_right,
+                TOP_FRAME_HEIGHT
+                    + self.top_extra
+                    + FRAME_PAD
+                    + 2.
+                    + self.tools_top
+                    + self.tools_height,
             )
         };
-        (
-            (width - horizontal).max(0.),
-            (height - vertical - self.tools_height).max(0.),
-        )
+        ((width - horizontal).max(0.), (height - vertical).max(0.))
     }
 
     /// 页面尚未提交布局时，使用可供首次排版的最小尺寸。后续仍按窗口实际尺寸同步。
@@ -168,6 +175,30 @@ mod tests {
         assert_eq!(layout.content_origin(), (0., 0.));
         layout.tools_height = 0.;
         assert_eq!(layout.content_size((300., 150.)), (300., 150.));
+
+        let top_tools = WindowLayout {
+            sidebar: Some(DEFAULT_SIDEBAR_WIDTH),
+            tools_top: 200.,
+            ..Default::default()
+        };
+        assert_eq!(top_tools.content_origin(), (253., 237.));
+        assert_eq!(top_tools.content_size((1200., 800.)), (938., 554.));
+
+        let left_tools = WindowLayout {
+            sidebar: Some(DEFAULT_SIDEBAR_WIDTH),
+            tools_left: 360.,
+            ..Default::default()
+        };
+        assert_eq!(left_tools.content_origin(), (613., 37.));
+        assert_eq!(left_tools.content_size((1200., 800.)), (578., 754.));
+
+        let right_tools = WindowLayout {
+            sidebar: Some(DEFAULT_SIDEBAR_WIDTH),
+            tools_right: 360.,
+            ..Default::default()
+        };
+        assert_eq!(right_tools.content_origin(), (253., 37.));
+        assert_eq!(right_tools.content_size((1200., 800.)), (578., 754.));
     }
 
     #[test]

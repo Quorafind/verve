@@ -87,8 +87,8 @@ pub(super) fn storage_panel(c: &Console, height: f32, width: f32) -> El {
         .h(height)
         .child(storage_toolbar(c, width))
         .child(divider())
-        .child(storage_table_header(c.state.storage_section))
-        .child(storage_rows(c, list_h));
+        .child(storage_table_header(c.state.storage_section, width))
+        .child(storage_rows(c, list_h, width));
     if let Some((title, value)) = &c.selected_storage {
         panel = panel
             .child(divider())
@@ -114,7 +114,22 @@ fn storage_toolbar(c: &Console, width: f32) -> El {
             StorageSection::IndexedDb => st.indexed_db.len(),
             StorageSection::Extensions => st.extensions.len(),
         };
-        let title = format!("{} ({count})", sec.label());
+        let name = if width < 560. {
+            match sec {
+                StorageSection::Cookies => "Cookies",
+                StorageSection::LocalStorage => "local",
+                StorageSection::SessionStorage => "session",
+                StorageSection::IndexedDb => "IDB",
+                StorageSection::Extensions => "Ext",
+            }
+        } else {
+            sec.label()
+        };
+        let title = if width < 440. {
+            name.to_owned()
+        } else {
+            format!("{name} ({count})")
+        };
         bar = bar.child(
             chip(
                 &format!("devtools-storage-{}", sec.label()),
@@ -129,18 +144,36 @@ fn storage_toolbar(c: &Console, width: f32) -> El {
         bar = bar.child(mono(&st.origin, 10., 400., DIM).max_w(210.));
     }
     bar.child(
-        action_btn("devtools-btn-clear-site", "Clear Site Data", 0x3b1d24, ROSE)
-            .on_press(|b: &mut Browser| b.clear_console_data(ClearData::Site)),
+        action_btn(
+            "devtools-btn-clear-site",
+            if width < 520. {
+                "Clear"
+            } else {
+                "Clear Site Data"
+            },
+            0x3b1d24,
+            ROSE,
+        )
+        .on_press(|b: &mut Browser| b.clear_console_data(ClearData::Site)),
     )
 }
 
-fn storage_table_header(section: StorageSection) -> El {
+fn storage_cols(width: f32) -> (f32, f32) {
+    if width < 520. {
+        (112., 88.)
+    } else {
+        (196., 176.)
+    }
+}
+
+fn storage_table_header(section: StorageSection, width: f32) -> El {
     let (c1, c2, c3) = match section {
         StorageSection::Cookies => ("Name", "Value", "Domain · Flags"),
         StorageSection::LocalStorage | StorageSection::SessionStorage => ("Key", "Value", "Size"),
         StorageSection::IndexedDb => ("Database", "Origin", "Version"),
         StorageSection::Extensions => ("Extension", "Areas (keys)", "Estimated Size"),
     };
+    let (w1, w3) = storage_cols(width);
     row()
         .w_full()
         .h(22.)
@@ -148,12 +181,12 @@ fn storage_table_header(section: StorageSection) -> El {
         .center_y()
         .gap(8.)
         .fill(Color::srgb(0x131822))
-        .child(label(c1, 10., 600., DIM).w(196.))
+        .child(label(c1, 10., 600., DIM).w(w1))
         .child(label(c2, 10., 600., DIM).min_w(0.).grow(1.))
-        .child(label(c3, 10., 600., DIM).w(210.))
+        .child(label(c3, 10., 600., DIM).w(w3 + 34.))
 }
 
-fn storage_rows(c: &Console, height: f32) -> El {
+fn storage_rows(c: &Console, height: f32, width: f32) -> El {
     let visible = (height / ROW_H).floor().max(1.) as usize;
     let total = match c.state.storage_section {
         StorageSection::Cookies => c.storage.cookies.len(),
@@ -190,72 +223,58 @@ fn storage_rows(c: &Console, height: f32) -> El {
         return list.child(empty_hint(msg));
     }
 
-    list.children(storage_section_children(c, offset, visible))
+    list.children(storage_section_children(c, offset, visible, width))
 }
 
-fn storage_section_children(c: &Console, offset: usize, visible: usize) -> Vec<El> {
-    let sel_title = c.selected_storage.as_ref().map(|(k, _)| k.as_str());
+fn storage_section_children(c: &Console, offset: usize, visible: usize, width: f32) -> Vec<El> {
+    let sel = c.selected_storage.as_ref().map(|(k, _)| k.as_str());
+    let (w1, w3) = storage_cols(width);
+    let slice = |len: usize| offset.min(len)..(offset + visible).min(len);
     match c.state.storage_section {
-        StorageSection::Cookies => c
-            .storage
-            .cookies
+        StorageSection::Cookies => c.storage.cookies[slice(c.storage.cookies.len())]
             .iter()
-            .skip(offset)
-            .take(visible)
             .enumerate()
-            .map(|(i, item)| cookie_row(offset + i, item, sel_title == Some(item.name.as_str())))
+            .map(|(i, item)| cookie_row(offset + i, item, sel == Some(item.name.as_str()), w1, w3))
             .collect(),
-        StorageSection::LocalStorage => c
-            .storage
-            .local_storage
+        StorageSection::LocalStorage => c.storage.local_storage
+            [slice(c.storage.local_storage.len())]
+        .iter()
+        .enumerate()
+        .map(|(i, kv)| kv_row(offset + i, kv, false, sel == Some(kv.key.as_str()), w1, w3))
+        .collect(),
+        StorageSection::SessionStorage => c.storage.session_storage
+            [slice(c.storage.session_storage.len())]
+        .iter()
+        .enumerate()
+        .map(|(i, kv)| kv_row(offset + i, kv, true, sel == Some(kv.key.as_str()), w1, w3))
+        .collect(),
+        StorageSection::IndexedDb => c.storage.indexed_db[slice(c.storage.indexed_db.len())]
             .iter()
-            .skip(offset)
-            .take(visible)
             .enumerate()
-            .map(|(i, kv)| kv_row(offset + i, kv, false, sel_title == Some(kv.key.as_str())))
+            .map(|(i, db)| idb_row(offset + i, &db.name, &db.origin, db.version, w1, w3))
             .collect(),
-        StorageSection::SessionStorage => c
-            .storage
-            .session_storage
+        StorageSection::Extensions => c.storage.extensions[slice(c.storage.extensions.len())]
             .iter()
-            .skip(offset)
-            .take(visible)
             .enumerate()
-            .map(|(i, kv)| kv_row(offset + i, kv, true, sel_title == Some(kv.key.as_str())))
-            .collect(),
-        StorageSection::IndexedDb => c
-            .storage
-            .indexed_db
-            .iter()
-            .skip(offset)
-            .take(visible)
-            .enumerate()
-            .map(|(i, db)| {
-                row()
-                    .key(format!("devtools-idb-row-{}", offset + i))
-                    .w_full()
-                    .h(ROW_H)
-                    .px(10.)
-                    .center_y()
-                    .gap(8.)
-                    .child(mono(&db.name, 11.5, 500., FG).w(196.))
-                    .child(mono(&db.origin, 11., 400., MUTED).min_w(0.).grow(1.))
-                    .child(mono(format!("v{}", db.version), 11., 500., BLUE).w(210.))
-            })
-            .collect(),
-        StorageSection::Extensions => c
-            .storage
-            .extensions
-            .iter()
-            .skip(offset)
-            .take(visible)
-            .enumerate()
-            .map(|(i, ext)| ext_storage_row(offset + i, ext))
+            .map(|(i, ext)| ext_storage_row(offset + i, ext, w1, w3))
             .collect(),
     }
 }
 
-fn cookie_row(idx: usize, item: &CookieRow, selected: bool) -> El {
+fn idb_row(idx: usize, name: &str, origin: &str, version: u64, w1: f32, w3: f32) -> El {
+    row()
+        .key(format!("devtools-idb-row-{idx}"))
+        .w_full()
+        .h(ROW_H)
+        .px(10.)
+        .center_y()
+        .gap(8.)
+        .child(mono(name, 11.5, 500., FG).w(w1))
+        .child(mono(origin, 11., 400., MUTED).min_w(0.).grow(1.))
+        .child(mono(format!("v{version}"), 11., 500., BLUE).w(w3 + 34.))
+}
+
+fn cookie_row(idx: usize, item: &CookieRow, selected: bool, w1: f32, w3: f32) -> El {
     let mut flags = Vec::new();
     if item.secure {
         flags.push("Secure");
@@ -300,7 +319,7 @@ fn cookie_row(idx: usize, item: &CookieRow, selected: bool) -> El {
         })
         .child(
             row()
-                .w(196.)
+                .w(w1)
                 .center_y()
                 .gap(6.)
                 .child(
@@ -315,7 +334,7 @@ fn cookie_row(idx: usize, item: &CookieRow, selected: bool) -> El {
                 .child(mono(&item.name, 11.5, 500., FG).min_w(0.).grow(1.)),
         )
         .child(mono(&item.value, 11., 400., CYAN).min_w(0.).grow(1.))
-        .child(mono(meta, 10.5, 400., MUTED).w(176.))
+        .child(mono(meta, 10.5, 400., MUTED).w(w3))
         .child(
             action_btn(&format!("devtools-del-cookie-{idx}"), "×", 0x1a202c, MUTED).on_press(
                 move |b: &mut Browser| b.remove_console_cookie(del_url.clone(), del_name.clone()),
@@ -323,7 +342,7 @@ fn cookie_row(idx: usize, item: &CookieRow, selected: bool) -> El {
         )
 }
 
-fn kv_row(idx: usize, item: &KvRow, is_session: bool, selected: bool) -> El {
+fn kv_row(idx: usize, item: &KvRow, is_session: bool, selected: bool, w1: f32, w3: f32) -> El {
     let del_key = item.key.clone();
     let sel_key = item.key.clone();
     let sel_val = item.value.clone();
@@ -353,9 +372,9 @@ fn kv_row(idx: usize, item: &KvRow, is_session: bool, selected: bool) -> El {
         .on_press(move |b: &mut Browser| {
             b.select_console_storage_detail(sel_key.clone(), sel_val.clone())
         })
-        .child(mono(&item.key, 11.5, 500., FG).w(196.))
+        .child(mono(&item.key, 11.5, 500., FG).w(w1))
         .child(mono(&item.value, 11., 400., CYAN).min_w(0.).grow(1.))
-        .child(mono(format_bytes(item.bytes as u64), 10.5, 400., MUTED).w(176.))
+        .child(mono(format_bytes(item.bytes as u64), 10.5, 400., MUTED).w(w3))
         .child(
             action_btn(&format!("devtools-del-kv-{idx}"), "×", 0x1a202c, MUTED).on_press(
                 move |b: &mut Browser| b.remove_console_storage_key(is_session, del_key.clone()),
@@ -363,7 +382,7 @@ fn kv_row(idx: usize, item: &KvRow, is_session: bool, selected: bool) -> El {
         )
 }
 
-fn ext_storage_row(idx: usize, item: &ExtStorageRow) -> El {
+fn ext_storage_row(idx: usize, item: &ExtStorageRow, w1: f32, w3: f32) -> El {
     let ext_id = item.id.clone();
     let areas = format!(
         "local: {} · sync: {} · session: {}",
@@ -378,9 +397,9 @@ fn ext_storage_row(idx: usize, item: &ExtStorageRow) -> El {
         .center_y()
         .gap(8.)
         .fill(Color::srgb(row_bg))
-        .child(label(&item.name, 11.5, 500., FG).w(196.))
+        .child(label(&item.name, 11.5, 500., FG).w(w1))
         .child(mono(areas, 11., 400., MUTED).min_w(0.).grow(1.))
-        .child(mono(format_bytes(item.bytes), 11., 500., GREEN).w(150.))
+        .child(mono(format_bytes(item.bytes), 11., 500., GREEN).w(w3.min(150.)))
         .child(
             action_btn(&format!("devtools-clear-ext-{idx}"), "Clear", 0x1e2533, FG)
                 .on_press(move |b: &mut Browser| b.clear_extension_storage(ext_id.clone())),
@@ -737,14 +756,25 @@ fn files_body(c: &Console, height: f32, width: f32) -> El {
         c.state.files_section,
         FilesSection::PageResources | FilesSection::ExtensionFiles
     );
-    let show_preview = supports_preview && c.files.preview.is_some() && width >= 640.;
-    if show_preview && let Some(preview) = &c.files.preview {
-        return row()
-            .w_full()
-            .h(height)
-            .child(files_list(c, height, width * 0.46))
-            .child(el().w(1.).h_full().fill(Color::srgb(BORDER)))
-            .child(file_preview_pane(c, preview, height));
+    if supports_preview && let Some(preview) = &c.files.preview {
+        if width >= 640. {
+            return row()
+                .w_full()
+                .h(height)
+                .child(files_list(c, height, width * 0.46))
+                .child(el().w(1.).h_full().fill(Color::srgb(BORDER)))
+                .child(file_preview_pane(c, preview, height));
+        }
+        if height >= 360. {
+            let list_h = (height * 0.46).floor();
+            let prev_h = (height - list_h - 1.).max(0.);
+            return col()
+                .w_full()
+                .h(height)
+                .child(files_list(c, list_h, width))
+                .child(divider())
+                .child(file_preview_pane(c, preview, prev_h));
+        }
     }
     files_list(c, height, width)
 }

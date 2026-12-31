@@ -4,6 +4,10 @@ use std::time::Instant;
 use verve_browser::discard::{ExistingTab, InitialLoad, Policy};
 use verve_browser::page_guest::{Opening, TabInit};
 use verve_browser::shell::components::{Component, Resolved, TOP_ROW_HEIGHT};
+#[cfg(feature = "devtools")]
+use verve_browser::shell::console::ConsoleDock;
+#[cfg(feature = "devtools")]
+use verve_browser::shell::layout::FRAME_PAD;
 use verve_browser::shell::layout::WindowLayout;
 use verve_browser::shell::tabs::TabInfo;
 use verve_browser::url_bar::START_URL;
@@ -11,11 +15,21 @@ use verve_browser::workspace::{Pin, SavedTab, Tier, now_ms};
 
 use super::browser::{Browser, Tab};
 
+#[cfg(test)]
 fn layout(
     components: &Resolved,
     little: bool,
     fullscreen: bool,
     tools_height: f32,
+) -> WindowLayout {
+    layout_with_tools(components, little, fullscreen, [tools_height, 0., 0., 0.])
+}
+
+fn layout_with_tools(
+    components: &Resolved,
+    little: bool,
+    fullscreen: bool,
+    [tools_height, tools_top, tools_left, tools_right]: [f32; 4],
 ) -> WindowLayout {
     if little || fullscreen {
         return WindowLayout {
@@ -29,6 +43,9 @@ fn layout(
         top_extra: components.top_extra(),
         fullscreen,
         tools_height,
+        tools_top,
+        tools_left,
+        tools_right,
     }
 }
 
@@ -36,17 +53,46 @@ impl Browser {
     /// 启动预排、分屏和整窗绘制都用同一份有效尺寸。窄窗暂收的面板不改用户配置。
     pub(super) fn component_layout(&self, size: (f32, f32)) -> (Resolved, WindowLayout) {
         #[cfg(feature = "devtools")]
-        let tools = self.console_height();
+        let vertical_tools = match self.console_dock() {
+            Some(ConsoleDock::Bottom | ConsoleDock::Top) => self.console_height_for(size.1),
+            _ => 0.,
+        };
         #[cfg(not(feature = "devtools"))]
-        let tools = 0.;
+        let vertical_tools = 0.;
         let mut components = self
             .component_config()
-            .resolve((size.0, (size.1 - tools).max(0.)));
+            .resolve((size.0, (size.1 - vertical_tools).max(0.)));
         // 高度不足一行时，滚动也无法看清完整地址。让标题栏接管，避免两个输入框共用焦点。
         if components.top_extra() < TOP_ROW_HEIGHT {
             components.top.retain(|&item| item != Component::Address);
         }
-        let frame = layout(&components, self.is_little(), self.fullscreen, tools);
+        #[cfg(feature = "devtools")]
+        let tools = match self.console_dock() {
+            Some(ConsoleDock::Bottom) => [vertical_tools, 0., 0., 0.],
+            Some(ConsoleDock::Top) => [0., vertical_tools, 0., 0.],
+            Some(ConsoleDock::Left) => {
+                let avail_w = (size.0
+                    - components.left.unwrap_or_default()
+                    - components.right.unwrap_or_default()
+                    - 2. * FRAME_PAD
+                    - 2.)
+                    .max(0.);
+                [0., 0., self.console_width_for(avail_w), 0.]
+            }
+            Some(ConsoleDock::Right) => {
+                let avail_w = (size.0
+                    - components.left.unwrap_or_default()
+                    - components.right.unwrap_or_default()
+                    - 2. * FRAME_PAD
+                    - 2.)
+                    .max(0.);
+                [0., 0., 0., self.console_width_for(avail_w)]
+            }
+            None => [0.; 4],
+        };
+        #[cfg(not(feature = "devtools"))]
+        let tools = [0.; 4];
+        let frame = layout_with_tools(&components, self.is_little(), self.fullscreen, tools);
         (components, frame)
     }
 
@@ -252,7 +298,7 @@ impl Browser {
         let size = self.window_size;
         let content = self.window_layout().content_size(size);
         for (i, (w, h)) in self.model().pane_viewports(size, content, self.scale) {
-            let corners = self.model().page_corners(i);
+            let corners = self.page_corners(i);
             let tab = &mut self.tabs[i];
             tab.surface.viewport_corners = corners;
             if !self.panes.dragging() && self.sidebar_drag.is_none() {

@@ -6,6 +6,8 @@ mod resize;
 pub(super) use peek::peek;
 
 use rune::{Color, El, col, el, row};
+#[cfg(feature = "devtools")]
+use verve_browser::shell::console::ConsoleDock;
 use verve_browser::shell::icons::ChromeIcon as Icon;
 use verve_browser::shell::layout::CONTENT_RADIUS;
 use verve_browser::shell::theme::BrowserTheme as Theme;
@@ -108,10 +110,19 @@ pub(super) fn pages(
     let split = scope.split_active();
     let viewport_corners = if s.fullscreen {
         [0.; 4]
-    } else if s.console_open() {
-        [CONTENT_RADIUS, CONTENT_RADIUS, 0., 0.]
     } else {
-        [CONTENT_RADIUS; 4]
+        #[cfg(feature = "devtools")]
+        match s.console_dock() {
+            Some(ConsoleDock::Bottom) => [CONTENT_RADIUS, CONTENT_RADIUS, 0., 0.],
+            Some(ConsoleDock::Top) => [0., 0., CONTENT_RADIUS, CONTENT_RADIUS],
+            Some(ConsoleDock::Right) => [CONTENT_RADIUS, 0., 0., CONTENT_RADIUS],
+            Some(ConsoleDock::Left) => [0., CONTENT_RADIUS, CONTENT_RADIUS, 0.],
+            None => [CONTENT_RADIUS; 4],
+        }
+        #[cfg(not(feature = "devtools"))]
+        {
+            [CONTENT_RADIUS; 4]
+        }
     };
     let mut viewport = row()
         .key("browser-viewport")

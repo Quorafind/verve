@@ -2,12 +2,59 @@
 use crate::address_bar::UrlEditor;
 use crate::diag::{DiagEntry, Verdict};
 
-/// Default height of the bottom-docked DevTools console panel.
+/// Default height of the top/bottom-docked DevTools console panel.
 pub const PANEL_HEIGHT: f32 = 288.;
 /// Comfortable expanded height when inspecting Elements, Network, Storage, Cache, or Files.
 pub const PANEL_HEIGHT_EXPANDED: f32 = 440.;
-/// Minimum height allowed when drag-resizing the DevTools drawer.
+/// Minimum height allowed when drag-resizing a top/bottom-docked DevTools drawer.
 pub const PANEL_HEIGHT_MIN: f32 = 176.;
+/// Default width of the left/right-docked DevTools console panel.
+pub const PANEL_WIDTH: f32 = 432.;
+/// Comfortable expanded width when side-docked.
+pub const PANEL_WIDTH_EXPANDED: f32 = 590.;
+/// Minimum width allowed when drag-resizing a left/right-docked DevTools drawer.
+pub const PANEL_WIDTH_MIN: f32 = 300.;
+
+/// Docking edge of the embedded DevTools console panel relative to the web page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConsoleDock {
+    Left,
+    #[default]
+    Bottom,
+    Top,
+    Right,
+}
+
+impl ConsoleDock {
+    pub const ALL: [Self; 4] = [Self::Left, Self::Bottom, Self::Top, Self::Right];
+
+    pub const fn is_horizontal(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    pub const fn is_vertical(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Bottom => "Bottom",
+            Self::Top => "Top",
+            Self::Right => "Right",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" | "l" => Some(Self::Left),
+            "bottom" | "b" | "down" => Some(Self::Bottom),
+            "top" | "t" | "up" => Some(Self::Top),
+            "right" | "r" => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
 
 /// Maximum number of console commands retained for `Up`/`Down` history recall.
 const MAX_HISTORY: usize = 100;
@@ -187,13 +234,16 @@ impl ConsoleFilter {
 #[derive(Clone, Debug, Default)]
 pub struct ConsoleState {
     pub open: bool,
+    pub dock: ConsoleDock,
     pub tab: ConsoleTab,
     pub network_filter: NetworkFilter,
     pub storage_section: StorageSection,
     pub files_section: FilesSection,
     pub expanded: bool,
-    /// User-dragged custom height; cleared when toggling Expand/Compact.
+    /// User-dragged custom height (Top/Bottom dock); cleared when toggling Expand/Compact.
     pub custom_height: Option<f32>,
+    /// User-dragged custom width (Left/Right dock); cleared when toggling Expand/Compact.
+    pub custom_width: Option<f32>,
     pub filter: ConsoleFilter,
     /// Optional case-insensitive text query active in the Console log view (`:find <text>`).
     pub search_query: String,
@@ -228,6 +278,38 @@ impl ConsoleState {
         let clamped = height.clamp(PANEL_HEIGHT_MIN, max_h);
         self.custom_height = Some(clamped);
         self.expanded = clamped >= (PANEL_HEIGHT + PANEL_HEIGHT_EXPANDED) * 0.5;
+    }
+
+    /// Target drawer width in logical pixels when docked Left/Right, leaving room for the page.
+    pub fn preferred_width(&self, available_width: f32) -> f32 {
+        if available_width <= 0. {
+            return 0.;
+        }
+        let max_w = (available_width * 0.72)
+            .min((available_width - 220.).max(available_width * 0.5))
+            .max(0.);
+        let min_w = PANEL_WIDTH_MIN.min(max_w);
+        if let Some(custom) = self.custom_width {
+            return custom.clamp(min_w, max_w);
+        }
+        let target = if self.expanded {
+            PANEL_WIDTH_EXPANDED
+        } else {
+            PANEL_WIDTH
+        };
+        let ratio = if self.expanded { 0.56 } else { 0.44 };
+        (available_width * ratio).min(target).clamp(min_w, max_w)
+    }
+
+    /// Sets an interactive drag-resized width clamped to a safe content band.
+    pub fn set_custom_width(&mut self, width: f32, available_width: f32) {
+        let max_w = (available_width * 0.72)
+            .min((available_width - 220.).max(available_width * 0.5))
+            .max(0.);
+        let min_w = PANEL_WIDTH_MIN.min(max_w);
+        let clamped = width.clamp(min_w, max_w);
+        self.custom_width = Some(clamped);
+        self.expanded = clamped >= (PANEL_WIDTH + PANEL_WIDTH_EXPANDED) * 0.5;
     }
 
     /// Returns whether `entry` matches both the active category filter and text search query.
@@ -452,5 +534,31 @@ mod tests {
         assert!(st.matches_entry(&entry));
         st.search_query = "nomatch".into();
         assert!(!st.matches_entry(&entry));
+    }
+
+    #[test]
+    fn dock_parsing_and_side_width_clamping() {
+        assert_eq!(ConsoleDock::ALL.len(), 4);
+        assert_eq!(ConsoleDock::default(), ConsoleDock::Bottom);
+        assert_eq!(ConsoleDock::parse("left"), Some(ConsoleDock::Left));
+        assert_eq!(ConsoleDock::parse("RIGHT"), Some(ConsoleDock::Right));
+        assert_eq!(ConsoleDock::parse("Top"), Some(ConsoleDock::Top));
+        assert_eq!(ConsoleDock::parse("bottom"), Some(ConsoleDock::Bottom));
+        assert_eq!(ConsoleDock::parse("invalid"), None);
+        assert!(ConsoleDock::Left.is_horizontal());
+        assert!(ConsoleDock::Right.is_horizontal());
+        assert!(ConsoleDock::Top.is_vertical());
+        assert!(ConsoleDock::Bottom.is_vertical());
+
+        let mut st = ConsoleState::default();
+        assert_eq!(st.preferred_width(1000.), PANEL_WIDTH);
+        st.expanded = true;
+        assert_eq!(st.preferred_width(1000.), 560.);
+        st.set_custom_width(480., 1000.);
+        assert_eq!(st.preferred_width(1000.), 480.);
+        st.set_custom_width(100., 1000.);
+        assert_eq!(st.preferred_width(1000.), PANEL_WIDTH_MIN);
+        st.set_custom_width(950., 1000.);
+        assert_eq!(st.preferred_width(1000.), 720.);
     }
 }

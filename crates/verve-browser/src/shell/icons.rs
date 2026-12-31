@@ -64,6 +64,10 @@ pub enum ChromeIcon {
     WindowRestore,
     WindowClose,
     Download,
+    DockLeft,
+    DockBottom,
+    DockTop,
+    DockRight,
 }
 
 impl ChromeIcon {
@@ -82,7 +86,7 @@ impl ChromeIcon {
     }
 
     /// Complete list of chrome icons for exhaustive validation in tests.
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 56] = [
         Self::Back,
         Self::Forward,
         Self::Reload,
@@ -135,6 +139,10 @@ impl ChromeIcon {
         Self::WindowRestore,
         Self::WindowClose,
         Self::Download,
+        Self::DockLeft,
+        Self::DockBottom,
+        Self::DockTop,
+        Self::DockRight,
     ];
 
     /// 内置单色 SVG，宿主按其主题着色。
@@ -222,6 +230,18 @@ impl ChromeIcon {
             Self::WindowClose => {
                 br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.35" stroke-linecap="round"><path d="M3.5 3.5l9 9"/><path d="M12.5 3.5l-9 9"/></svg>"##
             }
+            Self::DockLeft => line_icon!(
+                r#"<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9.5 3v18M6.25 6.5v11"/>"#
+            ),
+            Self::DockBottom => line_icon!(
+                r#"<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 14.5h18M6.5 17.75h11"/>"#
+            ),
+            Self::DockTop => line_icon!(
+                r#"<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9.5h18M6.5 6.25h11"/>"#
+            ),
+            Self::DockRight => line_icon!(
+                r#"<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M14.5 3v18M17.75 6.5v11"/>"#
+            ),
         }
     }
 }

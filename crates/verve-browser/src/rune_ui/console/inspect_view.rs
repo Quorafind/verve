@@ -66,28 +66,43 @@ fn elements_toolbar(c: &Console, width: f32) -> El {
         let sel_scroll = node.selector.clone();
         let sel_copy = node.selector.clone();
         let sel_log = node.selector.clone();
+        let compact = width < 460.;
         bar = bar
             .child(
-                action_btn("devtools-dom-scroll", "Highlight", 0x1b2b44, BLUE)
-                    .on_press(move |b: &mut Browser| b.highlight_console_dom_node(sel_scroll.clone())),
+                action_btn(
+                    "devtools-dom-scroll",
+                    if compact { "Focus" } else { "Highlight" },
+                    0x1b2b44,
+                    BLUE,
+                )
+                .on_press(move |b: &mut Browser| b.highlight_console_dom_node(sel_scroll.clone())),
             )
             .child(
-                action_btn("devtools-dom-copy-sel", "Copy Selector", 0x1e2533, FG)
-                    .on_press(move |b: &mut Browser| {
-                        b.copy_console_text(sel_copy.clone(), "CSS selector");
-                    }),
+                action_btn(
+                    "devtools-dom-copy-sel",
+                    if compact { "Copy" } else { "Copy Selector" },
+                    0x1e2533,
+                    FG,
+                )
+                .on_press(move |b: &mut Browser| {
+                    b.copy_console_text(sel_copy.clone(), "CSS selector");
+                }),
             )
             .child(
-                action_btn("devtools-dom-log", "Log $0", 0x183329, GREEN).on_press(
-                    move |b: &mut Browser| {
-                        b.select_console_tab(verve_browser::shell::console::ConsoleTab::Console);
-                        let encoded =
-                            serde_json::to_string(&sel_log).unwrap_or_else(|_| "\"body\"".into());
-                        b.submit_console(&format!(
-                            "globalThis.$0 = document.querySelector({encoded}); $0 ? $0.outerHTML.slice(0, 220) : null"
-                        ));
-                    },
-                ),
+                action_btn(
+                    "devtools-dom-log",
+                    if compact { "$0" } else { "Log $0" },
+                    0x183329,
+                    GREEN,
+                )
+                .on_press(move |b: &mut Browser| {
+                    b.select_console_tab(verve_browser::shell::console::ConsoleTab::Console);
+                    let encoded =
+                        serde_json::to_string(&sel_log).unwrap_or_else(|_| "\"body\"".into());
+                    b.submit_console(&format!(
+                        "globalThis.$0 = document.querySelector({encoded}); $0 ? $0.outerHTML.slice(0, 220) : null"
+                    ));
+                }),
             );
     }
     bar
@@ -109,6 +124,16 @@ fn elements_body(c: &Console, height: f32, width: f32) -> El {
             .child(dom_tree_list(c, nodes, height, tree_w))
             .child(el().w(1.).h_full().fill(Color::srgb(BORDER)))
             .child(dom_inspector_pane(c, height, insp_w));
+    }
+    if height >= 360. {
+        let tree_h = (height * 0.52).floor();
+        let insp_h = (height - tree_h - 1.).max(0.);
+        return col()
+            .w_full()
+            .h(height)
+            .child(dom_tree_list(c, nodes, tree_h, width))
+            .child(divider())
+            .child(dom_inspector_pane(c, insp_h, width));
     }
     dom_tree_list(c, nodes, height, width)
 }

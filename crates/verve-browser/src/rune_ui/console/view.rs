@@ -4,7 +4,7 @@ use rune::{Color, Cursor, El, TextStyle, col, el, row, text};
 use verve_browser::{
     diag::{DiagEntry, Verdict},
     shell::{
-        console::{ConsoleFilter, ConsoleTab, LogStyle},
+        console::{ConsoleDock, ConsoleFilter, ConsoleTab, LogStyle},
         icons::ChromeIcon as Icon,
         layout::FRAME_RADIUS,
     },
@@ -16,7 +16,9 @@ use super::super::view::label;
 use super::{Browser, Console, inspect_view, tabs_view};
 
 pub(super) const HANDLE_H: f32 = 6.;
+pub(super) const HANDLE_W: f32 = 6.;
 pub(super) const BAR: f32 = 32.;
+const COMPACT_ROW: f32 = 28.;
 pub(super) const SUBBAR: f32 = 28.;
 pub(super) const PROMPT_H: f32 = 34.;
 pub(super) const LINE: f32 = 22.;
@@ -114,6 +116,70 @@ fn tab_icon(tab: ConsoleTab) -> Icon {
     }
 }
 
+fn tab_short_label(tab: ConsoleTab) -> &'static str {
+    match tab {
+        ConsoleTab::Console => "Console",
+        ConsoleTab::Elements => "DOM",
+        ConsoleTab::Network => "Net",
+        ConsoleTab::Storage => "Store",
+        ConsoleTab::Cache => "Cache",
+        ConsoleTab::Files => "Files",
+    }
+}
+
+fn dock_icon(dock: ConsoleDock) -> Icon {
+    match dock {
+        ConsoleDock::Left => Icon::DockLeft,
+        ConsoleDock::Bottom => Icon::DockBottom,
+        ConsoleDock::Top => Icon::DockTop,
+        ConsoleDock::Right => Icon::DockRight,
+    }
+}
+
+fn dock_key(dock: ConsoleDock) -> &'static str {
+    match dock {
+        ConsoleDock::Left => "devtools-dock-left",
+        ConsoleDock::Bottom => "devtools-dock-bottom",
+        ConsoleDock::Top => "devtools-dock-top",
+        ConsoleDock::Right => "devtools-dock-right",
+    }
+}
+
+fn dock_switcher(active: ConsoleDock) -> El {
+    let mut group = row()
+        .key("devtools-dock-switcher")
+        .h(22.)
+        .px(2.)
+        .center_y()
+        .gap(1.)
+        .radius(5.)
+        .fill(Color::srgb(0x12161f))
+        .border(1., Color::srgb(BORDER));
+    for dock in ConsoleDock::ALL {
+        let is_active = dock == active;
+        group = group.child(
+            row()
+                .key(dock_key(dock))
+                .role("button")
+                .label(format!("Dock {}", dock.label()))
+                .size(18., 18.)
+                .center()
+                .radius(3.5)
+                .cursor(Cursor::Pointer)
+                .fill(Color::srgb(if is_active { 0x1b2c47 } else { 0x12161f }))
+                .hover(Color::srgb(if is_active { 0x223859 } else { HOVER_BG }))
+                .preserve_focus_on_press(true)
+                .on_press(move |b: &mut Browser| b.set_console_dock(dock))
+                .child(icon(
+                    dock_icon(dock),
+                    11.,
+                    Color::srgb(if is_active { BLUE } else { MUTED }),
+                )),
+        );
+    }
+    group
+}
+
 fn tab_button(tab: ConsoleTab, active: bool, count: Option<usize>) -> El {
     let indicator = Color::srgb(if active { BLUE } else { BAR_COLOR });
     let mut inner = row()
@@ -164,7 +230,44 @@ fn tab_button(tab: ConsoleTab, active: bool, count: Option<usize>) -> El {
         .child(el().w_full().h(2.).fill(indicator))
 }
 
-fn resize_handle() -> El {
+fn compact_tab_button(tab: ConsoleTab, active: bool, width: f32) -> El {
+    let indicator = Color::srgb(if active { BLUE } else { BAR_COLOR });
+    let show_text = width >= 360. || active;
+    let text = if width >= 500. {
+        tab.label()
+    } else {
+        tab_short_label(tab)
+    };
+    let mut inner = row().grow(1.).center().gap(4.).child(icon(
+        tab_icon(tab),
+        11.5,
+        Color::srgb(if active { BLUE } else { MUTED }),
+    ));
+    if show_text {
+        inner = inner.child(label(
+            text,
+            10.5,
+            if active { 600. } else { 500. },
+            if active { FG } else { MUTED },
+        ));
+    }
+    col()
+        .key(format!("devtools-tab-{}", tab.label()))
+        .role("tab")
+        .label(tab.label())
+        .h(COMPACT_ROW)
+        .px(if show_text { 6. } else { 5. })
+        .grow(if show_text { 1. } else { 0. })
+        .cursor(Cursor::Pointer)
+        .fill(Color::srgb(if active { 0x1d2432 } else { BAR_COLOR }))
+        .hover(Color::srgb(0x222a3a))
+        .preserve_focus_on_press(true)
+        .on_press(move |s: &mut Browser| s.select_console_tab(tab))
+        .child(inner)
+        .child(el().w_full().h(2.).fill(indicator))
+}
+
+fn horizontal_resize_handle() -> El {
     row()
         .key("devtools-resize-handle")
         .role("separator")
@@ -178,6 +281,22 @@ fn resize_handle() -> El {
         .hover(Color::srgb(0x1f293b))
         .on_drag(|b: &mut Browser, drag, _| b.resize_console_drag(drag))
         .child(el().size(40., 2.5).radius(2.).fill(Color::srgb(0x3a475e)))
+}
+
+fn vertical_resize_handle() -> El {
+    col()
+        .key("devtools-resize-handle")
+        .role("separator")
+        .label("Resize console panel")
+        .w(HANDLE_W)
+        .h_full()
+        .center()
+        .hit()
+        .cursor(Cursor::ResizeColumn)
+        .fill(Color::srgb(BAR_COLOR))
+        .hover(Color::srgb(0x1f293b))
+        .on_drag(|b: &mut Browser, drag, _| b.resize_console_drag(drag))
+        .child(el().size(2.5, 40.).radius(2.).fill(Color::srgb(0x3a475e)))
 }
 
 fn header_icon_btn(key: &str, label_txt: &str, img: Icon, hover_bg: u32) -> El {
@@ -196,9 +315,33 @@ fn header_icon_btn(key: &str, label_txt: &str, img: Icon, hover_bg: u32) -> El {
         .child(icon(img, 11., Color::srgb(MUTED)))
 }
 
-fn header_controls(s: &Browser, c: &Console, width: f32) -> El {
+fn counts_badge(c: &Console) -> El {
+    row()
+        .h(21.)
+        .px(6.)
+        .center_y()
+        .gap(6.)
+        .radius(4.)
+        .fill(Color::srgb(0x12161f))
+        .border(1., Color::srgb(BORDER_SUBTLE))
+        .child(mono(
+            format!("BR {}", c.browser_count),
+            10.,
+            600.,
+            if c.browser_count > 0 { ROSE } else { DIM },
+        ))
+        .child(mono(
+            format!("PG {}", c.page_count),
+            10.,
+            600.,
+            if c.page_count > 0 { AMBER } else { DIM },
+        ))
+}
+
+fn header_controls(s: &Browser, c: &Console, width: f32, compact: bool) -> El {
     let mut controls = row().center_y().gap(4.);
-    if width >= 1140.
+    if !compact
+        && width >= 1220.
         && let Some(active_tab) = s.tabs.get(s.active)
     {
         let raw = active_tab.session.url();
@@ -214,29 +357,13 @@ fn header_controls(s: &Browser, c: &Console, width: f32) -> El {
                 .child(mono(brief, 10., 400., MUTED).max_w(180.)),
         );
     }
-    if width >= 880. || c.browser_count > 0 || c.page_count > 0 {
-        controls = controls.child(
-            row()
-                .h(21.)
-                .px(6.)
-                .center_y()
-                .gap(6.)
-                .radius(4.)
-                .fill(Color::srgb(0x12161f))
-                .border(1., Color::srgb(BORDER_SUBTLE))
-                .child(mono(
-                    format!("BR {}", c.browser_count),
-                    10.,
-                    600.,
-                    if c.browser_count > 0 { ROSE } else { DIM },
-                ))
-                .child(mono(
-                    format!("PG {}", c.page_count),
-                    10.,
-                    600.,
-                    if c.page_count > 0 { AMBER } else { DIM },
-                )),
-        );
+    let show_counts = if compact {
+        width >= 390. || c.browser_count > 0 || c.page_count > 0
+    } else {
+        width >= 960. || c.browser_count > 0 || c.page_count > 0
+    };
+    if show_counts {
+        controls = controls.child(counts_badge(c));
     }
     if c.state.tab != ConsoleTab::Console {
         controls = controls.child(
@@ -249,56 +376,90 @@ fn header_controls(s: &Browser, c: &Console, width: f32) -> El {
             .on_press(|b: &mut Browser| b.refresh_console_inspector(true)),
         );
     }
+    controls = controls.child(dock_switcher(c.state.dock));
     let (expand_title, expand_icon) = if c.state.expanded {
         ("Compact", Icon::ChevronDown)
     } else {
         ("Expand", Icon::ChevronUp)
     };
-    controls
-        .child(
-            icon_chip(
-                "devtools-btn-expand",
-                expand_title,
-                expand_icon,
-                c.state.expanded,
-            )
-            .on_press(Browser::toggle_console_expand),
+    let expand_btn = if compact {
+        header_icon_btn("devtools-btn-expand", expand_title, expand_icon, HOVER_BG)
+            .on_press(Browser::toggle_console_expand)
+    } else {
+        icon_chip(
+            "devtools-btn-expand",
+            expand_title,
+            expand_icon,
+            c.state.expanded,
         )
-        .child(
-            header_icon_btn("devtools-close", "Close console", Icon::TabClose, 0x3b1d24)
-                .on_press(Browser::close_console),
-        )
+        .on_press(Browser::toggle_console_expand)
+    };
+    controls.child(expand_btn).child(
+        header_icon_btn("devtools-close", "Close console", Icon::TabClose, 0x3b1d24)
+            .on_press(Browser::close_console),
+    )
 }
 
-fn header(s: &Browser, c: &Console, width: f32) -> El {
-    let mut bar = row()
-        .w_full()
-        .h(BAR)
-        .px(6.)
-        .center_y()
-        .gap(2.)
-        .fill(Color::srgb(BAR_COLOR));
-
-    let dom_total = c.dom_nodes().len();
-    let net_total = c.network_rows().len();
-    let storage_total = c.storage.cookies.len()
-        + c.storage.local_storage.len()
-        + c.storage.session_storage.len()
-        + c.storage.extensions.len();
-    let files_total = c.files.page_resources.len() + c.files.extension_files.len();
-
-    for tab in ConsoleTab::ALL {
-        let count = match tab {
-            ConsoleTab::Elements => Some(dom_total),
-            ConsoleTab::Network => Some(net_total),
-            ConsoleTab::Storage => Some(storage_total),
-            ConsoleTab::Files => Some(files_total),
-            _ => None,
-        };
-        bar = bar.child(tab_button(tab, c.state.tab == tab, count));
+fn header(s: &Browser, c: &Console, width: f32) -> (El, f32) {
+    if width >= 760. {
+        let mut bar = row()
+            .w_full()
+            .h(BAR)
+            .px(6.)
+            .center_y()
+            .gap(2.)
+            .fill(Color::srgb(BAR_COLOR));
+        let dom_total = c.dom_nodes().len();
+        let net_total = c.network_rows().len();
+        let storage_total = c.storage.cookies.len()
+            + c.storage.local_storage.len()
+            + c.storage.session_storage.len()
+            + c.storage.extensions.len();
+        let files_total = c.files.page_resources.len() + c.files.extension_files.len();
+        for tab in ConsoleTab::ALL {
+            let count = match tab {
+                ConsoleTab::Elements => Some(dom_total),
+                ConsoleTab::Network => Some(net_total),
+                ConsoleTab::Storage => Some(storage_total),
+                ConsoleTab::Files => Some(files_total),
+                _ => None,
+            };
+            bar = bar.child(tab_button(tab, c.state.tab == tab, count));
+        }
+        return (
+            bar.child(el().grow(1.))
+                .child(header_controls(s, c, width, false)),
+            BAR,
+        );
     }
 
-    bar.child(el().grow(1.)).child(header_controls(s, c, width))
+    let top = row()
+        .w_full()
+        .h(COMPACT_ROW)
+        .px(8.)
+        .center_y()
+        .gap(6.)
+        .fill(Color::srgb(BAR_COLOR))
+        .child(icon(tab_icon(c.state.tab), 12., Color::srgb(BLUE)))
+        .child(label(c.state.tab.label(), 11.5, 600., FG))
+        .child(el().grow(1.))
+        .child(header_controls(s, c, width, true));
+    let mut tabs_row = row()
+        .w_full()
+        .h(COMPACT_ROW)
+        .px(4.)
+        .center_y()
+        .gap(1.)
+        .fill(Color::srgb(BAR_COLOR));
+    for tab in ConsoleTab::ALL {
+        tabs_row = tabs_row.child(compact_tab_button(tab, c.state.tab == tab, width));
+    }
+    let stack = col()
+        .w_full()
+        .child(top)
+        .child(el().w_full().h(1.).fill(Color::srgb(BORDER_SUBTLE)))
+        .child(tabs_row);
+    (stack, COMPACT_ROW * 2. + 1.)
 }
 
 fn console_toolbar(c: &Console, width: f32) -> El {
@@ -547,28 +708,30 @@ fn prompt(c: &Console, focused: bool) -> El {
         .child(field_box)
 }
 
-pub(super) fn panel(s: &Browser, height: f32) -> El {
-    let width = s.window_layout().content_size(s.window_size).0 + 2.;
+pub(super) fn panel(s: &Browser, width: f32, height: f32, dock: ConsoleDock) -> El {
     let c = &s.console;
-    let body_h = (height - HANDLE_H - BAR - 1.).max(0.);
-    let mut root = col()
-        .key("devtools-panel")
-        .size(width, height)
-        .clip_corners([0., 0., FRAME_RADIUS, FRAME_RADIUS])
-        .corners([0., 0., FRAME_RADIUS, FRAME_RADIUS])
-        .border(1., Color::srgb(BORDER))
-        .fill(Color::srgb(BG))
-        .child(resize_handle())
-        .child(header(s, c, width))
-        .child(divider());
+    let corners = match dock {
+        ConsoleDock::Bottom => [0., 0., FRAME_RADIUS, FRAME_RADIUS],
+        ConsoleDock::Top => [FRAME_RADIUS, FRAME_RADIUS, 0., 0.],
+        ConsoleDock::Right => [0., FRAME_RADIUS, FRAME_RADIUS, 0.],
+        ConsoleDock::Left => [FRAME_RADIUS, 0., 0., FRAME_RADIUS],
+    };
+    let (inner_w, inner_h) = if dock.is_horizontal() {
+        ((width - HANDLE_W).max(0.), height)
+    } else {
+        (width, (height - HANDLE_H).max(0.))
+    };
+    let (hdr, hdr_h) = header(s, c, inner_w);
+    let body_h = (inner_h - hdr_h - 1.).max(0.);
+    let mut content = col().size(inner_w, inner_h).child(hdr).child(divider());
 
     match c.state.tab {
         ConsoleTab::Console => {
             let log_h = (body_h - SUBBAR - 1. - PROMPT_H - 1.).max(0.);
-            root = root
-                .child(console_toolbar(c, width))
+            content = content
+                .child(console_toolbar(c, inner_w))
                 .child(divider())
-                .child(logs(c, log_h, width))
+                .child(logs(c, log_h, inner_w))
                 .child(divider())
                 .child(prompt(
                     c,
@@ -579,20 +742,32 @@ pub(super) fn panel(s: &Browser, height: f32) -> El {
                 ));
         }
         ConsoleTab::Elements => {
-            root = root.child(inspect_view::elements_panel(c, body_h, width));
+            content = content.child(inspect_view::elements_panel(c, body_h, inner_w));
         }
         ConsoleTab::Network => {
-            root = root.child(inspect_view::network_panel(c, body_h, width));
+            content = content.child(inspect_view::network_panel(c, body_h, inner_w));
         }
         ConsoleTab::Storage => {
-            root = root.child(tabs_view::storage_panel(c, body_h, width));
+            content = content.child(tabs_view::storage_panel(c, body_h, inner_w));
         }
         ConsoleTab::Cache => {
-            root = root.child(tabs_view::cache_panel(c, body_h, width));
+            content = content.child(tabs_view::cache_panel(c, body_h, inner_w));
         }
         ConsoleTab::Files => {
-            root = root.child(tabs_view::files_panel(c, body_h, width));
+            content = content.child(tabs_view::files_panel(c, body_h, inner_w));
         }
     }
-    root
+
+    let root = match dock {
+        ConsoleDock::Bottom => col().child(horizontal_resize_handle()).child(content),
+        ConsoleDock::Top => col().child(content).child(horizontal_resize_handle()),
+        ConsoleDock::Right => row().child(vertical_resize_handle()).child(content),
+        ConsoleDock::Left => row().child(content).child(vertical_resize_handle()),
+    };
+    root.key("devtools-panel")
+        .size(width, height)
+        .clip_corners(corners)
+        .corners(corners)
+        .border(1., Color::srgb(BORDER))
+        .fill(Color::srgb(BG))
 }
