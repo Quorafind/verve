@@ -1,5 +1,6 @@
 //! WHATWG WebSocket client using HTTP upgrade and tungstenite's incremental RFC 6455 engine.
 //! Its transport is the existing native Duplex; no WebSocket creates an I/O thread of its own.
+use crate::transport::{Transport, TransportRoute, WsEvent, WsOpenRequest, WsReply};
 use crate::{
     dom_events::{dispatch, dom, new_event, new_event_of},
     native::{arg, array, closure, get, hidden, invoke, js_text, list_of, object, text_of},
@@ -11,6 +12,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     io::{self, Read, Write},
+    sync::Arc,
 };
 use tungstenite::{
     Message,
@@ -49,6 +51,8 @@ struct Wire {
     #[boa_heap(ignore)]
     socket: RefCell<tungstenite::WebSocket<Memory>>,
     transport: HeapVal,
+    #[boa_heap(ignore)]
+    host: Option<(u64, Arc<dyn Transport>)>,
 }
 fn wire(target: &JsValue, cx: &mut Context) -> JsResult<JsObject> {
     get(target, "__webSocket", cx)?
@@ -57,7 +61,7 @@ fn wire(target: &JsValue, cx: &mut Context) -> JsResult<JsObject> {
 }
 fn flush(target: &JsValue, payload: usize, cx: &mut Context) -> JsResult<()> {
     let native = wire(target, cx)?;
-    let (bytes, transport) = {
+    let (bytes, transport, host) = {
         let native = native
             .downcast_ref::<Wire>()
             .ok_or_else(|| crate::native::type_error("WebSocket"))?;
@@ -66,9 +70,19 @@ fn flush(target: &JsValue, payload: usize, cx: &mut Context) -> JsResult<()> {
         (
             std::mem::take(&mut ws.get_mut().output),
             native.transport.to_js_value(),
+            native.host.clone(),
         )
     };
     if bytes.is_empty() {
+        return Ok(());
+    }
+    if let Some((id, host_transport)) = host {
+        host_transport.ws_write(id, bytes);
+        if payload > 0 {
+            crate::messaging::socket_part(target, |_, _, _, buffered| {
+                *buffered = (*buffered - payload as f64).max(0.)
+            })?;
+        }
         return Ok(());
     }
     let callback = closure(
@@ -186,20 +200,48 @@ fn receive(target: &JsObject, bytes: Vec<u8>, cx: &mut Context) -> JsResult<()> 
                     .map(|f| (u16::from(f.code), f.reason.to_string()))
                     .unwrap_or((1005, String::new()));
                 finish(target, code, &reason, true, cx)?;
-                let transport = get(&value, "__wsTransport", cx)?;
-                invoke(&transport, "end", &[], cx)?;
+                let host = native.downcast_ref::<Wire>().and_then(|w| w.host.clone());
+                if let Some((id, host_transport)) = host {
+                    crate::shared(cx)
+                        .browser
+                        .borrow_mut()
+                        .websockets
+                        .remove(&id);
+                    host_transport.ws_close(id);
+                } else {
+                    let transport = get(&value, "__wsTransport", cx)?;
+                    invoke(&transport, "end", &[], cx)?;
+                }
                 break;
             }
             Ok(Message::Frame(_)) => {}
             Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => break,
             Err(tungstenite::Error::ConnectionClosed) | Err(tungstenite::Error::AlreadyClosed) => {
+                let host = native.downcast_ref::<Wire>().and_then(|w| w.host.clone());
+                if let Some((id, _)) = host {
+                    crate::shared(cx)
+                        .browser
+                        .borrow_mut()
+                        .websockets
+                        .remove(&id);
+                }
                 finish(target, 1006, "", false, cx)?;
                 break;
             }
             Err(_) => {
                 fail(target, cx)?;
-                let transport = get(&value, "__wsTransport", cx)?;
-                invoke(&transport, "destroy", &[], cx)?;
+                let host = native.downcast_ref::<Wire>().and_then(|w| w.host.clone());
+                if let Some((id, host_transport)) = host {
+                    crate::shared(cx)
+                        .browser
+                        .borrow_mut()
+                        .websockets
+                        .remove(&id);
+                    host_transport.ws_cancel(id);
+                } else {
+                    let transport = get(&value, "__wsTransport", cx)?;
+                    invoke(&transport, "destroy", &[], cx)?;
+                }
                 break;
             }
         }
@@ -253,6 +295,42 @@ pub(crate) fn connect(
     }
     if crate::browser_net::filtered(cx, url, crate::browser_net::ResourceType::WebSocket) {
         return Ok(false);
+    }
+    let transport = crate::shared(cx).browser.borrow().transport.clone();
+    if let Some(transport) = transport.filter(|t| t.supports_websocket()) {
+        let route = if transport.resolves_proxy() {
+            TransportRoute::Direct
+        } else if let Some(config) = super::proxy_config(cx) {
+            match config.route(https, true, host, port) {
+                Some(Ok(proxy)) => TransportRoute::Proxy {
+                    host: proxy.host,
+                    port: proxy.port,
+                    authorization: proxy.authorization,
+                },
+                Some(Err(_)) => return Ok(false),
+                None => TransportRoute::Direct,
+            }
+        } else {
+            TransportRoute::Direct
+        };
+        let id = crate::browser_net::fresh_id();
+        let reply = WsReply::new(id, crate::browser_net::inbox(cx));
+        crate::shared(cx)
+            .browser
+            .borrow_mut()
+            .websockets
+            .insert(id, (target.clone(), Arc::clone(&transport)));
+        hidden(target, js_string!("__wsTransportId"), id as f64, cx)?;
+        transport.ws_open(
+            WsOpenRequest {
+                id,
+                url: url.clone(),
+                protocols: offered,
+                route,
+            },
+            reply,
+        );
+        return Ok(true);
     }
     let key = tungstenite::handshake::client::generate_key();
     let expected = tungstenite::handshake::derive_accept_key(key.as_bytes());
@@ -346,6 +424,7 @@ pub(crate) fn connect(
                 Wire {
                     socket: RefCell::new(ws),
                     transport: HeapVal::from_js_value(transport.clone()),
+                    host: None,
                 },
                 cx.heap_mut(),
             );
@@ -478,11 +557,23 @@ pub(crate) fn close(
             |_, _, target: &HeapVal, cx| {
                 let target = &target.to_js_value();
                 if crate::messaging::socket_part(target, |_, state, _, _| *state == 2)? {
+                    let host = wire(target, cx)
+                        .ok()
+                        .and_then(|n| n.downcast_ref::<Wire>().and_then(|w| w.host.clone()));
                     if let Some(object) = target.as_object() {
                         finish(&object, 1006, "", false, cx)?;
                     }
-                    let transport = get(target, "__wsTransport", cx)?;
-                    invoke(&transport, "destroy", &[], cx)?;
+                    if let Some((id, host_transport)) = host {
+                        crate::shared(cx)
+                            .browser
+                            .borrow_mut()
+                            .websockets
+                            .remove(&id);
+                        host_transport.ws_cancel(id);
+                    } else {
+                        let transport = get(target, "__wsTransport", cx)?;
+                        invoke(&transport, "destroy", &[], cx)?;
+                    }
                 }
                 Ok(JsValue::undefined())
             },
@@ -497,6 +588,24 @@ pub(crate) fn close(
         }
         return Ok(true);
     }
+    if let Some(id) = get(target, "__wsTransportId", cx)?
+        .as_number()
+        .filter(|n| *n > 0.)
+        .map(|n| n as u64)
+    {
+        if let Some((_, host_transport)) = crate::shared(cx)
+            .browser
+            .borrow_mut()
+            .websockets
+            .remove(&id)
+        {
+            host_transport.ws_cancel(id);
+        }
+        if let Some(target) = target.as_object() {
+            fail(&target, cx)?;
+        }
+        return Ok(true);
+    }
     let request = get(target, "__wsRequest", cx)?;
     if request.is_object() {
         invoke(&request, "abort", &[], cx)?;
@@ -506,4 +615,265 @@ pub(crate) fn close(
         return Ok(true);
     }
     Ok(false)
+}
+
+pub(crate) fn heard_transport(id: u64, event: WsEvent, cx: &mut Context) {
+    let entry = crate::shared(cx)
+        .browser
+        .borrow()
+        .websockets
+        .get(&id)
+        .cloned();
+    let Some((target, transport)) = entry else {
+        return;
+    };
+    match event {
+        WsEvent::Open { protocol } => {
+            let connecting =
+                crate::messaging::socket_part(&target.clone().into(), |_, state, _, _| *state == 0)
+                    .unwrap_or(false);
+            if !connecting {
+                crate::shared(cx)
+                    .browser
+                    .borrow_mut()
+                    .websockets
+                    .remove(&id);
+                transport.ws_cancel(id);
+                return;
+            }
+            let ws = tungstenite::WebSocket::from_raw_socket(
+                Memory::default(),
+                Role::Client,
+                Some(
+                    tungstenite::protocol::WebSocketConfig::default()
+                        .max_message_size(Some(16 * 1024 * 1024))
+                        .max_frame_size(Some(16 * 1024 * 1024)),
+                ),
+            );
+            let native = JsObject::from_proto_and_data_in(
+                None,
+                Wire {
+                    socket: RefCell::new(ws),
+                    transport: HeapVal::undefined(),
+                    host: Some((id, transport)),
+                },
+                cx.heap_mut(),
+            );
+            let _ = hidden(&target, js_string!("__webSocket"), native, cx);
+            let _ = hidden(&target, js_string!("__wsProtocol"), js_text(&protocol), cx);
+            let _ =
+                crate::messaging::socket_part(&target.clone().into(), |_, state, _, _| *state = 1);
+            if let Ok(open) = new_event(cx, "open") {
+                let _ = dispatch(&target, &open, cx);
+            }
+        }
+        WsEvent::Data(bytes) => {
+            let _ = receive(&target, bytes, cx);
+        }
+        WsEvent::Closed => {
+            crate::shared(cx)
+                .browser
+                .borrow_mut()
+                .websockets
+                .remove(&id);
+            let _ = finish(&target, 1006, "", false, cx);
+        }
+        WsEvent::Fail => {
+            crate::shared(cx)
+                .browser
+                .borrow_mut()
+                .websockets
+                .remove(&id);
+            let _ = fail(&target, cx);
+        }
+    }
+}
+
+pub(crate) fn cancel_all(cx: &Context) {
+    let open: Vec<(u64, Arc<dyn Transport>)> = crate::shared(cx)
+        .browser
+        .borrow_mut()
+        .websockets
+        .drain()
+        .map(|(id, (_, transport))| (id, transport))
+        .collect();
+    for (id, transport) in open {
+        transport.ws_cancel(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tungstenite::protocol::{Role, WebSocket};
+
+    use super::*;
+    use crate::transport::{TransportReply, TransportRequest};
+
+    struct MockWsTransport {
+        opened: Mutex<Vec<WsOpenRequest>>,
+        cancelled: Mutex<Vec<u64>>,
+        closed: Mutex<Vec<u64>>,
+        server: Mutex<Option<(u64, WsReply, WebSocket<Memory>)>>,
+    }
+
+    impl MockWsTransport {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                opened: Mutex::default(),
+                cancelled: Mutex::default(),
+                closed: Mutex::default(),
+                server: Mutex::default(),
+            })
+        }
+    }
+
+    impl Transport for MockWsTransport {
+        fn resolves_proxy(&self) -> bool {
+            true
+        }
+        fn start(&self, _request: TransportRequest, reply: TransportReply) {
+            reply.fail("ERR_UNEXPECTED", "HTTP not expected".into());
+        }
+        fn pull(&self, _id: u64) {}
+        fn cancel(&self, _id: u64) {}
+
+        fn supports_websocket(&self) -> bool {
+            true
+        }
+
+        fn ws_open(&self, request: WsOpenRequest, reply: WsReply) {
+            let id = request.id;
+            let selected = request.protocols.first().cloned().unwrap_or_default();
+            self.opened.lock().unwrap().push(request);
+            reply.open(selected);
+            let server_ws = WebSocket::from_raw_socket(Memory::default(), Role::Server, None);
+            *self.server.lock().unwrap() = Some((id, reply, server_ws));
+        }
+
+        fn ws_write(&self, id: u64, bytes: Vec<u8>) {
+            let mut guard = self.server.lock().unwrap();
+            let Some((srv_id, reply, ws)) = guard.as_mut() else {
+                return;
+            };
+            if *srv_id != id {
+                return;
+            }
+            ws.get_mut().input.extend(bytes);
+            while let Ok(msg) = ws.read() {
+                match msg {
+                    Message::Text(text) => {
+                        let _ = ws.send(Message::Text(format!("echo:{text}").into()));
+                    }
+                    Message::Binary(bin) => {
+                        let _ = ws.send(Message::Binary(bin));
+                    }
+                    Message::Close(frame) => {
+                        let _ = ws.close(frame);
+                    }
+                    _ => {}
+                }
+            }
+            let _ = ws.flush();
+            let out = std::mem::take(&mut ws.get_mut().output);
+            if !out.is_empty() {
+                reply.data(out);
+            }
+        }
+
+        fn ws_close(&self, id: u64) {
+            self.closed.lock().unwrap().push(id);
+            if let Some((_, reply, _)) = self.server.lock().unwrap().take() {
+                reply.closed();
+            }
+        }
+
+        fn ws_cancel(&self, id: u64) {
+            self.cancelled.lock().unwrap().push(id);
+            if let Some((_, reply, _)) = self.server.lock().unwrap().take() {
+                reply.fail();
+            }
+        }
+    }
+
+    #[test]
+    fn websocket_runs_entirely_over_host_transport_without_local_sockets() {
+        let transport = MockWsTransport::new();
+        let mut rt = crate::Runtime::new_web();
+        rt.set_permissions(crate::Permissions {
+            outbound: vec![crate::NetworkRule {
+                host: None,
+                port: None,
+            }],
+            ..Default::default()
+        });
+        rt.set_transport(Some(Arc::clone(&transport) as Arc<dyn Transport>));
+
+        rt.context()
+            .eval(boa_engine::Source::from_bytes(
+                br#"
+            globalThis.log = [];
+            const ws = new WebSocket("wss://chat.example.test/room", ["v1", "v2"]);
+            ws.binaryType = "arraybuffer";
+            ws.onopen = () => {
+                globalThis.log.push("open:" + ws.protocol);
+                ws.send("hello");
+                ws.send(new Uint8Array([1, 2, 3]));
+            };
+            ws.onmessage = (e) => {
+                if (typeof e.data === "string") {
+                    globalThis.log.push("text:" + e.data);
+                } else {
+                    globalThis.log.push("bin:" + Array.from(new Uint8Array(e.data)).join(","));
+                    ws.close(1000, "bye");
+                }
+            };
+            ws.onclose = (e) => {
+                globalThis.log.push("close:" + e.code + ":" + e.reason + ":" + e.wasClean);
+            };
+            "#,
+            ))
+            .unwrap();
+
+        for _ in 0..10 {
+            rt.run_due();
+        }
+        assert_eq!(rt.network_diagnostics().reactor_threads, 0);
+        assert_eq!(transport.opened.lock().unwrap().len(), 1);
+        assert_eq!(
+            transport.opened.lock().unwrap()[0].url.as_str(),
+            "wss://chat.example.test/room"
+        );
+        let log_val = rt
+            .context()
+            .eval(boa_engine::Source::from_bytes(b"globalThis.log.join('|')"))
+            .unwrap();
+        let log = log_val.as_string().unwrap().to_std_string_escaped();
+        assert_eq!(log, "open:v1|text:echo:hello|bin:1,2,3|close:1000:bye:true");
+        assert!(!transport.closed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn runtime_drop_cancels_in_flight_transport_websockets() {
+        let transport = MockWsTransport::new();
+        {
+            let mut rt = crate::Runtime::new_web();
+            rt.set_permissions(crate::Permissions {
+                outbound: vec![crate::NetworkRule {
+                    host: None,
+                    port: None,
+                }],
+                ..Default::default()
+            });
+            rt.set_transport(Some(Arc::clone(&transport) as Arc<dyn Transport>));
+            rt.context()
+                .eval(boa_engine::Source::from_bytes(
+                    br#"globalThis.ws = new WebSocket("ws://live.example.test/");"#,
+                ))
+                .unwrap();
+            rt.run_due();
+        }
+        assert_eq!(transport.cancelled.lock().unwrap().len(), 1);
+    }
 }

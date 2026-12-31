@@ -30,8 +30,17 @@ use verve::transport::{
 #[cfg(feature = "net-service")]
 use verve_net::{CacheConfig, NetConfig, NetService, Request, Resolve, Route, Sink};
 
+#[cfg(feature = "shell")]
+pub(crate) mod host;
 #[cfg(all(feature = "renderer-process", feature = "net-service"))]
 pub(crate) mod renderer;
+
+/// 内部的本地请求编号由 1 递增。宿主代发的请求（渲染进程和下载）共用高端编号。
+#[cfg(all(feature = "shell", feature = "net-service"))]
+pub(crate) fn next_host_request() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(u64::MAX);
+    NEXT.fetch_sub(1, Ordering::Relaxed)
+}
 
 /// 所有标签共用的按需上限。单条最多占八分之一，覆盖到 2 MiB 的样式表和模块，
 /// 避免常用大文件在新标签里反复下载或读取磁盘。各 Profile 的缓存键仍独立。
@@ -155,6 +164,16 @@ pub fn prewarm(initial_urls: &[String]) {
 fn shared_service() -> Option<Arc<NetService>> {
     static SHARED: OnceLock<Option<Arc<NetService>>> = OnceLock::new();
     SHARED.get_or_init(start).clone()
+}
+
+/// 删除所有 Profile 的网页缓存。会等待磁盘，不能在界面线程调用。
+#[cfg(feature = "shell")]
+pub(crate) fn clear_cache() -> std::io::Result<()> {
+    #[cfg(feature = "net-service")]
+    if let Some(service) = shared_service() {
+        return service.clear_cache();
+    }
+    Ok(())
 }
 
 #[cfg(feature = "net-service")]

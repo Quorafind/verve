@@ -119,6 +119,13 @@ fn quick_start_opens_its_window_and_quits_when_it_closes() {
         app.page_text(window.id)
     );
     app.shell.user_close(window.id);
+    if cfg!(target_os = "macos") {
+        // The app's own rule: on macOS it stays after its last window, until it is quit.
+        let closed = |app: &App| app.shell.windows().iter().all(|w| w.closed);
+        assert!(app.run_until(closed, TIMEOUT));
+        assert_eq!(app.exit_code(std::time::Duration::from_millis(200)), None);
+        app.eval_main("setTimeout(() => process.exit())");
+    }
     assert_eq!(app.wait_exit(ENDS_WITHIN), 0);
 }
 

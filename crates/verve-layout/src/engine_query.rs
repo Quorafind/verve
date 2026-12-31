@@ -3,13 +3,18 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use verve_dom::{Align, GridTracks, NodeId, OffsetBox, Rect, ResolvedLayout, ScrollRequest};
+use verve_dom::{
+    Align, Boundary, GridTracks, LineStep, LineTarget, NodeId, OffsetBox, Rect, ResolvedLayout,
+    ScrollRequest,
+};
 
+use crate::controls::field_line_step;
 use crate::edit;
 use crate::engine::{LayoutEngine, State};
 use crate::engine_helpers::{aligned_in, layout_lines, nearest_scroll};
 use crate::geometry::Geometry;
 use crate::inline::Fragment;
+use crate::inline::line_step::line_step;
 use crate::inline::query::{self, Placement, View};
 use crate::place::{self, scrollport_box};
 
@@ -456,7 +461,7 @@ impl LayoutEngine {
         edit::placement(&state.tree, &state.laid, index, at)
     }
 
-    fn view<'a>(&'a self, state: &'a State) -> View<'a> {
+    pub(crate) fn view<'a>(&'a self, state: &'a State) -> View<'a> {
         View {
             snapshot: &state.snapshot,
             measurer: &*self.measurer,
@@ -507,6 +512,26 @@ impl LayoutEngine {
             y - (rect.y + top) + offset[1],
         );
         crate::controls::field_hit(&state.snapshot, &*self.measurer, node, lines, at)
+    }
+
+    /// 光标从 `from` 移动到视觉行的边缘或相邻行，见 [`verve_dom::LineProvider`]。
+    /// `within` 是文本框或可编辑区域。
+    pub fn line_step(
+        &self,
+        within: NodeId,
+        from: Boundary,
+        step: LineStep,
+        x: Option<f32>,
+    ) -> Option<LineTarget> {
+        let state = self.state.as_ref()?;
+        if from.0 != within || state.snapshot.dom.get(within)?.draft().is_none() {
+            let node_of = |holder: usize| state.tree.boxes[holder].node;
+            return line_step(&self.view(state), &node_of, within, from, step, x);
+        }
+        let lines = state.tree.inline[state.tree.box_of(within)?].as_deref()?;
+        let measurer = &*self.measurer;
+        let (to, x) = field_line_step(&state.snapshot, measurer, within, lines, from.1, step, x)?;
+        Some((to.map(|byte| (within, byte)), x))
     }
 
     /// Where the rows of the list box `node` are: the top of its first row while it is not
@@ -745,22 +770,77 @@ impl LayoutEngine {
         let Some(target) = state.tree.box_of(node) else {
             return Vec::new();
         };
+        let shown = state.located().placed.rect[target];
+        let first = state.tree.boxes[target].parent();
+        Self::plan_scrolls(state, first, shown, |_, _| (block, inline))
+    }
+
+    /// 让一处匹配进入视野所需的滚动。已经能看到时不移动，否则放到容器中间。
+    pub fn plan_reveal_match(
+        &self,
+        found: &crate::find::TextMatch,
+    ) -> Vec<(NodeId, [f32; 2], [f32; 2])> {
+        let Some(state) = &self.state else {
+            return Vec::new();
+        };
+        let Some(shown) = self.match_rects(std::slice::from_ref(found))[0] else {
+            return Vec::new();
+        };
+        let dom = &state.snapshot.dom;
+        let Some(element) = dom.flat_parent(found.start.0) else {
+            return Vec::new();
+        };
+        let mut holder = Some(element);
+        while let Some(node) = holder
+            && state.tree.box_of(node).is_none()
+        {
+            holder = dom.flat_parent(node);
+        }
+        // 固定页眉会盖住视口里的文字，此时同样需要移到中间。
+        let within = |node: NodeId, outer: NodeId| {
+            std::iter::successors(Some(node), |at| dom.flat_parent(*at)).any(|at| at == outer)
+        };
+        let covered = self
+            .hit_test(shown.x + shown.width / 2., shown.y + shown.height / 2.)
+            .is_some_and(|hit| !within(hit, element) && !within(element, hit));
+        let first = holder.and_then(|node| state.tree.box_of(node));
+        Self::plan_scrolls(state, first, shown, |shown, port| {
+            let inside = shown.y >= port.y && shown.y + shown.height <= port.y + port.height;
+            let block = if inside && !covered {
+                Align::Nearest
+            } else {
+                Align::Center
+            };
+            (block, Align::Nearest)
+        })
+        .into_iter()
+        .map(|(node, from, to, _)| (node, from, to))
+        .filter(|(_, from, to)| from != to)
+        .collect()
+    }
+
+    /// 从 `first` 起由内向外计算各滚动容器的目标位置。`align` 依次返回块方向和行内方向的对齐方式。
+    fn plan_scrolls(
+        state: &State,
+        first: Option<usize>,
+        mut shown: Rect,
+        align: impl Fn(Rect, Rect) -> (Align, Align),
+    ) -> Vec<(NodeId, [f32; 2], [f32; 2], bool)> {
         let tree = &state.tree;
         let mut chain = Vec::new();
-        let mut root = target;
-        let mut at = tree.boxes[target].parent();
+        let mut fixed = false;
+        let mut at = first;
         while let Some(index) = at {
-            root = index;
             if tree.boxes[index].props.is_scroll_container() && Some(index) != tree.html {
                 chain.push(index);
             }
+            fixed = tree.boxes[index].props.position == crate::props::Position::Fixed;
             at = tree.boxes[index].parent();
         }
-        if tree.boxes[root].props.position != crate::props::Position::Fixed {
+        if !fixed {
             chain.extend(tree.html);
         }
         let placed = &state.located().placed;
-        let mut shown = placed.rect[target];
         let mut out = Vec::new();
         for index in chain {
             let port = if Some(index) == tree.html {
@@ -768,6 +848,7 @@ impl LayoutEngine {
             } else {
                 scrollport_box(tree, &state.laid, placed.rect[index], index).0
             };
+            let (block, inline) = align(shown, port);
             let current = state.offset_of(index);
             let back = place::scrolls_back_at(tree, index);
             let (align_x, align_y) = if tree.boxes[index].props.writing_mode.is_vertical() {

@@ -10,15 +10,16 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Context, FocusHandle, KeyDownEvent, ScrollStrategy, SharedString,
+    ClickEvent, ClipboardItem, Context, FocusHandle, KeyDownEvent, ScrollStrategy, SharedString,
     UniformListScrollHandle, Window, div, px, rgb, uniform_list,
 };
 use verve::Level;
-use verve_dom::{NodeId, Update};
+use verve_dom::{NodeId, TextKey, Update};
 use verve_electron::Hub;
 use verve_electron::ids::ContentsId;
 use verve_electron::msg::{InspectorEvent, ToRenderer};
 use verve_layout::DisplayList;
+use verve_webview::keymap::key_of;
 
 use super::boxmodel::{BoxModel, Edges, Sides};
 use super::console::{Line, LineKind};
@@ -241,21 +242,36 @@ impl InspectorView {
     }
 
     fn input_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let key = &event.keystroke;
+        let stroke = &event.keystroke;
+        let held = &stroke.modifiers;
+        let primary = held.secondary(cx);
         let input = &mut self.model.input;
-        match key.key.as_str() {
+        let edit = key_of(stroke, event.is_held)
+            .and_then(|key| TextKey::of(&key.key, key.modifiers))
+            .filter(|_| !matches!(stroke.key.as_str(), "up" | "down"));
+        match stroke.key.as_str() {
             "enter" => self.send_line(),
-            "backspace" => input.backspace(),
-            "delete" => input.delete(),
-            "left" => input.left(),
-            "right" => input.right(),
-            "home" => input.home(),
-            "end" => input.end(),
             "up" => input.older(),
             "down" => input.newer(),
+            _ if let Some(edit) = edit => input.apply(edit),
+            key @ ("c" | "x") if primary => {
+                let text = if key == "x" {
+                    input.cut()
+                } else {
+                    input.line().selected_text().to_owned()
+                };
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            "v" if primary => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    input.insert(&text);
+                }
+            }
             _ => {
-                let typing = !key.modifiers.control && !key.modifiers.platform;
-                if let (true, Some(text)) = (typing, key.key_char.as_deref()) {
+                let typing = !held.control && !held.platform;
+                if let (true, Some(text)) = (typing, stroke.key_char.as_deref()) {
                     input.insert(text);
                 }
             }
@@ -407,14 +423,19 @@ impl InspectorView {
     }
 
     fn input_row(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let input = &self.model.input;
-        let text = input.text();
-        let at = text
-            .char_indices()
-            .nth(input.caret())
-            .map_or(text.len(), |(at, _)| at);
-        let focused = self.input_focus.is_focused(window);
-        let caret = if focused { "|" } else { "" };
+        let line = self.model.input.line();
+        let chosen = line.selection();
+        let (before, after) = (&line.text()[..chosen.start], &line.text()[chosen.end..]);
+        let caret = div().w(px(1.)).h(px(14.)).flex_shrink_0();
+        let caret = if self.input_focus.is_focused(window) {
+            caret.bg(rgb(TEXT))
+        } else {
+            caret
+        };
+        let selected = div()
+            .bg(rgb(SELECTED))
+            .child(line.selected_text().to_owned());
+        let backward = line.is_reversed();
         div()
             .id("repl")
             .track_focus(&self.input_focus)
@@ -433,7 +454,15 @@ impl InspectorView {
             .bg(rgb(PANEL))
             .text_color(rgb(TEXT))
             .child(div().text_color(rgb(TAG)).child("> "))
-            .child(format!("{}{caret}{}", &text[..at], &text[at..]))
+            .child(before.to_owned())
+            .map(|row| {
+                if backward {
+                    row.child(caret).child(selected)
+                } else {
+                    row.child(selected).child(caret)
+                }
+            })
+            .child(after.to_owned())
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

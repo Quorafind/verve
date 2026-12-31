@@ -21,7 +21,7 @@ fn pinned_label_and_destination_survive_navigation_folders_and_restart(cx: &mut 
         id
     });
     cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("  阅读清单  ".into())));
-    cx.simulate_keystrokes("ctrl-a ctrl-v enter");
+    cx.simulate_keystrokes("secondary-a secondary-v enter");
     cx.run_until_parked();
     let folder = browser.update_in(cx, |b, w, cx| {
         assert_eq!(b.pin_name(id), "阅读清单");

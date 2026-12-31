@@ -58,6 +58,11 @@ pub(crate) fn high_contrast() -> bool {
     asked != 0 && info.dwFlags & HCF_HIGHCONTRASTON != 0
 }
 
+/// Windows has no setting that inverts the colours of the whole screen.
+pub(crate) fn inverted_colors() -> bool {
+    false
+}
+
 /// Whether "transparency effects" is off in the personalisation settings.
 pub(crate) fn reduced_transparency() -> bool {
     read_dword(Root::CurrentUser, PERSONALIZE, "EnableTransparency") == Some(0)
@@ -93,6 +98,16 @@ pub(crate) fn idle_seconds() -> u64 {
     u64::from(now.wrapping_sub(info.dwTime)) / 1000
 }
 
+/// Not asked of Windows yet: a locked session counts as idle.
+pub(crate) fn screen_locked() -> bool {
+    false
+}
+
+/// `powerMonitor.getCurrentThermalState()`, which is macOS's.
+pub(crate) fn thermal_state() -> &'static str {
+    "unknown"
+}
+
 /// Whether the machine runs on its battery.
 pub(crate) fn on_battery() -> bool {
     // SAFETY: an all-zero SYSTEM_POWER_STATUS is a valid value for the call to fill.
@@ -122,8 +137,8 @@ pub(crate) fn accent_color() -> String {
     format!("{r:02X}{g:02X}{b:02X}FF")
 }
 
-/// A system colour as `#RRGGBBAA`.
-pub(crate) fn system_color(color: SystemColor) -> String {
+/// A system colour as `#RRGGBBAA`; Windows has one of each, whatever the theme.
+pub(crate) fn system_color(color: SystemColor, _dark: bool) -> String {
     // SAFETY: the index is one of the COLOR_ constants.
     let bgr = unsafe { GetSysColor(color_index(color)) };
     format!(

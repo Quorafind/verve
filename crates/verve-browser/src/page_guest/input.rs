@@ -2,11 +2,14 @@
 
 use std::time::{Duration, Instant};
 
+use verve_browser_components::file_name;
 use verve_dom::{LoadEvent, Request};
 use verve_page::{DragInput, PageInput, PointerKind, dispatch_person_input, live_node, pump_media};
 
-use super::{TabEvent, WebPageGuest};
-use crate::url_bar::error_page_html;
+use super::opening::{FORM_TOO_LARGE, MAX_FORM, Opening};
+use super::{PageDownload, TabEvent, WebPageGuest};
+use crate::downloads::{MAX_PAGE_FILE, PageFile};
+use crate::error_page;
 
 /// 只接管显式预览和固定页的跨源链接，其他组合键由原有导航策略处理。
 pub(super) fn configure_link_previews(
@@ -114,12 +117,29 @@ impl WebPageGuest {
             self.images.set_scale(scale);
             self.document
                 .set_viewport_with_scale(&mut self.runtime, width, height, scale);
+            // 静态页面只变高度时布局和绘制清单都不变。宿主要收到新视口才会结束缩放预览、
+            // 恢复网页输入，所以仍须发布一次快照。
+            self.publish.needs_publish = true;
         }
     }
 
     pub(super) fn flush_pointer_move(&mut self) {
         if let Some(input) = self.publish.pending_pointer_move.take() {
             self.handle_person_input(input);
+        }
+    }
+
+    /// 触控板会连续送来很多小位移，攒够一段再缩放一档。鼠标滚轮的一格总是够的。
+    fn zoom_wheel(&mut self, dy: f32) {
+        const NOTCH: f32 = 50.;
+        if self.zoom_scroll * dy < 0. {
+            self.zoom_scroll = 0.;
+        }
+        self.zoom_scroll += dy;
+        if self.zoom_scroll.abs() >= NOTCH {
+            let zoom_in = self.zoom_scroll < 0.;
+            self.zoom_scroll = 0.;
+            self.pending_events.push(TabEvent::ZoomDelta { zoom_in });
         }
     }
 
@@ -143,9 +163,9 @@ impl WebPageGuest {
         if !allowed {
             return;
         }
-        if pointer.modifiers.ctrl && dy != 0. {
-            self.pending_events
-                .push(TabEvent::ZoomDelta { zoom_in: dy < 0. });
+        // macOS 由系统处理按住 Control 滚动，网页照常滚动。
+        if pointer.modifiers.ctrl && dy != 0. && !cfg!(target_os = "macos") {
+            self.zoom_wheel(dy);
             return;
         }
         let at = [pointer.x, pointer.y];
@@ -221,6 +241,7 @@ impl WebPageGuest {
                     if let Some(diag) = &self.diag {
                         diag.set_url(&url);
                     }
+                    self.prepare_extensions_for_url(&url);
                     self.pending_events.push(TabEvent::Committed { url });
                 }
                 LoadEvent::InPageUrl(url) => {
@@ -228,9 +249,13 @@ impl WebPageGuest {
                     self.pending_events.push(TabEvent::InPageUrl { url });
                 }
                 LoadEvent::DomContentLoaded => {
+                    self.run_extension_stage(verve_extensions::RunAt::DocumentEnd);
                     self.pending_events.push(TabEvent::DomContentLoaded);
                 }
-                LoadEvent::Loaded => self.pending_events.push(TabEvent::LoadFinished),
+                LoadEvent::Loaded => {
+                    self.run_extension_stage(verve_extensions::RunAt::DocumentIdle);
+                    self.pending_events.push(TabEvent::LoadFinished);
+                }
                 LoadEvent::Failed {
                     code,
                     description,
@@ -247,6 +272,17 @@ impl WebPageGuest {
             }
         }
         if let Some((url, code, description)) = failed {
+            // 附件的加载以失败结束，保存请求在它之前入队。这时没有错误页需要显示。
+            self.collect_requests();
+            if let Some(TabEvent::Download(download)) = self
+                .pending_events
+                .iter_mut()
+                .rfind(|event| matches!(event, TabEvent::Download(d) if d.url == url))
+            {
+                download.navigation = true;
+                self.stopped = true;
+                return;
+            }
             #[cfg(feature = "devtools")]
             crate::diag::emit_load_failed_to(
                 self.diag
@@ -265,7 +301,7 @@ impl WebPageGuest {
                 code,
                 description: description.clone(),
             });
-            let html = error_page_html(&url, code, &description);
+            let html = error_page::render(&url, code, &description);
             self.document.load_html(&mut self.runtime, &url, &html);
             let _ = self.document.take_load_events();
             self.pending_events.push(TabEvent::LoadFinished);
@@ -305,34 +341,88 @@ impl WebPageGuest {
         for (req, source) in self.document.take_requests_with_sources() {
             match req {
                 Request::Scroll(scroll) => scrolls.push(scroll),
-                Request::Preview { url } => self.pending_events.push(TabEvent::Peek { url }),
+                Request::Preview { url } => self.pending_events.push(TabEvent::Peek {
+                    url,
+                    opening: source.into(),
+                }),
                 Request::Navigate { url, replace } => {
                     self.pending_events.push(TabEvent::NavigateRequest {
                         url,
                         replace,
-                        source,
-                        post: None,
-                    });
-                }
-                Request::PostForm { url, body } => {
-                    self.pending_events.push(TabEvent::NavigateRequest {
-                        url,
-                        replace: false,
-                        source,
-                        post: Some(body),
+                        opening: source.into(),
                     });
                 }
                 Request::Reload => self.pending_events.push(TabEvent::ReloadRequest { source }),
                 Request::Open { url, .. } => {
                     self.pending_events.push(TabEvent::OpenTab {
                         url,
-                        user_activated: source.user_activated,
+                        opening: source.into(),
                     });
                 }
-                Request::WriteClipboard {
-                    text: Some(text), ..
+                Request::OpenLinked { url, handle, .. } => {
+                    self.pending_events.push(TabEvent::OpenTab {
+                        url,
+                        opening: Opening {
+                            source,
+                            body: None,
+                            window_handle: Some(handle),
+                            opener_window: None,
+                        },
+                    });
+                }
+                Request::Submit { body, .. } if body.bytes.len() > MAX_FORM => {
+                    self.pending_events
+                        .push(TabEvent::FormProblem(FORM_TOO_LARGE.to_owned()));
+                }
+                Request::Submit { url, window, body } => {
+                    let opening = Opening {
+                        source,
+                        body: Some(body),
+                        window_handle: None,
+                        opener_window: None,
+                    };
+                    self.pending_events.push(match window {
+                        Some(_) => TabEvent::OpenTab { url, opening },
+                        None => TabEvent::NavigateRequest {
+                            url,
+                            replace: false,
+                            opening,
+                        },
+                    });
+                }
+                Request::InvalidField { message } => {
+                    self.pending_events.push(TabEvent::FormProblem(message));
+                }
+                Request::Download {
+                    url,
+                    filename,
+                    disposition,
+                    blob,
                 } => {
-                    self.pending_events.push(TabEvent::WriteClipboard { text });
+                    let filename =
+                        filename.or_else(|| file_name::from_disposition(disposition.as_deref()?));
+                    let file = blob
+                        .filter(|(bytes, _)| bytes.len() <= MAX_PAGE_FILE)
+                        .map(|(bytes, mime)| PageFile { mime, bytes });
+                    self.pending_events
+                        .push(TabEvent::Download(Box::new(PageDownload {
+                            url,
+                            filename,
+                            file,
+                            source,
+                            navigation: false,
+                        })));
+                }
+                Request::WriteClipboard { text, html, custom } => {
+                    let copied = super::clipboard::copied(text, html, custom);
+                    self.pending_events
+                        .extend(copied.map(|data| TabEvent::WriteClipboard(Box::new(data))));
+                }
+                Request::ReadClipboard { call } => {
+                    self.pending_events.push(TabEvent::ReadClipboard { call });
+                }
+                Request::ChooseFiles(request) => {
+                    self.pending_events.push(TabEvent::ChooseFiles(request));
                 }
                 Request::Title(title) => {
                     self.pending_events.push(TabEvent::TitleChanged(title));

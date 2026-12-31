@@ -2,8 +2,12 @@
 
 use std::time::Instant;
 use verve_browser::discard::{ExistingTab, InitialLoad, Policy};
-use verve_browser::page_guest::TabInit;
+use verve_browser::page_guest::{Opening, TabInit};
 use verve_browser::shell::components::{Component, Resolved, TOP_ROW_HEIGHT};
+#[cfg(feature = "devtools")]
+use verve_browser::shell::console::ConsoleDock;
+#[cfg(feature = "devtools")]
+use verve_browser::shell::layout::FRAME_PAD;
 use verve_browser::shell::layout::WindowLayout;
 use verve_browser::shell::tabs::TabInfo;
 use verve_browser::url_bar::START_URL;
@@ -11,11 +15,21 @@ use verve_browser::workspace::{Pin, SavedTab, Tier, now_ms};
 
 use super::browser::{Browser, Tab};
 
+#[cfg(test)]
 fn layout(
     components: &Resolved,
     little: bool,
     fullscreen: bool,
     tools_height: f32,
+) -> WindowLayout {
+    layout_with_tools(components, little, fullscreen, [tools_height, 0., 0., 0.])
+}
+
+fn layout_with_tools(
+    components: &Resolved,
+    little: bool,
+    fullscreen: bool,
+    [tools_height, tools_top, tools_left, tools_right]: [f32; 4],
 ) -> WindowLayout {
     if little || fullscreen {
         return WindowLayout {
@@ -29,6 +43,9 @@ fn layout(
         top_extra: components.top_extra(),
         fullscreen,
         tools_height,
+        tools_top,
+        tools_left,
+        tools_right,
     }
 }
 
@@ -36,17 +53,46 @@ impl Browser {
     /// 启动预排、分屏和整窗绘制都用同一份有效尺寸。窄窗暂收的面板不改用户配置。
     pub(super) fn component_layout(&self, size: (f32, f32)) -> (Resolved, WindowLayout) {
         #[cfg(feature = "devtools")]
-        let tools = self.console_height();
+        let vertical_tools = match self.console_dock() {
+            Some(ConsoleDock::Bottom | ConsoleDock::Top) => self.console_height_for(size.1),
+            _ => 0.,
+        };
         #[cfg(not(feature = "devtools"))]
-        let tools = 0.;
+        let vertical_tools = 0.;
         let mut components = self
             .component_config()
-            .resolve((size.0, (size.1 - tools).max(0.)));
+            .resolve((size.0, (size.1 - vertical_tools).max(0.)));
         // 高度不足一行时，滚动也无法看清完整地址。让标题栏接管，避免两个输入框共用焦点。
         if components.top_extra() < TOP_ROW_HEIGHT {
             components.top.retain(|&item| item != Component::Address);
         }
-        let frame = layout(&components, self.is_little(), self.fullscreen, tools);
+        #[cfg(feature = "devtools")]
+        let tools = match self.console_dock() {
+            Some(ConsoleDock::Bottom) => [vertical_tools, 0., 0., 0.],
+            Some(ConsoleDock::Top) => [0., vertical_tools, 0., 0.],
+            Some(ConsoleDock::Left) => {
+                let avail_w = (size.0
+                    - components.left.unwrap_or_default()
+                    - components.right.unwrap_or_default()
+                    - 2. * FRAME_PAD
+                    - 2.)
+                    .max(0.);
+                [0., 0., self.console_width_for(avail_w), 0.]
+            }
+            Some(ConsoleDock::Right) => {
+                let avail_w = (size.0
+                    - components.left.unwrap_or_default()
+                    - components.right.unwrap_or_default()
+                    - 2. * FRAME_PAD
+                    - 2.)
+                    .max(0.);
+                [0., 0., 0., self.console_width_for(avail_w)]
+            }
+            None => [0.; 4],
+        };
+        #[cfg(not(feature = "devtools"))]
+        let tools = [0.; 4];
+        let frame = layout_with_tools(&components, self.is_little(), self.fullscreen, tools);
         (components, frame)
     }
 
@@ -61,10 +107,15 @@ impl Browser {
     }
 
     pub(super) fn push_saved(&mut self, tab: SavedTab) -> u64 {
-        self.insert_tab(tab, InitialLoad::Deferred, false)
+        self.insert_tab(tab, InitialLoad::Deferred, Opening::default())
     }
 
-    fn insert_tab(&mut self, tab: SavedTab, load: InitialLoad, user_activated: bool) -> u64 {
+    fn insert_tab(&mut self, tab: SavedTab, load: InitialLoad, opening: Opening) -> u64 {
+        let load = if self.measured {
+            load
+        } else {
+            InitialLoad::Deferred
+        };
         let visible = load == InitialLoad::Foreground;
         let lazy = load == InitialLoad::Deferred;
         self.next_tab_id = self.next_tab_id.max(tab.id.saturating_add(1));
@@ -76,7 +127,7 @@ impl Browser {
             id: meta.id,
             url: tab.url,
             viewport,
-            dark: self.dark,
+            dark: self.dark.get(),
             visible,
             measurer: self.fonts.clone(),
             cookies: self
@@ -93,11 +144,11 @@ impl Browser {
             meta.tier,
             tab.title,
             lazy,
-            user_activated,
+            opening,
             self.console.log_for(meta.profile),
         );
         #[cfg(not(feature = "devtools"))]
-        let session = init.open(&self.workspace, meta.tier, tab.title, lazy, user_activated);
+        let session = init.open(&self.workspace, meta.tier, tab.title, lazy, opening);
         let mut surface = verve_browser::shell::surface::SoftwareSurface::default();
         let origin = layout.content_origin().into();
         surface.set_window_origin(origin);
@@ -141,9 +192,9 @@ impl Browser {
     }
 
     /// 未经用户手势的前台页也立即加载，避免先休眠再唤醒时获得新的用户激活。
-    pub(super) fn push_tab(&mut self, url: String, tier: Tier, user_activated: bool) -> u64 {
+    pub(super) fn push_tab(&mut self, url: String, tier: Tier, opening: Opening) -> u64 {
         let tab = self.fresh_tab(url, tier);
-        self.insert_tab(tab, InitialLoad::Foreground, user_activated)
+        self.insert_tab(tab, InitialLoad::Foreground, opening)
     }
 
     /// 分屏、收藏先保留位置，由 refresh_visibility 提交最终视口后再加载。
@@ -152,7 +203,7 @@ impl Browser {
         self.push_saved(tab)
     }
 
-    pub(super) fn push_background(&mut self, url: String, user_activated: bool) -> u64 {
+    pub(super) fn push_background(&mut self, url: String, opening: Opening) -> u64 {
         let tab = self.fresh_tab(url, Tier::Today);
         let existing = self.tabs.iter().map(|other| {
             ExistingTab::compare(
@@ -164,10 +215,15 @@ impl Browser {
             )
         });
         let load = Policy::default().initial_load(false, existing);
-        self.insert_tab(tab, load, user_activated)
+        self.insert_tab(tab, load, opening)
     }
 
     pub(super) fn open(&mut self, url: String, user_activated: bool) {
+        self.open_from(url, Opening::direct(user_activated));
+    }
+
+    /// 打开新标签页，`opening` 说明由哪个网页发起、提交了什么。
+    pub(super) fn open_from(&mut self, url: String, opening: Opening) {
         if self.is_little() {
             if !self.tabs.is_empty() {
                 self.navigate(verve_browser::shell::navigation::Navigation::Address(&url));
@@ -180,7 +236,7 @@ impl Browser {
         if self.model().peek_parent().is_some() {
             self.dismiss_peek();
         }
-        self.push_tab(url, Tier::Today, user_activated);
+        self.push_tab(url, Tier::Today, opening);
         self.activate(self.tabs.len() - 1);
     }
 
@@ -244,7 +300,7 @@ impl Browser {
         let size = self.window_size;
         let content = self.window_layout().content_size(size);
         for (i, (w, h)) in self.model().pane_viewports(size, content, self.scale) {
-            let corners = self.model().page_corners(i);
+            let corners = self.page_corners(i);
             let tab = &mut self.tabs[i];
             tab.surface.viewport_corners = corners;
             if !self.panes.dragging() && self.sidebar_drag.is_none() {
@@ -254,7 +310,7 @@ impl Browser {
         let now = Instant::now();
         let color = self.workspace.current().color;
         for i in 0..self.tabs.len() {
-            let visible = self.model().tab_visible(i);
+            let visible = self.measured && self.model().tab_visible(i);
             let tab = &mut self.tabs[i];
             // 唤醒已丢弃的起始页之前确定工作区颜色，避免用旧颜色加载后再排版。
             if visible {
@@ -315,31 +371,26 @@ impl Browser {
 
     #[cfg(feature = "renderer-process")]
     pub(super) fn renderer_exited(&mut self, index: usize) {
-        let id = self.tabs[index].meta.id;
-        // 来源页退出不能连带关闭仍在工作的预览。
-        if self.model().peek_parent() == Some(id) {
-            self.keep_peek();
-        }
-        if self.tabs[index].meta.tier.fixed() {
+        // 临时预览弹层自身崩溃时直接收起预览，回到仍在正常工作的来源页。
+        if matches!(self.tabs[index].meta.tier, Tier::Peek { .. }) {
             if self.model().tab_in_scope(index) {
-                self.close(id);
+                self.dismiss_peek();
             } else {
-                self.workspace.forget_tab(id);
+                self.remove_tab(index);
                 self.persist_workspace();
             }
-            // 保留固定入口，清空旧文档和画面，选择时再恢复。
-            let tab = &mut self.tabs[index];
-            tab.session.discard_exited_renderer();
-            tab.new_document();
-        } else if !self.model().tab_in_scope(index) {
-            self.remove_tab(index);
-            self.persist_workspace();
-        } else if self.tabs.len() == 1 {
-            self.remove_tab(index);
-            self.open(START_URL.into(), true);
-        } else {
-            self.close(id);
+            return;
         }
+        let visible = self.model().tab_visible(index);
+        let tab = &mut self.tabs[index];
+        if visible {
+            // 前台可见标签（含分屏、预览来源页和固定页）展示 Sad Tab 崩溃恢复页，保留地址、历史与分屏布局。
+            tab.session.show_crashed_page();
+        } else {
+            // 后台、其他空间或隐藏的固定标签转入休眠丢弃态，不删除标签也不切换焦点，切入时自动重建进程。
+            tab.session.discard_exited_renderer();
+        }
+        tab.new_document();
     }
 
     pub(super) fn close(&mut self, id: u64) {

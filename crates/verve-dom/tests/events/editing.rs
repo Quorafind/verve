@@ -21,7 +21,7 @@
 //!   for `paste` and unknown names; `queryCommandValue('defaultParagraphSeparator')` is `div`.
 
 use crate::common::{Page, on_page};
-use verve_dom::{Key, Modifiers, Options};
+use verve_dom::{Key, Options};
 
 const SHAPE: &str = "(el) => el.innerHTML.replace(/\\u00a0/g, '~').replace(/&nbsp;/g, '~')";
 
@@ -45,13 +45,17 @@ fn press(page: &mut Page, key: Key) {
 }
 
 fn chord(name: &str, ctrl: bool, shift: bool) -> Key {
-    let mut key = Key::named(name);
-    key.modifiers = Modifiers {
-        ctrl,
-        shift,
-        ..Modifiers::default()
-    };
-    key
+    // macOS 的菜单快捷键用 Command，Ctrl 加字母是系统的光标键。
+    let command = cfg!(target_os = "macos") && name.len() == 1;
+    Key {
+        modifiers: verve_dom::Modifiers {
+            ctrl: ctrl && !command,
+            meta: ctrl && command,
+            shift,
+            ..Default::default()
+        },
+        ..Key::named(name)
+    }
 }
 
 fn caret(page: &mut Page, script: &str) {
@@ -265,7 +269,7 @@ fn moving_selecting_and_select_all() {
         press(&mut page, chord("ArrowLeft", false, true));
         assert_eq!(page.eval("getSelection().toString()"), "o");
         press(&mut page, chord("a", true, false));
-        assert_eq!(page.eval("getSelection().toString()"), "one twothree");
+        assert_eq!(page.eval("getSelection().toString()"), "one two\n\nthree");
         press(&mut page, Key::named("ArrowLeft"));
         assert_eq!(page.eval("getSelection().isCollapsed"), "true");
         // Typing replaces a selection.

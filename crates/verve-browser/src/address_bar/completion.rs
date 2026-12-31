@@ -142,9 +142,21 @@ impl UrlEditor {
         if text.chars().all(char::is_control) {
             return;
         }
-        self.insert(text);
-        if self.caret == self.text.len() && !self.selected_all {
-            self.completion.push_str(self.candidates.suffix(&self.text));
+        if self.edit().type_text(text) == super::LineUpdate::Changed {
+            self.complete_typed_text();
+        }
+    }
+
+    /// 原生输入法确认文字后复用键入时的候选。选择、删除和粘贴不触发。
+    pub fn complete_typed_text(&mut self) {
+        self.completion.clear();
+        let draft = self.line.draft();
+        if !self.line.is_composing()
+            && draft.caret() == draft.text().len()
+            && !draft.has_selection()
+        {
+            self.completion
+                .push_str(self.candidates.suffix(draft.text()));
         }
     }
 }

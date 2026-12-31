@@ -47,6 +47,7 @@ impl Document {
         // 休眠清掉了选择器索引，但恢复布局仍可直接使用未失效的计算样式。
         let styler = state.prepared_styler();
         refresh_focus_within(&mut view, &mut state.dom, styler.focus_within(), full);
+        state.dom.sync_page_schemes();
         let changes = state.dom.take_changes();
         let _timed = verve::timing::style();
         let started = _timed.as_ref().map(|_| web_time::Instant::now());

@@ -83,6 +83,11 @@ pub struct DisplayList {
     /// have their offset compensation baked into `items` at `scrolls`, so the shell must not
     /// speculatively shift these frames ahead of the renderer.
     pub sticky_scrolls: Arc<Vec<NodeId>>,
+    /// For projected (pre-rasterized) frames whose visual items are already baked at the
+    /// renderer's scroll offsets: maps each projected scroll container to the offset baked into
+    /// its tiles, so `PushScroll` translates by `effective_offset - baked_offset`.
+    /// Always empty for engine-generated display lists.
+    pub baked_scrolls: HashMap<NodeId, [f32; 2]>,
 }
 
 /// Names a chunk across the lists one engine makes, so that a chunk is known again when the list
@@ -199,6 +204,7 @@ impl DisplayList {
             && self.vectors == other.vectors
             && self.root == other.root
             && self.scrolls == other.scrolls
+            && self.baked_scrolls == other.baked_scrolls
             && self
                 .items
                 .iter()
@@ -501,9 +507,7 @@ impl DisplayList {
                 }
             }
             PaintItem::PushScroll { node } => {
-                let offset = offset_of(*node)
-                    .or_else(|| self.scrolls.get(node).copied())
-                    .unwrap_or([0.; 2]);
+                let offset = self.scroll_delta(*node, offset_of);
                 now.shift = [now.shift[0] + offset[0], now.shift[1] + offset[1]];
                 walk.frames.push(Frame {
                     node: *node,
@@ -597,6 +601,25 @@ impl DisplayList {
         }
     }
 
+    /// Translation delta contributed by scroll container `node` during replay.
+    ///
+    /// Normal display lists store content unscrolled, so replay subtracts the full effective
+    /// offset. Projected frames bake tiles at [`Self::baked_scrolls`], so replay only subtracts
+    /// the unconfirmed prediction delta (`effective - baked`).
+    pub(crate) fn scroll_delta(
+        &self,
+        node: NodeId,
+        offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+    ) -> [f32; 2] {
+        let effective = offset_of(node)
+            .or_else(|| self.scrolls.get(&node).copied())
+            .unwrap_or([0.; 2]);
+        match self.baked_scrolls.get(&node) {
+            Some(&baked) => [effective[0] - baked[0], effective[1] - baked[1]],
+            None => effective,
+        }
+    }
+
     /// Combined scroll shift for a list of enclosing scroll-frame nodes.
     pub(crate) fn scroll_shift(
         &self,
@@ -604,9 +627,7 @@ impl DisplayList {
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
     ) -> [f32; 2] {
         scrolls.iter().fold([0.; 2], |shift, node| {
-            let offset = offset_of(*node)
-                .or_else(|| self.scrolls.get(node).copied())
-                .unwrap_or([0.; 2]);
+            let offset = self.scroll_delta(*node, offset_of);
             [shift[0] + offset[0], shift[1] + offset[1]]
         })
     }
@@ -709,6 +730,23 @@ impl DisplayList {
             while let Some(index) = frame {
                 chain.push(walk.frames[index].node);
                 frame = walk.frames[index].parent;
+            }
+        }
+        // Projected frames flatten nested scroll containers into viewport-space hitboxes and
+        // scrollers in paint order. Include any visible non-root scroller covering `(x, y)` from
+        // innermost to outermost before falling back to `self.root`, so scrolling over a nested
+        // overflow box chains properly and never falsely jumps the root viewport.
+        if !self.baked_scrolls.is_empty() {
+            for scroller in scrollers.iter().rev() {
+                if Some(scroller.node) == self.root || chain.contains(&scroller.node) {
+                    continue;
+                }
+                let visible = scroller
+                    .clip
+                    .map_or(scroller.viewport, |clip| meet(clip, scroller.viewport));
+                if visible.contains(x, y) {
+                    chain.push(scroller.node);
+                }
             }
         }
         // The frames the item is in, the item itself when it is a frame (its hitbox is the border

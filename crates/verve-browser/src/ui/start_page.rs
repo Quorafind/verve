@@ -186,8 +186,8 @@ const TEMPLATE: &str = concat!(
   <footer aria-label="Keyboard shortcuts">
     <span><kbd>Ctrl+S</kbd> Sidebar</span>
     <span class="extra"><kbd>Ctrl+1–9</kbd> Tabs</span>
-    <span><kbd>Ctrl+Shift+←/→</kbd> Spaces</span>
-    <span class="extra"><kbd>Ctrl+Shift+N</kbd> Little Arc</span>
+    <span><kbd><!-- spaces keys --></kbd> Spaces</span>
+    <span class="extra"><kbd>Ctrl+Shift+N</kbd> Little Verve</span>
   </footer>
   <div id="sandbox-status" role="status">Checking web sandbox…</div>
   <script>
@@ -226,6 +226,13 @@ pub(crate) fn palette_css(color: SpaceColor) -> String {
     )
 }
 
+/// 切换空间的快捷键，见 `desk_shortcut`。
+const SPACE_KEYS: &str = if cfg!(target_os = "macos") {
+    "Ctrl+Alt+←/→"
+} else {
+    "Ctrl+Shift+←/→"
+};
+
 static START_PAGE: LazyLock<String> = LazyLock::new(|| {
     let links = QUICK_LINKS
         .iter()
@@ -238,12 +245,18 @@ static START_PAGE: LazyLock<String> = LazyLock::new(|| {
         .collect::<String>();
     let page = TEMPLATE
         .replace("/* space palette */", &palette_css(SpaceColor::Iris))
-        .replace("<!-- quick links -->", &links);
-    if cfg!(target_os = "macos") {
-        page.replace("Ctrl+", "Cmd+")
-    } else {
-        page
-    }
+        .replace("<!-- quick links -->", &links)
+        .replace("<!-- spaces keys -->", SPACE_KEYS);
+    // 每个键帽都按当前平台的写法显示。
+    page.split("<kbd>")
+        .enumerate()
+        .map(|(index, part)| match part.split_once("</kbd>") {
+            Some((keys, rest)) if index > 0 => {
+                format!("<kbd>{}</kbd>{rest}", crate::shell::components::chord(keys))
+            }
+            _ => part.to_owned(),
+        })
+        .collect()
 });
 
 pub fn render() -> String {
@@ -257,14 +270,10 @@ mod tests {
     #[test]
     fn new_tab_offers_commands_and_platform_shortcuts() {
         let page = render();
-        let modifier = if cfg!(target_os = "macos") {
-            "Cmd"
-        } else {
-            "Ctrl"
-        };
         assert!(page.contains(r#"id="open-command-bar" href="verve://command" target="_blank""#));
-        for key in ["T", "1–9", "Shift+N", "Shift+←/→", "S"] {
-            assert!(page.contains(&format!("<kbd>{modifier}+{key}</kbd>")));
+        for key in ["Ctrl+T", "Ctrl+1–9", "Ctrl+Shift+N", SPACE_KEYS, "Ctrl+S"] {
+            let keys = crate::shell::components::chord(key);
+            assert!(page.contains(&format!("<kbd>{keys}</kbd>")));
         }
         assert!(page.contains("Sandbox Verified"));
     }

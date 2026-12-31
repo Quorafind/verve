@@ -106,7 +106,12 @@ fn entries(t: Theme, menu: &SidebarMenu) -> El {
             })
             .on_press(move |b: &mut Browser| b.choose_sidebar_item(MenuKey::Run(item.action)));
         if !item.hint.is_empty() {
-            entry = entry.child(label(item.hint, 11., 500., t.muted));
+            entry = entry.child(label(
+                verve_browser::shell::components::chord(item.hint),
+                11.,
+                500.,
+                t.muted,
+            ));
         }
         if menu.selected == index {
             entry = entry.fill(Color::srgb(t.accent).alpha(0.16));

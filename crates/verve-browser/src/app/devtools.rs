@@ -8,9 +8,11 @@ mod enabled {
 
     use super::super::BrowserWindow;
     use crate::address_bar::AddressKeyOutcome;
-    use crate::devtools::{ConsoleFilter, DevToolsActions, PANEL_HEIGHT, render_panel};
+    use crate::devtools::{ConsoleFilter, DevToolsActions, PANEL_HEIGHT, Prompt, render_panel};
     use crate::diag::Verdict;
     use crate::shell::keys::{ConsoleShortcut, KeyInput};
+    use crate::shell::line::{LineEditor, LineUpdate};
+    use crate::ui::line_input::LineHost;
 
     const HELP_TEXT: &str = "JS expressions evaluate in the active tab. Browser CLI commands: \
 :tabs, :mem, :open <url>, :open-bg <url>, :select <idx>, :nav <url>, :close [idx], \
@@ -27,6 +29,29 @@ mod enabled {
                 Verdict::Info
             };
             crate::diag::emit_repl(verdict, "repl_out", tab_id, tab_url, line);
+        }
+    }
+
+    impl LineHost<Prompt> for BrowserWindow {
+        fn line(&self, _: Prompt) -> &LineEditor {
+            self.devtools.state.input.line()
+        }
+
+        fn edit_line(&mut self, _: Prompt) -> &mut LineEditor {
+            self.devtools.state.input.edit()
+        }
+
+        fn line_updated(
+            &mut self,
+            _: Prompt,
+            update: LineUpdate,
+            _: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
+            if update == LineUpdate::Changed {
+                self.devtools.state.reset_history_cursor();
+            }
+            cx.notify();
         }
     }
 

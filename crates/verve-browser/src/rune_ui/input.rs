@@ -233,7 +233,7 @@ pub(super) fn shell_key<'a>(e: &'a KeyEvent, tx: &Tx) -> ShellKey<'a> {
 /// Rune 的窗口级释放捕获不区分按下事件由哪个控件消费。
 /// 只记录实际发往网页的按键，优先使用物理 code，避免松开 Shift 后无法配对。
 #[derive(Default)]
-pub(super) struct PressedKeys(std::collections::HashMap<String, (u64, u64)>);
+pub(super) struct PressedKeys(std::collections::HashMap<String, (u64, u64, u64)>);
 
 impl PressedKeys {
     pub(super) fn clear(&mut self) {
@@ -242,7 +242,7 @@ impl PressedKeys {
 
     pub(super) fn send(
         &mut self,
-        target: (u64, u64),
+        target: (u64, u64, u64),
         event: PageInput,
         send: impl FnOnce(PageInput) -> bool,
     ) -> bool {
@@ -355,11 +355,11 @@ mod tests {
             down,
             key: verve_dom::Key::named("Tab"),
         };
-        let old = (1, 3);
+        let old = (1, 3, 0);
         assert!(keys.send(old, tab(false), |_| panic!("shell shortcut")));
         assert!(!keys.send(old, tab(true), |_| false));
         assert!(keys.send(old, tab(false), |_| panic!("failed press")));
-        for other in [(2, 3), (1, 4)] {
+        for other in [(2, 3, 0), (1, 4, 0), (1, 3, 1)] {
             assert!(keys.send(old, tab(true), |_| true));
             assert!(keys.send(other, tab(false), |_| panic!("stale target")));
         }

@@ -629,7 +629,8 @@ fn double_click_takes_a_word_with_its_spaces_and_shift_click_and_drag_extend() {
     page.press(page.at_chars("f", 1, 0), 1, false);
     page.press(page.at_chars("f", 1, 0), 2, false);
     // Electron 39.8.10: the word under the pointer and the space after it.
-    page.until("document.getElementById('f').value.slice(document.getElementById('f').selectionStart, document.getElementById('f').selectionEnd)", "\"abcd \"");
+    // macOS 上只选中单词。
+    page.until("document.getElementById('f').value.slice(document.getElementById('f').selectionStart, document.getElementById('f').selectionEnd)", if cfg!(target_os = "macos") { "\"abcd\"" } else { "\"abcd \"" });
     page.press(page.at_chars("f", 1, 0), 1, false);
     page.press(page.at_chars("f", 6, 0), 1, true);
     page.until("document.getElementById('f').selectionStart + ',' + document.getElementById('f').selectionEnd", "\"1,6\"");

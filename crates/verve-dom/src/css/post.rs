@@ -495,7 +495,7 @@ pub(super) fn is_dark_scheme(style: &Style, env_dark: bool) -> bool {
 
 /// Whether the `color-scheme` value `scheme` comes to the dark one, where the user prefers it
 /// when `env_dark`.
-pub(crate) fn takes_dark(cs: &str, env_dark: bool) -> bool {
+pub fn takes_dark(cs: &str, env_dark: bool) -> bool {
     let mut has_light = false;
     let mut has_dark = false;
     for word in cs.split_whitespace() {

@@ -84,6 +84,10 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
     let context = runtime.context();
     *shared(context).blobs.borrow_mut() = grant.blobs;
     *shared(context).broadcast.borrow_mut() = grant.broadcast;
+    #[cfg(feature = "indexeddb")]
+    if let Some(backend) = grant.idb_backend {
+        crate::indexeddb::set_backend(context, Some(backend));
+    }
     #[cfg(feature = "code-cache")]
     shared(context)
         .code_cache_protection
@@ -233,6 +237,9 @@ struct Grant {
     blobs: crate::blob::BlobStore,
     /// The `BroadcastChannel` hub shared with the page that started the worker.
     broadcast: crate::messaging::BroadcastHub,
+    /// Optional host-backed IndexedDB store shared with the page that started the worker.
+    #[cfg(feature = "indexeddb")]
+    idb_backend: Option<Arc<dyn crate::indexeddb::IdbBackend>>,
 }
 
 /// How a worker fetches the scripts it imports beyond its own (`app://`, `http://`,

@@ -123,6 +123,8 @@ pub enum MenuOp {
         id: u32,
     },
     ShortcutUnregisterAll,
+    /// `app.dock.setMenu(menu)`: what macOS adds to the menu of the app's Dock icon.
+    SetDockMenu(Option<MenuId>),
 }
 
 /// What `Tray`'s methods ask of the icon.

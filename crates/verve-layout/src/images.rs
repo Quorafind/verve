@@ -61,6 +61,7 @@ pub trait BgraSurface: std::any::Any + Send + Sync + std::fmt::Debug {
 }
 
 #[cfg(feature = "renderer-process")]
+#[derive(Clone)]
 enum Storage {
     Rgba(Arc<[u8]>),
     Bgra(Arc<dyn BgraSurface>),
@@ -244,6 +245,38 @@ impl ImageTable {
         self.pictures.contains_key(&key)
     }
 
+    /// 零拷贝合并多个投影瓦片表（主文档 + 若干跨进程 OOPIF），供宿主同帧合成。
+    /// 调用方须保证各表的 `canvas_key` 槽位区间互不重叠。
+    #[cfg(feature = "renderer-process")]
+    pub fn merge_tiles<'a>(tables: impl IntoIterator<Item = &'a Self>) -> Self {
+        let mut merged: HashMap<ImageKey, Tile> = HashMap::new();
+        for table in tables {
+            if let Some(tiles) = &table.tiles {
+                merged.reserve(tiles.len());
+                for (&key, tile) in tiles.iter() {
+                    let bgra = std::sync::OnceLock::new();
+                    if let Some(existing) = tile.bgra.get() {
+                        let _ = bgra.set(Arc::clone(existing));
+                    }
+                    merged.insert(
+                        key,
+                        Tile {
+                            width: tile.width,
+                            height: tile.height,
+                            storage: tile.storage.clone(),
+                            bgra,
+                        },
+                    );
+                }
+            }
+        }
+        Self {
+            pictures: HashMap::new(),
+            tiles: Some(Arc::new(merged)),
+            vectors: HashMap::new(),
+        }
+    }
+
     pub fn len(&self) -> usize {
         #[cfg(feature = "renderer-process")]
         if let Some(tiles) = &self.tiles {
@@ -367,5 +400,27 @@ mod tests {
         assert_ne!(canvas_slot(first), canvas_slot(canvas_key(8, 1)));
         assert_eq!(canvas_slot(key_for_url("http://h/a.png")), None);
         assert_eq!(canvas_slot(ImageKey(1 << 63)), None);
+    }
+
+    #[cfg(feature = "renderer-process")]
+    #[test]
+    fn merge_tiles_combines_disjoint_slots_without_copying_pixels() {
+        let root_key = canvas_key(0, 1);
+        let oopif_key = canvas_key(65_536, 1);
+        let root_bytes: Arc<[u8]> = Arc::from([10, 20, 30, 255]);
+        let child_bytes: Arc<[u8]> = Arc::from([40, 50, 60, 255]);
+        let root_table = ImageTable::from_rgba_tiles([(root_key, 1, 1, root_bytes.clone())]);
+        let child_table = ImageTable::from_rgba_tiles([(oopif_key, 1, 1, child_bytes.clone())]);
+
+        let merged = ImageTable::merge_tiles([&root_table, &child_table]);
+        assert_eq!(merged.len(), 2);
+        assert!(Arc::ptr_eq(
+            merged.rgba_tile(root_key).expect("root tile").2,
+            &root_bytes
+        ));
+        assert!(Arc::ptr_eq(
+            merged.rgba_tile(oopif_key).expect("oopif tile").2,
+            &child_bytes
+        ));
     }
 }

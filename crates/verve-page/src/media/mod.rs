@@ -115,12 +115,105 @@ impl VideoFrame {
     }
 }
 
+/// Cross-process macOS `IOSurface`-backed zero-copy video or GPU `<canvas>` frame.
+#[cfg(target_os = "macos")]
+pub struct SharedIoSurfaceFrame {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bt601: bool,
+    surface: verve_sandbox::surface::macos::OwnedIoSurface,
+    on_disable: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_drop: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
+    snapshot: OnceLock<Option<Arc<VideoFrame>>>,
+}
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Debug for SharedIoSurfaceFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedIoSurfaceFrame")
+            .field("seq", &self.seq)
+            .field("size", &(self.width, self.height))
+            .field("surface_id", &self.surface.id())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SharedIoSurfaceFrame {
+    fn drop(&mut self) {
+        if let Some(cb) = self
+            .on_drop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            cb();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SharedIoSurfaceFrame {
+    pub fn new(
+        seq: u64,
+        bt601: bool,
+        surface: verve_sandbox::surface::macos::OwnedIoSurface,
+        on_disable: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+    ) -> Arc<Self> {
+        let (width, height) = (surface.width(), surface.height());
+        Arc::new(Self {
+            seq,
+            width,
+            height,
+            bt601,
+            surface,
+            on_disable,
+            on_drop: Mutex::new(on_drop),
+            snapshot: OnceLock::new(),
+        })
+    }
+
+    pub fn raw_ptr(&self) -> *mut std::ffi::c_void {
+        self.surface.raw_ptr()
+    }
+
+    pub fn surface_id(&self) -> u32 {
+        self.surface.id()
+    }
+
+    pub fn disable(&self) {
+        if let Some(cb) = &self.on_disable {
+            cb();
+        }
+    }
+
+    /// Lazily reads tightly-packed BGRA8 pixels out of the IOSurface for software screenshots or
+    /// CPU fallback paths without ever touching the GPU path during normal presentation.
+    pub fn cpu(&self) -> Option<&Arc<VideoFrame>> {
+        self.snapshot
+            .get_or_init(|| {
+                let pixels = self.surface.read_packed_bgra().ok()?;
+                Some(Arc::new(VideoFrame {
+                    seq: self.seq,
+                    width: self.width,
+                    height: self.height,
+                    pixels: Arc::new(pixels),
+                }))
+            })
+            .as_ref()
+    }
+}
+
 /// 同一份增量表可以携带像素或纹理。仅软件绘制、导出等像素消费者触发回读。
 #[derive(Clone, Debug)]
 pub enum VideoSample {
     Bgra(Arc<VideoFrame>),
     #[cfg(all(windows, feature = "media"))]
     Texture(Arc<SharedVideoFrame>),
+    #[cfg(target_os = "macos")]
+    IoSurface(Arc<SharedIoSurfaceFrame>),
 }
 
 impl VideoSample {
@@ -129,6 +222,8 @@ impl VideoSample {
             Self::Bgra(frame) => frame.seq,
             #[cfg(all(windows, feature = "media"))]
             Self::Texture(frame) => frame.seq,
+            #[cfg(target_os = "macos")]
+            Self::IoSurface(frame) => frame.seq,
         }
     }
 
@@ -137,6 +232,8 @@ impl VideoSample {
             Self::Bgra(frame) => Some(frame),
             #[cfg(all(windows, feature = "media"))]
             Self::Texture(frame) => frame.cpu(),
+            #[cfg(target_os = "macos")]
+            Self::IoSurface(frame) => frame.cpu(),
         }
     }
 
@@ -145,6 +242,8 @@ impl VideoSample {
             Self::Bgra(frame) => Some(frame),
             #[cfg(all(windows, feature = "media"))]
             Self::Texture(frame) => frame.cpu().cloned(),
+            #[cfg(target_os = "macos")]
+            Self::IoSurface(frame) => frame.cpu().cloned(),
         }
     }
 }
@@ -188,6 +287,12 @@ impl VideoFrameTable {
     /// Removes and returns the video frame for `node`, transferring unique ownership when possible.
     pub fn take(&mut self, node: NodeId) -> Option<Arc<VideoFrame>> {
         self.frames.remove(&node)?.into_cpu()
+    }
+
+    /// Iterates raw [`VideoSample`] entries (including hardware textures / IOSurfaces) without
+    /// triggering CPU pixel readback.
+    pub fn samples_iter(&self) -> impl Iterator<Item = (&NodeId, &VideoSample)> {
+        self.frames.iter()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&NodeId, &Arc<VideoFrame>)> {
@@ -251,6 +356,7 @@ pub struct LiveVideoFrames {
     removed: Mutex<Vec<NodeId>>,
     /// UI 渲染侧上报的 `<video>` 目标显示物理像素尺寸，供硬件视频处理器按需输出、避免无意义超采样回读。
     display_sizes: RwLock<HashMap<NodeId, (u32, u32)>>,
+    display_size_observer: Mutex<Option<Arc<dyn Fn(NodeId, u32, u32) + Send + Sync>>>,
     revision: AtomicU64,
     frame_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -271,6 +377,7 @@ impl LiveVideoFrames {
             live_nodes: Mutex::new(std::collections::HashSet::new()),
             removed: Mutex::new(Vec::new()),
             display_sizes: RwLock::new(HashMap::new()),
+            display_size_observer: Mutex::new(None),
             revision: AtomicU64::new(0),
             frame_waker: Mutex::new(None),
         }
@@ -293,6 +400,18 @@ impl LiveVideoFrames {
         self.set_display_size(node, physical(bounds.width), physical(bounds.height));
     }
 
+    /// Registers an optional observer notified whenever `set_display_size` records a changed
+    /// quantized display size (used in multi-process mode to forward bounds to the renderer).
+    pub fn set_display_size_observer(
+        &self,
+        observer: Option<Arc<dyn Fn(NodeId, u32, u32) + Send + Sync>>,
+    ) {
+        *self
+            .display_size_observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = observer;
+    }
+
     /// 上报 `node` 当前在屏幕上实际绘制的物理像素尺寸（按 16px 量化防抖，无变化不取写锁）。
     pub fn set_display_size(&self, node: NodeId, width: u32, height: u32) {
         if width == 0 || height == 0 {
@@ -309,6 +428,14 @@ impl LiveVideoFrames {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(node, (qw, qh));
+        let observer = self
+            .display_size_observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(observer) = observer {
+            observer(node, qw, qh);
+        }
     }
 
     /// 读取 `node` 最近一次上报的屏幕绘制物理像素尺寸。
@@ -336,7 +463,8 @@ impl LiveVideoFrames {
         let _ = self.output.set(output);
     }
 
-    fn set_sample(&self, node: NodeId, frame: VideoSample) -> bool {
+    /// 写入指定节点的最新解码帧或跨进程共享 GPU 表面并递增版本号；若已注册直通唤醒器则立即唤醒。
+    pub fn set_sample(&self, node: NodeId, frame: VideoSample) -> bool {
         let displaced = {
             let mut guard = self.frames.write().unwrap_or_else(|e| e.into_inner());
             let prev = guard.insert(node, frame);
@@ -812,5 +940,35 @@ mod tests {
             target_video_grab_size(1920, 1080, Some((100, 50))),
             (320, 180)
         );
+    }
+
+    #[test]
+    fn display_size_observer_receives_quantized_updates_and_samples_iter_lists_frames() {
+        let live = LiveVideoFrames::new();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&observed);
+        live.set_display_size_observer(Some(Arc::new(move |node, w, h| {
+            sink.lock().unwrap().push((node, w, h));
+        })));
+        live.set_display_size(9, 630, 355);
+        // Same 16px quantized bucket (640x368) must not trigger a duplicate IPC notification.
+        live.set_display_size(9, 639, 360);
+        live.set_display_size(9, 1280, 720);
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![(9, 640, 368), (9, 1280, 720)]
+        );
+        live.set_frame(
+            9,
+            Arc::new(VideoFrame {
+                seq: 3,
+                width: 2,
+                height: 2,
+                pixels: Arc::new(vec![0; 16]),
+            }),
+        );
+        let snap = live.snapshot();
+        let items: Vec<(NodeId, u64)> = snap.samples_iter().map(|(&n, s)| (n, s.seq())).collect();
+        assert_eq!(items, vec![(9, 3)]);
     }
 }

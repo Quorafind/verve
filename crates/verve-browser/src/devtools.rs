@@ -12,9 +12,9 @@ use gpui::{
     Window, div, px, rgb,
 };
 
-use crate::address_bar::UrlEditor;
 use crate::diag::DiagEntry;
 use crate::ui::icons::{ChromeIcon, render_hover_icon};
+use crate::ui::line_input::{self, LineHost, LineStyle};
 
 use crate::shell::console::LogStyle;
 pub use crate::shell::console::{ConsoleFilter, ConsoleState, PANEL_HEIGHT};
@@ -58,7 +58,7 @@ pub struct DevToolsActions<V: 'static> {
 }
 
 /// Renders the bottom-docked DevTools console panel (`PANEL_HEIGHT` tall).
-pub fn render_panel<V: 'static>(
+pub fn render_panel<V: LineHost<Prompt>>(
     panel: &DevToolsPanel,
     entries: &[DiagEntry],
     browser_count: usize,
@@ -79,7 +79,6 @@ pub fn render_panel<V: 'static>(
     );
     let logs = render_log_list(panel.state.filter, entries, &panel.scroll);
     let prompt = render_prompt_bar(
-        &panel.state.input,
         &panel.focus,
         window,
         actions.on_focus_input,
@@ -354,8 +353,13 @@ fn render_log_row(entry: &DiagEntry) -> gpui::Div {
     row
 }
 
-fn render_prompt_bar<V: 'static>(
-    editor: &UrlEditor,
+/// 控制台输入框中正在编辑的一行。
+#[derive(Clone, Copy)]
+pub struct Prompt;
+
+const PROMPT_HINT: &str = "JS expression or :tabs / :mem / :open <url> / :discard / :help";
+
+fn render_prompt_bar<V: LineHost<Prompt>>(
     focus: &FocusHandle,
     window: &Window,
     on_focus_input: DevToolsCallback<V>,
@@ -364,7 +368,15 @@ fn render_prompt_bar<V: 'static>(
 ) -> gpui::Stateful<gpui::Div> {
     let focused = focus.is_focused(window);
     let border_col = if focused { 0x0038_8bfd } else { 0x002a_303c };
-    let content = render_prompt_content(editor, focused);
+    let style = LineStyle {
+        size: 12.,
+        height: 16.,
+        text: if focused { 0x00e2_e8f0 } else { 0x00cb_d5e1 },
+        muted: 0x0064_748b,
+        accent: 0x0079_c0ff,
+        placeholder: PROMPT_HINT.into(),
+    };
+    let input = line_input::render("devtools-input", Prompt, focus, style, cx);
 
     div()
         .id("devtools-prompt")
@@ -380,68 +392,19 @@ fn render_prompt_bar<V: 'static>(
         .gap(px(8.))
         .cursor_text()
         .track_focus(focus)
-        .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| {
-            cx.stop_propagation();
-        })
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            on_focus_input(this, window, cx);
-        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, _: &MouseDownEvent, window, cx| {
+                if !focused {
+                    on_focus_input(view, window, cx);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }),
+        )
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
             on_key(this, event, window, cx);
         }))
         .child(div().text_sm().text_color(rgb(0x0079_c0ff)).child(">"))
-        .child(content)
-}
-
-fn render_prompt_content(editor: &UrlEditor, focused: bool) -> gpui::Div {
-    let container = div()
-        .flex_1()
-        .min_w(px(0.))
-        .flex()
-        .flex_row()
-        .items_center()
-        .whitespace_nowrap()
-        .overflow_hidden()
-        .text_xs();
-
-    if editor.text().is_empty() {
-        return if focused {
-            container
-                .child(div().w(px(1.5)).h(px(14.)).bg(rgb(0x0079_c0ff)))
-                .child(
-                    div()
-                        .pl(px(3.))
-                        .text_color(rgb(0x0064_748b))
-                        .child("JS expression or :tabs / :mem / :open <url> / :discard / :help"),
-                )
-        } else {
-            container
-                .text_color(rgb(0x0064_748b))
-                .child("JS expression or :tabs / :mem / :open <url> / :discard / :help")
-        };
-    }
-
-    if focused && editor.is_selected_all() {
-        return container.child(
-            div()
-                .px(px(2.))
-                .rounded(px(2.))
-                .bg(rgb(0x0026_4f78))
-                .text_color(rgb(0x00f8_fafc))
-                .child(editor.text().to_owned()),
-        );
-    }
-
-    if focused {
-        let (before, after) = editor.split_at_caret();
-        return container
-            .text_color(rgb(0x00e2_e8f0))
-            .child(before.to_owned())
-            .child(div().w(px(1.5)).h(px(14.)).bg(rgb(0x0079_c0ff)))
-            .child(after.to_owned());
-    }
-
-    container
-        .text_color(rgb(0x00cb_d5e1))
-        .child(editor.text().to_owned())
+        .child(input)
 }

@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use verve::browser_net::RequestSource;
 use verve::isolate::{Guest, InterruptHandle, Outbox as IsolateOutbox};
 use verve::{Level, Runtime};
 use verve_dom::{
@@ -20,7 +21,6 @@ use verve_dom::{
 
 use crate::api::{self, ipc_renderer::Outbox};
 use crate::beat;
-use crate::find_in_page::FindState;
 use crate::hub::Hub;
 use crate::ids::ContentsId;
 use crate::inspector;
@@ -28,13 +28,15 @@ use crate::loader::ElectronLoader;
 use crate::log::Log;
 use crate::media_host::{MediaBackend, Unsupported};
 use crate::msg::{
-    DragInput, EditCommand, FromRenderer, PageEvent, RendererView, ToRenderer, ToRendererInput,
-    WebPreferences,
+    DragInput, EditCommand, FromRenderer, LoadOptions, PageEvent, RendererView, ToRenderer,
+    ToRendererInput, WebPreferences,
 };
 use crate::renderer_net::{self, RendererNet};
 use crate::renderer_permissions::PagePermissions;
 use crate::{page_script, preload, probe};
-use verve_page::{MediaFetchBroker, PageImages, PageLayout, VideoFrameTable};
+use verve_page::{
+    FindRequest, FindStep, MediaFetchBroker, PageImages, PageLayout, VideoFrameTable,
+};
 
 // 与绘制日志用同一个墙钟锚点对齐，不记录 URL、脚本内容或返回值。
 // 跨线程仅用墙钟对齐，单段耗时使用单调时钟。
@@ -56,6 +58,9 @@ pub(crate) fn trace_resume(contents: ContentsId, fields: std::fmt::Arguments<'_>
     );
     let _ = std::io::stderr().write_all(line.as_bytes());
 }
+
+/// The most a form may send: one message to the main process has to hold it.
+const MAX_FORM: usize = 64 * 1024 * 1024;
 
 /// 短暂隐藏可以复用图片清单；深睡已释放缓存，必须用当前绘制清单重新同步。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,7 +127,7 @@ pub struct RendererGuest {
     /// What the page tells the memory trace, when `VERVE_TRACE_MEMORY` is on.
     mem: Option<crate::memtrace::Source>,
     /// Active in-page search state for `webContents.findInPage` / `stopFindInPage`.
-    find_state: FindState,
+    find: verve_page::Find,
     /// Tab-level mute state set by `webContents.setAudioMuted`.
     audio_muted: bool,
     /// Active media elements `(generation, element_muted)` so tab-level mute can be toggled cleanly.
@@ -212,7 +217,7 @@ impl RendererGuest {
             last_job: Instant::now(),
             hidden_since: None,
             mem: crate::memtrace::source(format!("renderer {contents}")),
-            find_state: FindState::default(),
+            find: Default::default(),
             audio_muted: false,
             active_media: BTreeMap::new(),
         }
@@ -319,7 +324,7 @@ impl RendererGuest {
     pub fn apply(&mut self, msg: ToRenderer) {
         self.idle.note_activity();
         match msg {
-            ToRenderer::Load { url, .. } => self.load(&url),
+            ToRenderer::Load { url, options } => self.load(&url, options),
             ToRenderer::Ipc { .. } | ToRenderer::Post { .. } | ToRenderer::InvokeReply { .. } => {
                 api::ipc_renderer::receive(self.runtime.context(), msg);
                 self.runtime.run_microtasks();
@@ -397,8 +402,18 @@ impl RendererGuest {
                 find_next,
                 match_case,
             } => self.find_in_page(request_id, &text, forward, find_next, match_case),
-            ToRenderer::StopFindInPage { .. } => self.find_state.clear(),
+            ToRenderer::StopFindInPage { action } => self.find.finish(
+                &mut self.runtime,
+                &self.document,
+                &mut self.layout,
+                action != "clearSelection",
+            ),
             ToRenderer::SetAudioMuted(muted) => self.set_audio_muted(muted),
+            ToRenderer::SetZoomFactor(factor) => {
+                crate::preload::setup(self.runtime.context())
+                    .zoom
+                    .set(factor);
+            }
             ToRenderer::ClearStorage {
                 local_storage: true,
                 ..
@@ -419,15 +434,27 @@ impl RendererGuest {
         find_next: bool,
         match_case: bool,
     ) {
-        let (active_match_ordinal, matches) = {
-            let dom = self.document.dom();
-            self.find_state
-                .search(&dom, text, forward, find_next, match_case)
+        let step = match (forward, find_next) {
+            (false, _) => FindStep::Previous,
+            (true, true) => FindStep::Next,
+            (true, false) => FindStep::Update,
         };
+        let (runtime, document) = (&mut self.runtime, &self.document);
+        if !find_next {
+            self.find.finish(runtime, document, &mut self.layout, false);
+        }
+        let request = FindRequest {
+            query: text.to_owned(),
+            match_case,
+            step,
+        };
+        let report = self
+            .find
+            .search(runtime, document, &mut self.layout, &request);
         self.tell(FromRenderer::FoundInPage {
             request_id,
-            active_match_ordinal,
-            matches,
+            active_match_ordinal: report.active,
+            matches: report.total,
             final_update: true,
         });
     }
@@ -465,9 +492,19 @@ impl RendererGuest {
         // has been done by then; a navigation after it, as a page that has gone away says nothing.
         let (opens, rest): (Vec<_>, Vec<_>) = self
             .document
-            .take_requests()
+            .take_requests_with_sources()
             .into_iter()
-            .partition(|request| matches!(request, verve_dom::Request::Open { .. }));
+            .partition(|(request, _)| {
+                use verve_dom::Request::{Open, Submit};
+                matches!(
+                    request,
+                    Open { .. }
+                        | Submit {
+                            window: Some(_),
+                            ..
+                        }
+                )
+            });
         self.queue(opens);
         page_script::settle(&mut self.runtime, call, ran);
         self.queue(rest);
@@ -601,9 +638,11 @@ impl RendererGuest {
             self.ack_pending = true;
         }
         match msg {
-            ToRendererInput::Viewport { width, height, .. } => {
-                self.document.set_viewport(&mut self.runtime, width, height)
-            }
+            ToRendererInput::Viewport {
+                width,
+                height,
+                scale,
+            } => (self.document).set_viewport_with_scale(&mut self.runtime, width, height, scale),
             ToRendererInput::ColorScheme { dark } => {
                 self.document.set_color_scheme(&mut self.runtime, dark)
             }
@@ -767,13 +806,17 @@ impl RendererGuest {
 
     /// Loads `url` into the document: the page is fetched and read as it arrives, and each stage
     /// is told to the main process as the loader reports it.
-    fn load(&mut self, url: &str) {
+    fn load(&mut self, url: &str, options: LoadOptions) {
         // Whatever the last document was waiting for is of no use to this one.
         let asked = self.loader.abandon();
         self.net.abandon(asked, self.runtime.context());
         self.require_from(url);
+        if let Some(agent) = options.user_agent.clone() {
+            self.net.set_user_agent(agent.clone());
+            self.runtime.set_user_agent(agent);
+        }
         self.document
-            .navigate_initial_with(&mut self.runtime, url, preload::run);
+            .navigate_initial_as(&mut self.runtime, url, options.into(), preload::run);
         self.collect();
     }
 
@@ -817,22 +860,37 @@ impl RendererGuest {
     /// What the page asked of the window (a navigation, `window.open`, a dialog) goes to the
     /// outbox, in the order it happened with the rest.
     fn queue_requests(&mut self) {
-        let requests = self.document.take_requests();
+        let requests = self.document.take_requests_with_sources();
         self.queue(requests);
     }
 
-    fn queue(&mut self, requests: Vec<verve_dom::Request>) {
-        let (scrolls, requests) = verve_page::split_scrolls(requests);
+    fn queue(&mut self, requests: Vec<(verve_dom::Request, RequestSource)>) {
+        use verve_dom::Request;
+        let mut scrolls = Vec::new();
         {
             let mut outbox = self.outbox.borrow_mut();
-            for request in requests {
+            for (request, source) in requests {
                 outbox.push(match request {
-                    verve_dom::Request::Reload => FromRenderer::Reload {
+                    Request::Scroll(scroll) => {
+                        scrolls.push(scroll);
+                        continue;
+                    }
+                    Request::Reload => FromRenderer::Reload {
                         url: self.document.url(),
                     },
                     // The renderer reads `wants_frame` and the shell sends `Frame`: the main
                     // process has no use for a request on every `requestAnimationFrame`.
-                    verve_dom::Request::Frame => continue,
+                    Request::Frame => continue,
+                    Request::Submit { body, .. } if body.bytes.len() > MAX_FORM => {
+                        let said = "The form was not sent: it is larger than 64 MB.".to_owned();
+                        let context = self.runtime.context();
+                        verve::console_line(context, verve::Level::Error, said);
+                        continue;
+                    }
+                    Request::Navigate { .. }
+                    | Request::Open { .. }
+                    | Request::Submit { .. }
+                    | Request::Download { .. } => FromRenderer::Goes(request, source),
                     other => FromRenderer::Dom(other),
                 });
             }
@@ -1012,6 +1070,8 @@ impl Guest for RendererGuest {
         // turn, after the timers, the frames and what the loader ran, and what their callbacks
         // ask for is drained next. Hidden pages defer observer layout until shown again.
         if !self.document.is_hidden() {
+            // Electron 只在请求时报告计数，这里仅让高亮跟上页面变化。
+            let _ = self.find.refresh(&self.document, &mut self.layout);
             let observers = started.map(|_| Instant::now());
             let stages = if *TRACE_ACTIVITY || (tracing_resume && self.resume == Some(Resume::Cold))
             {
@@ -1096,7 +1156,11 @@ impl Guest for RendererGuest {
         let frame = self.images.next_frame(Instant::now());
         let release = self.images.next_release();
         let idle_sweep = self.hibernate_delay().or_else(|| self.idle_sweep_delay());
+        let find = (!self.document.is_hidden())
+            .then(|| self.find.due(&self.layout))
+            .flatten();
         due.into_iter()
+            .chain(find)
             .chain(soon)
             .chain(frame)
             .chain(release)

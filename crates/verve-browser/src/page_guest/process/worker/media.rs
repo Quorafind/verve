@@ -6,12 +6,19 @@ use std::time::{Duration, Instant};
 use verve::Waker;
 use verve_dom::NodeId;
 use verve_page::media::{
-    CanPlay, MediaBackend, MediaByteSource, MediaCommand, MediaCommandKind, MediaTypeCheck,
-    MediaUpdate, VideoFrame, VideoFrameTable, default_media_backend,
+    CanPlay, LiveVideoFrames, MediaBackend, MediaByteSource, MediaCommand, MediaCommandKind,
+    MediaTypeCheck, MediaUpdate, VideoFrame, VideoFrameTable, default_media_backend,
 };
 
+type OnLiveCallback = Arc<dyn Fn(Arc<LiveVideoFrames>) + Send + Sync>;
+
 pub(in crate::page_guest) fn deferred() -> Box<dyn MediaBackend> {
-    Box::new(Deferred::new(default_media_backend))
+    Box::new(Deferred::new(default_media_backend, None))
+}
+
+#[cfg(feature = "media")]
+pub(super) fn deferred_with_live(on_live: OnLiveCallback) -> Box<dyn MediaBackend> {
+    Box::new(Deferred::new(default_media_backend, Some(on_live)))
 }
 
 struct Deferred {
@@ -19,16 +26,18 @@ struct Deferred {
     backend: Option<Box<dyn MediaBackend>>,
     check: Arc<OnceLock<MediaTypeCheck>>,
     waker: Option<Waker>,
+    on_live: Option<OnLiveCallback>,
     hidden: bool,
 }
 
 impl Deferred {
-    fn new(create: fn() -> Box<dyn MediaBackend>) -> Self {
+    fn new(create: fn() -> Box<dyn MediaBackend>, on_live: Option<OnLiveCallback>) -> Self {
         Self {
             create,
             backend: None,
             check: Arc::default(),
             waker: None,
+            on_live,
             hidden: false,
         }
     }
@@ -72,6 +81,10 @@ impl MediaBackend for Deferred {
             self.check.get_or_init(|| backend.capability_checker());
             backend.set_waker(self.waker.take());
             backend.set_hidden(self.hidden);
+            if let (Some(on_live), Some(live)) = (self.on_live.take(), backend.live_video_frames())
+            {
+                on_live(live);
+            }
             backend
         });
         backend.submit(command, source);
@@ -115,7 +128,7 @@ mod tests {
 
     #[test]
     fn idle_page_never_loads_media() {
-        let mut media = Deferred::new(|| panic!("空闲页不应加载媒体"));
+        let mut media = Deferred::new(|| panic!("空闲页不应加载媒体"), None);
         let _check = media.capability_checker();
         media.set_hidden(true);
         media.set_waker(Some(Arc::new(|| {})));
@@ -129,7 +142,7 @@ mod tests {
 
     #[test]
     fn first_command_transfers_the_current_page_waker() {
-        let mut media = Deferred::new(|| Box::new(verve_page::MockMediaBackend::new()));
+        let mut media = Deferred::new(|| Box::new(verve_page::MockMediaBackend::new()), None);
         let waker: Waker = Arc::new(|| {});
         let weak = Arc::downgrade(&waker);
         media.set_waker(Some(waker));
@@ -142,7 +155,7 @@ mod tests {
 
     #[test]
     fn unsupported_media_preserves_probe_and_play_error() {
-        let mut media = Deferred::new(|| Box::new(verve_page::UnsupportedMedia::new()));
+        let mut media = Deferred::new(|| Box::new(verve_page::UnsupportedMedia::new()), None);
         let check = media.capability_checker();
         assert_eq!(check("video/mp4"), CanPlay::No);
         assert!(media.backend.is_none());

@@ -28,13 +28,10 @@ fn navigation_events_preserve_activation_at_enqueue_time() {
     });
     assert!(matches!(
         requests.next(),
-        Some(TabEvent::OpenTab {
-            user_activated: false,
-            ..
-        })
+        Some(TabEvent::OpenTab { opening, .. }) if !opening.source.user_activated
     ));
     assert!(
-        matches!(requests.next(), Some(TabEvent::NavigateRequest { source, .. })
+        matches!(requests.next(), Some(TabEvent::NavigateRequest { opening: Opening { source, .. }, .. })
         if !source.user_activated && source.origin.as_deref() == Some("https://source.test"))
     );
     assert!(
@@ -140,4 +137,30 @@ fn address_and_script_navigation_send_distinct_metadata_and_match_navigator() {
         assert!(agent.contains(env!("CARGO_PKG_VERSION")));
         assert_eq!(identity, format!("{agent}|en-US|en-US,en"));
     }
+}
+
+/// 默认文字是黑色。网页没有声明支持深色时，深色系统里也必须是白底。
+#[test]
+fn only_pages_that_declare_dark_support_get_a_dark_canvas() {
+    let white = [1.; 4];
+    let dark = [18. / 255., 18. / 255., 18. / 255., 1.];
+    for (style, in_light, in_dark) in [
+        ("", white, white),
+        ("color-scheme: light", white, white),
+        ("color-scheme: light dark", white, dark),
+        ("color-scheme: dark", dark, dark),
+    ] {
+        let mut guest = headless_guest(true);
+        guest.document.load_html(
+            &mut guest.runtime,
+            "https://canvas.test/",
+            &format!("<!doctype html><html style='{style}'>text"),
+        );
+        let snapshot = guest.document.snapshot();
+        for (prefers_dark, expected) in [(false, in_light), (true, in_dark)] {
+            let canvas = verve_layout::canvas_color(Some(&snapshot), prefers_dark);
+            assert_eq!(canvas, expected, "{style:?} {prefers_dark}");
+        }
+    }
+    assert_eq!(verve_layout::canvas_color(None, true), white);
 }

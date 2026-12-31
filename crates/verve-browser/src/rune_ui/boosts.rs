@@ -4,7 +4,7 @@ mod panel;
 mod picker;
 
 use rune::{Ime, KeyEvent, TextEdit, Tx};
-use verve_browser::boosts::{Action, BoostEditor, Effect, Section, Submission};
+use verve_browser::boosts::{Action, BoostEditor, Effect, Submission};
 use verve_browser::shell::tabs::TabInfo;
 
 use super::{
@@ -29,6 +29,16 @@ struct Edit {
     pointer: Option<[f32; 2]>,
 }
 
+impl Edit {
+    /// 按当前分区重建文本框，返回是否为单行取值。
+    fn sync_field(&mut self) -> bool {
+        let text = self.model.text();
+        let single = text.as_ref().is_some_and(|(_, single)| *single);
+        self.field = text.map(|(text, _)| TextEdit::new(text));
+        single
+    }
+}
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 struct Document {
     id: u64,
@@ -48,35 +58,38 @@ impl Document {
 
 struct Pending {
     document: Document,
-    rx: Submission,
+    submission: Submission,
 }
 
 impl BoostState {
-    fn observe(&mut self, tab: &Tab, rx: Submission) {
+    fn observe(&mut self, tab: &mut Tab, submission: Submission) {
+        // 改动画好之前，页面不算就绪。
+        tab.frames.wait_for_input(submission.job);
         self.pending.push(Pending {
             document: Document::of(tab),
-            rx,
+            submission,
         });
     }
 
     // 样式更新会触发页面发布。只向仍在前台的同一文档回报错误。
     fn poll(&mut self, active: Option<Document>) -> Option<String> {
         let mut error = None;
-        self.pending.retain(|pending| match pending.rx.try_recv() {
-            Ok(Err(detail)) if Some(pending.document) == active => {
-                let line: String = detail
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(96)
-                    .collect();
-                error = Some(format!("Boost error · {line}"));
-                false
-            }
-            Err(async_channel::TryRecvError::Empty) => true,
-            _ => false,
-        });
+        self.pending
+            .retain(|pending| match pending.submission.result.try_recv() {
+                Ok(Err(detail)) if Some(pending.document) == active => {
+                    let line: String = detail
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(96)
+                        .collect();
+                    error = Some(format!("Boost error · {line}"));
+                    false
+                }
+                Err(async_channel::TryRecvError::Empty) => true,
+                _ => false,
+            });
         error
     }
 }
@@ -140,11 +153,11 @@ impl Browser {
             }
             let tab = &mut self.tabs[i];
             let profile = tab.meta().profile;
-            if let Some(rx) = tab
+            if let Some(submission) = tab
                 .boost
                 .apply(&tab.session, profile, &self.workspace.boosts)
             {
-                self.boosts.observe(tab, rx);
+                self.boosts.observe(tab, submission);
             }
         }
         #[cfg(feature = "renderer-process")]
@@ -184,8 +197,9 @@ impl Browser {
         };
         let tab = &mut self.tabs[self.active];
         let profile = tab.meta().profile;
-        if let Some(rx) = edit.model.preview(&tab.session, profile, &mut tab.boost) {
-            self.boosts.observe(tab, rx);
+        let submission = edit.model.preview(&tab.session, profile, &mut tab.boost);
+        if let Some(submission) = submission {
+            self.boosts.observe(tab, submission);
         }
     }
 
@@ -213,15 +227,10 @@ impl Browser {
             Ok(Effect::Section { preview }) => {
                 edit.pointer = None;
                 self.boosts.field_epoch = self.boosts.field_epoch.wrapping_add(1);
-                let draft = edit.model.draft();
-                edit.field = match edit.model.section() {
-                    Section::Custom(field) => Some(TextEdit::new(field.value(draft))),
-                    Section::Css => Some(TextEdit::new(draft.css.clone())),
-                    Section::Javascript => Some(TextEdit::new(draft.javascript.clone())),
-                    _ => None,
-                };
+                let single = edit.sync_field();
                 if edit.field.is_some() {
-                    tx.focus_when_shown(EDITOR, false);
+                    // 单行取值整体选中，直接输入即可替换。
+                    tx.focus_when_shown(EDITOR, single);
                 } else {
                     tx.blur();
                 }
@@ -284,7 +293,10 @@ fn submission_errors_belong_only_to_the_same_tab_profile_and_document() {
     ] {
         let mut state = BoostState::default();
         let (tx, rx) = async_channel::bounded(1);
-        state.pending.push(Pending { document, rx });
+        state.pending.push(Pending {
+            document,
+            submission: Submission { job: 0, result: rx },
+        });
         assert_eq!(state.poll(active), None);
         tx.try_send(Err("syntax error\nprivate detail".into()))
             .unwrap();

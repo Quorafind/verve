@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use verve_browser::address_bar::UrlEditor;
 use verve_browser::geometry;
-use verve_browser::page_guest::TabInit;
+use verve_browser::page_guest::{Opening, TabInit};
 use verve_browser::shell::frame::FrameScheduler;
 use verve_browser::shell::navigation::{ActiveTabSnapshot, Navigation, NavigationOutcome};
 use verve_browser::shell::surface::{SoftwareSurface, present};
@@ -47,7 +47,13 @@ fn an_external_host_can_drive_a_document_and_match_its_displayed_geometry() {
             let _ = tx.try_send(());
         }),
     }
-    .open(&workspace, Tier::Today, String::new(), false, true);
+    .open(
+        &workspace,
+        Tier::Today,
+        String::new(),
+        false,
+        Opening::direct(true),
+    );
     let mut address = UrlEditor::new(tab.url());
     let html = r#"<!doctype html><title>Ready</title>
         <button style="width:160px;height:48px" onclick="document.title='Clicked'">Apply</button>"#;

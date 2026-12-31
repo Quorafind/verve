@@ -1,9 +1,9 @@
 //! The system clipboard, as Electron's `clipboard` module sees it: a set of things written
 //! together (a write replaces what was there), and reads that each answer one format.
 //!
-//! Windows has the real clipboard ([`super::clipboard_windows`]); other platforms keep what is
-//! written in the process until they have a native backend, so an app that writes and reads its own
-//! clipboard works there.
+//! Windows and macOS have the real clipboard (`clipboard_windows`, `clipboard_macos`); Linux keeps
+//! what is written in the process until it has a native backend, so an app that writes and reads
+//! its own clipboard works there.
 
 use crate::pixels::NativeImage;
 
@@ -14,8 +14,11 @@ pub(crate) enum Clip {
     Html(String),
     Rtf(String),
     Image(NativeImage),
-    /// A bookmark's URL; Windows has no place for its title.
-    Bookmark(String),
+    /// A bookmark; Windows has no place for its title.
+    Bookmark {
+        url: String,
+        title: String,
+    },
     /// Bytes under a format of the app's own name.
     Buffer {
         format: String,
@@ -26,7 +29,9 @@ pub(crate) enum Clip {
 /// The clipboard. It has no state of its own: the functions ask the system.
 pub(crate) struct Clipboard;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+use super::clipboard_macos as backend;
+#[cfg(not(any(windows, target_os = "macos")))]
 use super::clipboard_memory as backend;
 #[cfg(windows)]
 use super::clipboard_windows as backend;
@@ -34,9 +39,14 @@ use super::clipboard_windows as backend;
 /// Whether the clipboard is the one in memory. It always is where there is no native backend;
 /// with `VERVE_NO_SYSTEM_DIALOGS` set it is on Windows too, because that is the switch every test
 /// that runs a real shell sets, and no test may read or write the user's clipboard: a headless
-/// `webContents.copy()` followed by `clipboard.readText()` would otherwise reach it.
+/// `webContents.copy()` followed by `clipboard.readText()` would otherwise reach it. On macOS only
+/// a real shell ([`super::on_desktop`]) has the user's, so a headless one needs no switch.
 fn in_memory() -> bool {
-    cfg!(not(windows)) || std::env::var_os("VERVE_NO_SYSTEM_DIALOGS").is_some()
+    if cfg!(windows) {
+        std::env::var_os("VERVE_NO_SYSTEM_DIALOGS").is_some()
+    } else {
+        cfg!(not(target_os = "macos")) || !super::on_desktop()
+    }
 }
 
 /// Calls `f` of the backend the clipboard is on.
@@ -79,9 +89,26 @@ impl Clipboard {
         route!(image())
     }
 
-    /// `readBookmark`'s URL.
-    pub(crate) fn bookmark() -> String {
+    /// `readBookmark`: the URL and its title.
+    pub(crate) fn bookmark() -> (String, String) {
         route!(bookmark())
+    }
+
+    /// `readFindText`: what macOS's programs last searched for; other systems share none.
+    pub(crate) fn find_text() -> String {
+        #[cfg(target_os = "macos")]
+        if !in_memory() {
+            return backend::find_text();
+        }
+        String::new()
+    }
+
+    pub(crate) fn set_find_text(text: &str) {
+        #[cfg(target_os = "macos")]
+        if !in_memory() {
+            return backend::set_find_text(text);
+        }
+        let _ = text;
     }
 
     /// `readBuffer`: the bytes under the format called `format`.

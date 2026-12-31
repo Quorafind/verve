@@ -368,6 +368,8 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         // A transport keeps a connection busy for each request until it is told to stop it.
         crate::network::fetch::flight::cancel_all(&self.context);
+        #[cfg(all(feature = "websocket", not(target_arch = "wasm32")))]
+        crate::network::websocket::cancel_all(&self.context);
         crate::addon::shutdown(&mut self.context);
     }
 }

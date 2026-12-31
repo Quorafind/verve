@@ -14,12 +14,18 @@ use gpui::{
 };
 
 use super::{BrowserTab, BrowserWindow};
+use crate::extensions::ExtensionChange;
 use crate::locations::{Location, Locations};
+use crate::page_guest::Opening;
 use crate::protection::Settings as Rules;
 #[cfg(test)]
 use crate::protection::{Plugin, Protection};
+use crate::shell::browsing_data::{Data, Source, Task};
+use crate::shell::default_browser::DefaultBrowser;
 use crate::shell::keys::KeyInput;
-use crate::shell::preferences::{Action, Change, Effect, Experiment, KeyAction, apply_rules};
+use crate::shell::preferences::{
+    Action, Change, Effect, Experiment, KeyAction, Pick, apply_rules, notes,
+};
 use crate::ui::icons::ChromeIcon;
 #[cfg(test)]
 use crate::url_bar::SearchEngine;
@@ -47,6 +53,7 @@ pub(super) struct Page {
     scroll: ScrollHandle,
     selected: Option<usize>,
     exceptions_page: usize,
+    confirm: Option<Data>,
     note: Option<(String, bool)>,
     // 仅保留明确打开设置的网页主机，不写入工作区或地址栏。
     site: Option<String>,
@@ -76,6 +83,7 @@ impl Page {
             scroll: ScrollHandle::new(),
             selected: None,
             exceptions_page: 0,
+            confirm: None,
             note: None,
             site: None,
             return_to: None,
@@ -85,6 +93,7 @@ impl Page {
     fn reset(&mut self) {
         self.selected = None;
         self.exceptions_page = 0;
+        self.confirm = None;
         self.scroll.scroll_to_top_of_item(0);
         self.note = None;
     }
@@ -189,7 +198,7 @@ impl BrowserWindow {
         };
         let index = existing.unwrap_or_else(|| {
             let saved = self.fresh_tab(section.url().to_owned(), Tier::Today);
-            self.push_tab(saved, true, false, false, window, cx)
+            self.push_tab(saved, true, Opening::default(), false, window, cx)
         });
         let id = self.tabs[index].id;
         let page = self.tabs[index].settings.as_mut().expect("internal page");
@@ -302,6 +311,14 @@ impl BrowserWindow {
             return;
         };
         page.note = None;
+        let section = page.section;
+        let asked = std::mem::replace(&mut page.confirm, action.asks());
+        if page.selected.is_some() && (asked.is_some() || page.confirm.is_some()) {
+            let index = (self.preferences(self.active)).selection_after(section, &action, asked);
+            if let Some(page) = self.active_settings_mut() {
+                page.selected = index;
+            }
+        }
         let profile = self.active_profile();
         match action.apply(&mut self.workspace) {
             Effect::Persist => self.persist_workspace(),
@@ -313,6 +330,11 @@ impl BrowserWindow {
                         .borrow_mut()
                         .set_link_previews(prefs.pinned_links, prefs.shift_click);
                 }
+                self.persist_workspace();
+            }
+            Effect::Appearance => {
+                super::render::apply_appearance(self.workspace.appearance, cx);
+                self.follow_appearance(window, cx);
                 self.persist_workspace();
             }
             Effect::RefreshExperiments => {
@@ -327,12 +349,17 @@ impl BrowserWindow {
                 }
             }
             Effect::Rule(change) => self.submit_rule_change(profile, change, cx),
-            Effect::ProfileStorage => {
+            Effect::Extension(change) => self.submit_extension_change(profile, change, cx),
+            Effect::Confirm => {}
+            Effect::DefaultBrowser => {
+                let wake = self.wake_tx.clone();
+                DefaultBrowser::request(move || {
+                    let _ = wake.try_send(());
+                });
+            }
+            Effect::Data(task) => {
                 self.persist_workspace();
-                self.settings_result(
-                    Ok("Profile storage changes after restart. Existing files stay in place."),
-                    cx,
-                );
+                self.run_data_task(profile, task, cx);
             }
             Effect::Copy(kind) => {
                 if let Some(paths) = &self.locations {
@@ -340,7 +367,7 @@ impl BrowserWindow {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         path.to_string_lossy().into_owned(),
                     ));
-                    self.settings_result(Ok("Path copied"), cx);
+                    self.settings_result(Ok(notes::PATH_COPIED), cx);
                 }
             }
             Effect::Reset(kind) => self.change_location(kind, None, cx),
@@ -355,20 +382,13 @@ impl BrowserWindow {
         Some((tab.id, tab.session.borrow().generation()))
     }
 
-    fn choose_path(&mut self, kind: Option<Location>, cx: &mut Context<Self>) {
+    fn choose_path(&mut self, kind: Pick, cx: &mut Context<Self>) {
         let profile = self.active_profile();
         let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: kind.is_none(),
-            directories: kind.is_some(),
+            files: !kind.is_folder(),
+            directories: kind.is_folder(),
             multiple: false,
-            prompt: Some(
-                if kind.is_some() {
-                    "Choose folder"
-                } else {
-                    "Import rules"
-                }
-                .into(),
-            ),
+            prompt: Some(kind.title().into()),
         });
         self.settings.pending = self.settings_document();
         cx.spawn(async move |this, cx| {
@@ -382,10 +402,28 @@ impl BrowserWindow {
                 match selection {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.into_iter().next() {
-                            if let Some(kind) = kind {
-                                browser.change_location(kind, Some(path), cx);
-                            } else {
-                                browser.submit_rule_change(profile, Change::Load(path), cx);
+                            match kind {
+                                Pick::Location(kind) => {
+                                    browser.change_location(kind, Some(path), cx)
+                                }
+                                Pick::Downloads => {
+                                    let outcome = browser.workspace.choose_download_folder(&path);
+                                    browser.persist_workspace();
+                                    browser.settings_result(outcome.map_err(Into::into), cx);
+                                }
+                                Pick::Rules => {
+                                    browser.submit_rule_change(profile, Change::Load(path), cx)
+                                }
+                                Pick::UnpackedExtension => browser.submit_extension_change(
+                                    profile,
+                                    ExtensionChange::LoadUnpacked(path),
+                                    cx,
+                                ),
+                                Pick::ExtensionPackage => browser.submit_extension_change(
+                                    profile,
+                                    ExtensionChange::LoadPackage(path),
+                                    cx,
+                                ),
                             }
                         }
                     }
@@ -418,11 +456,31 @@ impl BrowserWindow {
                                 page.selected = None;
                             }
                         }
-                        "Folder saved for the next launch. Existing files stay in place."
+                        notes::FOLDER_SAVED
                     })
-                    .map_err(|e| format!("Could not change folder · {e}"));
+                    .map_err(|e| notes::folder_failed(&e));
                 browser.settings_result(outcome, cx);
             });
+        })
+        .detach();
+    }
+
+    /// 清除数据或切换保存方式。任务只持有自己的状态，关闭设置页也会执行完。
+    fn run_data_task(&mut self, profile: u64, task: Task, cx: &mut Context<Self>) {
+        let work = task.prepare(
+            profile,
+            &Source {
+                workspace: &self.workspace,
+                locations: self.locations.as_ref(),
+                timeline: self.timeline.as_ref(),
+                cookies: &self.cookies,
+            },
+        );
+        self.settings.pending = self.settings_document();
+        let task = cx.background_executor().spawn(async move { work() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |browser, cx| browser.settings_result(result, cx));
         })
         .detach();
     }
@@ -466,6 +524,41 @@ impl BrowserWindow {
         .detach();
     }
 
+    fn submit_extension_change(
+        &mut self,
+        id: u64,
+        change: ExtensionChange,
+        cx: &mut Context<Self>,
+    ) {
+        let extensions = self.cookies.extensions().clone();
+        let invalidate = matches!(
+            change,
+            ExtensionChange::LoadUnpacked(_)
+                | ExtensionChange::LoadPackage(_)
+                | ExtensionChange::Remove(_)
+        );
+        self.settings.pending = self.settings_document();
+        let task = cx
+            .background_executor()
+            .spawn(async move { change.apply(&extensions) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |browser, cx| {
+                if result.is_ok() && invalidate {
+                    for tab in browser.tabs.iter_mut().filter(|tab| tab.profile == id) {
+                        if let Some(page) = &mut tab.settings
+                            && page.section == Section::Extensions
+                        {
+                            page.selected = None;
+                        }
+                    }
+                }
+                browser.settings_result(result, cx);
+            });
+        })
+        .detach();
+    }
+
     fn settings_result(&mut self, result: Result<&str, String>, cx: &mut Context<Self>) {
         let origin = self
             .settings
@@ -481,7 +574,7 @@ impl BrowserWindow {
         {
             page.note = Some((text, error));
         } else if error {
-            self.toast("A settings change could not be saved.", cx);
+            self.toast(notes::NOT_SAVED, cx);
         }
         cx.notify();
     }

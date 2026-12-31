@@ -10,7 +10,7 @@ use super::{frame::FramePacket, invalid};
 use crate::{cookies::renderer as profile, net::renderer as network};
 
 // 版本变动只涉及同一产物的两种角色。为后续能力单独留出版本，未知操作一律拒绝。
-const MAGIC: [u8; 4] = *b"VRP\x0c";
+const MAGIC: [u8; 4] = *b"VRP\x0d";
 pub(super) const MAX_EVENTS: usize = 4096;
 const MAX_CONTROL: usize = 40 * 1024 * 1024;
 const MAX_FRAME: usize = 80 * 1024 * 1024;
@@ -27,15 +27,95 @@ const CACHE_CHUNK: usize = 64 * 1024;
 const END_PACKET: usize = 8 + 2 + 10;
 pub(super) const CACHE_BATCH: usize = CACHE_CHUNK + 2 * END_PACKET + 3;
 
+/// Length-bounded byte vector for extension IPC frames (`<= MAX_EXTENSION_IPC_BYTES`), rejecting
+/// oversized postcard length prefixes before allocating.
+#[derive(Clone, Debug, Default)]
+pub(super) struct BoundedExtBytes(pub Vec<u8>);
+
+impl Serialize for BoundedExtBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.len() > verve_extensions::MAX_EXTENSION_IPC_BYTES {
+            return Err(serde::ser::Error::custom(
+                "extension IPC payload exceeds limit",
+            ));
+        }
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for BoundedExtBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BoundedExtBytes;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded extension IPC bytes")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                if v.len() > verve_extensions::MAX_EXTENSION_IPC_BYTES {
+                    return Err(E::invalid_length(v.len(), &self));
+                }
+                Ok(BoundedExtBytes(v.to_vec()))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                if v.len() > verve_extensions::MAX_EXTENSION_IPC_BYTES {
+                    return Err(E::invalid_length(v.len(), &self));
+                }
+                Ok(BoundedExtBytes(v))
+            }
+        }
+        deserializer.deserialize_byte_buf(Visitor)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum HostToFrame {
+    /// Deliver a host-verified, host-origin-stamped cross-process `postMessage`.
+    DeliverMessage {
+        source: verve_dom::RemoteFrameSource,
+        source_origin: String,
+        target_origin: Option<String>,
+        #[serde(with = "serde_bytes")]
+        payload: Vec<u8>,
+    },
+    /// Notify parent renderer that its remote child `<iframe>` finished loading (fires `load`).
+    MarkLoaded { owner_node: verve_dom::NodeId },
+    /// Notify child renderer that an ancestor/remote frame has closed.
+    MarkClosed { frame_id: verve_dom::FrameToken },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum FrameToHost {
+    /// Parent renderer requests spawning or navigating an OOPIF for `owner_node`.
+    NavigateChild(verve_dom::RemoteFrameRequest),
+    /// Parent renderer disconnected or navigated `owner_node` back to local.
+    RemoveChild { owner_node: verve_dom::NodeId },
+    /// Cross-process `postMessage` sent to a direct child OOPIF or remote ancestor frame.
+    PostMessage {
+        target: verve_dom::RemoteFrameTarget,
+        target_origin: Option<String>,
+        #[serde(with = "serde_bytes")]
+        payload: Vec<u8>,
+    },
+    /// OOPIF requests top-level navigation (re-validated by host sandbox & scheme policy).
+    NavigateTop { url: String, user_activated: bool },
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Start {
     pub load: Load,
     pub generation: u64,
     pub viewport: (f32, f32),
     pub scale: f32,
+    pub zoom: f32,
     pub dark: bool,
     pub visible: bool,
     pub remote_fonts: bool,
+    /// 网页语言，见 [`verve::set_default_languages`]。
+    pub languages: String,
     pub network: bool,
     pub lookup_proxy: bool,
     pub rules: profile::Response,
@@ -43,18 +123,34 @@ pub(super) struct Start {
     pub mode: super::Mode,
     pub timings: bool,
     pub trace: bool,
+    /// Pre-matched content scripts / extension-page init delivered before HTML parsing begins.
+    pub initial_extensions: BoundedExtBytes,
+    /// Optional OS shared memory region for zero-copy frame pixel transport (opened before sandbox).
+    pub frame_shm: Option<verve_page::shm::ShmDescriptor>,
+    /// Present when this renderer process hosts an out-of-process cross-origin `<iframe>` (OOPIF).
+    pub remote_frame: Option<verve_dom::RemoteFrameContext>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum ToPage {
     Start(Box<Start>),
-    Job { serial: u64, job: Job },
+    Job {
+        serial: u64,
+        job: Job,
+    },
     FrameConsumed,
     Capture(u64),
     Diagnostics,
     Network(network::Response),
     Profile(u64, profile::Response),
+    Dialog(u64, verve_dom::DialogAnswer),
     Interrupt,
+    /// Extension IPC reply (`ticket != 0`) or host-pushed notification (`ticket == 0`).
+    Extension(u64, BoundedExtBytes),
+    /// Host-to-renderer cross-process GPU/video shared surface control (release/size/disable).
+    LiveSurface(verve_page::surface::LiveSurfaceControl),
+    /// Host-to-renderer OOPIF `FrameTree` command (postMessage / load / close).
+    Frame(HostToFrame),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -73,12 +169,21 @@ pub(super) enum ToHost {
     Reply(u64, Reply),
     Network(network::Request),
     Profile(u64, profile::Request),
+    Dialog(u64, verve_dom::DialogRequest),
+    /// 网页生成的文件内容，分块先于描述它的下载事件到达。
+    File(#[serde(with = "serde_bytes")] Vec<u8>),
     #[cfg(feature = "devtools")]
     Console {
         level: u8,
         message: String,
         position: Option<(String, u32, u32)>,
     },
+    /// Extension IPC request (`ticket != 0`) or async event (`ticket == 0`) from renderer.
+    Extension(u64, BoundedExtBytes),
+    /// Out-of-band cross-process GPU/video shared surface presentation or removal.
+    LiveSurface(verve_page::surface::LiveSurfaceEvent),
+    /// Renderer-to-host OOPIF `FrameTree` event (navigate/remove child, postMessage, top nav).
+    FrameEvent(FrameToHost),
 }
 
 pub(super) trait Message: Serialize + DeserializeOwned {

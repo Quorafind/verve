@@ -9,7 +9,9 @@ use super::keys::KeyInput;
 use super::palette::PaletteEvent;
 use super::tabs::{TabInfo, Tabs};
 use crate::workspace::{Expiry, SpaceColor, Tier, Workspace, clean_name};
+use crate::zoom::Step;
 
+pub(in crate::shell) use results::Results;
 pub use results::{CommandTab, TabDetails};
 pub use shortcuts::BrowserShortcut;
 
@@ -34,6 +36,8 @@ pub enum Mode {
     Expiry,
     Archive,
     History(bool),
+    Downloads,
+    Download(u64),
     Split,
     Name(Name),
 }
@@ -81,6 +85,10 @@ pub enum Action {
     Boosts,
     Save,
     CopyUrl,
+    Find,
+    /// 跳到下一处匹配，为假时跳到上一处。
+    FindNext(bool),
+    Zoom(Step),
     Elements,
     Settings(Section),
     ShowExperiment(crate::shell::preferences::Experiment),
@@ -89,6 +97,7 @@ pub enum Action {
     Forward,
     Reload,
     Keep,
+    Download(crate::downloads::Action),
 }
 
 /// 命令栏只记住最后显示的动作。访问记录的索引属于异步历史查询，单独交给宿主。
@@ -212,6 +221,8 @@ impl Mode {
             Self::Archive => "Search archived tabs…",
             Self::History(false) => "Search browsing history…",
             Self::History(true) => "Search saved snapshots…",
+            Self::Downloads => "Search downloads…",
+            Self::Download(_) => "Choose what to do with this download…",
             Self::Split => "Choose a page to view alongside this one…",
             Self::Name(Name::NewSpace) => "Name your space…",
             Self::Name(Name::Space) => "Rename this space…",

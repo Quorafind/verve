@@ -31,11 +31,9 @@ fn key(key: &str) -> KeyInput<'_> {
     }
 }
 
+/// 按住菜单快捷键修饰键。
 fn ctrl(name: &str) -> KeyInput<'_> {
-    KeyInput {
-        control: true,
-        ..key(name)
-    }
+    KeyInput::accel_key(name)
 }
 
 #[test]
@@ -48,6 +46,20 @@ fn new_pane_accepts_shifted_punctuation_on_windows_and_other_hosts() {
         assert_eq!(scope.desk_shortcut(key), Some(Command(Action::NewPane)));
     }
     assert_eq!(scope.desk_shortcut(ctrl("=")), None);
+    // 清除浏览数据沿用各系统其他浏览器的按键，不带 Shift 时仍用于编辑文字。
+    let clear = if cfg!(target_os = "macos") {
+        "backspace"
+    } else {
+        "delete"
+    };
+    assert_eq!(scope.desk_shortcut(ctrl(clear)), None);
+    assert_eq!(
+        scope.desk_shortcut(KeyInput {
+            shift: true,
+            ..ctrl(clear)
+        }),
+        Some(Command(Action::Settings(Section::Storage)))
+    );
     assert_eq!(scope.desk_shortcut(key("+")), None);
 }
 
@@ -148,11 +160,36 @@ fn window_capture_and_bubbling_have_separate_bindings() {
     assert_eq!(ctrl("l").window_shortcut(false), None);
     assert_eq!(ctrl("l").global_shortcut(), Some(FocusAddress));
     assert_eq!(key("f5").global_shortcut(), Some(Command(Action::Reload)));
+    assert_eq!(ctrl("f").global_shortcut(), Some(Command(Action::Find)));
+    for shift in [false, true] {
+        let next = KeyInput { shift, ..ctrl("g") };
+        assert_eq!(
+            next.global_shortcut(),
+            Some(Command(Action::FindNext(!shift)))
+        );
+    }
+    for (name, step) in [("=", Step::In), ("-", Step::Out), ("0", Step::Reset)] {
+        let zoom = Some(Command(Action::Zoom(step)));
+        assert_eq!(ctrl(name).global_shortcut(), zoom);
+        assert_eq!(key(name).global_shortcut(), None);
+    }
+    assert_eq!(
+        key("f3").global_shortcut(),
+        Some(Command(Action::FindNext(true)))
+    );
+    // macOS 的 Option 加方向键按词移动光标。
+    let mac = cfg!(target_os = "macos");
     let back = KeyInput {
         alt: true,
         ..key("left")
     };
-    assert_eq!(back.global_shortcut(), Some(Command(Action::Back)));
+    let expected = (!mac).then_some(Command(Action::Back));
+    assert_eq!(back.global_shortcut(), expected);
+    let bracket = KeyInput {
+        platform: true,
+        ..key("[")
+    };
+    assert_eq!(bracket.global_shortcut(), Some(Command(Action::Back)));
     assert_eq!(
         KeyInput {
             control: true,
@@ -161,6 +198,48 @@ fn window_capture_and_bubbling_have_separate_bindings() {
         .global_shortcut(),
         None
     );
+}
+
+#[test]
+fn spaces_switch_without_taking_the_text_selection_keys_of_the_platform() {
+    let w = Workspace::default();
+    let tabs = [tab(&w, 1, "")];
+    let s = scope(&w, &tabs);
+    let next = Some(Command(Action::Space(w.adjacent(1))));
+    let mac = cfg!(target_os = "macos");
+    let option = KeyInput {
+        alt: true,
+        ..ctrl("right")
+    };
+    let shift = KeyInput {
+        shift: true,
+        ..ctrl("right")
+    };
+    assert_eq!(s.desk_shortcut(option), next.filter(|_| mac));
+    assert_eq!(s.desk_shortcut(shift), next.filter(|_| !mac));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn control_keys_belong_to_text_editing_on_macos() {
+    let w = Workspace::default();
+    let tabs = [tab(&w, 1, "")];
+    let s = scope(&w, &tabs);
+    for name in ["a", "d", "e", "f", "h", "k", "w"] {
+        let press = KeyInput {
+            control: true,
+            ..key(name)
+        };
+        assert_eq!(s.desk_shortcut(press), None, "{name}");
+        assert_eq!(press.window_shortcut(false), None, "{name}");
+        assert_eq!(press.global_shortcut(), None, "{name}");
+    }
+    // Command+Tab 属于系统。
+    let tab = KeyInput {
+        control: true,
+        ..key("tab")
+    };
+    assert!(s.desk_shortcut(tab).is_some());
 }
 
 #[test]

@@ -48,7 +48,12 @@ impl Placement {
     }
 
     /// The letters of `fragment` from `x0` to `x1` along its line, as high as their font.
-    fn letters(&self, view: &View, fragment: &TextFragment, (x0, x1): (f32, f32)) -> Rect {
+    pub(crate) fn letters(
+        &self,
+        view: &View,
+        fragment: &TextFragment,
+        (x0, x1): (f32, f32),
+    ) -> Rect {
         let metrics = view.measurer.metrics(fragment.font, fragment.size);
         let (above, below) = vertical::letters(&metrics, self.axes.mode);
         let over = if axes::is_flipped(self.axes.mode) {
@@ -77,7 +82,7 @@ pub(crate) fn span_rects(blocks: &[Placement]) -> HashMap<NodeId, Vec<Rect>> {
     found
 }
 
-fn node_text(snapshot: &Snapshot, node: NodeId) -> Option<&str> {
+pub(super) fn node_text(snapshot: &Snapshot, node: NodeId) -> Option<&str> {
     snapshot.dom.get(node)?.data()
 }
 
@@ -115,7 +120,7 @@ pub(crate) fn text_position(
 }
 
 /// The document order of the nodes under the root, as a rank for each.
-fn ranks<'a>(view: &View<'a>) -> &'a HashMap<NodeId, usize> {
+pub(crate) fn ranks<'a>(view: &View<'a>) -> &'a HashMap<NodeId, usize> {
     view.ranks.get_or_init(|| order_of(view.snapshot))
 }
 
@@ -423,7 +428,7 @@ fn nearest_line(layout: &InlineLayout, y: f32) -> Option<&LineBox> {
 }
 
 /// The text of the line the point is over, or the one next to it, that can be selected.
-fn nearest_fragment(line: &LineBox, x: f32) -> Option<&TextFragment> {
+pub(super) fn nearest_fragment(line: &LineBox, x: f32) -> Option<&TextFragment> {
     let texts = line.fragments.iter().filter_map(|fragment| match fragment {
         Fragment::Text(text) if !text.generated && !text.select_none => Some(text),
         _ => None,
@@ -446,7 +451,7 @@ fn distance(fragment: &TextFragment, x: f32) -> f32 {
 }
 
 /// The byte of the stop nearest `x` (from the block's left edge).
-fn nearest_stop(fragment: &TextFragment, x: f32) -> Option<u32> {
+pub(super) fn nearest_stop(fragment: &TextFragment, x: f32) -> Option<u32> {
     let local = x - fragment.x;
     fragment
         .stops()

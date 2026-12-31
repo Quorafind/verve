@@ -1,5 +1,7 @@
 //! 浏览器外壳的按键语义。按键名用于匹配快捷键，实际输入的文字由键盘布局决定。
 
+use verve_dom::{Modifiers, TextKey};
+
 /// 逻辑键名使用小写，如 `"enter"`、`"left"`、`"a"`，不需要分配或复制事件里的文本。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyInput<'a> {
@@ -40,10 +42,65 @@ pub enum ConsoleShortcut {
     Next,
 }
 
+impl<'a> KeyInput<'a> {
+    /// 没有平台文字输入接口时，这个键输入的文字。macOS 的 Option 和其他系统的 AltGr 用于输入符号，
+    /// 其余组合键不产生文字。
+    pub fn typed_text(self) -> Option<&'a str> {
+        let types = if cfg!(target_os = "macos") {
+            !self.control && !self.platform
+        } else {
+            self.control == self.alt && !self.platform
+        };
+        self.text.filter(|_| types)
+    }
+}
+
 impl KeyInput<'_> {
-    /// Ctrl 或平台修饰键。各快捷键单独决定是否响应 Alt 和 Shift。
+    /// 菜单快捷键的修饰键。macOS 只认 Command，Control 组合属于系统的光标键；其他系统是 Ctrl
+    /// 或平台修饰键。各快捷键单独决定是否响应 Alt 和 Shift。
     pub fn accel(self) -> bool {
-        self.control || self.platform
+        self.platform || (self.control && !cfg!(target_os = "macos"))
+    }
+
+    /// 按住修饰键循环切换标签。macOS 的 Command+Tab 属于系统，因此所有系统都用 Ctrl+Tab。
+    pub fn cycles_tabs(self) -> bool {
+        self.key == "tab" && !self.alt && (self.control || self.platform)
+    }
+
+    /// 这个键对文字的操作，与网页输入框一致。
+    pub fn text_key(self) -> Option<TextKey> {
+        let name = match self.key {
+            "left" => "ArrowLeft",
+            "right" => "ArrowRight",
+            "up" => "ArrowUp",
+            "down" => "ArrowDown",
+            "home" => "Home",
+            "end" => "End",
+            "backspace" => "Backspace",
+            "delete" => "Delete",
+            key if key.len() == 1 => key,
+            _ => return None,
+        };
+        TextKey::of(
+            name,
+            Modifiers {
+                ctrl: self.control,
+                alt: self.alt,
+                shift: self.shift,
+                meta: self.platform,
+            },
+        )
+    }
+
+    /// 按住菜单快捷键修饰键的 `key`。
+    #[cfg(test)]
+    pub(crate) fn accel_key(key: &str) -> KeyInput<'_> {
+        KeyInput {
+            key,
+            control: !cfg!(target_os = "macos"),
+            platform: cfg!(target_os = "macos"),
+            ..Default::default()
+        }
     }
 
     /// 地址栏接受普通粘贴和纯文本粘贴，保留 AltGr 组合输入。
@@ -88,11 +145,13 @@ impl KeyInput<'_> {
 
     #[cfg(feature = "devtools")]
     pub fn toggles_devtools(self) -> bool {
-        if self.alt {
+        // macOS 的浏览器惯用 Command+Option+I。
+        let mac = cfg!(target_os = "macos") && self.accel() && !self.shift;
+        if self.alt && !mac {
             return false;
         }
         if self.accel() {
-            self.shift && self.key.eq_ignore_ascii_case("i")
+            (self.shift || self.alt) && self.key.eq_ignore_ascii_case("i")
         } else {
             !self.shift && self.key == "f12"
         }
@@ -158,14 +217,14 @@ mod tests {
         ] {
             let input = KeyInput {
                 key,
-                control: true,
+                platform: true,
                 ..Default::default()
             };
             assert_eq!(input.little_shortcut(true), Some(expected));
             assert_eq!(input.little_shortcut(false), None);
             assert_eq!(
                 KeyInput {
-                    control: false,
+                    platform: false,
                     ..input
                 }
                 .little_shortcut(true),
@@ -192,7 +251,7 @@ mod tests {
 
         input = KeyInput {
             key: "l",
-            control: true,
+            platform: true,
             ..Default::default()
         };
         assert_eq!(input.console_shortcut(), Some(ConsoleShortcut::Clear));
@@ -200,7 +259,7 @@ mod tests {
         assert_eq!(input.console_shortcut(), None);
         input.key = "up";
         assert_eq!(input.console_shortcut(), None);
-        input.control = false;
+        input.platform = false;
         assert_eq!(input.console_shortcut(), Some(ConsoleShortcut::Previous));
         input.key = "down";
         assert_eq!(input.console_shortcut(), Some(ConsoleShortcut::Next));

@@ -121,7 +121,7 @@ fn post(context: &mut Context, target: WorldId, sender: WorldId, args: &[JsValue
 }
 
 /// `targetOrigin` read: `None` for `*`, `/` as it is, else the origin the address it is has.
-fn check_origin(context: &mut Context, wanted: &str) -> JsResult<Option<String>> {
+pub(super) fn check_origin(context: &mut Context, wanted: &str) -> JsResult<Option<String>> {
     match wanted {
         "*" => Ok(None),
         "/" => Ok(Some("/".to_owned())),
@@ -140,7 +140,7 @@ fn check_origin(context: &mut Context, wanted: &str) -> JsResult<Option<String>>
 
 /// `targetOrigin` and `transfer`, from `postMessage(message, targetOrigin, transfer)` or
 /// `postMessage(message, options)`, told apart as WebIDL tells the two overloads apart.
-fn options(args: &[JsValue], context: &mut Context) -> JsResult<(String, JsValue)> {
+pub(super) fn options(args: &[JsValue], context: &mut Context) -> JsResult<(String, JsValue)> {
     let second = arg(args, 1);
     let dictionary = args.len() < 3 && (second.is_null_or_undefined() || second.is_object());
     if !dictionary {

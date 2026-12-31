@@ -353,13 +353,26 @@ pub(crate) fn length(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsRes
 /// their realms can be collected.
 pub(crate) fn retire(context: &mut Context) {
     // The frames whose `<iframe>` left: their `WindowProxy` keeps the window each showed.
-    let discarded = shared(context).borrow_mut().dom.take_discarded_frames();
+    let (discarded, removed_remote, bridge) = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        let discarded = state.dom.take_discarded_frames();
+        let removed_remote = state.dom.take_removed_remote_frames();
+        let bridge = state.frame_bridge.clone();
+        (discarded, removed_remote, bridge)
+    };
     let iframes: Vec<NodeId> = discarded.iter().map(|(iframe, _)| *iframe).collect();
     shared(context).borrow_mut().frames_discarded(&iframes);
     for (iframe, doc) in discarded {
         let world = shared(context).borrow().load.frames.world_of(doc);
         let window = world.and_then(|world| verve::world_global(context, world));
         super::window_proxy::discard(context, iframe, doc, window);
+    }
+    for iframe in removed_remote {
+        super::window_proxy::discard_remote(context, iframe);
+        if let Some(bridge) = &bridge {
+            bridge.remove_frame(iframe);
+        }
     }
     let gone = {
         let state = shared(context);

@@ -116,14 +116,18 @@ pub(super) fn install_lazy_env(context: &mut Context, process: &JsObject) -> JsR
 /// `process.env` holding `vars`. On Windows a name is found whatever its case,
 /// as Windows and Node's `process.env` find it — `Path` is `PATH`, and a proxy
 /// variable set as `https_proxy` answers `HTTPS_PROXY` — while the names list
-/// as they were given. A value set is kept as a string, as Node keeps it.
+/// as they were given. A value set is kept as a string everywhere, as Node keeps it.
 pub(crate) fn env_object(context: &mut Context, vars: &[(String, String)]) -> JsResult<JsObject> {
     if !cfg!(windows) {
         let target = object(context);
         for (key, value) in vars {
             target.set(JsString::from(key.as_str()), js_text(value), false, context)?;
         }
-        return Ok(target);
+        // Names are found as they are spelled: only what is set needs a look, to keep it as text.
+        let proxy = JsProxy::builder(target)
+            .set(env_trap_set_text)
+            .build(context)?;
+        return Ok(proxy.into());
     }
     let proto = context.intrinsics().constructors().object().prototype();
     let mut index = HashMap::with_capacity(vars.len());
@@ -217,6 +221,20 @@ fn env_trap_set(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
     }
     let prop_key = key.to_property_key(context)?;
     Ok(target.set(prop_key, value, false, context)?.into())
+}
+
+/// The one trap of a system whose names are case-sensitive: a value becomes text.
+fn env_trap_set_text(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some(target) = arg(args, 0).as_object() else {
+        return Ok(false.into());
+    };
+    let (key, value) = (arg(args, 1), arg(args, 2));
+    let value = match key.is_symbol() {
+        true => value,
+        false => js_text(&text_of(&value, context)?),
+    };
+    let key = key.to_property_key(context)?;
+    Ok(target.set(key, value, false, context)?.into())
 }
 
 fn env_trap_has(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

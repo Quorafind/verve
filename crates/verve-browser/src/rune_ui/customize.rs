@@ -6,7 +6,7 @@ mod tests;
 use rune::{Color, Cursor, Cx, DragPayload, El, ScrollSpec, Transition, col, el, row};
 use std::sync::Arc;
 use verve_browser::shell::{
-    components::{Component, Config, Dock, Edit, Menu},
+    components::{Component, Config, Dock, Edit, Menu, chord},
     icons::ChromeIcon as Icon,
     layout::TOP_FRAME_HEIGHT,
     theme::BrowserTheme as Theme,
@@ -95,11 +95,7 @@ pub(super) fn handle(t: Theme) -> El {
     el().key("layout-handle")
         .role("button")
         .label("Customize layout")
-        .help(if cfg!(target_os = "macos") {
-            "Customize layout  ⌘⇧U"
-        } else {
-            "Customize layout  Ctrl+Shift+U"
-        })
+        .help(format!("Customize layout  {}", chord("Ctrl+Shift+U")))
         .no_window_drag()
         .cursor(Cursor::Pointer)
         .size(26., 26.)

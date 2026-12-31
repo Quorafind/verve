@@ -6,28 +6,88 @@
 //! JavaScript: it is plain data, so the rules are tested apart from the API.
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use crate::msg::{Display, Rect, WindowEvent, WindowOp, WindowOptions};
 
 /// What the frame of a window takes from its outside size, as Electron 39.8.10 on Windows 10
 /// reported it (`getContentSize()` of a 800 x 600 window is 784 x 561): 8 pixels on each side
 /// and the 31 of the title bar. A window with no frame, or full screen, has none.
-const FRAME: Extents = Extents {
+const WINDOWS_FRAME: Extents = Extents {
     left: 8.,
     top: 31.,
     right: 8.,
     bottom: 8.,
 };
 
+/// The frame of a macOS window, when the shell opens real ones there.
+static MACOS_FRAME: OnceLock<Extents> = OnceLock::new();
+
+/// Makes windows keep the rules of macOS, whose title bars take `frame` of them: how small a
+/// window may be and where it opens differ too. The shell that opens real windows there says it
+/// once, before the app's script runs; without it windows keep the rules of Windows.
+pub fn use_macos_windows(frame: Extents) {
+    let _ = MACOS_FRAME.set(frame);
+}
+
+fn frame() -> Extents {
+    *MACOS_FRAME.get().unwrap_or(&WINDOWS_FRAME)
+}
+
+/// Where a new window opens, when the script gives no place for it: the middle of the work area.
+/// Electron on macOS has the middle of the whole display instead, and two title bars above it for
+/// a window that has none of its own.
+pub fn opening_bounds(options: &WindowOptions, display: &Display) -> Rect {
+    if options.fullscreen {
+        return display.bounds;
+    }
+    let (width, height) = (options.width, options.height);
+    let middle = |area: Rect| {
+        let x = area.x + (area.width - width) / 2.;
+        (x, area.y + (area.height - height) / 2.)
+    };
+    let (x, y) = match MACOS_FRAME.get() {
+        Some(_) if options.takes_frame() => middle(display.bounds),
+        Some(frame) => {
+            let (x, y) = middle(display.bounds);
+            (x, y - 2. * frame.top)
+        }
+        None => middle(display.work_area),
+    };
+    Rect {
+        x: options.x.unwrap_or(x),
+        y: options.y.unwrap_or(y),
+        width,
+        height,
+    }
+}
+
+/// `bounds` moved to the middle of `area`, which AppKit has above the middle: a quarter of what is
+/// left over goes above the window.
+pub fn centred(bounds: Rect, area: Rect) -> Rect {
+    let (left, over) = (area.width - bounds.width, area.height - bounds.height);
+    let above = if MACOS_FRAME.get().is_some() {
+        (over / 4.).ceil()
+    } else {
+        over / 2.
+    };
+    Rect {
+        x: area.x + left / 2.,
+        y: area.y + above,
+        ..bounds
+    }
+}
+
 /// The smallest a window is made, in each direction (Windows' `SM_CXMIN`, `SM_CYMIN`).
 const SMALLEST: (f32, f32) = (136., 39.);
 
-#[derive(Clone, Copy)]
-struct Extents {
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
+/// What the frame of a window takes from each side of its outside size.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Extents {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
 }
 
 /// The on/off members of a window that need nothing but remembering, or one message to the shell.
@@ -56,7 +116,7 @@ pub(crate) enum Flag {
 impl Flag {
     /// Whether a window starts with the flag on: Electron's defaults, observed on Windows (a
     /// window has no `hasShadow` there).
-    fn on_at_start(self) -> bool {
+    pub(crate) fn on_at_start(self) -> bool {
         match self {
             Flag::AlwaysOnTop
             | Flag::SimpleFullScreen
@@ -110,6 +170,8 @@ pub(crate) struct WindowState {
     /// The system's handle of the window, once the shell has reported it.
     pub handle: u64,
     pub represented_filename: String,
+    /// Where macOS's window buttons were put, when the app placed them.
+    pub window_button_position: Option<(f32, f32)>,
     /// The messages `hookWindowMessage` was asked to watch.
     pub hooked: BTreeSet<u32>,
     flags: u32,
@@ -120,19 +182,8 @@ pub(crate) struct WindowState {
 impl WindowState {
     /// The state of a window made with `options` on `display`: where the shell puts it.
     pub(crate) fn new(options: &WindowOptions, display: &Display) -> Self {
-        let screen = display.bounds;
         let area = display.work_area;
-        let (width, height) = (options.width, options.height);
-        let bounds = if options.fullscreen {
-            screen
-        } else {
-            Rect {
-                x: options.x.unwrap_or(area.x + (area.width - width) / 2.),
-                y: options.y.unwrap_or(area.y + (area.height - height) / 2.),
-                width,
-                height,
-            }
-        };
+        let bounds = opening_bounds(options, display);
         let mut state = Self {
             #[cfg(feature = "browser-components")]
             browser_components: options.browser_components.clone(),
@@ -150,13 +201,14 @@ impl WindowState {
             title: options.title.clone(),
             opacity: 1.,
             background: [255; 3],
-            frame: options.frame,
+            frame: options.takes_frame(),
             handle: 0,
             represented_filename: String::new(),
+            window_button_position: options.traffic_light_position,
             hooked: BTreeSet::new(),
             flags: 0,
             work_area: area,
-            screen,
+            screen: display.bounds,
         };
         for flag in ALL {
             state.set_flag(flag, flag.on_at_start());
@@ -191,14 +243,9 @@ impl WindowState {
 
     fn extents(&self) -> Extents {
         if self.frame && !self.fullscreen {
-            FRAME
+            frame()
         } else {
-            Extents {
-                left: 0.,
-                top: 0.,
-                right: 0.,
-                bottom: 0.,
-            }
+            Extents::default()
         }
     }
 
@@ -276,7 +323,7 @@ impl WindowState {
             })),
             WindowOp::SetMinSize(width, height) => self.min_size = (*width, *height),
             WindowOp::SetMaxSize(width, height) => self.max_size = (*width, *height),
-            WindowOp::Center => self.place(self.centred()),
+            WindowOp::Center => self.place(centred(self.bounds, self.work_area)),
             WindowOp::SetTitle(title) => self.title.clone_from(title),
             WindowOp::SetOpacity(opacity) => self.opacity = *opacity,
             WindowOp::SetBackgroundColor([r, g, b, _]) => self.background = [*r, *g, *b],
@@ -301,15 +348,6 @@ impl WindowState {
         self.bounds = bounds;
         if !self.maximized && !self.fullscreen {
             self.normal = bounds;
-        }
-    }
-
-    fn centred(&self) -> Rect {
-        let (area, bounds) = (self.work_area, self.bounds);
-        Rect {
-            x: area.x + (area.width - bounds.width) / 2.,
-            y: area.y + (area.height - bounds.height) / 2.,
-            ..bounds
         }
     }
 
@@ -391,35 +429,40 @@ impl WindowState {
         format!("#{r:02X}{g:02X}{b:02X}")
     }
 
-    /// The smallest a window of this system is made: a width or height below it is raised.
-    pub(crate) fn smallest(size: (f32, f32)) -> (f32, f32) {
-        (size.0.max(SMALLEST.0), size.1.max(SMALLEST.1))
+    /// The smallest a window of this system is made: a width or height below it is raised. macOS
+    /// keeps a title bar whole, and nothing else.
+    pub(crate) fn smallest(size: (f32, f32), frame: bool) -> (f32, f32) {
+        let (width, height) = match MACOS_FRAME.get() {
+            Some(title) if frame => (1., title.top.max(1.)),
+            Some(_) => (1., 1.),
+            None => SMALLEST,
+        };
+        (size.0.max(width), size.1.max(height))
     }
 
     /// The content size of a window whose outside size is `width` x `height`: what the page's
     /// viewport is (a framed 600 x 400 window shows a 584 x 361 page in Electron 39.8.10; its `getContentSize()` says 584 x 335, which
     /// also takes the 26px menu bar off).
     pub(crate) fn inside_of(width: f32, height: f32, frame: bool) -> (f32, f32) {
-        if frame {
-            (
-                (width - FRAME.left - FRAME.right).max(0.),
-                (height - FRAME.top - FRAME.bottom).max(0.),
-            )
+        let e = if frame {
+            self::frame()
         } else {
-            (width, height)
-        }
+            Extents::default()
+        };
+        (
+            (width - e.left - e.right).max(0.),
+            (height - e.top - e.bottom).max(0.),
+        )
     }
 
     /// The outside size of a window whose content is `width` x `height`.
     pub(crate) fn outside_of(width: f32, height: f32, frame: bool) -> (f32, f32) {
-        if frame {
-            (
-                width + FRAME.left + FRAME.right,
-                height + FRAME.top + FRAME.bottom,
-            )
+        let e = if frame {
+            self::frame()
         } else {
-            (width, height)
-        }
+            Extents::default()
+        };
+        (width + e.left + e.right, height + e.top + e.bottom)
     }
 }
 

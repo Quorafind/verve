@@ -194,16 +194,8 @@ fn keys_type_move_the_focus_and_submit() {
             page.eval("document.getElementById('name').selectionStart"),
             "1"
         );
-        page.document.key_down(
-            &mut page.runtime,
-            &Key {
-                modifiers: Modifiers {
-                    ctrl: true,
-                    ..Modifiers::default()
-                },
-                ..Key::char('a')
-            },
-        );
+        page.document
+            .key_down(&mut page.runtime, &chord("a", primary()));
         page.document.type_text(&mut page.runtime, "Grace");
         assert_eq!(page.eval("document.getElementById('name').value"), "Grace");
         // Enter in a form's field submits it.
@@ -375,6 +367,15 @@ fn pointer_events_have_no_click_count_and_the_buttons_held_are_reported() {
     });
 }
 
+/// 菜单快捷键的主修饰键。macOS 的 Ctrl+B 等组合是系统的光标键。
+fn primary() -> Modifiers {
+    Modifiers {
+        ctrl: !cfg!(target_os = "macos"),
+        meta: cfg!(target_os = "macos"),
+        ..Modifiers::default()
+    }
+}
+
 /// A key `name` with `modifiers` held.
 fn chord(name: &str, modifiers: Modifiers) -> Key {
     Key {
@@ -442,10 +443,7 @@ fn a_key_is_unhandled_unless_it_was_prevented_or_did_more_than_type() {
         let mut page = page();
         let name = page.find("#name");
         page.document.focus(&mut page.runtime, Some(name));
-        let ctrl = Modifiers {
-            ctrl: true,
-            ..Modifiers::default()
-        };
+        let ctrl = primary();
         // Electron 39.8.10 (menu-order probes): Ctrl+A in an input is its own, Ctrl+B is the
         // menu's; Backspace and the arrows in an input are its own; a typed letter is the menu's
         // as well; the keydown the page prevents is its own.
@@ -902,5 +900,51 @@ fn meters_owners_and_directions_read_as_html_has_them() {
             ),
             "ltr,rtl,rtl,ltr"
         );
+    });
+}
+
+#[test]
+fn a_typed_field_reports_change_once_when_it_is_left_or_submitted() {
+    on_page(|| {
+        let mut page = page();
+        page.eval(
+            "document.body.innerHTML = '<input id=a><textarea id=b></textarea><input id=n type=number value=1 step=2 max=6>';
+             var seen = [];
+             for (const type of ['input', 'change', 'blur'])
+               document.addEventListener(type, e => seen.push(type[0] + ':' + e.target.id), true);",
+        );
+        let press = |page: &mut Page, key: Key| {
+            page.document.key_down(&mut page.runtime, &key);
+        };
+        let seen = |page: &mut Page| page.eval("seen.splice(0).join(' ')");
+        page.eval("a.focus()");
+        press(&mut page, Key::char('x'));
+        press(&mut page, Key::named("Tab"));
+        assert_eq!(seen(&mut page), "i:a c:a b:a");
+        // 没有改动时不触发。
+        page.eval("a.focus()");
+        press(&mut page, Key::named("Tab"));
+        assert_eq!(seen(&mut page), "b:b b:a");
+        press(&mut page, Key::char('y'));
+        press(&mut page, Key::named("Backspace"));
+        page.eval("b.blur()");
+        assert_eq!(seen(&mut page), "i:b i:b b:b");
+        // 回车先报告 change，再离开时不重复。
+        page.eval("a.focus()");
+        press(&mut page, Key::char('z'));
+        press(&mut page, Key::named("Enter"));
+        page.eval("a.blur()");
+        assert_eq!(seen(&mut page), "i:a c:a b:a");
+        // 脚本改写的值不算用户的改动。
+        page.eval("a.focus(); a.value = 'script'; a.blur()");
+        assert_eq!(seen(&mut page), "b:a");
+        // 数字框的上下键每次都报告 input 和 change。
+        page.eval("n.focus()");
+        press(&mut page, Key::named("ArrowUp"));
+        press(&mut page, Key::named("ArrowUp"));
+        press(&mut page, Key::named("ArrowUp"));
+        assert_eq!(page.eval("n.value"), "5");
+        page.eval("n.blur()");
+        assert_eq!(seen(&mut page), "i:n c:n i:n c:n b:n");
     });
 }

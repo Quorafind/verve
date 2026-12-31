@@ -176,6 +176,9 @@ pub(crate) struct Shell {
     /// The clipboard when the shell must not touch the desktop's (`VERVE_NO_SYSTEM_DIALOGS`):
     /// what the pages copied, in memory, as the headless shell keeps it.
     held: verve_dom::ClipboardData,
+    /// What macOS keeps of the app as a whole.
+    #[cfg(target_os = "macos")]
+    app: platform::macos_app::AppState,
 }
 
 impl Shell {
@@ -194,6 +197,8 @@ impl Shell {
             raster: None,
             inspectors: Inspectors::new(),
             held: verve_dom::ClipboardData::default(),
+            #[cfg(target_os = "macos")]
+            app: platform::macos_app::AppState::default(),
         }
     }
 
@@ -221,11 +226,11 @@ impl Shell {
             && capture.poll(self.windows.values().next(), cx)
         {
             self.capture = None;
-            cx.update(|cx| cx.quit());
+            cx.update(|cx| platform::quit(cx));
         }
         if self.hub.exit_code().is_some() {
             self.native.release();
-            cx.update(|cx| cx.quit());
+            cx.update(|cx| platform::quit(cx));
         }
     }
 
@@ -238,7 +243,7 @@ impl Shell {
             Item::Gone(id) => self.destroy(id, cx),
             Item::Displays => self
                 .hub
-                .from_shell(FromShell::Displays(platform::displays(cx))),
+                .from_shell(FromShell::Displays(cx.update(|cx| platform::displays(cx)))),
             Item::Regions(id, regions) => {
                 if let Some(window) = self.windows.get(&id) {
                     window.set_app_regions(regions, cx);
@@ -338,9 +343,12 @@ impl Shell {
                 self.write_clipboard(text, html, &custom, cx);
             }
             ToShell::ReadClipboard { contents, call } => self.read_clipboard(contents, call, cx),
+            #[cfg(target_os = "macos")]
+            ToShell::App(op) if native::touches_desktop() => self.app.apply(op),
+            ToShell::App(_) => {}
             ToShell::Quit { .. } => {
                 self.native.release();
-                cx.update(|cx| cx.quit());
+                cx.update(|cx| platform::quit(cx));
             }
         }
     }
@@ -355,32 +363,24 @@ impl Shell {
         custom: &[(String, Vec<u8>)],
         cx: &mut AsyncApp,
     ) {
+        let image = custom.iter().find(|(kind, _)| kind == "image/png");
+        let data = verve_dom::ClipboardData {
+            text,
+            html,
+            files: Vec::new(),
+            image_png: image.map(|(_, bytes)| bytes.clone()),
+        };
         if native::touches_desktop() {
-            // GPUI's clipboard holds text; the other formats wait for P32.
-            if let Some(text) = text {
-                cx.update(|cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                });
-            }
+            cx.update(|cx| verve_webview::clipboard::write(&data, cx));
         } else {
-            let image = custom.iter().find(|(kind, _)| kind == "image/png");
-            self.held = verve_dom::ClipboardData {
-                text,
-                html,
-                files: Vec::new(),
-                image_png: image.map(|(_, bytes)| bytes.clone()),
-            };
+            self.held = data;
         }
     }
 
     /// Answers a page's clipboard read, from where [`Shell::write_clipboard`] writes.
     fn read_clipboard(&self, contents: ContentsId, call: u64, cx: &mut AsyncApp) {
         let data = if native::touches_desktop() {
-            let text = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
-            verve_dom::ClipboardData {
-                text,
-                ..verve_dom::ClipboardData::default()
-            }
+            cx.update(|cx| verve_webview::clipboard::read(cx))
         } else {
             self.held.clone()
         };
@@ -407,7 +407,12 @@ impl Shell {
         };
         let opened = match window::primary(cx) {
             Some(display) => window::open(opening, &display, cx).await,
-            None => None,
+            None => {
+                verve_electron::log::stderr_line(format_args!(
+                    "electron: no window for {id}: the system has no display"
+                ));
+                None
+            }
         };
         match opened {
             Some(window) => {
@@ -439,6 +444,10 @@ impl Shell {
                 }
             }
             WindowOp::Destroy => self.destroy(id, cx),
+            WindowOp::SetParent(parent) => {
+                let parent = parent.and_then(|id| Some((id, self.windows.get(&id)?)));
+                window.set_parent(parent);
+            }
             op => window.apply(op, cx),
         }
     }
@@ -447,7 +456,7 @@ impl Shell {
     /// would take them with it without a word.
     fn destroy(&mut self, id: WindowId, cx: &mut AsyncApp) {
         let children: Vec<_> = (self.windows.iter())
-            .filter(|(_, window)| window.parent == Some(id))
+            .filter(|(_, window)| window.parent.get() == Some(id))
             .map(|(child, _)| *child)
             .collect();
         for child in children {

@@ -102,29 +102,6 @@ impl View<'_> {
                 .child(icon(img, 15., Color::srgb(t.muted)))
                 .child(label(scope, 12., 450., t.muted).max_w((0.36 * self.width).min(230.)));
         }
-        if section == Section::Settings {
-            // 保留 Rune 原有的窗口外观入口，不改变共享偏好的键盘顺序。
-            let doc = self.doc.clone();
-            heading = heading.child(
-                el().key(self.key("settings-theme".into()))
-                    .role("button")
-                    .label("Toggle appearance")
-                    .size(30., 30.)
-                    .radius(8.)
-                    .center()
-                    .hover(Color::srgb(t.tab_hover))
-                    .child(icon(
-                        if s.dark { Icon::Sun } else { Icon::Moon },
-                        16.,
-                        Color::srgb(t.text),
-                    ))
-                    .on_press(move |s: &mut Browser| {
-                        if s.focus_settings(&doc) {
-                            s.toggle_dark();
-                        }
-                    }),
-            );
-        }
         heading
     }
 

@@ -192,7 +192,7 @@ fn control_clicks_use_live_geometry_and_reject_misdirected_input(cx: &mut TestAp
 fn control_refuses_modal_background_and_expired_commands(cx: &mut TestAppContext) {
     let (browser, cx) = open_test_browser(vec!["about:blank".to_owned()], cx);
     cx.run_until_parked();
-    cx.simulate_keystrokes("ctrl-t");
+    cx.simulate_keystrokes("secondary-t");
     for command in ["click 1 1 1", "snapshot", "elements"] {
         assert!(
             request(&browser, cx, command).contains("covered"),
@@ -248,6 +248,7 @@ fn control_navigate_keeps_peek_before_opening_a_native_page(cx: &mut TestAppCont
             parent,
             crate::page_guest::TabAction::Peek {
                 url: "about:blank".into(),
+                opening: Default::default(),
             },
             window,
             cx,

@@ -4,10 +4,12 @@ use rune::Tx;
 use std::time::Instant;
 use verve_browser::page_guest::TabAction;
 use verve_browser::shell::commands::Mode;
-use verve_browser::shell::navigation::window_title;
+use verve_browser::shell::navigation::{Navigation, window_title};
 use verve_browser::shell::surface;
 
 use super::browser::{Browser, Tab};
+use super::clipboard;
+use super::dialogs::choose_files;
 use super::video::Videos;
 
 #[derive(Default)]
@@ -16,6 +18,8 @@ struct PageUpdates {
     changed: bool,
     metadata: bool,
     refresh_select: bool,
+    /// 只为下载而打开、已没有页面可显示的标签。
+    abandoned: Vec<u64>,
 }
 
 impl Browser {
@@ -26,6 +30,7 @@ impl Browser {
             return false;
         }
         let mut changed = self.poll_little(tx);
+        changed |= self.sync_appearance(tx);
         #[cfg(feature = "devtools")]
         {
             changed |= self.poll_console(tx);
@@ -36,6 +41,10 @@ impl Browser {
         }
         changed |= updates.changed;
         changed |= self.dispatch_actions(updates.pending);
+        for id in updates.abandoned {
+            self.close(id);
+            changed = true;
+        }
         if self.applied_fullscreen != self.fullscreen {
             if self.fullscreen {
                 self.layout_editor.dismiss_menu();
@@ -51,12 +60,23 @@ impl Browser {
         changed |= self.poll_background(tx);
         changed |= self.poll_storage(tx, updates.metadata);
         changed |= self.poll_settings(tx);
+        verve_browser::extensions::poll_extension_memory(
+            &mut self.ext_memory_due,
+            std::iter::once(&self.cookies).chain(self.profiles.values()),
+        );
         changed |= self.poll_journal();
         changed |= self.pump_boosts();
+        changed |= self.poll_dialog(tx);
+        changed |= self.poll_find(tx);
+        changed |= self.poll_downloads(tx);
         changed |= self.poll_sidebar(tx);
         changed |= self.poll_loader(tx);
-        if let Some(text) = self.pending_clipboard.take() {
-            tx.copy(text);
+        if let Some(content) = self.pending_clipboard.take() {
+            tx.copy_rich_then(content, |s: &mut Self, result, _| {
+                if result.is_err() {
+                    s.toast("Could not write to the clipboard");
+                }
+            });
         }
         self.sync_focus();
         let now = Instant::now();
@@ -123,6 +143,7 @@ impl Browser {
                 match action {
                     #[cfg(feature = "renderer-process")]
                     TabAction::RendererExited => updates.pending.push((source, action)),
+                    TabAction::CloseRequested => updates.pending.push((source, action)),
                     TabAction::DocumentChanged(_) => {
                         // 返回的显示清单属于前一代文档。
                         self.tabs[i].new_document();
@@ -148,7 +169,44 @@ impl Browser {
                         updates.metadata = true;
                         self.record_visit(i, kind, &url, &title);
                     }
-                    TabAction::WriteClipboard(text) if active => tx.copy(text),
+                    TabAction::Download { request, abandoned } => {
+                        self.page_download(*request);
+                        if abandoned && self.tabs.len() > 1 {
+                            updates.abandoned.push(source.0);
+                        }
+                    }
+                    TabAction::WriteClipboard(data) if active => {
+                        if let Some(content) = clipboard::content(*data) {
+                            tx.copy_rich(content);
+                        }
+                    }
+                    TabAction::ReadClipboard(asked) if active => {
+                        // 读取期间切走的标签不再接收粘贴，由会话核对。
+                        tx.read_clipboard(move |s: &mut Self, content, _| {
+                            let data = clipboard::data(content);
+                            s.current().session.answer_clipboard(asked, data);
+                        });
+                    }
+                    TabAction::ChooseFiles(choice) if active => choose_files(choice, tx),
+                    // 看不见的标签不弹选择框，但要回答页面，之后才能再选。
+                    TabAction::ChooseFiles(choice) => {
+                        self.tabs[i].session.answer_files(&choice, Vec::new());
+                    }
+                    TabAction::Dialog(call) if active => {
+                        self.open_dialog(call);
+                        updates.changed = true;
+                    }
+                    TabAction::Dialog(call) => {
+                        self.tabs[i].session.answer_dialog(
+                            &call,
+                            verve_dom::DialogAnswer::Cancel,
+                            false,
+                        );
+                    }
+                    TabAction::Notice(message) if active => {
+                        self.toast(message);
+                        updates.changed = true;
+                    }
                     TabAction::FullscreenChanged(on) if active => {
                         self.fullscreen = on;
                         updates.changed = true;
@@ -157,6 +215,7 @@ impl Browser {
                     | TabAction::OpenTab { .. }
                     | TabAction::Peek { .. }
                     | TabAction::CommandBar
+                    | TabAction::Zoom(_)
                         if visible =>
                     {
                         updates.pending.push((source, action))
@@ -178,10 +237,16 @@ impl Browser {
             if self.tabs[i].session.generation() != generation {
                 continue;
             }
-            // 进程退出也要处理后台和其他空间的标签，不能套用前台交互过滤。
+            // 进程退出与脚本关窗也要处理后台和其他空间的标签，不能套用前台交互过滤。
             #[cfg(feature = "renderer-process")]
             if matches!(action, TabAction::RendererExited) {
                 self.renderer_exited(i);
+                changed = true;
+                continue;
+            }
+            if matches!(action, TabAction::CloseRequested) {
+                let id = self.tabs[i].meta.id;
+                self.close(id);
                 changed = true;
                 continue;
             }
@@ -192,25 +257,28 @@ impl Browser {
             }
             let blocked = self.basic_interaction_blocked() || self.switcher_open();
             match action {
-                TabAction::OpenTab { url, .. } | TabAction::Peek { url } if self.is_little() => {
+                TabAction::Zoom(step) => self.zoom_page(i, step),
+                // 另开的紧凑窗口只接受地址，提交的内容在原窗口打开。
+                TabAction::OpenTab { url, opening }
+                    if self.is_little() && opening.body.is_some() =>
+                {
+                    self.navigate(Navigation::Link(&url, &opening))
+                }
+                TabAction::OpenTab { url, .. } | TabAction::Peek { url, .. }
+                    if self.is_little() =>
+                {
                     self.open_little(url)
                 }
-                TabAction::OpenTab {
-                    url,
-                    user_activated,
-                } if blocked => {
-                    self.push_background(url, user_activated);
+                TabAction::OpenTab { url, opening } if blocked => {
+                    self.push_background(url, opening);
                     self.persist_workspace();
                 }
-                TabAction::OpenTab {
-                    url,
-                    user_activated,
-                } => self.open(url, user_activated),
-                TabAction::Peek { url } if !blocked => {
+                TabAction::OpenTab { url, opening } => self.open_from(url, opening),
+                TabAction::Peek { url, opening } if !blocked => {
                     if i != self.active {
                         self.activate(i);
                     }
-                    self.open_peek(url)
+                    self.open_peek(url, opening)
                 }
                 TabAction::CommandBar if self.is_little() => self.focus_address(),
                 TabAction::CommandBar if !blocked => self.prompt(Mode::Search),
@@ -254,7 +322,10 @@ impl Browser {
                     sink: live.as_deref(),
                     glyphs: &*self.fonts,
                     viewport: size,
-                    dark: self.dark,
+                    background: verve_layout::canvas_color(
+                        surface.snapshot.as_ref(),
+                        self.dark.get(),
+                    ),
                     gpu,
                 });
                 changed = true;
@@ -311,7 +382,7 @@ mod tests {
             revision: u64::MAX,
             ..Default::default()
         }));
-        b.open_peek("about:blank".into());
+        b.open_peek("about:blank".into(), Default::default());
         assert!(b.tabs[index].surface.list.is_some());
         b.dismiss_peek();
         b.open("about:blank".into(), true);
@@ -330,33 +401,48 @@ mod tests {
             (first, TabAction::RendererExited),
             ((second.0, second.1 - 1), TabAction::RendererExited),
         ]);
-        assert_eq!(b.tabs.len(), 1);
+        // Hidden first tab is discarded rather than deleted; stale generation on active second tab is ignored.
+        assert_eq!(b.tabs.len(), 2);
         assert_eq!(source(b.current()), second);
+        let first_idx = b.model().tab_index(first.0).expect("first kept");
+        assert!(b.tabs[first_idx].session.is_discarded());
+        assert!(!b.current().session.is_crashed());
+
+        // Visible active tab transitions to Sad Tab preserving URL and tab identity.
         b.dispatch_actions(vec![(second, TabAction::RendererExited)]);
         assert!(!b.closing);
-        assert_ne!(b.current().meta.id, second.0);
+        assert_eq!(b.current().meta.id, second.0);
+        assert!(b.current().session.is_crashed());
         assert_eq!(b.current().session.url(), START_URL);
+        let crashed_gen = b.current().session.generation();
+        let active = b.active;
+        b.tabs[active].session.reload();
+        assert!(!b.current().session.is_crashed());
+        assert!(b.current().session.generation() > crashed_gen);
     }
 
     #[test]
-    fn renderer_exit_closes_only_the_failed_side_of_a_peek() {
+    fn renderer_exit_closes_peek_and_shows_sad_tab_for_parent() {
         let mut b = Browser::new(None, false, None).unwrap();
         b.open(START_URL.into(), true);
         let parent = source(b.current());
-        b.open_peek("about:blank".into());
+        b.open_peek("about:blank".into(), Default::default());
         let peek = source(b.current());
         b.dispatch_actions(vec![(peek, TabAction::RendererExited)]);
         assert_eq!(source(b.current()), parent);
-        b.open_peek("about:blank".into());
+
+        b.open_peek("about:blank".into(), Default::default());
         let peek = source(b.current());
         b.dispatch_actions(vec![(parent, TabAction::RendererExited)]);
-        assert_eq!(b.tabs.len(), 1);
+        // Parent stays preserved behind the active peek as a Sad Tab without disturbing the peek.
+        assert_eq!(b.tabs.len(), 2);
         assert_eq!(source(b.current()), peek);
-        assert_eq!(b.current().meta.tier, Tier::Today);
+        let parent_idx = b.model().tab_index(parent.0).expect("parent kept");
+        assert!(b.tabs[parent_idx].session.is_crashed());
     }
 
     #[test]
-    fn renderer_exit_in_split_releases_the_pin_and_restores_its_neighbor() {
+    fn renderer_exit_in_split_shows_sad_tab_on_visible_pin_and_keeps_neighbor() {
         let mut b = Browser::new(None, false, None).unwrap();
         b.open(START_URL.into(), true);
         let host = source(b.current());
@@ -364,12 +450,11 @@ mod tests {
         b.split_with(host.0, id, false);
         let pin = source(b.current());
         b.dispatch_actions(vec![(pin, TabAction::RendererExited)]);
-        assert_eq!(source(b.current()), host);
-        assert!(!b.model().split_active());
-        let index = b.model().tab_index(id).unwrap();
-        assert!(b.tabs[index].session.is_discarded());
-        b.select(id);
-        assert_eq!(b.current().meta.id, id);
-        assert!(b.current().session.generation() > pin.1);
+        assert!(b.model().split_active());
+        let index = b.model().tab_index(id).expect("pin kept");
+        assert!(b.tabs[index].session.is_crashed());
+        assert!(b.tabs[index].session.generation() > pin.1);
+        let host_idx = b.model().tab_index(host.0).expect("host kept");
+        assert!(!b.tabs[host_idx].session.is_crashed());
     }
 }

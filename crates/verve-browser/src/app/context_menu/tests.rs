@@ -83,9 +83,9 @@ fn context_menu_routes_a_link_click_through_the_window_and_respects_cancel(
     browser.read_with(cx, |b, _| {
         let menu = b.page_menu.as_ref().unwrap();
         assert_eq!(menu.params().link_url, "https://example.org/item");
-        assert_eq!(menu.items()[2].action, Action::CopyLink);
+        assert_eq!(menu.items()[3].action, Action::CopyLink);
     });
-    let button = cx.debug_bounds("page-menu-item-2").expect("copy link item");
+    let button = cx.debug_bounds("page-menu-item-3").expect("copy link item");
     cx.simulate_click(button.center(), Modifiers::default());
     browser.read_with(cx, |b, cx| {
         assert!(b.page_menu.is_none());
@@ -202,4 +202,75 @@ fn context_menu_edits_use_the_original_field_and_dom_clipboard_events(cx: &mut T
     });
     cx.run_until_parked();
     browser.read_with(cx, |b, _| assert!(b.page_menu.is_none()));
+}
+
+/// 真实窗口先收到修饰键的变化，再收到按键，页面的修饰键取自前者。
+fn press_paste(cx: &mut VisualTestContext) {
+    let held = cx.update(|_, cx| Modifiers::secondary_key(cx));
+    cx.simulate_modifiers_change(held);
+    cx.simulate_keystrokes("secondary-v");
+    cx.simulate_modifiers_change(Modifiers::default());
+}
+
+/// 网页里的 ⌘V / Ctrl+V：页面先收到按键和粘贴事件，再按剪贴板的格式插入内容。
+#[gpui::test]
+fn the_paste_key_reaches_the_page_with_text_and_pictures(cx: &mut TestAppContext) {
+    let (browser, cx) = open_test_browser(vec!["about:blank".into()], cx);
+    cx.run_until_parked();
+    let session = browser.read_with(cx, |b, _| b.tabs[b.active].session.clone());
+    let eval = |js: &str| session.borrow().eval_blocking(js.to_owned(), WAIT).unwrap();
+    eval(
+        r#"document.body.innerHTML = '<input id="field">';
+        const field = document.getElementById('field');
+        window.heard = [];
+        document.addEventListener('keydown', e => { if (e.key == 'v') heard.push(e.key) });
+        document.addEventListener('paste', e => heard.push([...e.clipboardData.items].map(i => i.type).join('+')));
+        field.focus(); 0"#,
+    );
+    browser.update_in(cx, |b, window, cx| b.focus_active_page(window, cx));
+    cx.write_to_clipboard(ClipboardItem::new_string("粘贴 text".into()));
+    press_paste(cx);
+    wait_for(&browser, cx, |_, _| {
+        eval("field.value + '/' + heard.join(',')") == "粘贴 text/v,text/plain"
+    });
+
+    // 没有输入框时，页面仍能接到粘贴的图片。
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, b"\x89PNG".to_vec());
+    cx.write_to_clipboard(ClipboardItem::new_image(&image));
+    eval("field.blur(); heard.length = 0; 0");
+    press_paste(cx);
+    wait_for(&browser, cx, |_, _| {
+        eval("heard.join(',')") == "v,image/png"
+    });
+
+    // 脚本自己来读得不到内容，用户没有按键。
+    eval(
+        "window.read = ''; navigator.clipboard.readText().then(t => read = t, e => read = e.name); 0",
+    );
+    wait_for(&browser, cx, |_, _| eval("read") == "NotAllowedError");
+}
+
+/// 页面用脚本复制的图片和文字都进剪贴板。
+#[gpui::test]
+fn a_page_copies_more_than_text(cx: &mut TestAppContext) {
+    let (browser, cx) = open_test_browser(vec!["about:blank".into()], cx);
+    cx.run_until_parked();
+    let session = browser.read_with(cx, |b, _| b.tabs[b.active].session.clone());
+    browser.update_in(cx, |b, window, cx| b.focus_active_page(window, cx));
+    session
+        .borrow()
+        .eval_blocking(
+            r#"navigator.clipboard.write([new ClipboardItem({
+                'text/plain': new Blob(['caption'], { type: 'text/plain' }),
+                'image/png': new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+            })]); 0"#
+                .to_owned(),
+            WAIT,
+        )
+        .expect("the script runs");
+    wait_for(&browser, cx, |_, cx| {
+        let held = verve_webview::clipboard::read(cx);
+        held.text.as_deref() == Some("caption")
+            && held.image_png.as_deref() == Some(b"\x89PNG".as_slice())
+    });
 }

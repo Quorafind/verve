@@ -13,7 +13,9 @@ Verve loads pages, runs JavaScript, lays out text and images, and composites the
 
 ## Quick start
 
-Download the `verve-browser-v…` archive for Windows, macOS, or Linux from [browser releases](https://github.com/Quorafind/verve/releases?q=browser-v). Choose x64 or arm64, extract it, then open `verve-browser.exe` on Windows or run `./verve-browser` on macOS or Linux.
+Download the `verve-browser-v…` archive for Windows, macOS, or Linux from [browser releases](https://github.com/Quorafind/verve/releases?q=browser-v). Choose x64 or arm64, extract it, then open `verve-browser.exe` on Windows, **Verve Browser** on macOS or run `./verve-browser` on Linux. The macOS archives up to 0.2.2 contain `./verve-browser` instead of an app.
+
+If macOS says it could not verify the app, close the message, open **System Settings → Privacy & Security** and choose **Open Anyway**. The macOS build is not notarized yet.
 
 With `verve-browser` on your PATH, open a site or capture the built-in start page offline.
 

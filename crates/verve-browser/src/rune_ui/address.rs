@@ -1,9 +1,16 @@
-use rune::{Color, El, el, row};
-use verve_browser::address_bar::{AddressContent, AddressStyle as Style};
+use rune::{Color, El, row};
+use verve_browser::address_bar::AddressStyle as Style;
+use verve_browser::shell::commands::Action;
 use verve_browser::shell::components::Component;
 use verve_browser::shell::theme::BrowserTheme as Theme;
+use verve_browser::zoom::Step;
 
-use super::{browser::Browser, icons::icon, view::label};
+use super::{
+    browser::Browser,
+    icons::icon,
+    line::{self, Line, Look},
+    view::label,
+};
 
 pub(super) fn address(s: &Browser, t: Theme) -> El {
     let style = Style::new(s.current().session.url(), s.editing, t);
@@ -21,64 +28,59 @@ pub(super) fn address(s: &Browser, t: Theme) -> El {
         .radius(Style::RADIUS)
         .fill(Color::srgb(style.background))
         .border(1., Color::srgb(style.border))
-        .on_press(Browser::focus_address)
         .on_secondary_press(|s: &mut Browser, p, _| {
             s.open_layout_menu(Some(Component::Address), (p.x, p.y));
         })
+        .a11y_value(s.address.preview().unwrap_or_default().to_owned())
         .child(icon(
             style.icon,
             Style::ICON_SIZE,
             Color::srgb(style.icon_color),
         ));
 
-    let mut content = row().min_w(0.).shrink().center_y();
-    let caret = el()
-        .size(Style::CARET_WIDTH, Style::CARET_HEIGHT)
-        .ime_cursor();
-    let text = |value: &str, color| label(value, Style::TEXT_SIZE, 400., color);
-    match s.address.content(s.editing, &s.preedit) {
-        AddressContent::Placeholder => {
-            if s.editing {
-                content = content.child(caret.fill(Color::srgb(t.accent))).gap(2.);
-            }
-            content = content.child(text(Style::PLACEHOLDER, t.muted));
+    let content = if s.editing {
+        let look = Look {
+            size: Style::TEXT_SIZE,
+            height: Style::CARET_HEIGHT,
+            text: t.text,
+            muted: t.muted,
+            accent: t.accent,
+            focused: true,
+        };
+        let field = line::field(s.address.line(), Line::Address, &look, Style::PLACEHOLDER);
+        if s.address.completion().is_empty() {
+            field
+        } else {
+            field.child(
+                label(s.address.completion(), Style::TEXT_SIZE, 400., t.page)
+                    .key("address-completion")
+                    .fill(Color::srgb(t.accent)),
+            )
         }
-        AddressContent::Text(value) => content = content.child(text(value, t.text)),
-        AddressContent::Selected(value) => {
-            content = content
-                .child(
-                    text(value, t.page)
-                        .px(2.)
-                        .radius(3.)
-                        .fill(Color::srgb(t.accent)),
-                )
-                .child(caret);
-        }
-        AddressContent::Editing {
-            before,
-            preedit,
-            after,
-        } => {
-            if !before.is_empty() {
-                content = content.child(text(before, t.text).truncate_head());
-            }
-            if !preedit.is_empty() {
-                content = content.child(text(preedit, t.accent).truncate_head());
-            }
-            content = content.child(caret.fill(Color::srgb(t.accent)));
-            if preedit.is_empty() && !s.address.completion().is_empty() {
-                content = content.child(
-                    text(s.address.completion(), t.page)
-                        .key("address-completion")
-                        .fill(Color::srgb(t.accent)),
-                );
-            }
-            if !after.is_empty() {
-                content = content.child(text(after, t.text));
-            }
-        }
-    }
+    } else {
+        let (text, color) = match s.address.preview() {
+            Some(text) => (text, t.text),
+            None => (Style::PLACEHOLDER, t.muted),
+        };
+        label(text, Style::TEXT_SIZE, 400., color)
+            .min_w(0.)
+            .shrink()
+    };
     let mut field = field.child(content);
+    let zoom = s.current().session.zoom();
+    if !s.editing && zoom != 100 {
+        let badge = row()
+            .key("page-zoom")
+            .label("Reset page zoom")
+            .px(6.)
+            .radius(6.)
+            .on_press(|b: &mut Browser| b.command(Action::Zoom(Step::Reset)));
+        field = field.child(badge.child(label(format!("{zoom}%"), 11., 400., t.muted)));
+    }
+    // 编辑时的点击用于移动光标。
+    if !s.editing {
+        field = field.on_press(Browser::focus_address);
+    }
     if !s.editing
         && !s.workspace.reduce_motion
         && s.current().session.is_loading()

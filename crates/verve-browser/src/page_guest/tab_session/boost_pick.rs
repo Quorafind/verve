@@ -1,6 +1,6 @@
 //! 拾取只在释放时请求一次，不随帧同步整棵 DOM。
 use super::{Job, Renderer, Reply, TabSession, WebPageGuest};
-use crate::boosts::{PickPath, origin, pick_element, pick_path};
+use crate::boosts::{Picked, origin, pick_element, picked};
 use verve_dom::NodeId;
 
 impl TabSession {
@@ -10,7 +10,7 @@ impl TabSession {
         site: &str,
         node: NodeId,
         point: [f32; 2],
-    ) -> Result<Option<async_channel::Receiver<Option<PickPath>>>, ()> {
+    ) -> Result<Option<async_channel::Receiver<Option<Picked>>>, ()> {
         let renderer = self.renderer.as_ref().ok_or(())?;
         if matches!(renderer, Renderer::Local(_)) {
             return Ok(None);
@@ -24,11 +24,11 @@ impl TabSession {
                 point,
             },
             move |reply| {
-                let path = match reply {
-                    Reply::PickBoost(path) => path,
+                let picked = match reply {
+                    Reply::PickBoost(picked) => picked,
                     _ => None,
                 };
-                if tx.try_send(path).is_ok() {
+                if tx.try_send(picked).is_ok() {
                     wake();
                 }
             },
@@ -43,7 +43,7 @@ impl WebPageGuest {
         site: &str,
         node: NodeId,
         [x, y]: [f32; 2],
-    ) -> Option<PickPath> {
+    ) -> Option<Picked> {
         if self.lifecycle.frozen || self.document.is_hidden() || !x.is_finite() || !y.is_finite() {
             return None;
         }
@@ -54,10 +54,12 @@ impl WebPageGuest {
             return None;
         }
         let hit = self.document.hit_test(x, y)?;
+        // 计算样式会先吸收未处理的改动，须在借用文档之前取得。
+        let styles = self.document.computed();
         let dom = self.document.dom();
         if pick_element(&dom, hit) != Some(node) || !dom.is_connected(node) {
             return None;
         }
-        pick_path(&dom, node).map(|(path, _)| path)
+        picked(&dom, node, |id, name| styles.get(id, name))
     }
 }

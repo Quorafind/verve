@@ -6,6 +6,7 @@ pub mod components;
 pub(crate) mod corners;
 pub mod icons;
 pub mod keys;
+pub mod line_input;
 pub mod palette;
 mod surface;
 pub use crate::url_bar::start_page;

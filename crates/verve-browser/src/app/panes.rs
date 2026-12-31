@@ -108,6 +108,7 @@ impl BrowserWindow {
         let peek = PeekLayout::new(window_size(window));
         let (w, h) = peek.card;
         let header = self.peek_header(w, theme, cx);
+        let find = self.render_find(self.active, peek.viewport.0, theme, cx);
         Some(
             div()
                 .absolute()
@@ -156,6 +157,7 @@ impl BrowserWindow {
                                 .flex_col()
                                 .overflow_hidden()
                                 .child(self.pane_surface(self.active, peek.viewport.0, theme, cx))
+                                .children(find)
                                 .child(corner_mask(PEEK_CONTENT_RADIUS, theme.toolbar, None, true)),
                         )
                         .when_some(status, |d, pill| d.child(render_status_pill(&pill, theme))),
@@ -318,33 +320,34 @@ impl BrowserWindow {
             return;
         }
         match action {
+            TabAction::Zoom(step) => self.zoom_page(index, step, cx),
             TabAction::CommandBar if self.little.is_some() => self.focus_address_bar(window, cx),
             TabAction::CommandBar if !self.interaction_blocked() => self.command_bar(window, cx),
-            TabAction::OpenTab { url, .. } | TabAction::Peek { url } if self.little.is_some() => {
+            // 另开的紧凑窗口只接受地址，提交的内容在原窗口打开。
+            TabAction::OpenTab { url, opening }
+                if self.little.is_some() && opening.body.is_some() =>
+            {
+                self.navigate(Navigation::Link(&url, &opening), window, cx);
+            }
+            TabAction::OpenTab { url, .. } | TabAction::Peek { url, .. }
+                if self.little.is_some() =>
+            {
                 self.open_little(url, window, cx);
             }
-            TabAction::OpenTab {
-                url,
-                user_activated,
-            } => {
-                self.open_tab_with_activation(
-                    url,
-                    !self.interaction_blocked(),
-                    user_activated,
-                    window,
-                    cx,
-                );
+            TabAction::OpenTab { url, opening } => {
+                let activate = !self.interaction_blocked();
+                self.open_tab_from(url, activate, opening, window, cx);
             }
-            TabAction::Peek { url } if !self.interaction_blocked() => {
+            TabAction::Peek { url, opening } if !self.interaction_blocked() => {
                 self.exit_active_fullscreen(window, cx);
                 if self.peek_parent().is_some() {
-                    self.navigate(Navigation::Link(&url), window, cx);
+                    self.navigate(Navigation::Link(&url, &opening), window, cx);
                 } else {
                     if index != self.active {
                         self.activate(index, window, cx);
                     }
                     let peek = self.fresh_tab(url, Tier::Peek { parent: source });
-                    let i = self.push_tab(peek, true, true, false, window, cx);
+                    let i = self.push_tab(peek, true, opening, false, window, cx);
                     self.activate(i, window, cx);
                 }
             }
@@ -472,6 +475,7 @@ impl BrowserWindow {
             } else {
                 self.pane_surface(index, width, theme, cx)
             });
+            pane = pane.children(self.render_find(index, width, theme, cx));
             if split && self.tab_scope().base_id() == Some(id) {
                 pane = pane.child(
                     div()

@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use verve::browser_net::RequestSource;
 use verve::isolate::{Guest, InterruptHandle, Outbox};
 use verve::native;
 use verve::{Level, ProcessInfo, Runtime, UncaughtBehavior};
@@ -24,7 +25,7 @@ use crate::beat;
 use crate::hub::{Hub, Program};
 use crate::ids::{ContentsId, WindowId};
 use crate::launcher::Target;
-use crate::msg::{AppEvent, FromRenderer, FromShell, PageEvent, ToShell, WindowEvent};
+use crate::msg::{AppEvent, FromRenderer, FromShell, LoadOptions, PageEvent, ToShell, WindowEvent};
 use crate::probe;
 
 /// The browser process: its runtime, the API the app's script calls, and what ends the app.
@@ -220,6 +221,22 @@ impl MainGuest {
     pub(crate) fn devtools_event(&mut self, contents: ContentsId, event: &str) {
         let said = api::devtools::said(self.runtime.context(), contents, event);
         api::define::report(self.runtime.context(), said);
+        self.runtime.run_microtasks();
+    }
+
+    /// A notification `systemPreferences` listener `id` waits for.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn notified(&mut self, id: u32, heard: &crate::os::notify::Heard) {
+        self.idle.note_activity();
+        api::system_preferences::mac::heard(self.runtime.context(), id, heard);
+        self.runtime.run_microtasks();
+    }
+
+    /// The machine sleeps, wakes, locks or changes its power: `event` of `powerMonitor`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn power_changed(&mut self, event: &str, state: Option<&str>) {
+        self.idle.note_activity();
+        api::power::emit(self.runtime.context(), event, state);
         self.runtime.run_microtasks();
     }
 
@@ -429,6 +446,7 @@ fn session_family(context: &mut boa_engine::Context, contents: ContentsId, event
 fn page_family(context: &mut boa_engine::Context, contents: ContentsId, event: FromRenderer) {
     match event {
         FromRenderer::Dom(request) => page_request(context, contents, request),
+        FromRenderer::Goes(request, source) => page_goes(context, contents, request, source),
         FromRenderer::Lifecycle(event) => page_events::page_event(context, contents, event),
         FromRenderer::KeyUnhandled(key) => input_events::key_unhandled(context, contents, key),
         FromRenderer::BeforeUnloadReply { call, proceed } => {
@@ -503,19 +521,6 @@ fn page_request(
         Request::Title(title) => {
             page_events::page_event(context, contents, PageEvent::TitleUpdated(title));
         }
-        // A page that goes to another address (`location.href`, a link, a form) asks the
-        // main process, whose `will-navigate` listeners may refuse.
-        Request::Navigate { url, replace } => {
-            navigation::page_navigates(context, contents, url, replace);
-        }
-        Request::Open {
-            url,
-            name,
-            features,
-        } => window_open::requested(context, contents, (url, name, features)),
-        Request::Download { url, filename } => {
-            api::download_item::from_page(context, contents, url, filename);
-        }
         Request::ChooseFiles(request) => api::dialog::page_files(context, contents, &request),
         Request::WriteClipboard { text, html, custom } => {
             let hub = &api::shared(context).hub;
@@ -524,6 +529,65 @@ fn page_request(
         Request::ReadClipboard { call } => {
             let hub = &api::shared(context).hub;
             hub.to_shell(ToShell::ReadClipboard { contents, call });
+        }
+        _ => {}
+    }
+}
+
+/// What `contents` asks to go to, open or save, from the page `source` names.
+#[inline(never)]
+fn page_goes(
+    context: &mut boa_engine::Context,
+    contents: ContentsId,
+    request: verve_dom::Request,
+    source: RequestSource,
+) {
+    use verve_dom::Request;
+    let mut options = LoadOptions {
+        source: Some(source),
+        ..Default::default()
+    };
+    match request {
+        // A page that goes to another address (`location.href`, a link, a form) asks the
+        // main process, whose `will-navigate` listeners may refuse.
+        Request::Navigate { url, replace } => {
+            navigation::page_navigates(context, contents, (url, options), replace);
+        }
+        Request::Open {
+            url,
+            name,
+            features,
+        }
+        | Request::OpenLinked {
+            url,
+            name,
+            features,
+            ..
+        } => window_open::requested(context, contents, (url, name, features), options),
+        Request::Submit { url, window, body } => {
+            options.body = Some(body);
+            match window {
+                None => navigation::page_navigates(context, contents, (url, options), false),
+                Some(name) => {
+                    let opened = (url, name, String::new());
+                    window_open::requested(context, contents, opened, options);
+                }
+            }
+        }
+        Request::Download {
+            url,
+            filename,
+            disposition,
+            blob,
+        } => {
+            let answer = blob.map(|(bytes, mime)| api::download::Answer {
+                mime,
+                disposition: disposition.unwrap_or_default(),
+                bytes,
+            });
+            let referrer = options.source.and_then(|source| source.referrer);
+            let request = (url, filename, referrer, answer);
+            api::download_item::from_page(context, contents, request);
         }
         _ => {}
     }

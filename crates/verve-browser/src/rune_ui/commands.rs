@@ -1,15 +1,27 @@
 //! 命令栏、标题栏、侧栏和全局快捷键统一使用同一组操作。
+use verve_browser::page_guest::Opening;
 use verve_browser::protection::Settings as Rules;
 use verve_browser::shell::commands::{Action, Name, Section};
+use verve_browser::shell::journal::CopyKind;
 use verve_browser::shell::navigation::{Navigation, copy_url};
 use verve_browser::url_bar::START_URL;
 use verve_browser::workspace::{Tier, clean_name};
+use verve_browser::zoom::{Step, notice};
 
 use super::browser::Browser;
 
 impl Browser {
     pub(super) fn command(&mut self, action: Action) {
         self.execute(action, "");
+    }
+
+    /// 缩放第 `index` 个标签所在的网站，并让打开同一网站的其他可见标签跟上。
+    pub(super) fn zoom_page(&mut self, index: usize, step: Step) {
+        let stepped = self.tabs[index].session.step_zoom(step);
+        for tab in &mut self.tabs {
+            tab.session.sync_zoom();
+        }
+        self.toast(notice(stepped));
     }
 
     pub(super) fn execute(&mut self, action: Action, text: &str) {
@@ -61,15 +73,19 @@ impl Browser {
             Action::Little => self.open_little(START_URL.into()),
             Action::Boosts => self.open_boosts(),
             Action::Save => self.save_snapshot(),
-            Action::Elements => self.copy_elements(),
+            Action::Elements => self.copy_page(CopyKind::Elements),
             Action::CopyUrl => {
-                self.pending_clipboard = copy_url(self.current().session.url());
+                self.pending_clipboard =
+                    copy_url(self.current().session.url()).map(rune::ClipboardContent::new);
                 self.toast(if self.pending_clipboard.is_some() {
                     "URL copied"
                 } else {
                     "This address can't be copied."
                 });
             }
+            Action::Find => self.open_find(),
+            Action::FindNext(forward) => self.find_next(forward),
+            Action::Zoom(step) => self.zoom_page(self.active, step),
             Action::Settings(section) => self.open_settings(section),
             Action::ShowExperiment(flag) => self.show_experiment(flag),
             Action::ReduceMotion(reduce) => {
@@ -84,6 +100,7 @@ impl Browser {
             Action::Forward => self.navigate(Navigation::Forward),
             Action::Reload => self.navigate(Navigation::ReloadOrStop),
             Action::Keep => self.keep_peek(),
+            Action::Download(action) => self.run_download(action),
         }
     }
 
@@ -138,7 +155,7 @@ impl Browser {
         };
         let index = existing.unwrap_or_else(|| {
             // 原生页没有网页线程，创建后即可按正常标签激活。
-            self.push_tab(section.url().to_owned(), Tier::Today, true);
+            self.push_tab(section.url().to_owned(), Tier::Today, Opening::direct(true));
             self.tabs.len() - 1
         });
         let tab = &mut self.tabs[index];

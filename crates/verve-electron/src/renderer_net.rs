@@ -96,9 +96,16 @@ pub(crate) struct RendererNet {
     /// What the page hears while it waits in a synchronous request; `None` for a page the hub
     /// does not know.
     lane: Option<Arc<Lane>>,
+    /// The page's own user agent, over the session's.
+    agent: RefCell<Option<String>>,
 }
 
 impl RendererNet {
+    /// The requests of the page say `agent` from now on.
+    pub(crate) fn set_user_agent(&self, agent: String) {
+        *self.agent.borrow_mut() = Some(agent);
+    }
+
     pub(crate) fn new(
         session: Arc<Session>,
         outbox: Outbox,
@@ -126,6 +133,7 @@ impl RendererNet {
             asks,
             cors_schemes,
             lane,
+            agent: RefCell::default(),
         })
     }
 
@@ -351,7 +359,8 @@ impl BrowserNet for RendererNet {
     }
 
     fn user_agent(&self) -> Option<String> {
-        self.session.user_agent()
+        let own = self.agent.borrow().clone();
+        own.or_else(|| self.session.user_agent())
     }
 
     fn focus_begin(&self, mark: u64, context: &mut Context) {

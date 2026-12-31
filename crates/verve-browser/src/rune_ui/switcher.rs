@@ -2,65 +2,24 @@
 
 use rune::{Color, El, Key, KeyEvent, Mods, Tx, col, el, row};
 use verve_browser::shell::icons::ChromeIcon as Icon;
-use verve_browser::shell::switcher::{Recency, TabCycle};
-use verve_browser::shell::tabs::{TabInfo, Tabs};
+use verve_browser::shell::tabs::TabInfo;
 use verve_browser::shell::theme::BrowserTheme as Theme;
 use verve_browser::url_bar::InternalPage;
 use verve_browser::workspace::Tier;
 
 use super::{browser::Browser, icons::icon, view::label};
 
-#[derive(Default)]
-pub(super) struct Switcher {
-    recent: Recency,
-    preview: Option<TabCycle>,
-}
-
-impl Switcher {
-    pub(super) fn activated(&mut self, id: u64) {
-        self.preview = None;
-        self.recent.activated(id);
-    }
-
-    pub(super) fn closed(&mut self, id: u64) {
-        self.preview = None;
-        self.recent.closed(id);
-    }
-}
-
 fn held(mods: Mods) -> bool {
     mods.ctrl || mods.logo || mods.cmd
 }
 
-fn candidate<T: TabInfo>(scope: &Tabs<'_, T>, id: u64) -> Option<usize> {
-    let index = scope.tab_index(id)?;
-    (scope.tab_in_scope(index) && !matches!(scope.tabs[index].meta().tier, Tier::Peek { .. }))
-        .then_some(index)
-}
-
-/// 鼠标点击时也重新校验原始选择和候选范围，避免使用渲染时的旧索引。
-fn resolve<T: TabInfo>(
-    cycle: &TabCycle,
-    scope: &Tabs<'_, T>,
-    clicked: Option<u64>,
-) -> Option<usize> {
-    let selected = cycle.resolve(scope)?;
-    let Some(id) = clicked else {
-        return Some(selected);
-    };
-    if !cycle.ids().contains(&id) {
-        return None;
-    }
-    candidate(scope, id)
-}
-
 impl Browser {
     pub(super) fn switcher_open(&self) -> bool {
-        self.switcher.preview.is_some()
+        self.switcher.is_open()
     }
 
     pub(super) fn cancel_switcher(&mut self) {
-        self.switcher.preview = None;
+        self.switcher.cancel();
     }
 
     fn can_switch(&self) -> bool {
@@ -76,10 +35,12 @@ impl Browser {
     }
 
     fn confirm_switcher(&mut self, clicked: Option<u64>) {
-        if let Some(cycle) = self.switcher.preview.take()
-            && self.can_switch()
-            && let Some(index) = resolve(&cycle, &self.model(), clicked)
-        {
+        // 不能切换时也要关闭。
+        let can_switch = self.can_switch();
+        let mut switcher = std::mem::take(&mut self.switcher);
+        let picked = switcher.confirm(&self.model(), clicked);
+        self.switcher = switcher;
+        if let Some(index) = picked.filter(|_| can_switch) {
             self.activate(index);
         }
     }
@@ -115,28 +76,15 @@ impl Browser {
             self.cancel_switcher();
             return false;
         }
-        if !open {
-            self.switcher.preview = self.switcher.recent.begin(&self.model());
-        }
-        if let Some(cycle) = &mut self.switcher.preview {
-            cycle.step(e.mods.shift);
-        }
+        let mut switcher = std::mem::take(&mut self.switcher);
+        switcher.step(&self.model(), e.mods.shift);
+        self.switcher = switcher;
         true
     }
 }
 
-fn visible_rows(cycle: &TabCycle, height: f32) -> std::ops::Range<usize> {
-    let total = cycle.ids().len();
-    let count = (((height - 84.) / 42.).clamp(1., 6.) as usize).min(total);
-    let start = cycle
-        .selected()
-        .saturating_sub(count / 2)
-        .min(total - count);
-    start..start + count
-}
-
 fn entry(s: &Browser, t: Theme, id: u64, selected: bool) -> Option<El> {
-    let tab = &s.tabs[candidate(&s.model(), id)?];
+    let tab = &s.tabs[s.model().tab_index(id)?];
     let symbol = match tab.session.internal_page() {
         Some(InternalPage::Flags) => Icon::Sparkles,
         Some(_) => Icon::Settings,
@@ -184,12 +132,12 @@ fn entry(s: &Browser, t: Theme, id: u64, selected: bool) -> Option<El> {
 }
 
 pub(super) fn overlay(s: &Browser, t: Theme, (w, h): (f32, f32)) -> Option<El> {
-    let cycle = s.switcher.preview.as_ref()?;
+    let cycle = s.switcher.preview()?;
     if !s.can_switch() {
         return None;
     }
-    cycle.resolve(&s.model())?;
-    let rows = visible_rows(cycle, h);
+    cycle.resolve(&s.model(), None)?;
+    let rows = cycle.rows(h);
     let width = (w * 0.91).min(416.);
     let height = 48. + 42. * rows.len() as f32;
     let count = format!("{} / {}", cycle.selected() + 1, cycle.ids().len());
@@ -244,52 +192,6 @@ pub(super) fn overlay(s: &Browser, t: Theme, (w, h): (f32, f32)) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use verve_browser::shell::tabs::TabMeta;
-    use verve_browser::workspace::Workspace;
-
-    #[test]
-    fn switching_keeps_preview_order_and_rechecks_clicked_tab() {
-        let w = Workspace::default();
-        let mut tabs: Vec<_> = (1..=9)
-            .map(|id| TabMeta {
-                id,
-                space: w.active,
-                profile: w.current().profile,
-                tier: Tier::Today,
-                last_seen: id,
-            })
-            .collect();
-        let mut state = Switcher::default();
-        state.activated(3);
-        state.activated(1);
-        let scope = Tabs {
-            workspace: &w,
-            tabs: &tabs,
-            active: 0,
-            fullscreen: false,
-        };
-        let mut cycle = state.recent.begin(&scope).unwrap();
-        cycle.step(false);
-        assert_eq!(resolve(&cycle, &scope, None), Some(2));
-        assert_eq!(visible_rows(&cycle, 800.), 0..6);
-        cycle.step(true);
-        cycle.step(true);
-        assert_eq!(visible_rows(&cycle, 800.), 3..9);
-        assert_eq!(visible_rows(&cycle, 100.), 8..9);
-        assert_eq!(resolve(&cycle, &scope, Some(3)), Some(2));
-        assert_eq!(resolve(&cycle, &scope, Some(10)), None);
-        tabs[2].tier = Tier::Peek { parent: 1 };
-        let scope = Tabs {
-            workspace: &w,
-            tabs: &tabs,
-            active: 0,
-            fullscreen: false,
-        };
-        assert_eq!(resolve(&cycle, &scope, Some(3)), None);
-        state.preview = Some(cycle);
-        state.closed(3);
-        assert!(state.preview.is_none());
-    }
 
     #[test]
     fn only_control_or_platform_keeps_the_preview_open() {

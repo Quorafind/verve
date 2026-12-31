@@ -274,6 +274,18 @@ impl Timeline {
         file.sync_data()
     }
 
+    /// 删除指定 Profile 的访问记录，保留手动快照。文件原地清空，不影响其他进程继续写入。
+    pub fn clear(&self, profile: u64) -> io::Result<()> {
+        let path = self.journal(profile, false)?;
+        let file = match private_file().open(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            file => file?,
+        };
+        file.lock()?;
+        file.set_len(0)?;
+        file.sync_data()
+    }
+
     /// 按标题或 URL 查询指定 Profile，最近的记录排在最前。
     /// `snapshots_only` 选择手动快照索引，关闭时只检索自动访问历史。
     pub fn search(
@@ -327,6 +339,11 @@ impl Timeline {
             cursor -= count as u64;
             // Windows 的文件锁也阻止其他句柄读取。只锁本次读块，不跨 JSON 解析持有锁。
             file.lock_shared()?;
+            // 另一个窗口可能刚清除了历史。
+            if file.metadata()?.len() < end {
+                file.unlock()?;
+                return Ok(HistoryPage::default());
+            }
             file.seek(SeekFrom::Start(cursor))?;
             file.read_exact(&mut block[..count])?;
             file.unlock()?;

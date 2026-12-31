@@ -213,7 +213,7 @@ fn put_item(open: &Open, item: &Clip) -> bool {
             let png = image.to_png(1.0);
             png.is_empty() || put(open, registered("PNG"), &png)
         }
-        Clip::Bookmark(url) => put(
+        Clip::Bookmark { url, .. } => put(
             open,
             registered("UniformResourceLocatorW"),
             &utf16_bytes(url),
@@ -302,9 +302,10 @@ fn bmp_of_dib(dib: &[u8]) -> Option<Vec<u8>> {
     Some(bmp)
 }
 
-pub(super) fn bookmark() -> String {
+pub(super) fn bookmark() -> (String, String) {
     let bytes = Open::new().and_then(|open| data(&open, registered("UniformResourceLocatorW")));
-    bytes.map_or_else(String::new, |bytes| utf16_text(&bytes))
+    let url = bytes.map_or_else(String::new, |bytes| utf16_text(&bytes));
+    (url, String::new())
 }
 
 pub(super) fn buffer(format: &str) -> Vec<u8> {

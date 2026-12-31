@@ -1,0 +1,5 @@
+[
+  { "t": 0.05, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.20, "type": "key", "name": "j", "cmd": true },
+  { "t": 0.40, "type": "move", "key": "palette-row-0", "wait_s": 5 }
+]

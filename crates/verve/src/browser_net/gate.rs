@@ -12,12 +12,17 @@ use super::{
 use crate::native::get;
 use crate::network::fetch::{fetch_failed, plain_error};
 
+/// What undici says of a request redirected more often than it follows.
+pub(crate) const TOO_MANY_REDIRECTS: &str = "redirect count exceeded";
+
 /// What `fetch` keeps of the host's watch over one request: the head it last sent and the
 /// response head it last heard.
 pub(crate) struct Gate {
     pub net: Rc<dyn BrowserNet>,
     pub head: RequestHead,
     pub response: Option<ResponseHead>,
+    /// How the request rejects when it fails.
+    pub style: FailureStyle,
 }
 
 impl Gate {
@@ -88,7 +93,14 @@ pub(crate) fn failure(
 /// The Chromium error a failure stands for, by the Node `code` of the error underneath.
 pub(crate) fn net_error_of(cause: &JsValue, cx: &mut Context) -> NetError {
     let code = get(cause, "code", cx).map(|code| crate::print(&code));
-    NetError::from_node_code(code.as_deref().unwrap_or_default())
+    let error = NetError::from_node_code(code.as_deref().unwrap_or_default());
+    // undici gives this one no code.
+    if error.code == -2
+        && get(cause, "message", cx).is_ok_and(|text| crate::print(&text) == TOO_MANY_REDIRECTS)
+    {
+        return NetError::from_code(-310);
+    }
+    error
 }
 
 /// Shows the host `head` before it is sent; `then` is called, on a later beat, with its decision
@@ -136,4 +148,36 @@ pub(crate) fn ask_response(
         .waiting
         .insert(ticket, Waiting::Response(Box::new(then)));
     net.headers_received(request, response, decider, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_has_chromiums_number_and_name() {
+        for (code, number, name) in [
+            ("ENOTFOUND", -105, "ERR_NAME_NOT_RESOLVED"),
+            ("ECONNREFUSED", -102, "ERR_CONNECTION_REFUSED"),
+            ("ENETUNREACH", -109, "ERR_ADDRESS_UNREACHABLE"),
+            ("CERT_HAS_EXPIRED", -201, "ERR_CERT_DATE_INVALID"),
+            (
+                "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+                -202,
+                "ERR_CERT_AUTHORITY_INVALID",
+            ),
+            (
+                "ERR_TLS_CERT_ALTNAME_INVALID",
+                -200,
+                "ERR_CERT_COMMON_NAME_INVALID",
+            ),
+            ("ERR_BLOCKED_BY_CLIENT", -20, "ERR_BLOCKED_BY_CLIENT"),
+            ("HPE_INVALID_CONSTANT", -370, "ERR_INVALID_HTTP_RESPONSE"),
+            ("EIO", -2, "ERR_FAILED"),
+            ("", -2, "ERR_FAILED"),
+        ] {
+            let error = NetError::from_node_code(code);
+            assert_eq!((error.code, error.short_name()), (number, name), "{code}");
+        }
+    }
 }

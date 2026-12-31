@@ -28,7 +28,7 @@ fn expected(probe: &str) -> Value {
 
 /// The JSON of `js`, a JavaScript expression, in the main process of an app that has
 /// `electron` as a global. A promise is waited for.
-fn ask(app: &App, js: &str) -> Value {
+pub(crate) fn ask(app: &App, js: &str) -> Value {
     let program = format!(
         "globalThis.answer = undefined; Promise.resolve({js}).then(value => {{ globalThis.answer = {{ value: value === undefined ? null : value }}; }}, error => {{ globalThis.answer = {{ threw: [error.name, error.message] }}; }}); 1"
     );
@@ -44,7 +44,7 @@ fn ask(app: &App, js: &str) -> Value {
     }
 }
 
-fn launch() -> App {
+pub(crate) fn launch() -> App {
     let app = App::launch_script(
         "globalThis.electron = require('electron'); globalThis.fs = require('fs');",
         &[],
@@ -57,7 +57,7 @@ fn launch() -> App {
 }
 
 /// `JSON.stringify` of a call that throws, as `[name, message]`.
-const CATCH: &str = "(call) => { try { call(); return 'did not throw'; } catch (e) { return [e.name, e.message]; } }";
+pub(crate) const CATCH: &str = "(call) => { try { call(); return 'did not throw'; } catch (e) { return [e.name, e.message]; } }";
 
 #[test]
 fn a_native_image_answers_what_electron_answers_for_the_same_picture() {
@@ -587,6 +587,11 @@ fn safe_storage_opens_what_electron_39_encrypted_with_the_same_users_dpapi() {
 fn power_blockers_start_and_stop_and_the_monitor_and_preferences_answer_electrons_shapes() {
     let app = launch();
     let want = expected("system");
+    // The names of the colours are each system's own.
+    let color = match cfg!(target_os = "macos") {
+        true => "window-background",
+        false => "window",
+    };
     let got = ask(
         &app,
         &format!(
@@ -596,7 +601,7 @@ fn power_blockers_start_and_stop_and_the_monitor_and_preferences_answer_electron
               return {{ idType: typeof id, started, afterStop: b.isStarted(id), unknownStop: b.stop(9999), second,\
                 badType: c(() => b.start('nope')), idle: m.getSystemIdleState(1e9), idleTime: typeof m.getSystemIdleTime(),\
                 thermal: m.getCurrentThermalState(), battery: typeof m.isOnBatteryPower(), badThreshold: c(() => m.getSystemIdleState()),\
-                accent: /^[0-9A-F]{{8}}$/.test(p.getAccentColor()), window: /^#[0-9A-F]{{8}}$/.test(p.getColor('window')),\
+                accent: /^[0-9A-F]{{8}}$/.test(p.getAccentColor()), window: /^#[0-9A-F]{{8}}$/.test(p.getColor('{color}')),\
                 badColor: c(() => p.getColor('nope')), animation: Object.keys(p.getAnimationSettings()), media: p.getMediaAccessStatus('microphone'),\
                 badMedia: c(() => p.getMediaAccessStatus('nope')), mac: typeof p.getUserDefault }}; }})()"
         ),
@@ -613,12 +618,22 @@ fn power_blockers_start_and_stop_and_the_monitor_and_preferences_answer_electron
         (&true.into(), &false.into(), &false.into(), &1.into())
     );
     assert_eq!(got["badType"], pair(&want["blocker"]["badType"]));
-    assert_eq!(got["idle"], "active");
-    assert_eq!(got["thermal"], want["power"]["thermal"]);
+    if cfg!(target_os = "macos") {
+        // This machine's own: a test may run while the screen is locked or the machine is warm.
+        assert!(matches!(got["idle"].as_str(), Some("active" | "locked")));
+        let known = ["nominal", "fair", "serious", "critical"];
+        assert!(known.iter().any(|state| got["thermal"] == *state));
+    } else {
+        assert_eq!(got["idle"], "active");
+        assert_eq!(got["thermal"], want["power"]["thermal"]);
+    }
     assert_eq!(got["badThreshold"], pair(&want["power"]["badThreshold"]));
     assert_eq!(
         (&got["accent"], &got["window"]),
-        (&cfg!(windows).into(), &true.into())
+        (
+            &cfg!(any(windows, target_os = "macos")).into(),
+            &true.into()
+        )
     );
     assert_eq!(got["badColor"], pair(&want["prefs"]["badColor"]));
     assert_eq!(
@@ -629,9 +644,18 @@ fn power_blockers_start_and_stop_and_the_monitor_and_preferences_answer_electron
             "prefersReducedMotion"
         ])
     );
-    assert_eq!(got["media"], want["prefs"]["media"]);
+    if cfg!(target_os = "macos") {
+        let known = ["not-determined", "granted", "denied", "restricted"];
+        assert!(known.iter().any(|status| got["media"] == *status));
+    } else {
+        assert_eq!(got["media"], want["prefs"]["media"]);
+    }
     assert_eq!(got["badMedia"], pair(&want["prefs"]["badMedia"]));
-    assert_eq!(got["mac"], "undefined");
+    let mac = match cfg!(target_os = "macos") {
+        true => "function",
+        false => "undefined",
+    };
+    assert_eq!(got["mac"], mac);
 }
 
 #[test]

@@ -152,3 +152,23 @@ fn lost_session_does_not_bypass_permission_checks() {
     drop(connect(&worker, &prefs, |_| Ok(())));
     worker.session_for(None).has_permission_handler(false);
 }
+
+#[test]
+fn sandbox_paths_split_readonly_app_assets_from_writable_cache_and_userdata() {
+    let host = host();
+    let base = host.options().app_path.clone();
+    let mut launch = launcher::Start::development(base.clone());
+    launch.resources_path = base.join("resources");
+    host.set_launch(launch);
+    host.set_user_data(base.join("user-data"));
+    let _ = host.code_cache.set(Some(base.join("code-cache")));
+    let session = host.session_for(None);
+    session.set_preloads(vec![base.join("preloads").join("init.cjs")]);
+
+    let start = Start::capture(&host, &WebPreferences::default()).unwrap();
+    let (ro, rw) = start.sandbox_paths();
+    assert!(ro.contains(&base));
+    assert!(ro.contains(&base.join("resources")));
+    assert!(ro.contains(&base.join("preloads")));
+    assert_eq!(rw, vec![base.join("code-cache"), base.join("user-data")]);
+}

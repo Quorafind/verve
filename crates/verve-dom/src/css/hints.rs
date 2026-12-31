@@ -629,7 +629,7 @@ pub(super) fn presentational(
     };
     let takes_from_table = matches!(tag, "td" | "th" | "thead" | "tbody" | "tfoot" | "colgroup");
     // A picture takes its size from its `<source>` too.
-    if node.attrs().is_empty() && !takes_from_table && tag != "img" {
+    if node.attrs().is_empty() && !takes_from_table && !matches!(tag, "img" | "html") {
         return Vec::new();
     }
     let mut hints = Hints {
@@ -644,6 +644,11 @@ pub(super) fn presentational(
         "td" | "th" => hints.declare_table_part(true),
         "tr" | "thead" | "tbody" | "tfoot" => hints.declare_table_part(false),
         "col" | "colgroup" => hints.declare_length("width", &["width"]),
+        "html" => {
+            if let Some(scheme) = dom.page_scheme(id) {
+                hints.declare("color-scheme", scheme);
+            }
+        }
         "body" => hints.declare_body(),
         "hr" => hints.declare_rule(),
         "font" => hints.declare_font(),

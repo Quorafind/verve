@@ -243,7 +243,7 @@ fn page_client(context: &Context, what: &'static str) -> Option<verve::browser_n
         origin: state.document_origin(doc),
         what,
         preflight: false,
-        referrer: state.document_url(state.origin_document(doc)).to_string(),
+        referrer: state.page_referrer(doc),
     })
 }
 

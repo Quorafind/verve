@@ -4,7 +4,9 @@ use gpui::{Context, Stateful, Window, div, px, rgb};
 
 use super::{BrowserWindow, Component, Config, Desktop, Dock, Edit, FRAME_PAD, Resolved, region};
 use crate::shell::layout::{TOP_FRAME_HEIGHT, TitlebarStyle as Bar};
-use crate::ui::chrome::{NavButtons, TopFrameProps, render_top_frame, sidebar_toggle_button};
+use crate::ui::chrome::{
+    NavButtons, TopFrameProps, render_top_frame, sidebar_toggle_button, traffic_light_inset,
+};
 use crate::ui::components::{LayoutHost, handle, hint, panel};
 
 struct Title {
@@ -30,7 +32,7 @@ impl Title {
         let has_header =
             |dock| visible(Component::Navigation) && config.dock(Component::Navigation) == dock;
         let controls = if cfg!(target_os = "macos") {
-            66.
+            traffic_light_inset(window)
         } else {
             3. * 38. + 2. * 2.
         };

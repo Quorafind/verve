@@ -2,14 +2,18 @@
 
 use rune::{Color, Cx, El, PointerButton, ScrollSpec, TextStyle, col, el, row, text};
 use verve_browser::shell::components::Dock;
+#[cfg(feature = "devtools")]
+use verve_browser::shell::console::ConsoleDock;
 use verve_browser::shell::icons::ChromeIcon as Icon;
-use verve_browser::shell::layout::{FRAME_PAD, FRAME_RADIUS, TitlebarStyle as Bar, truncate_title};
+use verve_browser::shell::layout::{
+    FRAME_PAD, FRAME_RADIUS, TitlebarStyle as Bar, WindowLayout, truncate_title,
+};
 use verve_browser::shell::navigation::StatusPill;
 use verve_browser::shell::theme::BrowserTheme as Theme;
 
 use super::{
-    boosts, browser::Browser, customize, icons::icon, journal, little, menu, panes, prompt, select,
-    settings, sidebar, sidebar_layout, switcher, titlebar,
+    boosts, browser::Browser, customize, dialogs, find, icons::icon, journal, little, menu, panes,
+    prompt, select, settings, sidebar, sidebar_layout, switcher, titlebar,
 };
 
 pub(super) fn status_pill(s: &Browser, t: Theme, container: (f32, f32)) -> Option<El> {
@@ -89,6 +93,7 @@ pub(super) fn button(
 }
 
 pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>) -> El {
+    s.follow_appearance(cx.system_dark());
     // CPU 快速启动、设备切换都会使 Rune 重新求值。下一次 poll 重建可见页面。
     let gpu = !s.cpu_only && cx.renderer_kind().is_gpu();
     if s.gpu.replace(gpu) != gpu {
@@ -96,9 +101,9 @@ pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>) -> El {
     }
     let t = match &s.sidebar_menu {
         Some(menu) if menu.kind == verve_browser::shell::sidebar::MenuKind::Theme => {
-            Theme::for_glass(menu.color, menu.glass, s.dark)
+            Theme::for_glass(menu.color, menu.glass, s.dark.get())
         }
-        _ => Theme::for_space(s.workspace.current(), s.dark),
+        _ => Theme::for_space(s.workspace.current(), s.dark.get()),
     };
     let size = cx.window_size();
     let mut root = if s.fullscreen {
@@ -128,6 +133,7 @@ pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>) -> El {
         select::overlay(s, t),
         menu::overlay(s, t, size),
         customize::overlay(s, t, cx),
+        dialogs::overlay(s, t, size),
     ]
     .into_iter()
     .flatten()
@@ -213,20 +219,14 @@ fn desktop(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
             .child(sidebar_layout::grip(t, Dock::Left));
     }
     let (w, h) = layout.content_size(cx.window_size());
-    let (width, height) = (w + 2., h + 2.);
-    let frame = col()
-        .key("page-frame")
-        .size(width, height)
-        .padding(1.)
-        .radius(FRAME_RADIUS)
-        .border(1., Color::srgb(t.border))
-        .fill(Color::srgb(t.page))
-        .shadow(2., 6., Color::BLACK.alpha(0.07))
-        .child(panes::pages(s, t, cx.window_size(), (w, h), cx.env().scale));
+    let card_w = w + 2. + layout.tools_left + layout.tools_right;
+    let card_h = h + 2. + layout.tools_top + layout.tools_height;
+    let pages = panes::pages(s, t, cx.window_size(), (w, h), cx.env().scale);
+    let main_card = page_card(s, t, layout, (w, h), (card_w, card_h), pages);
     // 系统按钮占用的空间只需留一次，侧栏若覆盖了整段按钮区，中间的顶栏不再重复留白。
     let leading = (insets.leading - layout.sidebar.unwrap_or_default()).max(0.);
     let trailing = (insets.trailing - layout.right_sidebar.unwrap_or_default()).max(0.);
-    let (title, address) = titlebar::top(s, t, width, leading, trailing, &components);
+    let (title, address) = titlebar::top(s, t, card_w, leading, trailing, &components);
     let mut content = col()
         .key("browser-content")
         .h_full()
@@ -244,21 +244,15 @@ fn desktop(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
     if layout.top_extra > 0. {
         let mut top = col()
             .key("top-components")
-            .w(width)
+            .w(card_w)
             .h(layout.top_extra)
             .scroll(ScrollSpec::default());
         for component in components.top {
-            top = top.child(panels.top_row(component, width));
+            top = top.child(panels.top_row(component, card_w));
         }
         content = content.child(top);
     }
-    content = content.child(frame);
-    #[cfg(feature = "devtools")]
-    let content = if let Some(panel) = super::console::panel(s) {
-        content.child(panel)
-    } else {
-        content
-    };
+    content = content.child(main_card);
     root = root.child(content);
     if let Some(right) = layout.right_sidebar {
         root = root
@@ -266,6 +260,91 @@ fn desktop(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
             .child(panels.side(Dock::Right, right, insets.trailing));
     }
     root.children(address)
+}
+
+fn page_card(
+    s: &Browser,
+    t: Theme,
+    layout: WindowLayout,
+    (page_w, page_h): (f32, f32),
+    (card_w, card_h): (f32, f32),
+    pages: El,
+) -> El {
+    #[cfg(feature = "devtools")]
+    if let Some((dock, panel)) = super::console::panel(s, layout, card_w, card_h) {
+        let frame = docked_page_frame(t, page_w, page_h, dock, pages);
+        let stack = match dock {
+            ConsoleDock::Bottom => col().child(frame).child(panel),
+            ConsoleDock::Top => col().child(panel).child(frame),
+            ConsoleDock::Right => row().child(frame).child(panel),
+            ConsoleDock::Left => row().child(panel).child(frame),
+        };
+        return stack
+            .key("page-console-stack")
+            .size(card_w, card_h)
+            .radius(FRAME_RADIUS)
+            .shadow(2., 6., Color::BLACK.alpha(0.07));
+    }
+    #[cfg(not(feature = "devtools"))]
+    let _ = (s, layout, card_w, card_h);
+    col()
+        .key("page-frame")
+        .size(page_w + 2., page_h + 2.)
+        .padding(1.)
+        .radius(FRAME_RADIUS)
+        .border(1., Color::srgb(t.border))
+        .fill(Color::srgb(t.page))
+        .shadow(2., 6., Color::BLACK.alpha(0.07))
+        .child(pages)
+}
+
+#[cfg(feature = "devtools")]
+fn docked_page_frame(t: Theme, page_w: f32, page_h: f32, dock: ConsoleDock, pages: El) -> El {
+    let border = Color::srgb(t.border);
+    let fill = Color::srgb(t.page);
+    let r = FRAME_RADIUS;
+    match dock {
+        ConsoleDock::Bottom => col()
+            .key("page-frame")
+            .size(page_w + 2., page_h + 1.)
+            .pt(1.)
+            .pl(1.)
+            .pr(1.)
+            .corners([r, r, 0., 0.])
+            .border_sides([1., 1., 0., 1.], border)
+            .fill(fill)
+            .child(pages),
+        ConsoleDock::Top => col()
+            .key("page-frame")
+            .size(page_w + 2., page_h + 1.)
+            .pb(1.)
+            .pl(1.)
+            .pr(1.)
+            .corners([0., 0., r, r])
+            .border_sides([0., 1., 1., 1.], border)
+            .fill(fill)
+            .child(pages),
+        ConsoleDock::Right => col()
+            .key("page-frame")
+            .size(page_w + 1., page_h + 2.)
+            .pt(1.)
+            .pb(1.)
+            .pl(1.)
+            .corners([r, 0., 0., r])
+            .border_sides([1., 0., 1., 1.], border)
+            .fill(fill)
+            .child(pages),
+        ConsoleDock::Left => col()
+            .key("page-frame")
+            .size(page_w + 1., page_h + 2.)
+            .pt(1.)
+            .pb(1.)
+            .pr(1.)
+            .corners([0., r, r, 0.])
+            .border_sides([1., 1., 1., 0.], border)
+            .fill(fill)
+            .child(pages),
+    }
 }
 
 pub(super) fn page(s: &Browser, index: usize, t: Theme, radius: f32) -> El {
@@ -327,9 +406,12 @@ pub(super) fn page(s: &Browser, index: usize, t: Theme, radius: f32) -> El {
     if let Some(picker) = boosts::picker(s, t) {
         frame = frame.child(picker);
     }
+    if let Some(bar) = find::bar(s, t, tab.viewport.0) {
+        frame = frame.child(bar);
+    }
     if !s.editing
         && s.window_active
-        && !s.console_focused()
+        && !s.text_focused()
         && !s.basic_interaction_blocked()
         && !s.switcher_open()
         && let Some(rect) = tab.surface.ime_rect

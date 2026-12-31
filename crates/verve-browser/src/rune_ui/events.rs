@@ -5,31 +5,29 @@ use verve_browser::address_bar::AddressKeyOutcome;
 use verve_browser::page_guest::MenuEdit;
 use verve_browser::shell::commands::{Action, BrowserShortcut, Mode};
 use verve_browser::shell::components::{Component, Dock};
+use verve_browser::shell::default_browser::DefaultBrowser;
 use verve_browser::shell::keys::TextClipboard;
+use verve_browser::shell::line::LineUpdate;
 use verve_browser::shell::navigation::Navigation;
 use verve_browser::shell::panes::Swipe;
 use verve_browser::shell::surface::SoftwareSurface;
 use verve_dom::NodeId;
-use verve_page::{CompositionEvent, ContextMenuParams, PageInput};
+use verve_page::{ContextMenuParams, PageInput};
 
-use super::{browser::Browser, input};
+use super::{browser::Browser, clipboard, input, line};
 
 pub(super) struct Clipboard<'a>(pub(super) &'a mut Tx);
 
 #[derive(PartialEq)]
 enum PastePosition {
-    Address(String, usize, bool),
+    Address(verve_dom::Draft),
     Field(NodeId, verve_dom::Draft),
     Editable(NodeId, u64),
 }
 
 impl PastePosition {
     fn address(editor: &verve_browser::address_bar::UrlEditor) -> Self {
-        Self::Address(
-            editor.text().to_owned(),
-            editor.caret(),
-            editor.is_selected_all(),
-        )
+        Self::Address(editor.line().draft().clone())
     }
 }
 
@@ -45,10 +43,10 @@ mod tests {
         let mut editor = UrlEditor::new("https://example.org");
         editor.focus_select_all("https://example.org");
         let selected = PastePosition::address(&editor);
-        editor.end();
+        editor.edit().select_at(usize::MAX, false, 1);
         let end = PastePosition::address(&editor);
         assert!(selected != end);
-        editor.move_left();
+        editor.edit().select_at(3, false, 1);
         assert!(end != PastePosition::address(&editor));
     }
 
@@ -87,10 +85,12 @@ mod tests {
         rt.frame(0.);
         assert_eq!(rt.state.address.text(), "https://例子.test/");
         assert!(rt.take_clipboard_read_requests().is_empty());
-        rt.update(|b, _| b.preedit = "输".into());
+        rt.update(|b, _| {
+            let _ = b.address.edit().mark_utf16(None, "输", None);
+        });
         rt.paste("ignored");
         rt.frame(0.);
-        assert_eq!(rt.state.address.text(), "https://例子.test/");
+        assert_eq!(rt.state.address.text(), "https://例子.test/输");
         rt.update(|b, _| b.focus_page());
         rt.paste("ignored");
         rt.frame(0.);
@@ -128,7 +128,7 @@ mod tests {
                 },
                 tx
             ));
-            b.address.home();
+            b.address.edit().select_at(0, false, 1);
         });
         let reads = rt.take_clipboard_read_requests();
         assert_eq!(reads.len(), 1);
@@ -272,6 +272,9 @@ impl Browser {
         if self.switcher_key(e, tx, true) {
             return true;
         }
+        if self.page_dialog.is_open() {
+            return self.dialog_key(e, tx);
+        }
         if self.boosts_open() {
             return self.boost_key(e, tx);
         }
@@ -311,7 +314,17 @@ impl Browser {
             self.sync_focus();
             return true;
         }
-        if key.paste_shortcut() && (self.editing || key.accel()) {
+        if let Some(handled) = self.find_key(key, desk, tx) {
+            return handled;
+        }
+        if self.editing && self.address.line().is_composing() {
+            if key.key == "escape" {
+                let _ = self.address.edit().cancel_composition();
+            }
+            return true;
+        }
+        // 网页里的粘贴键照常交给页面：它先收到按键，可以取消，再来读剪贴板。
+        if self.editing && key.paste_shortcut() {
             self.paste(tx, None);
             return true;
         }
@@ -325,7 +338,7 @@ impl Browser {
             return true;
         }
         if self.editing {
-            match self.address.handle_key(key, &mut Clipboard(tx)) {
+            match self.address.handle_typed_key(key, &mut Clipboard(tx)) {
                 AddressKeyOutcome::Submit(value) => self.navigate(Navigation::Address(&value)),
                 AddressKeyOutcome::Cancel => self.focus_page(),
                 AddressKeyOutcome::Handled => {}
@@ -339,7 +352,7 @@ impl Browser {
         self.page_key(e, tx, true)
     }
 
-    fn shortcut(&mut self, shortcut: BrowserShortcut, tx: &mut Tx) -> bool {
+    pub(super) fn shortcut(&mut self, shortcut: BrowserShortcut, tx: &mut Tx) -> bool {
         use BrowserShortcut::*;
         match shortcut {
             FocusAddress | KeepAndFocusAddress => {
@@ -381,7 +394,11 @@ impl Browser {
         if self.switcher_key(e, tx, false) {
             return true;
         }
-        if self.boosts_open() {
+        if self.page_dialog.is_open() {
+            self.keys.clear();
+            return true;
+        }
+        if self.boosts_open() || self.find.is_typing() {
             return false;
         }
         if !self.window_active
@@ -398,21 +415,19 @@ impl Browser {
     fn page_key(&mut self, e: &KeyEvent, tx: &Tx, down: bool) -> bool {
         if let Some(input) = input::page_key(e, tx, down) {
             let session = &self.tabs[self.active].session;
-            return self
-                .keys
-                .send((session.id(), session.generation()), input, |event| {
-                    session.send_input(event) != 0
-                });
+            return self.keys.send(session.keyboard_target(), input, |event| {
+                session.dispatch_input(event).is_some()
+            });
         }
         false
     }
 
     fn accepts_paste(&self) -> bool {
         self.window_active
-            && !self.console_focused()
+            && !self.text_focused()
             && !self.basic_interaction_blocked()
             && !self.switcher_open()
-            && self.preedit.is_empty()
+            && !(self.editing && self.address.line().is_composing())
     }
 
     /// Rune 原生粘贴已带文本，不能再次请求系统剪贴板。
@@ -453,7 +468,7 @@ impl Browser {
             return;
         };
         tx.read_clipboard(move |s: &mut Self, content, _| {
-            if content.text().is_empty() || s.paste_target().as_ref() != Some(&target) {
+            if content.is_empty() || s.paste_target().as_ref() != Some(&target) {
                 return;
             }
             match target.3 {
@@ -468,9 +483,10 @@ impl Browser {
                             ..Default::default()
                         })
                     });
-                    s.current()
-                        .session
-                        .edit_from_menu(params, MenuEdit::Paste(content.text().to_owned()));
+                    s.current().session.edit_from_menu(
+                        params,
+                        MenuEdit::Paste(Box::new(clipboard::data(content))),
+                    );
                 }
             }
         });
@@ -480,11 +496,17 @@ impl Browser {
         if !self.window_active || self.layout_open() {
             return false;
         }
+        if self.page_dialog.is_open() {
+            return self.dialog_ime(e);
+        }
         if self.boosts_open() {
             return self.boost_ime(e);
         }
         if self.prompt_open() {
             return self.prompt_ime(e, tx);
+        }
+        if self.find.is_typing() {
+            return self.find_ime(e);
         }
         #[cfg(feature = "devtools")]
         if self.console_focused() {
@@ -496,28 +518,27 @@ impl Browser {
         {
             return false;
         }
+        if self.editing {
+            let update = line::compose(self.address.edit(), e);
+            if update == LineUpdate::Changed {
+                self.address.complete_typed_text();
+            }
+            return update != LineUpdate::Handled;
+        }
         let Some(event) = input::ime(e) else {
             return false;
         };
-        if self.editing {
-            match event {
-                CompositionEvent::Update { text, .. } => self.preedit = text,
-                CompositionEvent::Commit(text) => {
-                    self.preedit.clear();
-                    self.address.type_text(&text);
-                }
-                CompositionEvent::Cancel => self.preedit.clear(),
-            }
-        } else {
-            self.current()
-                .session
-                .send_input(PageInput::Composition(event));
-        }
+        self.current()
+            .session
+            .send_input(PageInput::Composition(event));
         true
     }
 
     pub fn focus(&mut self, active: bool, _: &mut Tx) {
         self.window_active = active;
+        if active {
+            DefaultBrowser::refresh();
+        }
         if !active {
             #[cfg(feature = "devtools")]
             self.blur_console();
@@ -528,7 +549,11 @@ impl Browser {
             self.layout_editor.dismiss_menu();
             self.layout_ui = Default::default();
             self.dismiss_popups();
-            self.preedit.clear();
+            if self.address.line().is_composing() {
+                let _ = self.address.edit().cancel_composition();
+            }
+            self.cancel_find_composition();
+            self.cancel_dialog_composition();
             self.cancel_pointer();
         }
         self.sync_focus();
@@ -565,7 +590,7 @@ impl Browser {
             if index != self.active {
                 self.activate(index);
             }
-            if self.editing || self.console_focused() {
+            if self.editing || self.text_focused() {
                 self.focus_page();
             }
             match tx.button() {
@@ -644,8 +669,10 @@ impl Browser {
         }
         let tab = &mut self.tabs[i];
         let input = tab.mouse.wheel(event, |x, y| hit(&tab.surface, x, y));
-        let serial = tab.session.send_input(input);
+        let Some(serial) = tab.session.dispatch_input(input) else {
+            return false;
+        };
         tab.frames.wait_for_input(serial);
-        serial != 0
+        true
     }
 }

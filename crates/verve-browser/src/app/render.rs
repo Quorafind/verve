@@ -1,27 +1,57 @@
 mod docks;
 pub(super) mod glass;
 
-use gpui::prelude::*;
-use gpui::{Context, KeyDownEvent, Window, div, px, rgb};
 #[cfg(target_os = "linux")]
-use gpui::{MouseButton, ResizeEdge};
+use gpui::ResizeEdge;
+use gpui::prelude::*;
+use gpui::{Context, KeyDownEvent, MouseButton, Window, div, px, rgb};
 
 use super::BrowserWindow;
+use super::commands::Action;
+use crate::appearance::Appearance;
 use crate::ui::address_bar::render as render_address_bar;
 use crate::ui::chrome::{NavButtons, nav_button, render_canvas_frame};
 use crate::ui::components::overlay;
 use crate::ui::icons::ChromeIcon;
 use crate::ui::theme::BrowserTheme;
 use crate::url_bar::START_URL;
+use crate::zoom::Step;
 
 use crate::shell::navigation::ActiveTabSnapshot;
 
+pub(super) fn prefers_dark(window: &Window) -> bool {
+    matches!(
+        window.appearance(),
+        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+    )
+}
+
+/// 菜单、对话框和窗口材质也使用选定的外观。Linux 的窗口没有这些部分。
+pub(super) fn apply_appearance(choice: Appearance, cx: &gpui::App) {
+    cx.set_window_appearance(match choice {
+        Appearance::System => None,
+        Appearance::Light => Some(gpui::WindowAppearance::Light),
+        Appearance::Dark => Some(gpui::WindowAppearance::Dark),
+    });
+}
+
 impl BrowserWindow {
+    /// 系统切换深浅色时，已打开的网页也要收到新的 `prefers-color-scheme`。
+    pub(super) fn follow_appearance(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.dark = self.workspace.appearance.is_dark(prefers_dark(window));
+        self.boost_panel.set_dark(self.dark, cx);
+        for tab in &self.tabs {
+            tab.session.borrow_mut().set_dark(self.dark);
+            tab.view.update(cx, |view, cx| {
+                view.set_prefers_dark(self.dark);
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
     fn window_theme(&mut self, window: &Window) -> BrowserTheme {
-        self.dark = matches!(
-            window.appearance(),
-            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-        );
+        self.dark = self.workspace.appearance.is_dark(prefers_dark(window));
         match &self.sidebar_menu {
             Some(menu) if menu.kind == crate::shell::sidebar::MenuKind::Theme => {
                 BrowserTheme::for_glass(menu.color, menu.glass, self.dark)
@@ -113,7 +143,8 @@ impl BrowserWindow {
             &self.address_focus,
             window,
             theme,
-            |this: &mut Self, _, window, cx| this.focus_address_bar(window, cx),
+            zoom_badge(tab.zoom, theme, cx),
+            |this: &mut Self, window, cx| this.focus_address_bar(window, cx),
             |this: &mut Self, event, window, cx| this.on_address_key(event, window, cx),
             cx,
         )
@@ -208,6 +239,9 @@ impl BrowserWindow {
             cx.stop_propagation();
             return;
         }
+        if self.capture_dialog_key(event, window, cx) {
+            return;
+        }
         if self.palette_open() {
             return;
         }
@@ -225,7 +259,7 @@ impl BrowserWindow {
         if self.capture_little_key(event, window, cx) {
             return;
         }
-        if self.capture_desk_key(event, window, cx) {
+        if self.capture_find_key(event, window, cx) || self.capture_desk_key(event, window, cx) {
             return;
         }
         if self.capture_settings_key(event, window, cx) {
@@ -308,6 +342,7 @@ impl Render for BrowserWindow {
             .children(self.render_page_menu(window, theme, cx))
             .children(self.render_sidebar_menu(window, theme, cx))
             .children(self.render_switcher(window, theme, cx))
+            .children(self.render_page_dialog(window, theme, cx))
             .when_some(
                 overlay(&self.component_editor, theme, window, cx),
                 |root, editor| {
@@ -348,6 +383,34 @@ fn render_resize_handles() -> impl IntoElement {
             "resize-bottom-right",
             ResizeEdge::BottomRight,
         ))
+}
+
+/// 网页没有按原始大小显示时，在地址旁标出比例。点按后恢复。
+fn zoom_badge(
+    zoom: u16,
+    theme: BrowserTheme,
+    cx: &mut Context<BrowserWindow>,
+) -> Option<gpui::AnyElement> {
+    (zoom != 100).then(|| {
+        div()
+            .id("page-zoom")
+            .debug_selector(|| "page-zoom".into())
+            .role(gpui::Role::Button)
+            .aria_label("Reset page zoom")
+            .flex_shrink_0()
+            .px(px(6.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(px(11.))
+            .text_color(rgb(theme.muted))
+            .hover(move |badge| badge.text_color(rgb(theme.text)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.run_action(Action::Zoom(Step::Reset), "", window, cx);
+            }))
+            .child(format!("{zoom}%"))
+            .into_any_element()
+    })
 }
 
 #[cfg(target_os = "linux")]

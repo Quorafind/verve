@@ -243,9 +243,7 @@ impl TextMeasurer for PageFonts {
                         faces.push(face);
                     }
                 }
-            } else if system.is_empty()
-                || (cfg!(all(unix, not(target_vendor = "apple"))) && system.len() < 16)
-            {
+            } else if system.is_empty() || (cfg!(unix) && system.len() < 16) {
                 system.push(family.clone());
             }
         }

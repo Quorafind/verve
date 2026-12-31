@@ -6,6 +6,9 @@ use verve_layout::HeadlessMeasurer;
 
 use super::*;
 
+mod downloads;
+mod files;
+mod forms;
 mod idle_sweep;
 mod navigation;
 
@@ -182,13 +185,9 @@ fn loads_http_enforces_zero_trust_sandbox_and_navigates_history() {
     while Instant::now() < deadline && opened.is_none() {
         let (_, actions) = tab.poll();
         for action in actions {
-            if let TabAction::OpenTab {
-                url,
-                user_activated,
-            } = action
-            {
+            if let TabAction::OpenTab { url, opening } = action {
                 assert!(
-                    !user_activated,
+                    !opening.source.user_activated,
                     "script window.open without gesture must not carry activation"
                 );
                 opened = Some(url);
@@ -710,6 +709,12 @@ fn freeze_events_hold_local_tasks_and_resume_the_document_tree() {
     assert!(log.contains("frame"));
 }
 
+// 这里验证正常内存压力下的延迟回收。测试进程还持有其它用例的分配，
+// 用它的 RSS 判断单个文档会误触发紧急休眠，跳过本应验证的等待期。
+fn tick_without_memory_pressure(guest: &mut WebPageGuest) {
+    guest.tick_with_memory_check(|_| verve_page::memory::Pressure::Normal);
+}
+
 #[test]
 fn ordinary_show_publishes_before_timers_and_due_cleanup_without_losing_frames() {
     let mut guest = headless_guest(true);
@@ -736,7 +741,7 @@ fn ordinary_show_publishes_before_timers_and_due_cleanup_without_losing_frames()
     guest.lifecycle.load_finished_at = Some(now - Duration::from_secs(7));
     guest.lifecycle.last_sweep = now;
     guest.lifecycle.post_load_stage = 1;
-    guest.tick();
+    tick_without_memory_pressure(&mut guest);
     assert!(guest.publish(1, true).is_some());
     assert_eq!(eval(&mut guest, "log.join()"), "visible,micro,frame");
     assert_eq!(guest.lifecycle.post_load_stage, 1);
@@ -745,7 +750,7 @@ fn ordinary_show_publishes_before_timers_and_due_cleanup_without_losing_frames()
     // 重复可见命令不能续期，旧隐藏命令也不能覆盖本次切回。
     guest.set_tab_visibility(true, 2);
     guest.set_tab_visibility(false, 1);
-    guest.tick();
+    tick_without_memory_pressure(&mut guest);
     assert_eq!(eval(&mut guest, "log.join()"), "visible,micro,frame,timer");
     assert_eq!(guest.lifecycle.post_load_stage, 1);
     assert_eq!(guest.periodic_sweep_due(now), Some(Duration::from_secs(1)));
@@ -1012,14 +1017,14 @@ fn rapid_tab_returns_keep_layout_temporarily_and_honor_background_edits() {
         "https://page.test/",
         "<!doctype html><div id=box style='width:100px'>edit</div>",
     );
-    guest.tick();
+    tick_without_memory_pressure(&mut guest);
     assert!(guest.publish(1, true).is_some());
     guest.set_tab_visibility(false, 1);
     guest.set_tab_visibility(true, 2);
     guest.set_tab_visibility(false, 3);
     guest.lifecycle.hidden_since = Some(Instant::now() - Duration::from_millis(250));
     let before = guest.runtime.heap_stats().full_collections;
-    guest.tick();
+    tick_without_memory_pressure(&mut guest);
     assert!(!guest.lifecycle.hibernated);
     assert!(guest.layout.holds_layout());
     assert_eq!(guest.runtime.heap_stats().full_collections, before);
@@ -1040,7 +1045,7 @@ fn rapid_tab_returns_keep_layout_temporarily_and_honor_background_edits() {
     );
     guest.set_tab_visibility(false, 5);
     guest.lifecycle.hidden_since = Some(Instant::now() - Duration::from_secs(3));
-    guest.tick();
+    tick_without_memory_pressure(&mut guest);
     assert!(guest.lifecycle.hibernated && !guest.layout.holds_layout());
     assert!(guest.runtime.heap_stats().full_collections > before);
     assert!(!guest.lifecycle.idle.switching());
@@ -1558,10 +1563,7 @@ fn clicked_link_propagates_user_activation_to_open_tab_while_script_popup_does_n
     });
     clicked.collect_requests();
     let opened_by_click = clicked.pending_events.iter().find_map(|ev| match ev {
-        TabEvent::OpenTab {
-            url,
-            user_activated,
-        } => Some((url.clone(), *user_activated)),
+        TabEvent::OpenTab { url, opening } => Some((url.clone(), opening.source.user_activated)),
         _ => None,
     });
     assert_eq!(
@@ -1578,10 +1580,7 @@ fn clicked_link_propagates_user_activation_to_open_tab_while_script_popup_does_n
     );
     unactivated.collect_requests();
     let opened_by_script = unactivated.pending_events.iter().find_map(|ev| match ev {
-        TabEvent::OpenTab {
-            url,
-            user_activated,
-        } => Some((url.clone(), *user_activated)),
+        TabEvent::OpenTab { url, opening } => Some((url.clone(), opening.source.user_activated)),
         _ => None,
     });
     assert_eq!(

@@ -1,0 +1,39 @@
+[package]
+name = "verve-extensions"
+version = "0.2.2"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Chrome-compatible browser extension APIs and multi-layer extension sandbox for Verve."
+publish = false
+
+[dependencies]
+verve = { path = "../verve", default-features = false, features = ["web-crypto"] }
+boa_engine = { version = "=0.22.0", default-features = false }
+boa_heap = { workspace = true }
+verve-dom = { path = "../verve-dom", default-features = false, optional = true }
+verve-browser-components = { path = "../verve-browser-components" }
+verve-sandbox = { path = "../verve-sandbox" }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+url = "2.5"
+flate2 = "1"
+crc32fast = "1"
+sha2 = "0.10"
+regex = "1"
+base64 = "0.23"
+
+[dev-dependencies]
+tempfile = "3"
+
+[[test]]
+name = "worker_process"
+harness = false
+
+[features]
+default = ["dom"]
+dom = ["dep:verve-dom"]
+jit = ["verve/jit"]
+node-host = ["verve/node"]
+
+[lints]
+workspace = true

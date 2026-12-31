@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 
 use verve::Level;
+use verve_dom::{Draft, TextKey};
 use verve_electron::hub::ConsoleEntry;
 
 /// The most lines the console keeps; older ones go first.
@@ -132,12 +133,11 @@ impl Console {
     }
 }
 
-/// The text field of the REPL: what is typed, where the caret is, and the lines sent before.
+/// The text field of the REPL: what is typed and the lines sent before. The editing itself is the
+/// one of the page's own fields.
 #[derive(Default)]
 pub struct LineEditor {
-    text: String,
-    /// The caret, in characters from the start.
-    caret: usize,
+    line: Draft,
     history: Vec<String>,
     /// Which line of the history is shown, if one is.
     shown: Option<usize>,
@@ -146,67 +146,36 @@ pub struct LineEditor {
 }
 
 impl LineEditor {
+    pub fn line(&self) -> &Draft {
+        &self.line
+    }
+
     pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    /// The caret, in characters from the start.
-    pub fn caret(&self) -> usize {
-        self.caret
-    }
-
-    fn byte_at(&self, chars: usize) -> usize {
-        let mut at = self.text.char_indices().map(|(at, _)| at);
-        at.nth(chars).unwrap_or(self.text.len())
-    }
-
-    fn length(&self) -> usize {
-        self.text.chars().count()
+        self.line.text()
     }
 
     /// Types `typed` at the caret. A control character other than a tab is not text.
     pub fn insert(&mut self, typed: &str) {
         let keeps = |c: &char| !c.is_control() || *c == '\t';
         let typed: String = typed.chars().filter(keeps).collect();
-        let at = self.byte_at(self.caret);
-        self.text.insert_str(at, &typed);
-        self.caret += typed.chars().count();
+        self.line.insert(&typed);
         self.shown = None;
     }
 
-    /// Takes away the character before the caret.
-    pub fn backspace(&mut self) {
-        if self.caret > 0 {
-            self.caret -= 1;
-            let at = self.byte_at(self.caret);
-            self.text.remove(at);
+    /// Moves the caret, selects or deletes as `key` says.
+    pub fn apply(&mut self, key: TextKey) {
+        if self.line.apply(key) && matches!(key, TextKey::Delete { .. }) {
+            self.shown = None;
         }
-        self.shown = None;
     }
 
-    /// Takes away the character at the caret.
-    pub fn delete(&mut self) {
-        if self.caret < self.length() {
-            let at = self.byte_at(self.caret);
-            self.text.remove(at);
+    /// The selected text, taken out of the line.
+    pub fn cut(&mut self) -> String {
+        let text = self.line.selected_text().to_owned();
+        if self.line.take_selection() {
+            self.shown = None;
         }
-        self.shown = None;
-    }
-
-    pub fn left(&mut self) {
-        self.caret = self.caret.saturating_sub(1);
-    }
-
-    pub fn right(&mut self) {
-        self.caret = (self.caret + 1).min(self.length());
-    }
-
-    pub fn home(&mut self) {
-        self.caret = 0;
-    }
-
-    pub fn end(&mut self) {
-        self.caret = self.length();
+        text
     }
 
     /// Shows the line sent before the one shown (the newest, if none is shown).
@@ -214,7 +183,7 @@ impl LineEditor {
         let at = match self.shown {
             None if self.history.is_empty() => return,
             None => {
-                self.draft = std::mem::take(&mut self.text);
+                self.draft = self.text().to_owned();
                 self.history.len() - 1
             }
             Some(at) => at.saturating_sub(1),
@@ -230,23 +199,20 @@ impl LineEditor {
             Some(at) if at + 1 < self.history.len() => self.show(at + 1),
             Some(_) => {
                 self.shown = None;
-                self.text = std::mem::take(&mut self.draft);
-                self.end();
+                self.line = Draft::new(std::mem::take(&mut self.draft));
             }
         }
     }
 
     fn show(&mut self, at: usize) {
         self.shown = Some(at);
-        self.text.clone_from(&self.history[at]);
-        self.end();
+        self.line = Draft::new(self.history[at].as_str());
     }
 
     /// Sends the line: answers it (unless it is only white space) and clears the field. A line
     /// the same as the one sent last is not kept twice in the history.
     pub fn submit(&mut self) -> Option<String> {
-        let line = std::mem::take(&mut self.text);
-        self.caret = 0;
+        let line = std::mem::take(&mut self.line).into_text();
         self.shown = None;
         self.draft.clear();
         if line.trim().is_empty() {
@@ -265,6 +231,7 @@ impl LineEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use verve_dom::Motion;
 
     fn entry(seq: u64, level: Level, message: &str, source: &str, line: u32) -> ConsoleEntry {
         ConsoleEntry {
@@ -348,25 +315,27 @@ mod tests {
     }
 
     #[test]
-    fn typing_moves_the_caret_and_edits_in_the_middle() {
+    fn typing_replaces_the_selection_and_edits_in_the_middle() {
+        let go = |motion, forward, extend| TextKey::Move {
+            motion,
+            forward,
+            extend,
+        };
         let mut editor = LineEditor::default();
         editor.insert("héllo");
-        assert_eq!(editor.caret(), 5);
-        editor.left();
-        editor.left();
+        editor.apply(go(Motion::Character, false, false));
+        editor.apply(go(Motion::Character, false, true));
         editor.insert("XY");
-        assert_eq!(editor.text(), "hélXYlo");
-        editor.backspace();
-        editor.delete();
+        assert_eq!(editor.text(), "hélXYo");
+        editor.apply(TextKey::Delete {
+            motion: Motion::Character,
+            forward: false,
+        });
         assert_eq!(editor.text(), "hélXo");
-        editor.home();
-        editor.backspace();
-        assert_eq!(editor.text(), "hélXo");
-        editor.end();
-        editor.delete();
-        assert_eq!(editor.caret(), 5);
+        editor.apply(go(Motion::Line, false, true));
+        assert_eq!(editor.cut(), "hélX");
         editor.insert("\n\u{7}z");
-        assert_eq!(editor.text(), "hélXoz");
+        assert_eq!(editor.text(), "zo");
     }
 
     #[test]
@@ -389,7 +358,7 @@ mod tests {
         editor.newer();
         editor.newer();
         assert_eq!(editor.text(), "dra");
-        assert_eq!(editor.caret(), 3);
+        assert_eq!(editor.line().caret(), 3);
     }
 
     #[test]

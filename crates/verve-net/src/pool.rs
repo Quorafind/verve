@@ -284,9 +284,8 @@ impl Handle {
 }
 
 /// Starts the task that owns the pools, on `runtime`.
-pub(crate) fn spawn(runtime: &runtime::Handle, config: &NetConfig) -> Handle {
+pub(crate) fn spawn(runtime: &runtime::Handle, config: &NetConfig, dialer: Arc<Dialer>) -> Handle {
     let (sender, inbox) = mpsc::unbounded_channel();
-    let dialer = Arc::new(Dialer::new(config));
     dialer.prewarm_tls(runtime);
     let manager = Manager {
         pools: HashMap::new(),

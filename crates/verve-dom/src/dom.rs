@@ -33,6 +33,7 @@ mod mutation;
 mod named_values;
 mod names;
 mod node;
+mod page_scheme;
 mod popover;
 mod query;
 mod ranges;
@@ -107,6 +108,7 @@ pub struct Dom {
     /// Namespaced element attributes (`(namespace_uri, local_name, value)`), populated only when
     /// `setAttributeNS` is given a non-empty namespace URI.
     ns_attrs: HashMap<NodeId, Vec<(String, String, String)>>,
+    page_schemes: page_scheme::PageSchemes,
     /// The form the parser gave each control it made while a form was open, by the control:
     /// HTML's "parser inserted flag", which keeps a control in `<table><form><tr><td><input>`
     /// the form's though the form is not around it. It lasts until the two are no longer in
@@ -244,6 +246,7 @@ impl Dom {
             xml_documents: HashMap::new(),
             xml_names: HashMap::new(),
             ns_attrs: HashMap::new(),
+            page_schemes: HashMap::new(),
             form_links: HashMap::new(),
             html: 0,
             head: 0,
@@ -1012,10 +1015,15 @@ impl Dom {
                 stack.extend(self.shadows.root_of_host(at));
                 if connected {
                     stack.extend(self.iframes.doc_of_host(at));
-                } else if let Some(doc) = self.iframes.forget(at) {
-                    self.iframes.discarded.push((at, doc));
-                    detached_docs.push(doc);
-                    stack.push(doc);
+                } else {
+                    if let Some(doc) = self.iframes.forget(at) {
+                        self.iframes.discarded.push((at, doc));
+                        detached_docs.push(doc);
+                        stack.push(doc);
+                    }
+                    if self.iframes.remote.remove(&at) {
+                        self.iframes.removed_remote.push(at);
+                    }
                 }
                 if node.namespace == Namespace::Html
                     && matches!(node.tag(), Some("video" | "audio"))

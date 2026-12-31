@@ -7,6 +7,7 @@ use boa_heap::{Heap, RawValue, ValueTag};
 
 use super::{ELEMENTS_CELL_KIND, ELEMENTS_DATA_OFFSET, Elements, elements_slice};
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn DiscardVirtualMemory(address: *mut c_void, size: usize) -> u32;
@@ -114,31 +115,52 @@ fn candidates(heap: &Heap, page: usize) -> Vec<Run> {
 }
 
 /// Waits for exactly one native message, temporarily discarding uniform scalar pages
-/// of large dense arrays. All contents are restored before returning, even on disconnect.
+/// of large dense arrays using `discard`. All contents are restored before returning, even on
+/// disconnect.
 ///
 /// # Safety
 /// The calling thread must have stopped all JS, JIT and GC work and hold exclusive
 /// access to dense backing stores with no outstanding raw slot borrows. No code may
 /// inspect these stores, trigger GC, or re-enter the VM until the call returns.
 /// `page_size` must be the native system page size.
-pub unsafe fn recv_with_cold_elements<R>(
+pub unsafe fn recv_with_cold_elements_using<R>(
     heap: &Heap,
     jobs: &Receiver<R>,
     page_size: usize,
+    discard: unsafe fn(*mut c_void, usize) -> bool,
 ) -> Option<R> {
     // 先完成扫描与分配，所有读取槽位的临时引用已经失效。守卫不对外暴露。
     let mut guard = Guard(candidates(heap, page_size));
     for run in &mut guard.0 {
         // SAFETY: 按系统页对齐，区间不含头部、共享存储或指针。归还页仍保留
         // 提交额度与原地址，期间仅执行原生接收，返回消息前无分配地还原。
-        if unsafe { DiscardVirtualMemory(run.start.cast(), run.words * WORD) } != 0 {
+        if !unsafe { discard(run.start.cast(), run.words * WORD) } {
             run.words = 0;
         }
     }
     jobs.recv().ok()
 }
 
-#[cfg(test)]
+/// Waits for exactly one native message, temporarily discarding uniform scalar pages
+/// of large dense arrays. All contents are restored before returning, even on disconnect.
+///
+/// # Safety
+/// Same invariants as [`recv_with_cold_elements_using`].
+#[cfg(windows)]
+pub unsafe fn recv_with_cold_elements<R>(
+    heap: &Heap,
+    jobs: &Receiver<R>,
+    page_size: usize,
+) -> Option<R> {
+    unsafe fn win_discard(addr: *mut c_void, len: usize) -> bool {
+        // SAFETY: Caller guarantees exclusive page-aligned writable memory.
+        unsafe { DiscardVirtualMemory(addr, len) == 0 }
+    }
+    // SAFETY: Forwards caller's safety invariants directly.
+    unsafe { recv_with_cold_elements_using(heap, jobs, page_size, win_discard) }
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::heap::TracedValue;

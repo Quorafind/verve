@@ -407,25 +407,10 @@ pub(crate) fn page_files(context: &mut Context, contents: ContentsId, request: &
     });
 }
 
-/// The extensions an `accept` attribute names, as a file dialog's filter: `.png` is itself, and
-/// `image/*`, `audio/*` and `video/*` are the usual extensions of the kind. Types that are not
-/// one of these name nothing here, and no filter is made when nothing is named.
+/// The extensions an `accept` attribute names, as a file dialog's filter; none when it names
+/// nothing.
 fn accept_filters(accept: &str) -> Vec<FileFilter> {
-    let mut extensions: Vec<String> = Vec::new();
-    for token in accept.split(',').map(|t| t.trim().to_ascii_lowercase()) {
-        let named: &[&str] = match token.as_str() {
-            "image/*" => &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico"],
-            "audio/*" => &["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus"],
-            "video/*" => &["mp4", "webm", "mkv", "mov", "avi", "ogv"],
-            _ => &[],
-        };
-        let own = token.strip_prefix('.').filter(|ext| !ext.is_empty());
-        for ext in own.into_iter().chain(named.iter().copied()) {
-            if !extensions.iter().any(|known| known == ext) {
-                extensions.push(ext.to_owned());
-            }
-        }
-    }
+    let extensions = verve_browser_components::mime::accepted(accept);
     if extensions.is_empty() {
         return Vec::new();
     }

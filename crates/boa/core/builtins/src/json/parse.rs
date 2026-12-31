@@ -159,6 +159,9 @@ struct ShapeCacheEntry {
     keys: Vec<JsString>,
     raw_key_colons: Vec<Box<[u8]>>,
     shape: Shape,
+    /// Number of active `Container::FastObject` frames currently referencing this slot.
+    /// A slot with `active_refs > 0` must never be evicted by nested objects.
+    active_refs: u32,
 }
 
 /// A container whose members are still being read. `nodes` stays empty unless the reader keeps
@@ -254,13 +257,14 @@ impl<'a> Reader<'a> {
                         ParsedVal::Js(Self::new_empty_ordinary_object(context).into())
                     } else if !self.keep_nodes
                         && let Some(bytes) = self.input.as_latin1()
-                        && let Some(entry) = self.shape_cache.get(self.last_shape_idx)
+                        && let Some(entry) = self.shape_cache.get_mut(self.last_shape_idx)
                         && let Some(first_pat) = entry.raw_key_colons.first()
                         && bytes
                             .get(self.pos..)
                             .is_some_and(|rest| rest.starts_with(first_pat))
                     {
                         self.pos += first_pat.len();
+                        entry.active_refs += 1;
                         stack.push(Container::FastObject {
                             base: self.val_scratch.len(),
                             cache_idx: self.last_shape_idx,
@@ -384,7 +388,9 @@ impl<'a> Reader<'a> {
                             }
                             // Demote seamlessly to general `Container::Object` on any prefix mismatch.
                             let prop_base = self.prop_scratch.len();
-                            let keys = &self.shape_cache[cache_idx].keys;
+                            let entry = &mut self.shape_cache[cache_idx];
+                            entry.active_refs -= 1;
+                            let keys = &entry.keys;
                             for (i, v) in self.val_scratch.drain(base..).enumerate() {
                                 self.prop_scratch.push((keys[i].clone(), v));
                             }
@@ -487,7 +493,8 @@ impl<'a> Reader<'a> {
         next_field: usize,
         context: &mut Context,
     ) -> JsResult<JsObject> {
-        let entry = &self.shape_cache[cache_idx];
+        let entry = &mut self.shape_cache[cache_idx];
+        entry.active_refs -= 1;
         if next_field == entry.keys.len() {
             let shape_ptr = entry.shape.cell_ptr();
             // SAFETY: `entry.shape` is a rooted `Shape` handle holding a live `ShapeCell`.
@@ -664,18 +671,20 @@ impl<'a> Reader<'a> {
             keys,
             raw_key_colons,
             shape: Shape::from_cell_ptr(shape),
+            active_refs: 0,
         };
-        let slot_idx = if self.shape_cache.len() < MAX_SHAPE_CACHE {
+        if self.shape_cache.len() < MAX_SHAPE_CACHE {
             let idx = self.shape_cache.len();
             self.shape_cache.push(entry);
-            idx
-        } else {
-            let idx = self.shape_cache_next;
+            self.last_shape_idx = idx;
+        } else if let Some(idx) = (0..MAX_SHAPE_CACHE)
+            .map(|offset| (self.shape_cache_next + offset) % MAX_SHAPE_CACHE)
+            .find(|&slot| self.shape_cache[slot].active_refs == 0)
+        {
             self.shape_cache[idx] = entry;
             self.shape_cache_next = (idx + 1) % MAX_SHAPE_CACHE;
-            idx
-        };
-        self.last_shape_idx = slot_idx;
+            self.last_shape_idx = idx;
+        }
         Some(shape)
     }
 

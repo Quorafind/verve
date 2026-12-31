@@ -5,7 +5,7 @@ use url::Url;
 use verve_webview::GpuiMeasurer;
 
 use super::*;
-use crate::app::tests::open_test_browser;
+use crate::app::tests::{BACK, FORWARD, LOCATION, open_test_browser};
 use crate::cookies::BrowserCookies;
 use crate::protection::PageSite;
 use crate::url_bar::START_URL;
@@ -151,7 +151,7 @@ fn settings_tab_keeps_browser_shortcuts_and_profiles_do_not_share_rules(cx: &mut
         assert!(!rules.trackers && rules.ads);
         assert!(!b.settings.busy());
     });
-    cx.simulate_keystrokes("right ctrl-t");
+    cx.simulate_keystrokes("right secondary-t");
     browser.read_with(cx, |b, _| {
         assert_eq!(b.active_settings().unwrap().section, Section::Extensions);
         assert!(b.palette_open());
@@ -161,7 +161,7 @@ fn settings_tab_keeps_browser_shortcuts_and_profiles_do_not_share_rules(cx: &mut
     browser.read_with(cx, |b, _| {
         assert_eq!(b.active_settings().unwrap().section, Section::Protection)
     });
-    cx.simulate_keystrokes("ctrl-w");
+    cx.simulate_keystrokes("secondary-w");
     browser.update_in(cx, |b, window, cx| {
         assert!(b.active_settings().is_none());
         let work = b.workspace.create_space("Work".to_owned(), None);
@@ -229,7 +229,7 @@ fn storage_picker_respects_cancellation_and_applies_only_on_restart(cx: &mut Tes
     let (browser, cx) = open_saved_settings(dir.path(), Section::Storage, cx);
     cx.simulate_resize(size(px(470.), px(320.)));
     cx.run_until_parked();
-    // 自末尾反向导航，避开仅 Windows 可用的站点存储开关。
+    // 自末尾反向导航，避开仅部分平台可用的站点存储开关。
     cx.simulate_keystrokes("up up up up up enter");
     cx.simulate_path_prompt_response(|options| {
         assert!(!options.files && options.directories && !options.multiple);
@@ -248,8 +248,10 @@ fn storage_picker_respects_cancellation_and_applies_only_on_restart(cx: &mut Tes
     });
     cx.simulate_keystrokes("left right down enter");
     browser.read_with(cx, |b, _| assert!(!b.workspace.record_history));
-    if cfg!(windows) {
+    if BrowserCookies::CAN_PERSIST {
         cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        browser.read_with(cx, |b, _| assert!(b.cookies.is_saved()));
     }
     cx.simulate_keystrokes("left right up up up up up enter");
     cx.simulate_path_prompt_response(|_| Some(vec![destination.clone()]));
@@ -296,7 +298,7 @@ fn storage_picker_respects_cancellation_and_applies_only_on_restart(cx: &mut Tes
         .iter()
         .find(|p| p.id == profile)
         .unwrap();
-    assert_eq!(current.persistent, cfg!(windows));
+    assert_eq!(current.persistent, BrowserCookies::CAN_PERSIST);
 }
 
 #[test]
@@ -401,4 +403,73 @@ fn removing_a_rule_in_another_tab_invalidates_the_previous_selection(cx: &mut Te
             );
         });
     }
+}
+
+#[gpui::test]
+fn clearing_data_asks_first_and_a_second_press_cancels(cx: &mut TestAppContext) {
+    use verve_dom::CookieBackend;
+
+    const URL: &str = "https://example.org/";
+    let dir = tempfile::tempdir().expect("test workspace");
+    let (browser, cx) = open_saved_settings(dir.path(), Section::Storage, cx);
+    let state = |cx: &mut gpui::VisualTestContext| {
+        browser.read_with(cx, |b, _| {
+            let page = b.active_settings().expect("settings");
+            (page.confirm, b.cookies.get(URL), page.selected)
+        })
+    };
+    browser.read_with(cx, |b, _| b.cookies.set(URL, "account=1; Max-Age=60"));
+    // 跳过历史开关和可用时的站点存储开关。
+    let first = 1 + usize::from(BrowserCookies::CAN_PERSIST);
+    cx.simulate_keystrokes("down down");
+    if BrowserCookies::CAN_PERSIST {
+        cx.simulate_keystrokes("down");
+    }
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        state(cx),
+        (Some(Data::Site), "account=1".into(), Some(first + 1))
+    );
+    cx.simulate_keystrokes("enter");
+    assert_eq!(state(cx), (None, "account=1".into(), Some(first)));
+    cx.simulate_keystrokes("enter up enter");
+    cx.run_until_parked();
+    assert_eq!(state(cx), (None, String::new(), Some(first)));
+    browser.read_with(cx, |b, _| {
+        assert!(!b.settings.busy());
+        let (note, error) = b.active_settings().unwrap().note.as_ref().expect("note");
+        assert!(note.starts_with("Site data cleared") && !error);
+    });
+    // 离开分区后不保留等待确认的状态。
+    cx.simulate_keystrokes("enter left right");
+    assert_eq!(state(cx).0, None);
+}
+
+#[gpui::test]
+fn the_chosen_appearance_reaches_pages_and_new_tabs_and_is_saved(cx: &mut TestAppContext) {
+    use crate::appearance::Appearance;
+
+    let dir = tempfile::tempdir().expect("test workspace");
+    let (browser, cx) = open_saved_settings(dir.path(), Section::Settings, cx);
+    let choose = |choice, cx: &mut VisualTestContext| {
+        browser.update_in(cx, |b, w, cx| {
+            b.settings_action(Action::Appearance(choice), w, cx);
+        });
+        cx.run_until_parked();
+        browser.read_with(cx, |b, _| b.dark)
+    };
+    // 测试平台的系统外观始终是浅色。
+    assert!(!choose(Appearance::System, cx));
+    assert!(choose(Appearance::Dark, cx));
+    browser.update_in(cx, |b, w, cx| {
+        b.open_tab_from(START_URL.into(), true, Opening::direct(true), w, cx);
+        assert!(b.dark);
+        let settings = b.tabs.iter().position(|tab| tab.settings.is_some());
+        b.select_tab(settings.expect("settings tab"), w, cx);
+    });
+    assert!(!choose(Appearance::Light, cx));
+    assert!(choose(Appearance::Dark, cx));
+    browser.update_in(cx, |b, _, _| drop(b.workspace_file.take()));
+    let saved = WorkspaceFile::read(dir.path()).expect("saved appearance");
+    assert_eq!(saved.workspace.appearance, Appearance::Dark);
 }

@@ -13,6 +13,7 @@ pub use crate::ids::{ContentsId, WindowId};
 /// observes them.
 pub use verve::clone::Cloned;
 
+mod app;
 mod cookie;
 mod dialog;
 mod input;
@@ -23,6 +24,7 @@ mod preferences;
 mod shell;
 mod window;
 
+pub use app::*;
 pub use cookie::*;
 pub use dialog::*;
 pub use input::*;

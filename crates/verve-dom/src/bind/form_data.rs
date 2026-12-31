@@ -17,7 +17,7 @@ use crate::dom::{Dom, NodeId};
 use crate::state::shared;
 
 mod navigation;
-pub(super) use navigation::queue_navigation;
+pub(super) use navigation::navigation_entries;
 
 /// What an entry holds before the context makes it a value.
 enum Value {

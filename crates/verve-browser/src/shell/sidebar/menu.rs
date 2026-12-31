@@ -41,12 +41,8 @@ impl MenuEntry {
         self
     }
 
-    fn shortcut(mut self, mac: &'static str, other: &'static str) -> Self {
-        self.hint = if cfg!(target_os = "macos") {
-            mac
-        } else {
-            other
-        };
+    fn shortcut(mut self, keys: &'static str) -> Self {
+        self.hint = keys;
         self
     }
 }
@@ -302,7 +298,7 @@ fn create(tabs: &Tabs<'_, impl TabInfo>) -> Vec<MenuEntry> {
     if tabs.can_add_pane() {
         entries.push(
             Item::new("new-pane", "New Split Pane", Icon::Plus, Action::NewPane)
-                .shortcut("⇧⌘=", "Ctrl ⇧ ="),
+                .shortcut("Ctrl+Shift+="),
         );
     }
     if let Some(tab) = tabs.tabs.get(tabs.active).map(TabInfo::meta) {
@@ -343,7 +339,7 @@ fn create(tabs: &Tabs<'_, impl TabInfo>) -> Vec<MenuEntry> {
             Action::Mode(Mode::Search),
         )
         .group()
-        .shortcut("⌘ T", "Ctrl T"),
+        .shortcut("Ctrl+T"),
     );
     entries
 }
@@ -389,7 +385,7 @@ fn library() -> Vec<MenuEntry> {
             Action::Settings(Section::Settings),
         )
         .group()
-        .shortcut("⌘ ,", "Ctrl ,"),
+        .shortcut("Ctrl+,"),
     ]
 }
 

@@ -73,6 +73,32 @@ fn clipping_takes_the_original_coverage_rows_and_columns() {
 }
 
 #[test]
+fn color_glyphs_keep_their_own_colors_and_take_only_the_text_opacity() {
+    let mask = GlyphMask {
+        left: 0,
+        top: 0,
+        width: 2,
+        height: 2,
+        coverage: vec![
+            255, 0, 0, 255, 0, 200, 0, 200, //
+            0, 0, 100, 100, 0, 0, 0, 0,
+        ],
+    };
+    let draw = |color, clip| {
+        let (_, _, image) = mask
+            .tinted((-1, 0), clip, &mut GlyphTint::new(color))
+            .unwrap();
+        image.data().to_vec()
+    };
+    assert_eq!(draw([0., 0., 1., 1.], None), mask.coverage);
+    // 裁掉左侧一列后，每行只剩右侧像素。
+    assert_eq!(
+        draw([1., 1., 1., 0.5], Some((4, 4))),
+        [0, 100, 0, 100, 0, 0, 0, 0]
+    );
+}
+
+#[test]
 fn glyph_tint_preserves_rounding_for_every_coverage_and_color() {
     for [r, g, b, a] in [
         [0., 0., 0., 1.],
@@ -84,9 +110,13 @@ fn glyph_tint_preserves_rounding_for_every_coverage_and_color() {
         for coverage in 0..=255 {
             let alpha = a * f32::from(coverage) / 255.;
             let channel = |value: f32| (value * alpha * 255.).round() as u8;
-            let expected =
-                PremultipliedColorU8::from_rgba(channel(r), channel(g), channel(b), channel(1.))
-                    .unwrap();
+            let expected = tiny_skia::PremultipliedColorU8::from_rgba(
+                channel(r),
+                channel(g),
+                channel(b),
+                channel(1.),
+            )
+            .unwrap();
             assert_eq!(tint.pixel(coverage), expected);
             assert_eq!(tint.pixel(coverage), expected);
         }

@@ -95,7 +95,7 @@ fn favorite(s: &Browser, t: Theme, f: &Favorite, index: Option<usize>, width: f3
         };
         icon(symbol, 19., Color::srgb(t.accent))
     } else {
-        rows::site_symbol(&f.url, &f.title, s.dark, 20.)
+        rows::site_symbol(&f.url, &f.title, s.dark.get(), 20.)
     };
     let cell = tile(format!("favorite-{id}"), name, t, active)
         .child(image)

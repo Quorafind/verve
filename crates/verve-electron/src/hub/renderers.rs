@@ -47,6 +47,10 @@ pub(super) struct RendererSlot {
     contents: ContentsId,
     /// What the page was made with: the isolate P20 makes anew on a navigation is made with these.
     prefs: WebPreferences,
+    /// The zoom factor set since: the next document starts with it.
+    zoom: Mutex<Option<f64>>,
+    /// What the window under the page last said of itself: the next document is told it too.
+    look: Mutex<Look>,
     /// Whether a document has been asked of the page: the next one gets an isolate of its own.
     loaded: AtomicBool,
     /// Which document's isolate is the page's now: it counts up with each one. What an isolate
@@ -68,6 +72,41 @@ pub(super) struct RendererSlot {
     /// When each input sent to the page and not yet taken by it was sent, oldest first. Emptied when
     /// the isolate goes: the jobs it had queued go with it.
     input: Mutex<std::collections::VecDeque<std::time::Instant>>,
+}
+
+/// The state of a window its page is told once, when it changes.
+#[derive(Default)]
+struct Look {
+    viewport: Option<(f32, f32, f32)>,
+    focused: Option<bool>,
+    drawn: Option<bool>,
+}
+
+impl Look {
+    fn note(&mut self, input: &ToRendererInput) {
+        match *input {
+            ToRendererInput::Viewport {
+                width,
+                height,
+                scale,
+            } => self.viewport = Some((width, height, scale)),
+            ToRendererInput::Focus(on) => self.focused = Some(on),
+            ToRendererInput::Visibility(on) => self.drawn = Some(on),
+            _ => {}
+        }
+    }
+
+    fn inputs(&self) -> Vec<ToRendererInput> {
+        let viewport = |(width, height, scale)| ToRendererInput::Viewport {
+            width,
+            height,
+            scale,
+        };
+        (self.viewport.map(viewport).into_iter())
+            .chain(self.drawn.map(ToRendererInput::Visibility))
+            .chain(self.focused.map(ToRendererInput::Focus))
+            .collect()
+    }
 }
 
 impl RendererSlot {
@@ -252,6 +291,8 @@ impl Hub {
             #[cfg(feature = "renderer-process")]
             retiring: Mutex::default(),
             view: Mutex::new(None),
+            zoom: Mutex::default(),
+            look: Mutex::default(),
             lane: Arc::default(),
             gone: AtomicBool::new(false),
             loaded: AtomicBool::new(false),
@@ -271,7 +312,10 @@ impl Hub {
 
     /// Makes the isolate that renders `slot`'s page, with the preferences the page was made with.
     fn spawn_renderer(self: &Arc<Self>, slot: &Arc<RendererSlot>) {
-        let (contents, prefs) = (slot.contents, slot.prefs.clone());
+        let (contents, mut prefs) = (slot.contents, slot.prefs.clone());
+        if let Some(factor) = *lock(&slot.zoom) {
+            prefs.zoom_factor = factor;
+        }
         let generation = slot.generation.load(Ordering::SeqCst);
         #[cfg(feature = "renderer-process")]
         if self.is_process_host() {
@@ -354,12 +398,25 @@ impl Hub {
         // The new page's process may be gone in its turn, and the main process hears of that.
         slot.gone.store(false, Ordering::SeqCst);
         self.spawn_renderer(&slot);
+        // The shell says only what changes, and nothing did for the window.
+        let look = lock(&slot.look);
+        for input in look.inputs() {
+            self.send_input(contents, input, false);
+        }
         true
     }
 
     /// The preferences page `contents` was made with, while it exists.
     pub fn preferences_of(&self, contents: ContentsId) -> Option<WebPreferences> {
         Some(self.slot(contents)?.prefs.clone())
+    }
+
+    /// `setZoomFactor`: page `contents` and the documents loaded in it later are zoomed by it.
+    pub fn set_zoom_factor(self: &Arc<Self>, contents: ContentsId, factor: f64) {
+        if let Some(slot) = self.slot(contents) {
+            *lock(&slot.zoom) = Some(factor);
+            self.to_renderer(contents, ToRenderer::SetZoomFactor(factor));
+        }
     }
 
     /// What a page says: a lifecycle step, a request only the window can answer. `generation`
@@ -494,6 +551,12 @@ impl Hub {
                 | ToRendererInput::Composition(_)
         );
         self.log_input(contents, &msg);
+        // Held until it is sent: a new document must not hear an older look after this one.
+        let slot = self.slot(contents);
+        let mut look = slot.as_ref().map(|slot| lock(&slot.look));
+        if let Some(look) = &mut look {
+            look.note(&msg);
+        }
         self.send_input(contents, msg, by_person)
     }
 

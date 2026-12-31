@@ -6,8 +6,12 @@ mod panel;
 use std::collections::HashMap;
 
 use rune::Tx;
+use verve_browser::shell::browsing_data::Data;
+use verve_browser::shell::default_browser::DefaultBrowser;
 use verve_browser::shell::keys::KeyInput;
-use verve_browser::shell::preferences::{Action, Effect, Experiment, KeyAction, Preferences};
+use verve_browser::shell::preferences::{
+    Action, Effect, Experiment, KeyAction, Preferences, notes,
+};
 use verve_browser::shell::tabs::TabInfo;
 use verve_browser::url_bar::InternalPage;
 
@@ -52,6 +56,7 @@ impl Document {
 struct Page {
     selected: Option<usize>,
     exceptions_page: usize,
+    confirm: Option<Data>,
     note: Option<Result<&'static str, String>>,
 }
 
@@ -99,9 +104,12 @@ impl Browser {
             writable: self.workspace_file.is_some(),
             locations: self.locations.as_ref(),
             rules: self.protections.get(&doc.profile),
+            extensions: self.cookies.extensions().summaries(),
             counts: self.cookies.protection().counts(),
             site: doc.site.as_deref(),
             exceptions_page: self.settings.page(doc).map_or(0, |p| p.exceptions_page),
+            confirm: self.settings.page(doc).and_then(|p| p.confirm),
+            default_browser: DefaultBrowser::known(),
         }
     }
 
@@ -162,9 +170,18 @@ impl Browser {
         {
             return;
         }
-        self.settings_page_mut(doc).note = None;
+        let page = self.settings_page_mut(doc);
+        page.note = None;
+        let asked = std::mem::replace(&mut page.confirm, action.asks());
+        if page.selected.is_some() && (asked.is_some() || page.confirm.is_some()) {
+            let index = (self.preferences(doc)).selection_after(doc.section, &action, asked);
+            self.settings_page_mut(doc).selected = index;
+        }
         match action.apply(&mut self.workspace) {
-            Effect::Persist | Effect::RefreshExperiments => self.persist_workspace(),
+            // 外观在下一次 poll 中应用。
+            Effect::Persist | Effect::Appearance | Effect::RefreshExperiments => {
+                self.persist_workspace();
+            }
             Effect::Command(command) => self.command(command),
             Effect::SyncPreviews => {
                 let prefs = self.workspace.previews;
@@ -174,11 +191,14 @@ impl Browser {
                 }
                 self.persist_workspace();
             }
-            Effect::ProfileStorage => {
+            Effect::Confirm => {}
+            Effect::DefaultBrowser => {
+                let wake = self.wake.clone();
+                DefaultBrowser::request(move || wake());
+            }
+            Effect::Data(task) => {
                 self.persist_workspace();
-                self.settings_page_mut(doc).note = Some(Ok(
-                    "Profile storage changes after restart. Existing files stay in place.",
-                ));
+                self.run_data_task(doc, task, tx);
             }
             Effect::ExceptionsPage(index) => {
                 let page = self.settings_page_mut(doc);
@@ -189,10 +209,11 @@ impl Browser {
             Effect::Copy(kind) => {
                 if let Some(paths) = &self.locations {
                     tx.copy(paths.pending_path(kind).to_string_lossy().into_owned());
-                    self.settings_page_mut(doc).note = Some(Ok("Path copied"));
+                    self.settings_page_mut(doc).note = Some(Ok(notes::PATH_COPIED));
                 }
             }
             Effect::Rule(change) => self.change_rules(doc, change, tx),
+            Effect::Extension(change) => self.change_extension(doc, change, tx),
             Effect::Pick(kind) => self.choose_path(doc, kind, tx),
             Effect::Reset(kind) => self.change_location(doc, kind, None, tx),
         }

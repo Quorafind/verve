@@ -4,10 +4,9 @@
 //! error.
 
 use boa_engine::{Context, JsResult, builtins::promise::ResolvingFunctions};
-use std::rc::Rc;
 
 use super::{fetch_failed, plain_error};
-use crate::browser_net::{BrowserNet, NetError, gate};
+use crate::browser_net::{FailureStyle, NetError, gate};
 use crate::fetch::{Fetched, FetchedBody};
 use crate::streams::{reject, resolve};
 
@@ -19,7 +18,7 @@ type Local = (u16, &'static str, Vec<(String, String)>, Vec<u8>);
 pub(super) fn answered_without_network(
     (method, headers): (&str, &[(String, String)]),
     url: &url::Url,
-    net: Option<&Rc<dyn BrowserNet>>,
+    style: Option<FailureStyle>,
     resolvers: &ResolvingFunctions,
     cx: &mut Context,
 ) -> JsResult<bool> {
@@ -56,10 +55,10 @@ pub(super) fn answered_without_network(
         }
         scheme => {
             let cause = plain_error(cx, &format!("unknown scheme '{scheme}:'"), None);
-            let reason = match net {
-                Some(net) => {
+            let reason = match style {
+                Some(style) => {
                     let error = NetError::from_code(-302);
-                    gate::failure(cx, net.failure_style(), cause, &error)
+                    gate::failure(cx, style, cause, &error)
                 }
                 None => fetch_failed(cx, cause),
             };

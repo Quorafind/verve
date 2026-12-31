@@ -192,17 +192,43 @@ Rune 与 GPUI 通过 [shell](../crates/verve-browser/src/shell.rs) 共享工作�
   因此不会弹出改名框。导航到普通网页后，可从标签菜单设置固定网址。
 - `Ctrl+T` 打开命令栏。可搜索、编辑地址、管理空间和账号、选择标签操作。
   `Ctrl+L` 聚焦地址栏，`Ctrl+Tab` 切换标签，`Ctrl+S` 折叠侧栏。
+- `Ctrl+F` 查找当前网页。匹配与跳转由 `verve-layout` 的 `find` 完成，状态和计数来自 `shell::find`。
+- `Ctrl+=`、`Ctrl+-`、`Ctrl+0` 缩放网页。比例由 `zoom::Zooms` 按 Profile 和主机名保存。
+  换算只在独立渲染进程的边界进行，页面按放大后的像素比重新排版和绘制，
+  宿主始终使用窗口坐标。关闭 `renderer-process` 的构建不支持缩放。
+- 单行输入共用 `shell::line::LineEditor`，包括选区、撤销、剪贴板和输入法组合。
+  编辑键由 `verve_dom::TextKey` 按平台解释，网页文本框和窗口控件的行为因此一致。
+  GPUI 用 `ui::line_input` 绘制，Rune 用 `rune_ui::line` 绘制。
+- 网页里的复制和粘贴带上 HTML、图片和文件。页面先收到粘贴键，再向宿主要剪贴板的内容。
+  `page_guest::TabSession` 只回应刚转交过粘贴键的标签，网页脚本不能自行读取。
+  GPUI 由 `verve_webview::clipboard` 存取，Rune 由 `rune_ui::clipboard` 转换字段。
+- 外观来自 `appearance`，由 `Appearance::is_dark` 结合系统外观得出。GPUI 用 `follow_appearance` 应用，
+  Rune 在绘制前读取 `cx.system_dark()`，再由 `sync_appearance` 通知网页和原生窗口。
+  Rune 的截图和脚本不读系统外观，默认浅色，加 `--dark` 时按深色系统处理。
+- 网站语言来自 `web_language`。系统语言由 `verve_page::languages` 改写成网站认识的标签，
+  `verve::set_default_languages` 让页面、Worker 和请求头保持一致。Electron 复用同一入口。
 - `Ctrl+Shift+=` 新建分栏，也可以拖放侧栏标签。拖动分隔条可调整比例。
   按住 Shift 点击网页中的 HTTP(S) 链接，或用右键菜单打开 Peek。
   可以将其保留为标签或移入分屏，Escape 返回来源页。
 - `Ctrl+,` 打开设置。常规、防护、扩展、存储和实验复用同一份设置项。
   `verve://flag` 可切换紧凑收藏、最近标签切换器及折叠时悬停展开侧栏。
-- `Ctrl+Shift+B` 编辑当前站点的 Boost，包括调色、字体、CSS 和元素擦除。
+- `Ctrl+Shift+B` 编辑当前站点的 Boost，包括调色、字体、CSS、元素擦除和单个元素的样式。
+  点选和样式编辑复用 `boosts::editor`，面板的内容、文案和按钮由 `boosts::panel` 给出，窗口只负责绘制并转发输入。
+  网页右键菜单的 **Edit Element Style** 直接选中鼠标下的元素，菜单项由 `shell::context_menu` 提供。
   JavaScript 使用共享的脚本信任确认。历史、快照、站点规则均跟随当前账号。
 - 在有存储目录的窗口中，`Ctrl+H` 查询访问记录，`Ctrl+Shift+S` 保存页面，
   `Ctrl+Shift+H` 查看快照。快照按钮可复制路径、显示所在文件夹或重新打开页面。
 - 传入 `--little` 试用独立小窗。`--external URL` 只接收单个 HTTP(S) 链接，
   可转交给使用相同数据根目录的主窗口。小窗支持保留页面，批量链接依次创建。
+  启动参数由 `shell::launch` 解析，来源账号和空间的匹配规则在 `shell::little`。
+- `Ctrl+Shift+Delete`（macOS 为 `⇧⌘⌫`）打开设置的 Storage 清除数据。清除和 **Keep site data**
+  的开关由 `shell::browsing_data` 在后台线程执行，两个前端只负责确认和显示结果。
+  站点数据由 `cookies::persistence` 加密写入，Windows 使用 DPAPI，macOS 的密钥由
+  `verve_browser_components::keychain` 保管。测试使用固定密钥，不读写用户的钥匙串。
+- `Ctrl+J` 打开下载列表，标题栏按钮显示进度。列表和文案来自 `shell::downloads`，
+  传输和落盘由 `downloads` 负责，存储位置沿用工作区设置。
+  macOS 的程序坞图标由 `verve_browser_components::dock` 绘制总进度，Electron 也用它。
+  每个 Profile 的列表写入自己目录下的 `downloads.json`，由 `downloads::journal` 读写。
 - 启用 `devtools` 后，普通窗口支持 F12 或 `Ctrl+Shift+I` 打开底部控制台，
   包括日志过滤、清空、命令历史、活动页表达式和 `:tabs`、`:mem`、`:clear`、`:help`。
   日志按窗口和当前账号隔离，切换账号清空面板输入和历史。
@@ -223,9 +249,10 @@ Rune 跟随平台处理，Windows 保留原生最大化按钮命中，macOS 保�
 - [RuneFonts](../crates/verve-browser/src/rune_ui/fonts.rs) 在专用线程调用系统排版引擎。
   网页字体按文档注册，绘制和异步快照复用对应字形，不把网页字体注册给工具栏或其他页面。
   混合字体列表优先匹配已注册的网页字体，再交系统回退。Linux 上按 CSS 和语言候选
-  补齐缺字，需要系统安装相应字体。可变网页字体按 CSS 和字体本身的范围选择
+  补齐缺字，需要系统安装相应字体。macOS 使用 [mac_text](../crates/verve-browser/src/mac_text.rs)
+  直接调用 CoreText，按字体内容去重，选用列表中第一个已安装的字体，并绘制彩色 emoji。可变网页字体按 CSS 和字体本身的范围选择
   `wght` 字重，排版、度量和绘制使用相同坐标。每条规则最多缓存 64 个字重，
-  超过上限时尝试后续候选。其他变化轴仍用默认值，暂缺彩色字形。
+  超过上限时尝试后续候选。其他变化轴仍用默认值，网页字体和其他平台的系统字体暂缺彩色字形。
 
 ## 网页合成与视频
 
@@ -300,6 +327,14 @@ HTTP(S) 启动页在加载完成后默认再等 350 毫秒，本地演示不增�
 可传入 `--tree target/window.json` 记录控件位置。用 `--scale 1` 固定为一倍设备像素。
 传入 `--script` 时由脚本自行等待控件键或标题，无需 `--settle-ms`。
 `--at` 是 Rune 的虚拟时间，单独固定它不能保证页面线程完成。
+
+GPUI 窗口用离屏渲染器出图，锁屏或远程登录时也能运行。它依次打开 Boosts 各分区、查找栏、
+命令栏、下载列表、主题菜单和设置页，把图片写入指定目录。默认测试会跳过它。
+
+```bash
+mkdir -p target/pictures
+VERVE_PICTURES="$PWD/target/pictures" cargo test -p verve-browser --lib pictures -- --ignored
+```
 
 - `rune-wait.json` 等待页面加载和绘制，可用 `--at 0.3`。
 - `rune-input.json` 点击收藏并输入文字，网页脚本把标题更新为 `Saved | Rune`。

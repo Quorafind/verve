@@ -303,22 +303,40 @@ pub(super) fn check_done(context: &mut Context, tx: u32) -> JsResult<()> {
 }
 
 fn commit(context: &mut Context, tx: u32) -> JsResult<()> {
-    let (object, open_request) = {
+    let outcome = {
         let state = idb(context);
         let mut state = state.idb.borrow_mut();
-        let Some(t) = state.transactions.get_mut(&tx) else {
+        let Some((db, mode)) = state.transactions.get(&tx).map(|t| (t.db.clone(), t.mode)) else {
             return Ok(());
         };
-        t.finished = true;
-        let object = t.object.clone();
-        let db = t.db.clone();
-        let mode = t.mode;
-        let open_request = t.open_request.clone();
-        if mode_writes(mode) {
-            state.dirty.insert(db);
+        if mode_writes(mode) && state.backend.is_some() && !db.origin.is_opaque() {
+            if !state.save(&db) {
+                None
+            } else {
+                let Some(t) = state.transactions.remove(&tx) else {
+                    return Ok(());
+                };
+                Some((t.object, t.open_request))
+            }
+        } else {
+            let Some(mut t) = state.transactions.remove(&tx) else {
+                return Ok(());
+            };
+            t.finished = true;
+            if mode_writes(mode) {
+                state.dirty.insert(db);
+            }
+            Some((t.object, t.open_request))
         }
-        state.transactions.remove(&tx);
-        (object, open_request)
+    };
+    let Some((object, open_request)) = outcome else {
+        // Host backend rejected persistence (quota exceeded or Site Lock denied): roll back and abort.
+        return abort_with_error(
+            context,
+            tx,
+            "QuotaExceededError",
+            "The IndexedDB storage quota was exceeded.",
+        );
     };
     fire(&object, "complete", &[], context);
     // A version change done: the database is open.
@@ -335,6 +353,15 @@ fn mode_writes(mode: Mode) -> bool {
 }
 
 pub(super) fn abort(context: &mut Context, tx: u32) -> JsResult<()> {
+    abort_with_error(context, tx, "AbortError", "The version change was aborted.")
+}
+
+fn abort_with_error(
+    context: &mut Context,
+    tx: u32,
+    error_name: &str,
+    error_message: &str,
+) -> JsResult<()> {
     let (object, open_request) = {
         let state = idb(context);
         let mut state = state.idb.borrow_mut();
@@ -348,22 +375,41 @@ pub(super) fn abort(context: &mut Context, tx: u32) -> JsResult<()> {
         }
         (t.object, t.open_request)
     };
+    if error_name != "AbortError" {
+        let error = dom_exception(context, error_name, error_message);
+        let _ = object.set(js_string!("error"), error, false, context);
+    }
+    let err_name = error_name.to_owned();
+    let err_msg = error_message.to_owned();
     // Put back at once; heard as a task of its own, so a handler set after `abort()` — or
     // in the `catch` of a request that failed — hears it.
     task(
         context,
         NativeFunction::from_copy_closure_with_captures(
-            |_, _, (object, open_request): &(HeapObj, Option<HeapObj>), cx| {
+            |_,
+             _,
+             (object, open_request, err_name, err_msg): &(
+                HeapObj,
+                Option<HeapObj>,
+                String,
+                String,
+            ),
+             cx| {
                 fire(&object.to_js_object(), "abort", &[], cx);
                 if let Some(request) = open_request {
                     let request = &request.to_js_object();
-                    let error = dom_exception(cx, "AbortError", "The version change was aborted.");
+                    let error = dom_exception(cx, err_name, err_msg);
                     request.set(js_string!("error"), error, false, cx)?;
                     fire(request, "error", &[], cx);
                 }
                 Ok(JsValue::undefined())
             },
-            (HeapObj::from(object), open_request.map(HeapObj::from)),
+            (
+                HeapObj::from(object),
+                open_request.map(HeapObj::from),
+                err_name,
+                err_msg,
+            ),
         ),
     )
 }

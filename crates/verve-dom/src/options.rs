@@ -2,7 +2,7 @@
 
 use crate::{
     AutoplayPolicy, CookieBackend, FrameClock, Loader, MediaTypeCheck, PermissionBackend,
-    StorageBackend,
+    RemoteFrameContext, SandboxFlags, StorageBackend,
 };
 
 /// What the window is.
@@ -61,6 +61,10 @@ pub struct Options {
     /// another origin and opaque ones too, as Blink's universal access lets it;
     /// `X-Frame-Options` and `frame-ancestors` still hold.
     pub web_security: bool,
+    /// Host-propagated sandbox restrictions for an out-of-process iframe (or CSP-sandboxed page).
+    pub sandbox_flags: SandboxFlags,
+    /// Present when this document is hosted as an out-of-process cross-origin `<iframe>` (OOPIF).
+    pub remote_frame: Option<RemoteFrameContext>,
 }
 
 impl Default for Options {
@@ -87,6 +91,8 @@ impl Default for Options {
             media_can_play: None,
             framing_allowed: Vec::new(),
             web_security: true,
+            sandbox_flags: SandboxFlags::NONE,
+            remote_frame: None,
         }
     }
 }

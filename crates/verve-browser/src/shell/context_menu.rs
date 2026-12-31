@@ -3,8 +3,11 @@
 
 pub use verve_page::ContextMenuParams;
 
+use std::borrow::Cow;
+
 use super::keys::KeyInput;
-use crate::url_bar::is_allowed_navigation;
+use crate::page_guest::Opening;
+use crate::url_bar::{SearchEngine, is_allowed_navigation};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -16,9 +19,13 @@ pub enum Action {
     CopyRendererPid(u32),
     OpenLink,
     Peek,
+    SaveLink,
     CopyLink,
     OpenMedia,
+    SaveMedia,
     CopyMedia,
+    /// 用默认搜索引擎查找所选文字，或打开选中的网址。
+    Search(SearchEngine),
     Undo,
     Redo,
     Delete,
@@ -26,26 +33,112 @@ pub enum Action {
     Cut,
     Paste,
     SelectAll,
+    /// 在 Boosts 中调整菜单所指的元素。
+    StyleElement,
     #[cfg(feature = "devtools")]
     Console,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl Action {
+    /// 本项打开、复制或存储的地址。其余操作没有地址。
+    pub fn address(self, params: &ContextMenuParams) -> Option<String> {
+        match self {
+            Self::OpenLink | Self::Peek | Self::SaveLink | Self::CopyLink => {
+                Some(params.link_url.clone())
+            }
+            Self::OpenMedia | Self::SaveMedia | Self::CopyMedia => Some(params.src_url.clone()),
+            Self::Search(engine) => {
+                let text = selected_words(&params.selection_text);
+                Some(web_address(&text).unwrap_or_else(|| engine.search(&text)))
+            }
+            _ => None,
+        }
+    }
+
+    /// 打开或存储 [`Self::address`] 时的发起方。搜索与在地址栏输入相同，不透露来自哪个网页。
+    pub fn opening(self, params: &ContextMenuParams) -> Opening {
+        match self {
+            Self::OpenLink | Self::Peek | Self::SaveLink => params.link_source.clone().into(),
+            Self::OpenMedia | Self::SaveMedia => params.src_source.clone().into(),
+            _ => Opening::direct(true),
+        }
+    }
+}
+
+/// 交给搜索引擎的文字上限。更长的选区只取开头，避免生成服务器拒绝的地址。
+const MAX_SEARCH: usize = 1000;
+
+/// 把选区中的换行和连续空白合并成一个空格。
+fn selected_words(selection: &str) -> String {
+    let mut words = String::new();
+    for word in selection.split_whitespace() {
+        if !words.is_empty() {
+            words.push(' ');
+        }
+        words.extend(word.chars().take(MAX_SEARCH));
+        if words.chars().count() >= MAX_SEARCH {
+            return words.chars().take(MAX_SEARCH).collect();
+        }
+    }
+    words
+}
+
+/// 选中的文字写明了协议或以 `www.` 开头时才视为网址。`main.rs` 这类文字仍用来搜索。
+fn web_address(text: &str) -> Option<String> {
+    let prefixed = |prefix: &str| {
+        text.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
+    let address = if prefixed("https://") || prefixed("http://") {
+        text.to_owned()
+    } else if prefixed("www.") {
+        format!("https://{text}")
+    } else {
+        return None;
+    };
+    (!text.contains(' ') && url::Url::parse(&address).is_ok()).then_some(address)
+}
+
+/// 菜单宽度有限，长文字只显示开头。汉字等宽字符按两格计算。
+fn excerpt(text: &str) -> String {
+    const CELLS: usize = 18;
+    let mut used = 0;
+    let mut shown = String::new();
+    for c in text.chars() {
+        used += if c.is_ascii() { 1 } else { 2 };
+        if used > CELLS {
+            shown.truncate(shown.trim_end().len());
+            shown.push('…');
+            break;
+        }
+        shown.push(c);
+    }
+    shown
+}
+
+/// 可以交给下载列表的地址。
+fn savable(url: &str) -> bool {
+    ["http://", "https://", "data:", "blob:"]
+        .iter()
+        .any(|scheme| url.starts_with(scheme))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
     pub action: Action,
-    pub label: &'static str,
+    pub label: Cow<'static, str>,
     pub enabled: bool,
     /// 在本项之前绘制分组线。
     pub separator: bool,
 }
 
 impl Item {
-    pub fn caption(&self) -> std::borrow::Cow<'static, str> {
+    pub fn caption(&self) -> Cow<'static, str> {
         #[cfg(feature = "renderer-process")]
         if let Action::CopyRendererPid(pid) = self.action {
             return format!("{} {pid}", self.label).into();
         }
-        self.label.into()
+        self.label.clone()
     }
 }
 
@@ -68,6 +161,9 @@ pub struct MenuContext {
     pub can_back: bool,
     pub can_forward: bool,
     pub loading: bool,
+    /// 当前网页可以使用 Boosts。
+    pub boosts: bool,
+    pub search: SearchEngine,
     #[cfg(feature = "renderer-process")]
     pub renderer_pid: Option<u32>,
 }
@@ -123,20 +219,7 @@ impl PageMenu {
         };
         let little = context.little;
         menu.link_actions(context, capabilities);
-        if !menu.params.src_url.is_empty() {
-            let (open, copy) = match menu.params.media_type.as_str() {
-                "image" => ("Open Image in New Tab", "Copy Image Address"),
-                "video" => ("Open Video in New Tab", "Copy Video Address"),
-                _ => ("Open Audio in New Tab", "Copy Audio Address"),
-            };
-            let copy = (CopyMedia, copy, true);
-            if is_allowed_navigation(&menu.params.src_url) {
-                let label = if little { "Open Media" } else { open };
-                menu.group(&[(OpenMedia, label, true), copy]);
-            } else {
-                menu.group(&[copy]);
-            }
-        }
+        menu.media_actions(little);
         let selected = !menu.params.selection_text.is_empty();
         if menu.params.is_editable {
             menu.group(&[
@@ -150,9 +233,11 @@ impl PageMenu {
                 (Delete, "Delete", selected),
                 (SelectAll, "Select All", true),
             ]);
+            menu.search_action(context.search);
         } else {
             if selected {
                 menu.group(&[(Copy, "Copy", true), (SelectAll, "Select All", true)]);
+                menu.search_action(context.search);
             }
             menu.group(&[
                 (Back, "Back", context.can_back),
@@ -167,6 +252,9 @@ impl PageMenu {
             if !selected {
                 menu.group(&[(SelectAll, "Select All", true)]);
             }
+        }
+        if context.boosts && !little && !context.preview && !context.fullscreen {
+            menu.group(&[(StyleElement, "Edit Element Style", true)]);
         }
         #[cfg(feature = "devtools")]
         if capabilities.developer_console && !little && !context.fullscreen {
@@ -241,26 +329,82 @@ impl PageMenu {
                 "Open Link in New Tab"
             };
             let open = (OpenLink, label, true);
-            let copy = (CopyLink, "Copy Link Address", true);
-            if !is_allowed_navigation(link) {
-                self.group(&[copy]);
-            } else if capabilities.link_preview
-                && !little
-                && !context.preview
-                && link.starts_with("http")
-            {
-                self.group(&[open, (Peek, "Preview Link", true), copy]);
-            } else {
-                self.group(&[open, copy]);
+            let mut items = Vec::with_capacity(4);
+            if is_allowed_navigation(link) {
+                items.push(open);
+                if capabilities.link_preview
+                    && !little
+                    && !context.preview
+                    && link.starts_with("http")
+                {
+                    items.push((Peek, "Preview Link", true));
+                }
             }
+            if savable(link) {
+                items.push((SaveLink, "Download Linked File", true));
+            }
+            items.push((CopyLink, "Copy Link Address", true));
+            self.group(&items);
         }
+    }
+
+    fn media_actions(&mut self, little: bool) {
+        use Action::*;
+        let source = &self.params.src_url;
+        if source.is_empty() {
+            return;
+        }
+        let (open, save, copy) = match self.params.media_type.as_str() {
+            "image" => (
+                "Open Image in New Tab",
+                "Download Image",
+                "Copy Image Address",
+            ),
+            "video" => (
+                "Open Video in New Tab",
+                "Download Video",
+                "Copy Video Address",
+            ),
+            _ => (
+                "Open Audio in New Tab",
+                "Download Audio",
+                "Copy Audio Address",
+            ),
+        };
+        let mut items = Vec::with_capacity(3);
+        if is_allowed_navigation(source) {
+            items.push((OpenMedia, if little { "Open Media" } else { open }, true));
+        }
+        if savable(source) {
+            items.push((SaveMedia, save, true));
+        }
+        items.push((CopyMedia, copy, true));
+        self.group(&items);
+    }
+
+    /// 密码框的内容不能交给搜索引擎。
+    fn search_action(&mut self, engine: SearchEngine) {
+        let text = selected_words(&self.params.selection_text);
+        if text.is_empty() || self.params.is_password {
+            return;
+        }
+        let label = match web_address(&text) {
+            Some(_) => format!("Go to {}", excerpt(&text)),
+            None => format!("Search for “{}”", excerpt(&text)),
+        };
+        self.items.push(Item {
+            action: Action::Search(engine),
+            label: label.into(),
+            enabled: true,
+            separator: !self.items.is_empty(),
+        });
     }
 
     fn group(&mut self, items: &[(Action, &'static str, bool)]) {
         for (index, &(action, label, enabled)) in items.iter().enumerate() {
             self.items.push(Item {
                 action,
-                label,
+                label: label.into(),
                 enabled,
                 separator: !self.items.is_empty() && index == 0,
             });
@@ -324,6 +468,32 @@ mod tests {
     }
 
     #[test]
+    fn element_styles_are_offered_only_where_a_boost_can_open() {
+        let offers = |context| {
+            let menu = PageMenu::new(Box::default(), context);
+            menu.items().iter().any(|item| item.action == StyleElement)
+        };
+        let page = MenuContext {
+            boosts: true,
+            ..Default::default()
+        };
+        assert!(offers(page));
+        assert!(!offers(MenuContext::default()));
+        assert!(!offers(MenuContext {
+            little: true,
+            ..page
+        }));
+        assert!(!offers(MenuContext {
+            preview: true,
+            ..page
+        }));
+        assert!(!offers(MenuContext {
+            fullscreen: true,
+            ..page
+        }));
+    }
+
+    #[test]
     fn hosts_can_omit_preview_and_console_without_changing_link_behavior() {
         let mut menu = PageMenu::with_capabilities(
             Box::new(ContextMenuParams {
@@ -335,7 +505,8 @@ mod tests {
             MenuCapabilities::default(),
         );
         assert_eq!(menu.items()[0].label, "Open Link in New Tab");
-        assert_eq!(menu.items()[1].action, CopyLink);
+        assert_eq!(menu.items()[1].action, SaveLink);
+        assert_eq!(menu.items()[2].action, CopyLink);
         assert_eq!(menu.selected(), Some(0));
         menu.on_key(key("up"));
         assert_eq!(
@@ -433,21 +604,89 @@ mod tests {
             [
                 (OpenLink, false),
                 (Peek, false),
+                (SaveLink, false),
                 (CopyLink, false),
                 (OpenMedia, true),
+                (SaveMedia, false),
                 (CopyMedia, false),
                 (Copy, true),
                 (SelectAll, false),
+                (Search(SearchEngine::DuckDuckGo), true),
                 (Back, true),
                 (Forward, false),
                 (Reload, false),
                 (CopyPageScreenshot, false),
             ]
         );
-        assert!(menu.items()[7].enabled && !menu.items()[8].enabled);
-        assert_eq!(menu.items()[9].label, "Stop");
-        assert_eq!(menu.items()[10].label, "Copy Page Screenshot");
-        assert!(menu.choose(8).is_none());
+        assert_eq!(menu.items()[9].label, "Search for “文字”");
+        assert!(menu.items()[10].enabled && !menu.items()[11].enabled);
+        assert_eq!(menu.items()[12].label, "Stop");
+        assert_eq!(menu.items()[13].label, "Copy Page Screenshot");
+        assert!(menu.choose(11).is_none());
+    }
+
+    fn searching(selection: &str, change: impl FnOnce(&mut ContextMenuParams)) -> Option<Item> {
+        let mut params = ContextMenuParams {
+            selection_text: selection.into(),
+            ..Default::default()
+        };
+        change(&mut params);
+        let context = MenuContext {
+            search: SearchEngine::Bing,
+            ..Default::default()
+        };
+        let menu = PageMenu::new(Box::new(params), context);
+        let found = |item: &&Item| matches!(item.action, Search(_));
+        menu.items().iter().find(found).cloned()
+    }
+
+    #[test]
+    fn selected_words_are_searched_and_selected_addresses_are_opened() {
+        let address = |selection: &str| {
+            let item = searching(selection, |_| {}).expect("search item");
+            let params = ContextMenuParams {
+                selection_text: selection.into(),
+                ..Default::default()
+            };
+            (item.label, item.action.address(&params).expect("address"))
+        };
+        assert_eq!(
+            address("  two\n\t words "),
+            (
+                "Search for “two words”".into(),
+                "https://www.bing.com/search?q=two+words".into()
+            )
+        );
+        assert_eq!(
+            address("https://example.org/a"),
+            (
+                "Go to https://example.or…".into(),
+                "https://example.org/a".into()
+            )
+        );
+        assert_eq!(address("www.example.org").1, "https://www.example.org");
+        // 路径、文件名和带说明的网址都只是文字。
+        for text in ["/etc/hosts", "main.rs", "see https://example.org"] {
+            let (label, url) = address(text);
+            assert!(label.starts_with("Search for"), "{label}");
+            assert!(url.starts_with("https://www.bing.com/search?q="), "{url}");
+        }
+        let (label, url) = address(&"很长的一段文字 ".repeat(500));
+        assert_eq!(label, "Search for “很长的一段文字 很…”");
+        assert!(url.len() < 10_000, "{}", url.len());
+    }
+
+    #[test]
+    fn passwords_and_blank_selections_are_never_searched() {
+        assert!(searching(" \n ", |_| {}).is_none());
+        let field = |password| {
+            searching("secret", |params| {
+                params.is_editable = true;
+                params.is_password = password;
+            })
+        };
+        assert!(field(false).is_some());
+        assert!(field(true).is_none());
     }
 
     #[test]
@@ -462,7 +701,7 @@ mod tests {
             !menu
                 .items()
                 .iter()
-                .any(|i| matches!(i.action, OpenLink | OpenMedia | Peek))
+                .any(|i| matches!(i.action, OpenLink | OpenMedia | Peek | SaveLink | SaveMedia))
         );
         assert_eq!(menu.items()[0].action, CopyLink);
         assert_eq!(menu.items()[1].action, CopyMedia);

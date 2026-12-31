@@ -12,6 +12,7 @@ use verve::native::{self, arg, js_text};
 use super::{platform, shared};
 use crate::api::define::{self, Args};
 use crate::api::process;
+use crate::msg::{AppOp, ToShell};
 
 pub(super) const METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("getLocale", 0, |_, _, cx| Ok(js_text(&locale(cx)))),
@@ -34,6 +35,7 @@ pub(super) const METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     }),
     ("addRecentDocument", 1, add_recent_document),
     ("clearRecentDocuments", 0, |_, _, cx| {
+        mac_only(cx, AppOp::ClearRecentDocuments);
         shared(cx).app.settings.borrow_mut().recent.clear();
         Ok(JsValue::undefined())
     }),
@@ -77,16 +79,15 @@ pub(super) const METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         shared(cx).app.settings.borrow_mut().accessibility = arg(args, 0).to_boolean();
         Ok(JsValue::undefined())
     }),
-    (
-        "setAboutPanelOptions",
-        1,
-        |_, _, _| Ok(JsValue::undefined()),
-    ),
-    ("showAboutPanel", 0, |_, _, _| Ok(JsValue::undefined())),
+    ("setAboutPanelOptions", 1, about::set),
+    ("showAboutPanel", 0, about::show),
     ("isEmojiPanelSupported", 0, |_, _, _| {
-        Ok(cfg!(windows).into())
+        Ok(cfg!(any(windows, target_os = "macos")).into())
     }),
-    ("showEmojiPanel", 0, |_, _, _| Ok(JsValue::undefined())),
+    ("showEmojiPanel", 0, |_, _, cx| {
+        mac_only(cx, AppOp::CharacterPalette);
+        Ok(JsValue::undefined())
+    }),
     ("disableHardwareAcceleration", 0, |_, _, cx| {
         before_ready(cx, "disableHardwareAcceleration", |s| {
             s.hardware_acceleration_off = true;
@@ -140,6 +141,29 @@ pub(super) const ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctio
     ),
 ];
 
+/// Tells the shell to do `op`, which only macOS has.
+fn mac_only(context: &mut Context, op: AppOp) {
+    if cfg!(target_os = "macos") {
+        shared(context).hub.to_shell(ToShell::App(op));
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod about {
+    pub(super) use super::super::mac::{set_about as set, show_about as show};
+}
+
+#[cfg(not(target_os = "macos"))]
+mod about {
+    use super::*;
+
+    pub(super) fn set(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+        Ok(JsValue::undefined())
+    }
+
+    pub(super) use self::set as show;
+}
+
 /// The Chromium locales Electron ships translations for; `getLocale` answers one of them.
 const LOCALES: &[&str] = &[
     "af", "am", "ar", "bg", "bn", "ca", "cs", "da", "de", "el", "en-GB", "en-US", "es", "es-419",
@@ -189,6 +213,18 @@ fn locale(context: &mut Context) -> String {
     chromium_locale(&tag.unwrap_or_default()).to_owned()
 }
 
+/// Has the pages and their requests ask for the app's own language first, then for the others of
+/// the system's settings, as Electron makes a page's `navigator.languages`.
+pub(super) fn set_page_languages(context: &mut Context) {
+    let mut languages = vec![locale(context)];
+    for tag in platform::preferred_languages() {
+        if !languages.contains(&tag) {
+            languages.push(tag);
+        }
+    }
+    verve::set_default_languages(&languages.join(","));
+}
+
 fn get_system_locale(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     if !shared(context).app.is_ready() {
         return Err(define::error(
@@ -200,6 +236,7 @@ fn get_system_locale(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsRes
 
 fn add_recent_document(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let path = Args::new(args).string(0, "path", context)?;
+    mac_only(context, AppOp::RecentDocument(path.clone().into()));
     shared(context).app.settings.borrow_mut().recent.push(path);
     Ok(JsValue::undefined())
 }
@@ -207,6 +244,16 @@ fn add_recent_document(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
 fn set_badge(args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let count = Args::new(args).f64_or(0, "count", 0., context)? as i32;
     shared(context).app.settings.borrow_mut().badge = count;
+    #[cfg(target_os = "macos")]
+    super::mac::set_badge(
+        context,
+        match (count, arg(args, 0).is_undefined()) {
+            (0, false) => String::new(),
+            // Without a number the icon has a plain dot.
+            (_, true) => "•".into(),
+            (count, false) => count.to_string(),
+        },
+    );
     Ok(true.into())
 }
 
@@ -311,8 +358,8 @@ fn gpu_feature_status(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsRe
 }
 
 /// `Software\Classes\<protocol>` in the registry: the default handler of a URL scheme, written
-/// and read as Electron's `browser_win.cc` does. Only Windows has it; elsewhere nothing is
-/// registered and nothing can be.
+/// and read as Electron's `browser_win.cc` does. macOS keeps its own list ([`super::mac_protocol`]);
+/// elsewhere nothing is registered and nothing can be.
 #[cfg(windows)]
 mod protocol {
     use super::*;
@@ -437,7 +484,12 @@ mod protocol {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod protocol {
+    pub(super) use super::super::mac_protocol::*;
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod protocol {
     use super::*;
 

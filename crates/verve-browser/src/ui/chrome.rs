@@ -1,5 +1,5 @@
 use gpui::prelude::*;
-use gpui::{ClickEvent, Context, Window, WindowControlArea, div, px, rgb};
+use gpui::{ClickEvent, Context, MouseButton, Window, WindowControlArea, div, px, rgb};
 
 use crate::shell::brand::Logo;
 use crate::shell::components::{Config, Control};
@@ -14,6 +14,31 @@ pub use crate::shell::layout::{
 };
 
 pub type TabActionCallback<V> = Box<dyn Fn(&mut V, &mut Window, &mut Context<V>)>;
+
+/// 可拖动窗口的空白区。macOS 由应用移动窗口，双击遵循系统设置里的标题栏动作，
+/// 其他平台交给系统处理。
+pub(crate) fn drag_region<E: InteractiveElement>(element: E) -> E {
+    let element = element.window_control_area(WindowControlArea::Drag);
+    if !cfg!(target_os = "macos") {
+        return element;
+    }
+    element.on_mouse_down(MouseButton::Left, |event, window, _| {
+        if event.click_count == 2 {
+            window.titlebar_double_click();
+        } else {
+            window.start_window_move();
+        }
+    })
+}
+
+/// macOS 红绿灯占用的左侧宽度。全屏时系统会隐藏这组按钮。
+pub(crate) fn traffic_light_inset(window: &Window) -> f32 {
+    if cfg!(target_os = "macos") && !window.is_fullscreen() {
+        Bar::TRAFFIC_LIGHTS
+    } else {
+        0.
+    }
+}
 
 /// Payload carried while dragging a vertical sidebar tab to reorder it.
 #[derive(Clone, Debug)]
@@ -127,9 +152,17 @@ pub(crate) fn render_sidebar_header<V: 'static>(
     nav: NavButtons,
     config: &Config,
     brand: Logo,
+    (width, inset): (f32, f32),
     theme: BrowserTheme,
     cx: &mut Context<V>,
 ) -> impl IntoElement + use<V> {
+    // 与红绿灯同排时省去标识。窄侧栏按优先级保留放得下的导航按钮。
+    let room = width - inset - Bar::SIDEBAR_PADDING - Bar::BUTTON_SIZE;
+    let limit = if inset > 0. {
+        (room / (Bar::BUTTON_SIZE + Bar::SIDEBAR_GAP)).max(0.) as usize
+    } else {
+        4
+    };
     div()
         .id("sidebar-header")
         .h(px(TOP_FRAME_HEIGHT))
@@ -140,18 +173,20 @@ pub(crate) fn render_sidebar_header<V: 'static>(
         .flex()
         .flex_row()
         .items_center()
-        .child(
-            div()
-                .w(px(Bar::BRAND_SIZE))
-                .h(px(Bar::BRAND_SIZE))
-                .flex_shrink_0()
-                .window_control_area(WindowControlArea::Drag)
-                .child(crate::ui::icons::logo(
-                    brand,
-                    theme.brand(),
-                    Bar::BRAND_SIZE,
-                )),
-        )
+        .when(inset > 0., |header| header.pl(px(inset)))
+        .when(inset <= 0., |header| {
+            header.child(
+                drag_region(div())
+                    .w(px(Bar::BRAND_SIZE))
+                    .h(px(Bar::BRAND_SIZE))
+                    .flex_shrink_0()
+                    .child(crate::ui::icons::logo(
+                        brand,
+                        theme.brand(),
+                        Bar::BRAND_SIZE,
+                    )),
+            )
+        })
         .child(sidebar_toggle_button(
             dock,
             "sidebar-collapse-btn",
@@ -159,13 +194,8 @@ pub(crate) fn render_sidebar_header<V: 'static>(
             theme,
             cx,
         ))
-        .child(
-            div()
-                .flex_1()
-                .h_full()
-                .window_control_area(WindowControlArea::Drag),
-        )
-        .children(nav.visible(config, 4))
+        .child(drag_region(div()).flex_1().h_full())
+        .children(nav.visible(config, limit))
 }
 
 /// Renders the vertical drag handle between the sidebar and the framed web canvas.
@@ -203,9 +233,14 @@ pub fn render_top_frame<V: 'static>(
         .items_center();
 
     if !props.sidebar_open {
-        #[cfg(target_os = "macos")]
-        {
-            bar = bar.child(div().w(px(66.)).flex_shrink_0());
+        let inset = traffic_light_inset(window);
+        if inset > 0. {
+            bar = bar.child(
+                drag_region(div())
+                    .w(px(inset - Bar::PADDING))
+                    .h_full()
+                    .flex_shrink_0(),
+            );
         }
         if let Some(on_toggle) = props.on_toggle_sidebar {
             bar = bar.child(sidebar_toggle_button(
@@ -232,24 +267,20 @@ pub fn render_top_frame<V: 'static>(
             );
         }
         bar = bar.child(
-            div()
-                .id("window-drag-space")
+            drag_region(div().id("window-drag-space"))
                 .flex_1()
                 .min_w(px(Bar::MIN_DRAG_WIDTH))
-                .h_full()
-                .window_control_area(WindowControlArea::Drag),
+                .h_full(),
         );
     } else {
         bar = bar.child(
-            div()
-                .id("window-drag-space")
+            drag_region(div().id("window-drag-space"))
                 .flex_1()
                 .min_w(px(Bar::MIN_DRAG_WIDTH))
                 .h_full()
                 .flex()
                 .flex_row()
                 .items_center()
-                .window_control_area(WindowControlArea::Drag)
                 .when_some(props.active_title, |area, title| {
                     area.child(
                         div()

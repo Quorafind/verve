@@ -38,21 +38,7 @@ impl Field {
             rule.custom_font = value.to_owned();
             return Ok(());
         }
-        let color = if value.is_empty() {
-            None
-        } else {
-            let hex = value.strip_prefix('#').unwrap_or(value);
-            let error = "Enter a hex color like #3670AC or #369.";
-            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) || !matches!(hex.len(), 3 | 6) {
-                return Err(error);
-            }
-            let raw = u32::from_str_radix(hex, 16).map_err(|_| error)?;
-            Some(if hex.len() == 3 {
-                ((raw & 0xf00) << 8 | (raw & 0x0f0) << 4 | raw & 0xf) * 17
-            } else {
-                raw
-            })
-        };
+        let color = parse_color(value)?;
         // 仅浏览预设时不应固化覆盖值，否则之后切换预设不会生效。
         let i = self as usize;
         if color.is_none() || color != rule.colors()[i] {
@@ -60,6 +46,25 @@ impl Field {
         }
         Ok(())
     }
+}
+
+/// 十六进制颜色，接受省略井号和三位的写法。空文本表示不指定。
+pub(super) fn parse_color(value: &str) -> Result<Option<u32>, &'static str> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    let error = "Enter a hex color like #3670AC or #369.";
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) || !matches!(hex.len(), 3 | 6) {
+        return Err(error);
+    }
+    let raw = u32::from_str_radix(hex, 16).map_err(|_| error)?;
+    Ok(Some(if hex.len() == 3 {
+        ((raw & 0xf00) << 8 | (raw & 0x0f0) << 4 | raw & 0xf) * 17
+    } else {
+        raw
+    }))
 }
 
 #[cfg(test)]

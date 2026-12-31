@@ -7,6 +7,7 @@ use gpui::{Context, Window};
 use super::{BrowserTab, BrowserWindow};
 use crate::ctl::{ControlCommand, ControlRequest};
 use crate::geometry;
+use crate::page_guest::Opening;
 
 #[cfg(test)]
 mod tests;
@@ -190,7 +191,8 @@ impl BrowserWindow {
             ControlCommand::Tabs => (self.format_tabs_report(), false),
             ControlCommand::Open { url, activate } => {
                 let target = self.workspace.search_engine.normalize(&url);
-                self.open_tab_with_activation(target.clone(), activate, activate, window, cx);
+                let opening = Opening::direct(activate);
+                self.open_tab_from(target.clone(), activate, opening, window, cx);
                 let total = self.control_indices().count();
                 // 前台打开可能唤回已有的设置页，只有后台打开保证追加在末尾。
                 let idx = if activate {

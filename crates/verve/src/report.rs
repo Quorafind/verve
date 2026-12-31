@@ -150,15 +150,16 @@ fn build_report_value(
         );
     }
 
-    let cpus: Vec<Value> = (0..crate::os::cores())
-        .map(|_| {
+    let cpus: Vec<Value> = crate::os::processors()
+        .into_iter()
+        .map(|(model, [user, nice, sys, idle])| {
             json!({
-                "model": "CPU",
+                "model": model,
                 "speed": 2400,
-                "user": 0,
-                "nice": 0,
-                "sys": 0,
-                "idle": 0,
+                "user": user as u64,
+                "nice": nice as u64,
+                "sys": sys as u64,
+                "idle": idle as u64,
                 "irq": 0
             })
         })

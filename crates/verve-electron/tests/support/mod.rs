@@ -217,7 +217,7 @@ impl App {
     }
 
     /// Waits until `cond` holds, polling; `false` if `timeout` passes first.
-    pub fn run_until(&self, cond: impl Fn(&App) -> bool, timeout: Duration) -> bool {
+    pub fn run_until(&self, mut cond: impl FnMut(&App) -> bool, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if cond(self) {
@@ -230,9 +230,23 @@ impl App {
 
     /// The window titled `title`, once the shell has made it.
     pub fn window(&self, title: &str) -> Option<HeadlessWindow> {
-        let find = |app: &App| app.shell.windows().into_iter().find(|w| w.title == title);
-        self.run_until(|app| find(app).is_some(), TIMEOUT);
-        find(self)
+        let mut found = None;
+        self.run_until(
+            |app| {
+                let mut windows = app.shell.windows().into_iter();
+                found = windows.find(|window| window.title == title);
+                found.is_some()
+            },
+            TIMEOUT,
+        );
+        found
+    }
+
+    /// The app's first window, once the shell has made it. A page renames its window as soon as it
+    /// has a title, so an app of one window is not asked for it by name.
+    pub fn first_window(&self) -> Option<HeadlessWindow> {
+        self.run_until(|app| !app.shell.windows().is_empty(), TIMEOUT);
+        self.shell.windows().into_iter().next()
     }
 
     /// The text of `window`'s page body as the shell last saw it.

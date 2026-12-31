@@ -245,7 +245,9 @@ impl Flight {
             Inbound::Chunk(bytes) => self.arrived(Held::Chunk(bytes), cx),
             Inbound::End => self.arrived(Held::End, cx),
             Inbound::Broke { code, message } => self.arrived(Held::Broke { code, message }, cx),
-            Inbound::Fail(_) | Inbound::Request(_) | Inbound::Response(_) => Ok(()),
+            Inbound::Fail(_) | Inbound::Request(_) | Inbound::Response(_) | Inbound::Ws(_) => {
+                Ok(())
+            }
         }
     }
 

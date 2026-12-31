@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use super::app::AppOp;
 use super::dialog::{DialogReply, DialogResult, DialogSpec};
 use super::menu::{MenuId, MenuItemId, MenuOp, TrayEvent, TrayId};
 use super::window::{WindowEvent, WindowOp, WindowOptions};
@@ -69,6 +70,8 @@ pub enum ToShell {
         contents: ContentsId,
         call: u64,
     },
+    /// What macOS has of the app as a whole: the Dock, hiding it, its About panel.
+    App(AppOp),
 }
 
 /// What `nativeTheme.themeSource` is set to.

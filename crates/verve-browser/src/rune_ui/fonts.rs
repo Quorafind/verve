@@ -5,7 +5,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 
-use rune::text::{SystemFontFamily, SystemFontStyle, SystemTextEngine};
+#[cfg(not(target_vendor = "apple"))]
+use rune::text::SystemTextEngine;
+use rune::text::{SystemFontFamily, SystemFontStyle};
+#[cfg(target_vendor = "apple")]
+use verve_browser::mac_text::MacTextEngine as SystemTextEngine;
 use verve_layout::{
     FontKey, FontMetrics, FontRequest, GlyphBuf, HeadlessMeasurer, PlacedGlyph, ShapedRun,
     TextMeasurer,
@@ -15,6 +19,8 @@ use verve_webview::screenshot::{GlyphMask, GlyphRaster};
 
 #[cfg(any(test, all(unix, not(target_vendor = "apple"))))]
 mod fallback;
+#[cfg(target_vendor = "apple")]
+mod installed;
 mod web;
 
 type Job = Box<dyn FnOnce(&mut SystemTextEngine) + Send>;
@@ -44,8 +50,10 @@ struct Style {
 impl Style {
     fn at(&self, size_px: f32) -> SystemFontStyle<'_> {
         let family = match self.family.as_str() {
+            // 布局层在 macOS 上把 system-ui 换成 `.SystemUIFont`。按名称查找它只会得到 Times，
+            // 必须走系统界面字体接口。
             "" | "system-ui" | "sans-serif" | "ui-sans-serif" | "-apple-system"
-            | "blinkmacsystemfont" => SystemFontFamily::Sans,
+            | "blinkmacsystemfont" | ".systemuifont" => SystemFontFamily::Sans,
             "monospace" | "ui-monospace" => SystemFontFamily::Monospace,
             #[cfg(all(unix, not(target_vendor = "apple")))]
             "serif" | "ui-serif" => SystemFontFamily::Named("serif"),
@@ -73,6 +81,8 @@ struct Cache {
     masks: HashMap<MaskKey, Option<Arc<GlyphMask>>>,
     mask_bytes: usize,
     web: HashMap<FontKey, Weak<web::Face>>,
+    #[cfg(target_vendor = "apple")]
+    installed: HashMap<String, bool>,
 }
 
 impl Cache {
@@ -207,11 +217,19 @@ impl TextMeasurer for RuneFonts {
     }
 
     fn resolve(&self, families: &[String], request: FontRequest) -> FontKey {
+        #[cfg_attr(
+            target_vendor = "apple",
+            expect(unused_mut, reason = "其他平台逐个取用")
+        )]
         let mut names = families
             .iter()
             .map(|s| s.trim().trim_matches(['\'', '"']))
             .filter(|s| !s.is_empty() && s.len() <= 256);
-        let family = names.next().unwrap_or_default().to_ascii_lowercase();
+        #[cfg(target_vendor = "apple")]
+        let first = self.first_installed(names);
+        #[cfg(not(target_vendor = "apple"))]
+        let first = names.next();
+        let family = first.unwrap_or_default().to_ascii_lowercase();
         let style = Style {
             #[cfg(all(unix, not(target_vendor = "apple")))]
             fallbacks: fallback::families(&family, names, request.lang),

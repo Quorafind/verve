@@ -9,6 +9,8 @@
 pub mod app_region;
 #[cfg(all(test, feature = "gpui"))]
 mod bench;
+#[cfg(feature = "gpui")]
+pub mod clipboard;
 mod controls;
 pub mod cursor;
 #[cfg(feature = "gpui")]

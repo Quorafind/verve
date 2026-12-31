@@ -5,21 +5,25 @@ mod results;
 use gpui::{Context, KeyDownEvent, Window};
 
 use super::BrowserWindow;
+use crate::page_guest::Opening;
 use crate::shell::commands::{BrowserShortcut, CommandEvent};
+use crate::shell::journal::CopyKind;
 use crate::shell::palette::PaletteEvent;
 use crate::ui::theme::BrowserTheme;
 use crate::url_bar::START_URL;
 use crate::workspace::Tier;
+use crate::zoom::{Step, notice};
 
 pub(super) use crate::shell::commands::{Action, CommandBar, Mode, Name};
 
 impl BrowserWindow {
     pub(super) fn interaction_blocked(&self) -> bool {
-        self.switcher.is_open() || self.basic_interaction_blocked()
+        self.switcher.state.is_open() || self.basic_interaction_blocked()
     }
 
     pub(super) fn basic_interaction_blocked(&self) -> bool {
         self.component_overlay_open()
+            || self.dialogs.is_open()
             || self.page_menu.is_some()
             || self.sidebar_menu.is_some()
             || self.palette_open()
@@ -54,8 +58,7 @@ impl BrowserWindow {
             Mode::Name(Name::Pinned(id)) => self.pin_name(id),
             _ => mode.initial(&self.workspace).to_owned(),
         };
-        let theme =
-            BrowserTheme::from_appearance(window.appearance()).tinted(space.color, self.dark);
+        let theme = BrowserTheme::new(self.dark).tinted(space.color, self.dark);
         self.palette
             .update(cx, |p, cx| p.open(mode.hint(), &initial, theme, window, cx));
         self.refresh_choices(mode, &initial, cx);
@@ -137,7 +140,7 @@ impl BrowserWindow {
         let host = self.tabs[self.active].id;
         let tab = self.fresh_tab(START_URL.to_owned(), Tier::Today);
         let id = tab.id;
-        self.push_tab(tab, false, false, true, window, cx);
+        self.push_tab(tab, false, Opening::default(), true, window, cx);
         self.split_with(host, id, false, window, cx);
         self.focus_address_bar(window, cx);
     }
@@ -150,10 +153,10 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) {
         match action {
-            Action::Go => self.open_tab_with_activation(
+            Action::Go => self.open_tab_from(
                 self.workspace.search_engine.normalize(text),
                 true,
-                true,
+                Opening::direct(true),
                 window,
                 cx,
             ),
@@ -219,8 +222,11 @@ impl BrowserWindow {
                     self.toast(e, cx);
                 }
             }
-            Action::Elements => self.copy_elements(cx),
+            Action::Elements => self.copy_page(CopyKind::Elements, cx),
             Action::CopyUrl => self.copy_active_url(cx),
+            Action::Find => self.open_find(window, cx),
+            Action::FindNext(forward) => self.find_next(forward, window, cx),
+            Action::Zoom(step) => self.zoom_page(self.active, step, cx),
             Action::Settings(section) => self.open_settings(section, window, cx),
             Action::ShowExperiment(flag) => self.show_experiment(flag, window, cx),
             Action::ReduceMotion(reduce) => self.set_reduce_motion(reduce, cx),
@@ -228,7 +234,17 @@ impl BrowserWindow {
             Action::Forward => self.go_forward(window, cx),
             Action::Reload => self.reload_or_stop(window, cx),
             Action::Keep => self.keep_peek(window, cx),
+            Action::Download(action) => self.run_download(action, window, cx),
         }
+    }
+
+    /// 缩放第 `index` 个标签所在的网站，并让打开同一网站的其他可见标签跟上。
+    pub(super) fn zoom_page(&mut self, index: usize, step: Step, cx: &mut Context<Self>) {
+        let stepped = self.tabs[index].session.borrow_mut().step_zoom(step);
+        for tab in &self.tabs {
+            tab.session.borrow_mut().sync_zoom();
+        }
+        self.toast(notice(stepped), cx);
     }
 
     fn jump_to_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {

@@ -476,6 +476,14 @@ fn note_exit(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
     Ok(JsValue::undefined())
 }
 
+/// The process that started this one; 0 where the system does not say.
+fn parent_pid() -> u32 {
+    #[cfg(unix)]
+    return std::os::unix::process::parent_id();
+    #[cfg(not(unix))]
+    0
+}
+
 /// Queries the OS for this process's `(resident_bytes, peak_resident_bytes)`.
 pub(crate) fn process_memory_bytes() -> (u64, u64) {
     #[cfg(windows)]
@@ -519,17 +527,18 @@ pub(crate) fn process_memory_bytes() -> (u64, u64) {
             .map_or(rss, |kib| kib.saturating_mul(1024));
         (rss, peak.max(rss))
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let held = crate::os::mac::footprint();
+        (held.resident, held.peak.max(held.resident))
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
         // SAFETY: `usage` is a valid mutable `libc::rusage` struct.
         let ok = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
         if ok == 0 {
-            let max_rss = if cfg!(target_os = "macos") {
-                usage.ru_maxrss.max(0) as u64
-            } else {
-                (usage.ru_maxrss.max(0) as u64).saturating_mul(1024)
-            };
+            let max_rss = (usage.ru_maxrss.max(0) as u64).saturating_mul(1024);
             return (max_rss, max_rss);
         }
         (0, 0)
@@ -690,15 +699,22 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
         .as_object()
         .expect("a function")
         .set(js_string!("rss"), rss, false, context)?;
-    if !cfg!(windows) {
-        for name in ["getuid", "geteuid", "getgid", "getegid"] {
-            let f = function(context, name, 0, |_, _, _| Ok(1000.into()));
+    #[cfg(unix)]
+    {
+        let numbers: [(&str, boa_engine::native_function::NativeFunctionPointer); 5] = [
+            ("getuid", |_, _, _| Ok(crate::os::unix::ids()[0].into())),
+            ("geteuid", |_, _, _| Ok(crate::os::unix::ids()[1].into())),
+            ("getgid", |_, _, _| Ok(crate::os::unix::ids()[2].into())),
+            ("getegid", |_, _, _| Ok(crate::os::unix::ids()[3].into())),
+            ("getgroups", |_, _, cx| {
+                let groups = crate::os::unix::groups();
+                Ok(array(cx, groups.into_iter().map(JsValue::from).collect()))
+            }),
+        ];
+        for (name, ask) in numbers {
+            let f = function(context, name, 0, ask);
             process.set(JsString::from(name), f, false, context)?;
         }
-        let groups = function(context, "getgroups", 0, |_, _, cx| {
-            Ok(array(cx, vec![1000.into()]))
-        });
-        process.set(js_string!("getgroups"), groups, false, context)?;
     }
 
     // Set in the order a plugin host's `process` has always had its keys in, so `Object.keys`
@@ -711,7 +727,7 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
         ("platform", js_text(platform)),
         ("arch", js_text(arch())),
         ("pid", current_pid().into()),
-        ("ppid", 0.into()),
+        ("ppid", parent_pid().into()),
     ];
     for (key, value) in head {
         process.set(JsString::from(key), value, false, context)?;

@@ -13,11 +13,21 @@ mod windows;
 pub(crate) use windows::{Native, displays};
 
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_app;
 #[cfg(not(windows))]
 mod other;
 #[cfg(not(windows))]
 pub(crate) use other::{Native, displays};
+
+/// Ends the app, once the main process or the shell itself is done with it.
+pub(crate) fn quit(cx: &gpui::App) {
+    #[cfg(target_os = "macos")]
+    macos::quit(cx);
+    #[cfg(not(target_os = "macos"))]
+    cx.quit();
+}
 
 /// A window as the system names it, and as GPUI does.
 pub(crate) struct Target {

@@ -70,6 +70,103 @@ pub trait Transport: Send + Sync {
             self.preconnect(url, matches!(hint, ConnectionHint::Connect { .. }));
         }
     }
+
+    /// True when this transport carries `ws:` / `wss:` WebSocket streams on behalf of the realm,
+    /// avoiding direct socket creation inside the realm or renderer process.
+    fn supports_websocket(&self) -> bool {
+        false
+    }
+
+    /// Opens a host-proxied WebSocket connection for `request`, answering asynchronously through
+    /// `reply`.
+    fn ws_open(&self, _request: WsOpenRequest, _reply: WsReply) {}
+
+    /// Sends raw RFC 6455 wire bytes over an open host-proxied WebSocket stream.
+    fn ws_write(&self, _id: u64, _bytes: Vec<u8>) {}
+
+    /// Half-closes the outbound side of an open host-proxied WebSocket stream after flushing
+    /// queued frames.
+    fn ws_close(&self, _id: u64) {}
+
+    /// Immediately aborts a connecting or open host-proxied WebSocket stream.
+    fn ws_cancel(&self, _id: u64) {}
+}
+
+/// A WebSocket handshake initiated by a realm and carried by its [`Transport`].
+#[derive(Clone, Debug)]
+pub struct WsOpenRequest {
+    pub id: u64,
+    pub url: url::Url,
+    pub protocols: Vec<String>,
+    pub route: TransportRoute,
+}
+
+/// Events delivered from a [`Transport`] back into a realm's WebSocket via [`WsReply`].
+#[derive(Clone, Debug)]
+pub(crate) enum WsEvent {
+    Open { protocol: String },
+    Data(Vec<u8>),
+    Closed,
+    Fail,
+}
+
+/// Thread-safe handle through which a [`Transport`] reports WebSocket lifecycle events and raw
+/// received bytes to the realm's inbox.
+pub struct WsReply {
+    ticket: u64,
+    inbox: Arc<Inbox>,
+    finished: bool,
+}
+
+impl WsReply {
+    #[cfg(all(feature = "websocket", not(target_arch = "wasm32")))]
+    pub(crate) fn new(ticket: u64, inbox: Arc<Inbox>) -> Self {
+        Self {
+            ticket,
+            inbox,
+            finished: false,
+        }
+    }
+
+    /// Signals that the `101 Switching Protocols` handshake succeeded with `protocol` selected.
+    pub fn open(&self, protocol: String) {
+        self.inbox
+            .push(self.ticket, Inbound::Ws(WsEvent::Open { protocol }));
+    }
+
+    /// Delivers raw RFC 6455 bytes received after the `101` response head.
+    pub fn data(&self, bytes: Vec<u8>) {
+        self.inbox
+            .push(self.ticket, Inbound::Ws(WsEvent::Data(bytes)));
+    }
+
+    /// Signals clean EOF on the underlying connection.
+    pub fn closed(mut self) {
+        self.finished = true;
+        self.inbox.push(self.ticket, Inbound::Ws(WsEvent::Closed));
+    }
+
+    /// Signals handshake rejection, network failure, or I/O error.
+    pub fn fail(mut self) {
+        self.finished = true;
+        self.inbox.push(self.ticket, Inbound::Ws(WsEvent::Fail));
+    }
+}
+
+impl Drop for WsReply {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.inbox.push(self.ticket, Inbound::Ws(WsEvent::Fail));
+        }
+    }
+}
+
+/// Generates a fresh RFC 6455 `(Sec-WebSocket-Key, expected Sec-WebSocket-Accept)` pair.
+#[cfg(all(feature = "websocket", not(target_arch = "wasm32")))]
+pub fn websocket_key_pair() -> (String, String) {
+    let key = tungstenite::handshake::client::generate_key();
+    let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+    (key, accept)
 }
 
 /// One hop of a fetch, as it would have gone on a socket.

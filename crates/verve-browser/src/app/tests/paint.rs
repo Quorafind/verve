@@ -40,7 +40,7 @@ fn split_picker_and_command_bar_footers_match_the_inner_radius(cx: &mut TestAppC
     let (view, cx) = open_test_browser(vec![START_URL.into(), "about:blank".into()], cx);
     view.update_in(cx, |b, window, cx| b.prompt(Mode::Split, window, cx));
     check_footer(cx, 38., 17.);
-    cx.simulate_keystrokes("escape ctrl-t");
+    cx.simulate_keystrokes("escape secondary-t");
     check_footer(cx, 38., 17.);
 }
 
@@ -105,7 +105,7 @@ fn check_rings(cx: &mut VisualTestContext, expected: usize) {
 fn browser_corner_overlays_do_not_square_off_or_round_internal_pane_edges(cx: &mut TestAppContext) {
     let (view, cx) = open_test_browser(vec![START_URL.into(), "about:blank".into()], cx);
     check_rings(cx, 8);
-    cx.simulate_keystrokes("ctrl-s");
+    cx.simulate_keystrokes("secondary-s");
     check_rings(cx, 8);
     view.update_in(cx, |b, window, cx| {
         b.split_with(b.tabs[0].id, b.tabs[1].id, false, window, cx);

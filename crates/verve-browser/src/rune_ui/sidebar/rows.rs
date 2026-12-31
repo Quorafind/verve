@@ -6,6 +6,7 @@ use super::{
 };
 use rune::{Color, El, col, el, row};
 use verve_browser::shell::{
+    components::chord,
     layout::{TitlebarStyle as Bar, truncate_title},
     sidebar::{GUTTER, ITEM_HEIGHT, SiteBadge, site_badge},
     tabs::TabInfo,
@@ -90,11 +91,7 @@ fn new_tab(s: &Browser, t: Theme, height: f32) -> El {
         .key("new-tab")
         .role("button")
         .label("New Tab")
-        .help(if cfg!(target_os = "macos") {
-            "New Tab · ⌘ T"
-        } else {
-            "New Tab · Ctrl T"
-        })
+        .help(format!("New Tab · {}", chord("Ctrl+T")))
         .grow(1.)
         .min_w(0.)
         .h(ITEM_HEIGHT)
@@ -301,7 +298,7 @@ pub(super) fn leading(s: &Browser, t: Theme, i: usize, selected: bool, allow_res
     } else if session.url() == START_URL {
         return crate::icons::logo(verve_browser::shell::brand::Logo::Mark, t.brand(), 0, 16.);
     } else if session.url().starts_with("https://") || session.url().starts_with("http://") {
-        return site_symbol(session.url(), session.title(), s.dark, 16.);
+        return site_symbol(session.url(), session.title(), s.dark.get(), 16.);
     } else if session.is_discarded() || session.is_frozen() {
         Icon::Moon
     } else {

@@ -73,7 +73,7 @@ fn description(code: &str) -> &'static str {
 }
 
 /// The code of a system error, read as libuv reads it.
-fn code_of(error: &std::io::Error) -> &'static str {
+pub(crate) fn code_of(error: &std::io::Error) -> &'static str {
     use std::io::ErrorKind as K;
     #[cfg(windows)]
     if let Some(raw) = error.raw_os_error() {
@@ -93,10 +93,7 @@ fn code_of(error: &std::io::Error) -> &'static str {
             _ => {}
         }
     }
-    #[cfg(target_os = "linux")]
-    if let Some(raw) = error.raw_os_error()
-        && let Some((name, _)) = crate::os::ERRNO.iter().find(|(_, n)| *n == i64::from(raw))
-    {
+    if let Some(name) = crate::os::errno_name(error) {
         return name;
     }
     match error.kind() {
@@ -117,7 +114,7 @@ fn code_of(error: &std::io::Error) -> &'static str {
 }
 
 /// An error as Node's `fs` throws it, for `code` in the call `syscall` on `path` (and `dest`).
-fn fs_error(
+pub(crate) fn fs_error(
     context: &mut Context,
     code: &str,
     syscall: &str,

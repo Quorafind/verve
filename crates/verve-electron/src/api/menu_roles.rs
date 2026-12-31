@@ -20,11 +20,13 @@ enum Target {
 }
 
 /// What `role` does: the object it is done to, the method and the arguments. `None` for a role
-/// that does nothing from JavaScript (a macOS role, or a menu).
+/// that does nothing from JavaScript: a menu, or one of macOS (`hide`, `services`), which the shell
+/// makes an item of the system for. Electron leaves more of them to AppKit there (`copy`, `quit`);
+/// a page of Verve is not a view AppKit could tell to copy, so they are done here on every system.
 fn action(role: &str) -> Option<(Target, &'static str)> {
     let edit = |method| Some((Target::Contents, method));
     match role {
-        "about" if !cfg!(target_os = "macos") => Some((Target::App, "showAboutPanel")),
+        "about" => Some((Target::App, "showAboutPanel")),
         "quit" => Some((Target::App, "quit")),
         "close" => Some((Target::Window, "close")),
         "copy" => edit("copy"),
@@ -46,21 +48,6 @@ fn action(role: &str) -> Option<(Target, &'static str)> {
     }
 }
 
-/// Whether macOS leaves `role` to the system instead of calling a method (`nonNativeMacOSRole`
-/// marks the ones it does not).
-fn left_to_the_system(role: &str) -> bool {
-    let ours = [
-        "forcereload",
-        "reload",
-        "resetzoom",
-        "toggledevtools",
-        "zoomin",
-        "zoomout",
-        "togglespellchecker",
-    ];
-    cfg!(target_os = "macos") && !ours.contains(&role)
-}
-
 /// Does what `role` stands for, to `window` and `contents` (`null` when there is none); whether it
 /// did anything.
 ///
@@ -73,9 +60,6 @@ pub(crate) fn execute(
     window: &JsValue,
     contents: &JsValue,
 ) -> JsResult<bool> {
-    if left_to_the_system(role) {
-        return Ok(false);
-    }
     let Some((target, method)) = action(role) else {
         return Ok(false);
     };

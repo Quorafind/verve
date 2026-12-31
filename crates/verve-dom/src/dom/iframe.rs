@@ -1,6 +1,6 @@
 //! Same-origin initial `about:blank` subdocuments hosted by connected `<iframe>` elements.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{Dom, Namespace, NodeId};
 
@@ -9,6 +9,10 @@ use super::{Dom, Namespace, NodeId};
 pub(super) struct Iframes {
     docs: HashMap<NodeId, NodeId>,
     hosts: HashMap<NodeId, NodeId>,
+    /// `<iframe>` elements currently delegated to out-of-process cross-origin frames (OOPIFs).
+    pub(super) remote: HashSet<NodeId>,
+    /// Remote `<iframe>` elements disconnected since the bindings last drained them.
+    pub(super) removed_remote: Vec<NodeId>,
     /// The frames whose `src` or `srcdoc` changed since the bindings last looked: each is to
     /// be given the document they now name.
     navigations: Vec<NodeId>,
@@ -55,6 +59,34 @@ impl Dom {
             None | Some("") => true,
             Some(src) => src.eq_ignore_ascii_case("about:blank"),
         }
+    }
+
+    /// Whether `iframe` is currently delegated to an out-of-process cross-origin frame (OOPIF).
+    pub fn is_remote_iframe(&self, iframe: NodeId) -> bool {
+        self.iframes.remote.contains(&iframe)
+    }
+
+    /// Whether any connected `<iframe>` in this document is delegated to an OOPIF.
+    pub fn has_remote_iframes(&self) -> bool {
+        !self.iframes.remote.is_empty()
+    }
+
+    /// Marks or unmarks `iframe` as delegated to an out-of-process child renderer.
+    /// Returns whether the remote state actually changed.
+    pub(crate) fn set_remote_iframe(&mut self, iframe: NodeId, remote: bool) -> bool {
+        let changed = if remote {
+            self.iframes.remote.insert(iframe)
+        } else {
+            self.iframes.remote.remove(&iframe)
+        };
+        if changed && self.exists(iframe) {
+            self.mark(iframe);
+        }
+        changed
+    }
+
+    pub(crate) fn take_removed_remote_frames(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.iframes.removed_remote)
     }
 
     /// The `about:blank` subdocument currently hosted by `iframe`, if any.
@@ -207,7 +239,7 @@ impl Dom {
     }
 
     pub(crate) fn has_discarded_frames(&self) -> bool {
-        !self.iframes.discarded.is_empty()
+        !self.iframes.discarded.is_empty() || !self.iframes.removed_remote.is_empty()
     }
 
     pub(crate) fn take_iframe_navigations(&mut self) -> Vec<NodeId> {

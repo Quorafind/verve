@@ -134,42 +134,81 @@ impl LayerRaster<'_> {
         size: (u32, u32),
         background: Rgba,
     ) -> Option<Pixmap> {
+        self.render_patch_inner(commands, origin, size, background, None)
+    }
+
+    /// 与 [`Self::render_patch`] 相同，但在绘制 `holes` 中的直通视频/GPU 画布节点时
+    /// 改为清除透明像素挖孔，以便宿主将原生 GPU 表面作为底层（underlay）合成到 HTML 之下。
+    #[cfg(feature = "renderer-process")]
+    pub fn render_patch_with_holes(
+        &self,
+        commands: &[Command],
+        origin: (i32, i32),
+        size: (u32, u32),
+        background: Rgba,
+        holes: &std::collections::HashSet<NodeId>,
+    ) -> Option<Pixmap> {
+        if holes.is_empty() {
+            return self.render_patch(commands, origin, size, background);
+        }
+        self.render_patch_inner(commands, origin, size, background, Some(holes))
+    }
+
+    #[cfg(feature = "renderer-process")]
+    fn render_patch_inner(
+        &self,
+        commands: &[Command],
+        origin: (i32, i32),
+        size: (u32, u32),
+        background: Rgba,
+        holes: Option<&std::collections::HashSet<NodeId>>,
+    ) -> Option<Pixmap> {
         use crate::plan::Shape;
-        if origin == (0, 0) {
+        if origin == (0, 0) && holes.is_none() {
             return self.render(commands, origin, size, Some(background));
         }
-        if !self.scale.is_finite() || self.scale <= 0. {
+        if size.0 == 0 || size.1 == 0 || !self.scale.is_finite() || self.scale <= 0. {
             return None;
-        }
-        let mut placed = Vec::with_capacity(commands.len());
-        let mut depth = 0usize;
-        for command in commands {
-            // 整个圆角组保留设备坐标。先减去局部原点再移动到组内会丢失
-            // f32 的低位，导致组内半像素位置的静止文字错开一列。
-            if matches!(command.shape, Shape::RoundedClipBegin { .. }) {
-                depth += 1;
-            }
-            let offset = if depth == 0 { origin } else { (0, 0) };
-            let mut local = masked::moved(command, offset, self.scale)?;
-            if matches!(command.shape, Shape::RoundedClipEnd) {
-                depth = depth.saturating_sub(1);
-            } else if depth == 0
-                && let Shape::Glyphs { origin: pen, .. } = &command.shape
-                && let Shape::Glyphs {
-                    origin: shifted, ..
-                } = &mut local.shape
-            {
-                // 顶层文字的裁剪框仍在局部画布，字形取整后才减整数原点。
-                *shifted = pen.map(|v| v * self.scale);
-            }
-            placed.push(local);
         }
         let [r, g, b, a] = background;
         let mut picture = Pixmap::new(size.0, size.1)?;
         picture.fill(super::Color::from_rgba(r, g, b, a)?);
+        let placed: Cow<'_, [Command]> = if origin == (0, 0) {
+            if self.scale == 1. {
+                Cow::Borrowed(commands)
+            } else {
+                Cow::Owned(masked::moved_all(commands, (0, 0), self.scale))
+            }
+        } else {
+            let mut moved = Vec::with_capacity(commands.len());
+            let mut depth = 0usize;
+            for command in commands {
+                // 整个圆角组保留设备坐标。先减去局部原点再移动到组内会丢失
+                // f32 的低位，导致组内半像素位置的静止文字错开一列。
+                if matches!(command.shape, Shape::RoundedClipBegin { .. }) {
+                    depth += 1;
+                }
+                let offset = if depth == 0 { origin } else { (0, 0) };
+                let mut local = masked::moved(command, offset, self.scale)?;
+                if matches!(command.shape, Shape::RoundedClipEnd) {
+                    depth = depth.saturating_sub(1);
+                } else if depth == 0
+                    && let Shape::Glyphs { origin: pen, .. } = &command.shape
+                    && let Shape::Glyphs {
+                        origin: shifted, ..
+                    } = &mut local.shape
+                {
+                    // 顶层文字的裁剪框仍在局部画布，字形取整后才减整数原点。
+                    *shifted = pen.map(|v| v * self.scale);
+                }
+                moved.push(local);
+            }
+            Cow::Owned(moved)
+        };
         let mut painter = super::Painter::over(picture, self.list, self.images, self.videos);
         painter.glyphs = Some((self.glyphs, self.scale));
         painter.patch_origin = origin;
+        painter.video_holes = holes;
         painter.run(&placed);
         Some(painter.picture)
     }

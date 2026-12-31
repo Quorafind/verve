@@ -933,6 +933,43 @@ impl WebGpuEngine {
         Ok(pixels.map(|p| (size.0, size.1, p)))
     }
 
+    /// Lists every configured dirty `GPUCanvasContext` with valid non-zero `(width, height)`.
+    pub fn dirty_canvas_sizes(&self) -> Vec<(CanvasContextId, u32, u32)> {
+        self.canvases
+            .iter()
+            .filter(|(_, c)| {
+                c.config.is_some() && c.surface.is_dirty() && c.surface.has_valid_size()
+            })
+            .map(|(&id, c)| (id, c.surface.width(), c.surface.height()))
+            .collect()
+    }
+
+    /// Reads a dirty `GPUCanvasContext` directly into a strided straight-alpha BGRA8 destination
+    /// slice (such as a locked cross-process shared surface) without allocating a `Vec<u8>`.
+    pub fn readback_canvas_into_bgra_strided(
+        &mut self,
+        ctx_id: CanvasContextId,
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) -> Result<Option<(u32, u32)>, GpuError> {
+        let Some(config) = self.canvases.get(&ctx_id).and_then(|c| c.config.clone()) else {
+            return Ok(None);
+        };
+        let (device, queue) = {
+            let rec = self.device_rec(config.device)?;
+            (rec.device.clone(), rec.queue.clone())
+        };
+        let canvas = self
+            .canvases
+            .get_mut(&ctx_id)
+            .ok_or_else(|| GpuError::validation("Invalid GPUCanvasContext"))?;
+        let size = canvas
+            .surface
+            .readback_bgra_strided(&device, &queue, false, dst, dst_stride)?;
+        canvas.surface.clear_dirty();
+        Ok(size)
+    }
+
     /// Commits every dirty `GPUCanvasContext`, returning `(ctx_id, width, height, premul_rgba8)`.
     pub fn commit_dirty_canvases(&mut self) -> Vec<(CanvasContextId, u32, u32, Vec<u8>)> {
         let dirty_ids: Vec<CanvasContextId> = self

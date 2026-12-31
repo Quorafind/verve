@@ -223,6 +223,16 @@ impl Dom {
         out
     }
 
+    /// `block` 直接包含的空行，即独占一行的 `<br>`，按文档顺序排列。
+    pub fn empty_lines(&self, block: NodeId) -> Vec<NodeId> {
+        self.stops(block)
+            .into_iter()
+            .filter(|stop| {
+                self.get(*stop).and_then(|n| n.tag()) == Some("br") && self.block_of(*stop) == block
+            })
+            .collect()
+    }
+
     /// The stop `point` is at: a text position stays, an element position moves to the stop
     /// after it (or the one before when none comes after).
     fn stop_at(&self, point: Boundary, stops: &[NodeId]) -> Option<(usize, usize)> {
@@ -384,12 +394,5 @@ impl Dom {
         let to = self.step_boundary(focus, unit, forward, host);
         let base = if extend { anchor.unwrap_or(focus) } else { to };
         self.select_between(base, to);
-    }
-
-    /// The text of the whole selection.
-    pub fn selection_text(&self) -> String {
-        self.selection()
-            .map(|(r, _)| self.range_text(r))
-            .unwrap_or_default()
     }
 }

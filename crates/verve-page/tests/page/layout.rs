@@ -6,7 +6,7 @@ use verve_dom::{Document, Options};
 use verve_layout::{FontKey, FontMetrics, FontRequest, HeadlessMeasurer, ShapedRun, TextMeasurer};
 use verve_page::PageLayout;
 
-fn on_page(run: impl FnOnce() + Send + 'static) {
+pub(super) fn on_page(run: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(8 << 20)
         .spawn(run)
@@ -15,7 +15,7 @@ fn on_page(run: impl FnOnce() + Send + 'static) {
         .expect("page test passed");
 }
 
-fn setup(html: &str) -> (Runtime, Document, PageLayout) {
+pub(super) fn setup(html: &str) -> (Runtime, Document, PageLayout) {
     setup_with(Arc::new(HeadlessMeasurer), html)
 }
 
@@ -34,7 +34,7 @@ fn setup_with(measurer: Arc<dyn TextMeasurer>, html: &str) -> (Runtime, Document
     (runtime, document, layout)
 }
 
-fn eval_text(runtime: &mut Runtime, script: &str) -> String {
+pub(super) fn eval_text(runtime: &mut Runtime, script: &str) -> String {
     let value = runtime.eval(script).expect("script runs");
     verve::native::text_of(&value, runtime.context()).expect("string")
 }

@@ -2,6 +2,8 @@
 
 mod support;
 
+#[path = "net_session/forms.rs"]
+mod forms;
 #[path = "net_session/net.rs"]
 mod net;
 #[path = "net_session/protocol.rs"]

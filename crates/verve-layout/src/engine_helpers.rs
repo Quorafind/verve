@@ -149,6 +149,7 @@ pub(crate) fn list_for_with_skip(
         chunks: chunks.into(),
         scrolls,
         sticky_scrolls: sticky_scrolls.into(),
+        baked_scrolls: HashMap::new(),
     };
     (list, rebuilt, reused)
 }

@@ -7,14 +7,26 @@ use boa_engine::object::builtins::{JsArrayBuffer, JsFunction, JsPromise, JsUint8
 use boa_engine::{Context, JsError, JsObject, JsResult, JsValue};
 use boa_heap::Trace;
 use url::Url;
-use verve::browser_net::RequestSource;
+use verve::browser_net::{NetError, RequestSource};
 use verve::native::{self, closure, get, invoke, js_text, object};
 
 use super::{
     CorsMode, Destination, Inbox, LoadError, LoadRequest, LoadResult, Piece, Pieces, Wait,
 };
 use crate::dom::NodeId;
+use crate::request::FormBody;
 use crate::state::shared;
+
+/// What a page's document is asked for with, besides its address.
+#[derive(Clone, Debug, Default)]
+pub struct Navigation {
+    /// Who asked for it: nothing, for an address the embedder was given.
+    pub source: RequestSource,
+    /// What a form sends along, with `POST`.
+    pub body: Option<FormBody>,
+    /// Headers the request carries over the browser's own.
+    pub headers: Vec<(String, String)>,
+}
 
 /// Fetch 的重定向链不属于公开的 Loader 协议；只随引擎内部响应和预加载传递。
 #[derive(Clone)]
@@ -35,6 +47,21 @@ impl From<LoadResult> for Received {
             result,
             origin: Origin::Loader,
         }
+    }
+}
+
+/// The request to save an attachment that came from `url`: with its body when that was read.
+pub(super) fn save_request(url: String, result: LoadResult) -> crate::Request {
+    let disposition = result
+        .headers
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-disposition"))
+        .map(|(_, value)| value);
+    crate::Request::Download {
+        url,
+        filename: None,
+        disposition,
+        blob: result.body.ok().zip(result.mime),
     }
 }
 
@@ -138,19 +165,19 @@ pub(crate) fn start_with_headers(
     start_as(context, (url, destination), headers, how, wait);
 }
 
-pub(super) fn start_document(
-    context: &mut Context,
-    url: Url,
-    source: RequestSource,
-    post: Option<crate::FormPost>,
-) {
+pub(super) fn start_document(context: &mut Context, url: Url, navigation: Navigation) {
+    let Navigation {
+        source,
+        body,
+        headers,
+    } = navigation;
     start_from(
         context,
         (url, Destination::Document),
-        Vec::new(),
+        headers,
         (CorsMode::NoCors, None),
         Wait::Document,
-        Some((source, post)),
+        Some((source, body)),
     );
 }
 
@@ -158,19 +185,22 @@ pub(super) fn start_frame(
     context: &mut Context,
     url: Url,
     (iframe, navigation): (NodeId, u64),
-    client: NodeId,
-    user_activated: bool,
+    (client, user_activated): (NodeId, bool),
+    body: Option<FormBody>,
 ) {
     // 只携带这次导航的可信点击，不继承文档或宿主窗口的历史激活。
     let mut source = resource_source(context, Some(client));
     source.user_activated = user_activated;
+    let asked = source.referrer.clone().map(|page| (page, url.clone()));
+    let state = shared(context);
+    state.borrow_mut().load.frames.asked_from(iframe, asked);
     start_from(
         context,
         (url, Destination::Frame),
         Vec::new(),
         (CorsMode::NoCors, Some(client)),
         Wait::Frame(iframe, navigation),
-        Some((source, None)),
+        Some((source, body)),
     );
 }
 
@@ -186,13 +216,29 @@ pub(crate) fn start_as(
     start_from(context, target, headers, how, wait, None);
 }
 
+/// Asks ahead of the parser for what the document will want: `policy` is the referrer policy the
+/// markup names before the element is there to say it.
+pub(super) fn start_preload(
+    context: &mut Context,
+    target: (Url, Destination),
+    (cors, policy): (CorsMode, Option<&'static str>),
+    wait: Wait,
+) {
+    let mut source = resource_source(context, None);
+    if let (Some(page), Some(policy)) = (&mut source.referrer, policy) {
+        policy.clone_into(&mut page.policy);
+    }
+    let how = (cors, None);
+    start_from(context, target, Vec::new(), how, wait, Some((source, None)));
+}
+
 fn start_from(
     context: &mut Context,
     (url, destination): (Url, Destination),
     mut headers: Vec<(String, String)>,
     (cors, client): (CorsMode, Option<NodeId>),
     mut wait: Wait,
-    navigation: Option<(RequestSource, Option<crate::FormPost>)>,
+    navigation: Option<(RequestSource, Option<FormBody>)>,
 ) {
     let (token, inbox, loader) = {
         let state = shared(context);
@@ -225,19 +271,24 @@ fn start_from(
         Destination::Document => None,
         _ => Some(shared(context).borrow().url.clone()),
     };
-    let (source, post) = navigation.unwrap_or_else(|| (resource_source(context, client), None));
-    let body = post.map(|post| {
-        headers.push((
-            "content-type".into(),
-            "application/x-www-form-urlencoded".into(),
-        ));
-        post.0.into_bytes()
-    });
+    let (source, form) = navigation.unwrap_or_else(|| (resource_source(context, client), None));
+    let (method, body) = match form {
+        Some(form) => {
+            headers.push(("Content-Type".to_owned(), form.content_type));
+            // HTTP 导航由 Fetch 逐跳生成 Origin，避免 POST 转成 GET 时沿用表单头。
+            if !matches!(url.scheme(), "http" | "https") {
+                let origin = source.origin.clone().unwrap_or_else(|| "null".to_owned());
+                headers.push(("Origin".to_owned(), origin));
+            }
+            ("POST", Some(form.bytes))
+        }
+        None => ("GET", None),
+    };
     let request = LoadRequest {
         url,
         destination,
         initiator,
-        method: if body.is_some() { "POST" } else { "GET" }.into(),
+        method: method.to_owned(),
         headers,
         body,
         cors,
@@ -249,10 +300,11 @@ fn start_from(
 fn resource_source(context: &Context, client: Option<NodeId>) -> RequestSource {
     let state = shared(context);
     let state = state.borrow();
-    let doc = client.map_or(state.dom.document, |node| state.dom.node_document(node));
+    let client = client.unwrap_or(state.dom.document);
     RequestSource {
-        origin: Some(state.document_origin(doc)),
+        origin: Some(state.document_origin(state.dom.node_document(client))),
         user_activated: false,
+        referrer: state.page_referrer(client),
     }
 }
 
@@ -349,6 +401,10 @@ struct Reply {
     cors: bool,
     /// Whether this is the load of a document, which may turn out to be an attachment.
     document: bool,
+    /// Whether it is what a form sent with `POST` gets.
+    posted: bool,
+    /// The `Content-Disposition` of an answer that is saved and read whole.
+    saved: Option<String>,
     /// 合并在预加载中的样式表仍然需要原始响应的缓存声明。
     style: bool,
     /// Where the pieces of a body read as it arrives go: the window's document's.
@@ -398,7 +454,7 @@ impl Reply {
     }
 
     fn fail(&self) {
-        self.fail_with(None);
+        self.fail_with(unknown_failure());
     }
 
     /// A piece of a body read as it arrives.
@@ -408,8 +464,8 @@ impl Reply {
         }
     }
 
-    fn fail_with(&self, detail: Option<String>) {
-        self.push(0, None, None, Vec::new(), Err(broken(detail)));
+    fn fail_with(&self, error: LoadError) {
+        self.push(0, None, None, Vec::new(), Err(error));
     }
 }
 
@@ -449,6 +505,8 @@ fn through_fetch(
         response: None,
         cors: cors.is_some(),
         document: matches!(destination, Destination::Document | Destination::Frame),
+        posted: request.method == "POST",
+        saved: None,
         style: destination == Destination::Style,
         pieces,
     };
@@ -462,17 +520,17 @@ fn through_fetch(
             .clone()
             .unwrap_or_default();
         let mut call_args = vec![js_text(reply.url.as_str())];
-        if !headers.is_empty() || cors.is_some() || request.body.is_some() {
+        if !headers.is_empty() || cors.is_some() {
             let init = object(context);
             if let Some(body) = request.body {
-                let bytes = JsUint8Array::from_iter(body, context)?;
+                let body = JsUint8Array::from_iter(body, context)?;
+                init.set(boa_engine::js_string!("body"), body, false, context)?;
                 init.set(
                     boa_engine::js_string!("method"),
                     js_text(&request.method),
                     false,
                     context,
                 )?;
-                init.set(boa_engine::js_string!("body"), bytes, false, context)?;
             }
             if let Some(cors) = &cors {
                 let credentials = if cors.credentials {
@@ -544,6 +602,8 @@ fn copy_of(reply: &Reply) -> Reply {
         response: reply.response.clone(),
         cors: reply.cors,
         document: reply.document,
+        posted: reply.posted,
+        saved: reply.saved.clone(),
         style: reply.style,
         pieces: reply.pieces.clone(),
     }
@@ -555,7 +615,7 @@ fn failed(
     reply: &Reply,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    reply.fail_with(describe_rejection(args.first(), context));
+    reply.fail_with(why(args.first(), context));
     Ok(JsValue::undefined())
 }
 
@@ -636,8 +696,11 @@ fn read_response(args: &[JsValue], reply: &Reply, context: &mut Context) -> JsRe
     if reply.pieces.is_some() {
         return stream(&response, reply, context);
     }
+    read_whole(response, copy_of(reply), context)
+}
+
+fn read_whole(response: JsObject, mut next: Reply, context: &mut Context) -> JsResult<()> {
     let body = invoke(&response.clone().into(), "arrayBuffer", &[], context)?;
-    let mut next = copy_of(reply);
     next.response = Some(HeapObj::from_js_object(response));
     let on_body = closure(context, "body", 0, got_body, copy_of(&next));
     let on_error = closure(context, "failed", 0, failed, next);
@@ -646,26 +709,42 @@ fn read_response(args: &[JsValue], reply: &Reply, context: &mut Context) -> JsRe
 }
 
 /// A document whose head says it is an attachment is saved, not shown: its body is given up on
-/// unread, and the load is told only what it needs to hand the address to the embedder.
-fn save_instead(response: &JsObject, reply: &Reply, context: &mut Context) -> JsResult<bool> {
-    let response: JsValue = response.clone().into();
+/// unread, and the load is told only what it needs to hand the address to the embedder. What a
+/// `POST` got is read whole instead, as asking for it again would send the form twice.
+fn save_instead(object: &JsObject, reply: &Reply, context: &mut Context) -> JsResult<bool> {
+    let response: JsValue = object.clone().into();
     let headers = get(&response, "headers", context)?;
-    let disposition = invoke(&headers, "get", &[js_text("content-disposition")], context)?;
-    let Some(disposition) = disposition
-        .as_string()
-        .map(|text| text.to_std_string_escaped())
-    else {
-        return Ok(false);
+    let read = |name: &str, context: &mut Context| -> JsResult<Option<String>> {
+        let value = invoke(&headers, "get", &[js_text(name)], context)?;
+        Ok(value.as_string().map(|text| text.to_std_string_escaped()))
     };
-    if !is_attachment(&[("content-disposition".to_owned(), disposition.clone())]) {
-        return Ok(false);
+    let status = get(&response, "status", context)?
+        .to_u32(context)
+        .unwrap_or(0) as u16;
+    let disposition = read("content-disposition", context)?
+        .filter(|value| is_attachment(&[("content-disposition".to_owned(), value.clone())]));
+    let disposition = match disposition {
+        Some(disposition) => disposition,
+        // Only the window's document: a frame that embeds a PDF did not ask to save it.
+        None if reply.pieces.is_some()
+            && status < 400
+            && shared(context).borrow().save_unshown
+            && read("content-type", context)?
+                .is_some_and(|mime| super::frames::is_saved(&mime)) =>
+        {
+            "attachment".to_owned()
+        }
+        None => return Ok(false),
+    };
+    if reply.posted {
+        let mut next = copy_of(reply);
+        next.saved = Some(disposition);
+        read_whole(object.clone(), next, context)?;
+        return Ok(true);
     }
     let body = get(&response, "body", context)?;
     // The cancelled body's promise is not awaited: nothing in it matters any more.
     let _ = invoke(&body, "cancel", &[], context);
-    let status = get(&response, "status", context)?
-        .to_u32(context)
-        .unwrap_or(0) as u16;
     reply.attached(status, disposition);
     Ok(true)
 }
@@ -687,7 +766,11 @@ fn read_body(args: &[JsValue], reply: &Reply, context: &mut Context) -> JsResult
         .response
         .as_ref()
         .map_or_else(JsValue::default, |r| r.to_js_object().into());
-    let (status, finally, mime, mut kept_headers) = head_of(&response, context)?;
+    let (status, finally, mut mime, mut kept_headers) = head_of(&response, context)?;
+    if let Some(disposition) = &reply.saved {
+        kept_headers.push(("content-disposition".to_owned(), disposition.clone()));
+        mime.get_or_insert_with(|| "application/octet-stream".to_owned());
+    }
     if reply.style
         && let Some(control) = response
             .as_object()
@@ -733,6 +816,7 @@ fn head_of(response: &JsValue, context: &mut Context) -> JsResult<Head> {
         // What a frame reads before it shows what came (`frame_policy`).
         "x-frame-options",
         "content-security-policy",
+        "referrer-policy",
     ] {
         if let Some(value) = read_header(name, context)? {
             kept_headers.push((name.to_owned(), value));
@@ -770,7 +854,7 @@ fn stream(response: &JsObject, reply: &Reply, context: &mut Context) -> JsResult
     }
     let reader = invoke(&body, "getReader", &[], context)?;
     let Some(reader) = reader.as_object() else {
-        reply.piece(Piece::Failed(broken(None)));
+        reply.piece(Piece::Failed(unknown_failure()));
         return Ok(());
     };
     let mut next = copy_of(reply);
@@ -798,7 +882,7 @@ fn got_piece(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     if take_piece(args, reply, context).is_err() {
-        reply.piece(Piece::Failed(broken(None)));
+        reply.piece(Piece::Failed(unknown_failure()));
     }
     Ok(JsValue::undefined())
 }
@@ -816,20 +900,33 @@ fn take_piece(args: &[JsValue], reply: &Reply, context: &mut Context) -> JsResul
 }
 
 fn broke(_: &JsValue, args: &[JsValue], reply: &Reply, context: &mut Context) -> JsResult<JsValue> {
-    let detail = describe_rejection(args.first(), context);
-    reply.piece(Piece::Failed(broken(detail)));
+    reply.piece(Piece::Failed(why(args.first(), context)));
     Ok(JsValue::undefined())
 }
 
-/// Why a body broke off, as a load that fails says it.
-fn broken(detail: Option<String>) -> LoadError {
-    let description = match detail.filter(|d| !d.is_empty()) {
-        Some(detail) => format!("ERR_FAILED: {detail}"),
-        None => "ERR_FAILED".into(),
-    };
+/// Why a request or its body failed: Chromium's error for it, and what is known of a failure
+/// Chromium has no name for.
+fn why(rejection: Option<&JsValue>, context: &mut Context) -> LoadError {
+    let error = rejection.map(|value| NetError::of_rejection(value, context));
+    match error.filter(|error| error.code != -2) {
+        Some(error) => LoadError {
+            code: error.code,
+            description: error.short_name().to_owned(),
+        },
+        None => match describe_rejection(rejection, context) {
+            Some(detail) => LoadError {
+                description: format!("ERR_FAILED: {detail}"),
+                ..unknown_failure()
+            },
+            None => unknown_failure(),
+        },
+    }
+}
+
+fn unknown_failure() -> LoadError {
     LoadError {
         code: -2,
-        description,
+        description: "ERR_FAILED".into(),
     }
 }
 

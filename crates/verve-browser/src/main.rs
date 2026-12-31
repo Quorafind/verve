@@ -20,13 +20,14 @@ use std::time::Duration;
 
 use gpui::{App, Application, QuitMode};
 use verve_browser::app::little;
+use verve_browser::shell::launch::{self, Launch, Taken};
 use verve_browser::terminal::attach_parent_console;
 use verve_browser::url_bar::{START_URL, normalize_input};
 
 enum Mode {
     Version,
     Help,
-    Invalid(&'static str),
+    Invalid(String),
     Gui {
         urls: Vec<String>,
         little: bool,
@@ -54,37 +55,6 @@ const USAGE: &str =
        verve-browser [--data-dir <dir> | --in-memory] --external <http(s)-url>
        verve-browser --check <url> [--screenshot <path>] [--layout-trace <new-path>] [--viewport <width>x<height>] [--timeout <secs>] [--timings] [--web-fonts] [--reduce-motion] [--settle-ms <ms>] [--repeat-once] [--console] [--jitless]
        verve-browser --version";
-
-fn path_arg(args: &mut impl Iterator<Item = String>) -> Option<PathBuf> {
-    args.next()
-        .filter(|s| !s.is_empty() && !s.starts_with("--"))
-        .map(PathBuf::from)
-}
-
-fn external_arg(
-    args: &mut impl Iterator<Item = String>,
-    has_target: bool,
-) -> Result<String, &'static str> {
-    // 系统处理程序只传入一条 URL。拒绝其它参数，防止外部链接变成启动选项。
-    let url = args
-        .next()
-        .and_then(|s| little::external_url(&s))
-        .ok_or("--external requires an HTTP(S) URL")?;
-    if args.next().is_some() || has_target {
-        return Err("--external must be followed by a single URL");
-    }
-    Ok(url)
-}
-
-fn gui_data_dir(data_dir: Option<PathBuf>, in_memory: bool, diagnostics: bool) -> Option<PathBuf> {
-    // 控制台和自动化默认不读取或改写日常浏览工作区。
-    let controlled =
-        diagnostics || std::env::var_os("VERVE_CONTROL_FILE").is_some_and(|v| !v.is_empty());
-    if !in_memory && !controlled && data_dir.is_none() {
-        return verve_browser::workspace::default_data_dir();
-    }
-    data_dir
-}
 
 fn timeout_arg(args: &mut impl Iterator<Item = String>) -> Option<Duration> {
     let secs = args.next()?.parse::<u64>().ok()?;
@@ -139,7 +109,8 @@ impl CheckArgs {
             }
             "--screenshot" => self.screenshot = args.next().map(PathBuf::from),
             "--layout-trace" => {
-                self.layout_trace = Some(path_arg(args).ok_or("--layout-trace requires a path")?);
+                self.layout_trace =
+                    Some(launch::path(args).ok_or("--layout-trace requires a path")?);
             }
             "--timeout" => self.timeout = timeout_arg(args).or(self.timeout),
             _ => return Ok(false),
@@ -164,61 +135,47 @@ impl CheckArgs {
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Mode {
-    let mut urls = Vec::new();
+    let mut launch = Launch::default();
     let mut check = CheckArgs::default();
     let mut jitless = false;
     let mut console = false;
     let mut enable_control = false;
     let mut control_file: Option<PathBuf> = None;
-    let mut little = false;
-    let mut in_memory = false;
-    let mut data_dir = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--version" | "-V" | "-v" => return Mode::Version,
-            "--help" | "-h" => return Mode::Help,
             "--jitless" => jitless = true,
-            "--little" => little = true,
-            "--external" => {
-                match external_arg(&mut args, little || !urls.is_empty()) {
-                    Ok(url) => urls.push(url),
-                    Err(reason) => return Mode::Invalid(reason),
-                }
-                little = true;
-            }
-            "--in-memory" => in_memory = true,
-            "--data-dir" => {
-                let Some(path) = path_arg(&mut args) else {
-                    return Mode::Invalid("--data-dir requires a directory");
-                };
-                data_dir = Some(path);
-            }
             "--console" => console = true,
             "--control" => enable_control = true,
             "--control-file" => {
-                let Some(path) = path_arg(&mut args) else {
-                    return Mode::Invalid("--control-file requires a path");
+                let Some(path) = launch::path(&mut args) else {
+                    return Mode::Invalid("--control-file requires a path".into());
                 };
                 enable_control = true;
                 control_file = Some(path);
             }
-            other => match check.consume(other, &mut args) {
-                Ok(true) => {}
-                Ok(false) => urls.push(normalize_input(other)),
-                Err(reason) => return Mode::Invalid(reason),
-            },
+            other => {
+                let taken = match check.consume(other, &mut args) {
+                    Ok(true) => continue,
+                    Ok(false) => launch.take(other, &mut args),
+                    Err(reason) => Err(reason),
+                };
+                match taken {
+                    Ok(Taken::Yes) => {}
+                    Ok(Taken::Help) => return Mode::Help,
+                    Ok(Taken::Version) => return Mode::Version,
+                    Ok(Taken::No) => return Mode::Invalid(format!("unknown option {other}")),
+                    Err(reason) => return Mode::Invalid(reason.into()),
+                }
+            }
         }
     }
 
-    if in_memory && data_dir.is_some() {
-        return Mode::Invalid("choose either --in-memory or --data-dir");
+    if let Err(reason) = launch.check().and_then(|()| check.validate()) {
+        return Mode::Invalid(reason.into());
     }
-    if let Err(reason) = check.validate() {
-        return Mode::Invalid(reason);
-    }
-    if little && (urls.len() > 1 || check.url.is_some() || enable_control || console) {
-        return Mode::Invalid("Little windows accept a single address and no control server");
+    if launch.little && (check.url.is_some() || enable_control || console) {
+        return Mode::Invalid("Little windows accept no --check and no control server".into());
     }
     if let Some(url) = check.url {
         Mode::Check {
@@ -232,10 +189,16 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Mode {
         }
     } else {
         Mode::Gui {
-            urls,
-            little,
-            explicit_data_dir: data_dir.is_some(),
-            data_dir: gui_data_dir(data_dir, in_memory, enable_control || console),
+            explicit_data_dir: launch.data_dir.is_some(),
+            // 控制台和自动化默认不读取或改写日常浏览工作区。
+            data_dir: launch.data_root(
+                enable_control
+                    || console
+                    || std::env::var_os("VERVE_CONTROL_FILE").is_some_and(|v| !v.is_empty()),
+                verve_browser::workspace::default_data_dir,
+            ),
+            urls: launch.urls,
+            little: launch.little,
             jitless,
             console,
             control_file,
@@ -265,6 +228,7 @@ fn run_gui(urls: Vec<String>, little: bool, data_dir: Option<PathBuf>) -> ExitCo
             .any(|url| !verve_browser::page_guest::process::renders_remotely(url));
     #[cfg(not(feature = "renderer-process"))]
     let warm_local = true;
+    verve_browser::web_language::use_system();
     if warm_local {
         let _ = std::thread::Builder::new()
             .name("realm-prewarm".into())
@@ -282,6 +246,7 @@ fn run_gui(urls: Vec<String>, little: bool, data_dir: Option<PathBuf>) -> ExitCo
             let _ = links.try_send(url);
         }
     });
+    verve_webview::clipboard::use_system();
     application.run(move |cx: &mut App| {
         cx.set_global(verve_browser::timeline::SnapshotFonts(fonts));
         verve_webview::finish_gpu_prewarm();
@@ -562,7 +527,7 @@ mod tests {
             &["--check", "example.org", "--check"],
         ] {
             assert!(
-                matches!(parse(args), Mode::Invalid("--check requires a URL")),
+                matches!(parse(args), Mode::Invalid(reason) if reason == "--check requires a URL"),
                 "{args:?}"
             );
         }
@@ -661,18 +626,10 @@ mod tests {
             parse(&["--control-file", "control.txt", "--data-dir", "profiles"]),
             Mode::Gui { data_dir: Some(dir), enable_control: true, .. } if dir == std::path::Path::new("profiles")
         ));
-        assert!(matches!(parse(&["--data-dir"]), Mode::Invalid(_)));
+        assert!(matches!(parse(&["--data-dirr", "d"]), Mode::Invalid(_)));
         assert!(matches!(parse(&["--control-file"]), Mode::Invalid(_)));
         assert!(matches!(
             parse(&["--control-file", "--little"]),
-            Mode::Invalid(_)
-        ));
-        assert!(matches!(
-            parse(&["--data-dir", "--little"]),
-            Mode::Invalid(_)
-        ));
-        assert!(matches!(
-            parse(&["--data-dir", "profiles", "--in-memory"]),
             Mode::Invalid(_)
         ));
     }

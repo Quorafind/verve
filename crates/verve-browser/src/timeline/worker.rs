@@ -5,6 +5,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 use async_channel::{Receiver, Sender, TrySendError};
@@ -35,6 +36,7 @@ enum Job {
     Append(Visit),
     Snapshot(Visit, Box<SnapshotFrame>),
     Search(Query),
+    Clear(u64, mpsc::Sender<io::Result<()>>),
 }
 
 #[derive(Clone)]
@@ -161,6 +163,13 @@ impl TimelineWorker {
         Ok(request)
     }
 
+    /// 删除访问记录，包括此前已经入队的。结果从返回的通道读取，不要在界面线程等待。
+    pub fn clear(&self, profile: u64) -> io::Result<mpsc::Receiver<io::Result<()>>> {
+        let (reply, result) = mpsc::channel();
+        self.enqueue(Job::Clear(profile, reply))?;
+        Ok(result)
+    }
+
     /// 得到下一个后台通知，不阻塞渲染线程。
     pub fn try_recv(&self) -> Option<TimelineEvent> {
         self.events.try_recv().ok()
@@ -213,6 +222,10 @@ fn write_visits(
                 let saved = store.save_snapshot(visit, *frame);
                 saving.store(false, Ordering::Release);
                 replies.send(TimelineEvent::Saved(saved));
+            }
+            Job::Clear(profile, reply) => {
+                // 发起操作的页面可能已经关闭。
+                let _ = reply.send(store.clear(profile));
             }
             Job::Search(query) => {
                 let request = query.request;

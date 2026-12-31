@@ -10,10 +10,16 @@ use verve_browser::address_bar::AddressStyle;
 use verve_browser::shell::layout::{TOP_FRAME_HEIGHT, TitlebarStyle};
 use verve_browser::workspace::WorkspaceFile;
 
+#[path = "rune/address.rs"]
+mod address;
 #[path = "rune/components.rs"]
 mod components;
 #[path = "rune/composition.rs"]
 mod composition;
+#[path = "rune/downloads.rs"]
+mod downloads;
+#[path = "rune/find.rs"]
+mod find;
 #[path = "rune/sidebar.rs"]
 mod sidebar;
 #[path = "rune/site.rs"]
@@ -297,6 +303,24 @@ fn closing_and_reopening_keeps_the_selected_space_profile_and_folder() {
     let second = WorkspaceFile::read(root.path()).expect("workspace after restore");
     assert_eq!(second.workspace.active, work.id);
     assert_eq!(second.workspace.current().profile, profile.id);
+}
+
+#[test]
+fn clearing_site_data_waits_for_a_confirmation_that_starts_on_cancel() {
+    let page = "verve://settings/storage";
+    let texts = |script| {
+        let window = capture_window(page, Some(script), (1200, 800));
+        let elements = window.tree["elements"].as_array().expect("elements").iter();
+        elements
+            .filter_map(|el| el["text"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let asked = texts("rune-clear-data-ask.json");
+    assert!(asked.iter().any(|t| t == "Clear") && asked.iter().any(|t| t == "Cancel"));
+    // 再按一次回车是取消。重新确认并移到删除按钮后才执行。
+    let cleared = texts("rune-clear-data.json");
+    assert!(cleared.iter().any(|t| t.starts_with("Site data cleared")));
+    assert!(!cleared.iter().any(|t| t == "Cancel"));
 }
 
 #[test]

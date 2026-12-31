@@ -704,13 +704,11 @@ impl WebPageGuest {
         }
         changed
     }
-}
 
-impl Guest for WebPageGuest {
-    type View = PageView;
-    type Event = TabEvent;
-
-    fn tick(&mut self) {
+    pub(super) fn tick_with_memory_check(
+        &mut self,
+        check: impl FnOnce(&mut Self) -> verve_page::memory::Pressure,
+    ) {
         if self.lifecycle.frozen {
             self.process_freeze_request();
             return;
@@ -724,6 +722,7 @@ impl Guest for WebPageGuest {
             != ResumeTurn::Normal
             && !self.document.is_hidden();
         if !resume_first_frame {
+            self.drain_local_profile_events();
             let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::JsTimer);
             if self.document.is_hidden() && self.lifecycle.timers_ran.elapsed() < HIDDEN_BEAT {
                 self.runtime.run_due_free();
@@ -749,16 +748,15 @@ impl Guest for WebPageGuest {
         if !self.document.is_hidden() {
             let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::BrowserLayout);
             self.document.deliver_layout(&mut self.runtime);
+            if let Some(report) = self.find.refresh(&self.document, &mut self.layout) {
+                self.pending_events.push(TabEvent::Found(report));
+            }
         }
         self.note_layout_use();
         if self.document.is_hidden() && (self.images.pending() > 0 || self.images.release_due()) {
             self.images.poll_decoded();
         }
-        let pressure = self.lifecycle.idle.relieve_pressure(
-            &self.document,
-            &mut self.runtime,
-            &mut self.images,
-        );
+        let pressure = check(self);
         if pressure == verve_page::memory::Pressure::Critical
             && self.lifecycle.manual_freeze.is_none()
         {
@@ -789,6 +787,21 @@ impl Guest for WebPageGuest {
             }
         }
         self.maybe_dump_memory(false);
+    }
+}
+
+impl Guest for WebPageGuest {
+    type View = PageView;
+    type Event = TabEvent;
+
+    fn tick(&mut self) {
+        self.tick_with_memory_check(|page| {
+            page.lifecycle.idle.relieve_pressure(
+                &page.document,
+                &mut page.runtime,
+                &mut page.images,
+            )
+        });
     }
 
     fn next_due(&self) -> Option<Duration> {
@@ -830,7 +843,11 @@ impl Guest for WebPageGuest {
             .blocking_since
             .and_then(|since| BLOCKING_SHEET_TIMEOUT.checked_sub(since.elapsed()));
         let arriving_release = self.document.holds_paint_remaining();
+        let find = (!self.document.is_hidden())
+            .then(|| self.find.due(&self.layout))
+            .flatten();
         due.into_iter()
+            .chain(find)
             .chain(loading_poll)
             .chain(decoding)
             .chain(frame)
@@ -952,9 +969,15 @@ impl Guest for WebPageGuest {
     fn merge_pending_view(newer: &mut PageView, older: &mut PageView) {
         // 每次跨文档导航都有独立的隔离线程和帧槽。仅确认输入或更新媒体的帧
         // 可以复用本槽尚未读走的 DOM，不能覆盖新快照、最新滚动量或作业编号。
-        if newer.update.is_none() {
-            newer.open_select = newer.open_select.or(older.open_select);
-        }
+        // 下拉框在按下鼠标时请求打开，松开时的更新不能把它挤掉，除非节点已经移出文档。
+        newer.open_select = newer.open_select.or_else(|| {
+            older.open_select.filter(|&node| {
+                newer
+                    .update
+                    .as_ref()
+                    .is_none_or(|update| update.snapshot.dom.is_connected(node))
+            })
+        });
         if newer.update.is_none() && older.update.is_some() {
             newer.update = older.update.take();
             newer.ime_rect = older.ime_rect;

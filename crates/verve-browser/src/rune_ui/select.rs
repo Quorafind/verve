@@ -198,7 +198,7 @@ mod tests {
         assert_eq!(page_key(key), "苹");
         assert_eq!(
             page_key(KeyInput {
-                control: true,
+                platform: true,
                 text: None,
                 ..key
             }),

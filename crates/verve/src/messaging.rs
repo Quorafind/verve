@@ -33,7 +33,7 @@ use crate::native::{arg, arg_text, closure, get, hidden, js_text, object, type_e
 #[cfg(feature = "websocket")]
 use crate::{dom_events::new_event, native::text_of};
 pub(crate) use broadcast::{BroadcastHub, next_isolate_id};
-pub use broadcast::{RealmActiveCheck, set_realm_active_check};
+pub use broadcast::{BroadcastRelay, RealmActiveCheck, set_realm_active_check};
 pub use remote::{PortEnd, PortEvent, remote_port_pair};
 
 /// The classes, and the broadcast channels open in this realm.

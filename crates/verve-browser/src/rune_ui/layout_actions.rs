@@ -53,7 +53,7 @@ impl Browser {
             && !self.fullscreen
             && !self.switcher_open()
             && !self.basic_interaction_blocked()
-            && self.preedit.is_empty()
+            && !self.address.line().is_composing()
         {
             let config = (!self.is_little()).then_some(&self.workspace.components);
             self.layout_editor.open_address_menu(position, config);

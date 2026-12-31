@@ -186,7 +186,7 @@ fn a_lazy_split_starts_with_the_pane_viewport(cx: &mut TestAppContext) {
             Tier::Today,
         );
         let id = start.id;
-        let index = b.push_tab(start, false, false, true, window, cx);
+        let index = b.push_tab(start, false, Opening::default(), true, window, cx);
         assert!(b.tabs[index].session.borrow().is_discarded());
         b.split_with(b.tabs[0].id, id, false, window, cx);
         id
@@ -200,7 +200,8 @@ fn a_lazy_split_starts_with_the_pane_viewport(cx: &mut TestAppContext) {
             .borrow()
             .eval_blocking("window.initialSize".into(), Duration::from_secs(3))
             .unwrap();
-        assert_eq!(initial, format!("{w}x{h}"));
+        // `innerWidth` 和 `innerHeight` 是整数。
+        assert_eq!(initial, format!("{}x{}", w.round(), h.round()));
     });
 }
 
@@ -302,7 +303,7 @@ fn window_resize_reuses_the_published_canvas_and_notifies_both_split_panes(
     }
     view.update_in(cx, |b, window, cx| {
         let host = b.tabs[0].id;
-        b.open_tab_with_activation(DARK.into(), true, true, window, cx);
+        b.open_tab_from(DARK.into(), true, Opening::direct(true), window, cx);
         b.split_with(b.tabs[b.active].id, host, true, window, cx);
         assert!(b.split_active());
     });

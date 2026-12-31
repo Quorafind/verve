@@ -1,12 +1,20 @@
 //! 站点外观与用户脚本只属于当前 Profile 和完整 HTTP 源。规则不经过网页脚本拼接。
 
 mod editor;
+mod element;
 mod fields;
+pub mod panel;
 mod picker;
+mod target;
 
-pub use editor::{Action, AppliedBoost, BoostEditor, Effect, Section, Submission};
+pub use editor::{
+    Action, AppliedBoost, BoostEditor, Effect, Element, Part, Pick, Section, Submission,
+};
+pub use element::{ElementStyle, Property};
 pub use fields::Field;
 pub use picker::pick_at;
+pub(crate) use target::{Picked, picked};
+pub use target::{Target, describe};
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -113,7 +121,7 @@ impl Typeface {
             Self::Site => return None,
             Self::Sans => "system-ui, sans-serif",
             Self::Serif => "Georgia, serif",
-            Self::Mono => "Consolas, monospace",
+            Self::Mono => "ui-monospace, monospace",
         })
     }
 }
@@ -127,6 +135,7 @@ pub struct Boost {
     pub font: Typeface,
     pub custom_font: String,
     pub size: Option<u8>,
+    pub styles: Vec<ElementStyle>,
     pub hidden: Vec<String>,
     pub css: String,
     pub javascript: String,
@@ -142,6 +151,7 @@ impl Default for Boost {
             font: Typeface::Site,
             custom_font: String::new(),
             size: None,
+            styles: Vec::new(),
             hidden: Vec::new(),
             css: String::new(),
             javascript: String::new(),
@@ -204,6 +214,9 @@ impl Boost {
                  {{ font-size: {size}px !important; }}"
             );
         }
+        for style in &self.styles {
+            style.write(&mut css);
+        }
         for selector in &self.hidden {
             let _ = writeln!(css, "{selector} {{ display: none !important; }}");
         }
@@ -252,15 +265,28 @@ pub(crate) struct PickPath {
 
 impl PickPath {
     fn css(&self) -> Option<String> {
-        if self.steps.len() > 64 {
+        self.css_of(&self.steps)
+    }
+
+    /// 直接父元素的选择器。以 ID 定位的元素不记录父级，此时返回空。
+    fn parent(&self) -> Option<String> {
+        let (_, parents) = self.steps.split_last()?;
+        if parents.is_empty() && self.anchor.is_none() {
+            return Some("body".to_owned());
+        }
+        self.css_of(parents)
+    }
+
+    fn css_of(&self, steps: &[(Option<String>, u32)]) -> Option<String> {
+        if steps.len() > 64 {
             return None;
         }
         let mut css = match &self.anchor {
             Some(id) if simple_ident(id) => format!("#{id}"),
-            None if !self.steps.is_empty() => "body".to_owned(),
+            None if !steps.is_empty() => "body".to_owned(),
             _ => return None,
         };
-        for (tag, nth) in &self.steps {
+        for (tag, nth) in steps {
             if *nth == 0 || *nth as usize > verve_dom::dom::DEFAULT_MAX_NODES {
                 return None;
             }
@@ -275,7 +301,8 @@ impl PickPath {
     }
 }
 
-pub(crate) fn selector(dom: &Dom, node: NodeId) -> Option<String> {
+#[cfg(test)]
+fn selector(dom: &Dom, node: NodeId) -> Option<String> {
     pick_path(dom, node).map(|(_, css)| css)
 }
 

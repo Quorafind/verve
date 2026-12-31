@@ -64,6 +64,9 @@ pub(crate) fn begin(
         if let Some(url) = url {
             state.load.frames.move_to(doc, url);
         }
+        if let Some(referral) = state.load.frames.arriving.remove(&iframe) {
+            state.referrals.insert(doc, referral);
+        }
         let reads = state.load.active;
         if reads {
             let mut parser = StreamParser::new(&state.dom, doc);
@@ -107,6 +110,9 @@ pub(crate) fn begin_xml(
         state.dom.set_document_encoding(doc, encoding);
         if let Some(url) = url {
             state.load.frames.move_to(doc, url);
+        }
+        if let Some(referral) = state.load.frames.arriving.remove(&iframe) {
+            state.referrals.insert(doc, referral);
         }
         (doc, state.load.active)
     };

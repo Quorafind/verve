@@ -1,10 +1,16 @@
 //! HTTP 和各个 JS realm 只从宿主设置的记录读身份，不回读网页上的属性。
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use super::{CHROME_VERSION, electron_user_agent};
 
-pub(super) const LANGUAGES: [&str; 2] = ["en-US", "en"];
+/// 没有单独设置语言的页面、Worker 和请求使用的语言。宿主启动时按系统或用户的设置更换。
+static DEFAULT_LANGUAGES: LazyLock<RwLock<Arc<Languages>>> = LazyLock::new(|| {
+    RwLock::new(Arc::new(Languages::from_values(vec![
+        "en-US".to_owned(),
+        "en".to_owned(),
+    ])))
+});
 
 /// UA 中的兼容平台、传统 navigator.platform 和 UA-CH 平台名。
 pub(super) fn machine() -> (&'static str, &'static str, &'static str) {
@@ -128,37 +134,83 @@ pub(super) struct Languages {
 }
 
 impl Languages {
+    /// 只接受一个标签。`fallback` 时补上它的基础语言和英语。
     pub(super) fn new(language: &str, fallback: bool) -> Option<Self> {
-        if language.len() > 255
-            || !language.split('-').all(|part| {
-                !part.is_empty()
-                    && part.len() <= 8
-                    && part.bytes().all(|b| b.is_ascii_alphanumeric())
-            })
-        {
+        if !is_tag(language) {
             return None;
         }
-        let mut header = language.to_owned();
         let mut values = vec![language.to_owned()];
         if fallback {
             let base = language.split_once('-').map_or(language, |(base, _)| base);
             if base != language {
-                header.push_str(&format!(",{base};q=0.9"));
                 values.push(base.to_owned());
             }
             if !base.eq_ignore_ascii_case("en") {
-                header.push_str(",en;q=0.8");
                 values.push("en".to_owned());
             }
         }
-        Some(Self { values, header })
+        Some(Self::from_values(values))
     }
+
+    /// 以逗号分隔的标签，按偏好从高到低。有一个不合格就整份不用。
+    pub(super) fn list(list: &str) -> Option<Self> {
+        let values: Vec<_> = list.split(',').map(|tag| tag.trim().to_owned()).collect();
+        (values.len() <= 32 && values.iter().all(|tag| is_tag(tag)))
+            .then(|| Self::from_values(values))
+    }
+
+    /// 第一种语言不带权重，后面每种低 0.1，最低 0.1，与 Chromium 一致。
+    fn from_values(values: Vec<String>) -> Self {
+        let mut header = String::new();
+        for (at, value) in values.iter().enumerate() {
+            if at > 0 {
+                header.push(',');
+            }
+            header.push_str(value);
+            if at > 0 {
+                header.push_str(&format!(";q=0.{}", 10usize.saturating_sub(at).max(1)));
+            }
+        }
+        Self { values, header }
+    }
+}
+
+/// 标签会写进请求头，只允许字母、数字和连字符。
+fn is_tag(language: &str) -> bool {
+    language.len() <= 255
+        && language.split('-').all(|part| {
+            !part.is_empty() && part.len() <= 8 && part.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
+/// 更换之后打开的页面和发出的请求所用的语言：逗号分隔的标签，按偏好从高到低。
+/// 单独设置过语言的运行时不受影响。有不合格的标签时保持原样，回答 `false`。
+pub fn set_default_languages(list: &str) -> bool {
+    let Some(languages) = Languages::list(list) else {
+        return false;
+    };
+    *DEFAULT_LANGUAGES
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Arc::new(languages);
+    true
+}
+
+/// 当前的默认语言，写法与 [`set_default_languages`] 接受的相同。交给子进程使用。
+pub fn default_languages() -> String {
+    default_list().values.join(",")
+}
+
+fn default_list() -> Arc<Languages> {
+    DEFAULT_LANGUAGES
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Identity {
     pub(super) agent: Option<Agent>,
-    pub(super) language: Option<Languages>,
+    pub(super) language: Option<Arc<Languages>>,
 }
 
 impl Identity {
@@ -168,14 +220,35 @@ impl Identity {
         self.agent.as_ref().unwrap_or_else(|| &DEFAULT)
     }
 
-    pub(crate) fn accept_language(&self) -> &str {
-        static DEFAULT: LazyLock<String> =
-            LazyLock::new(|| format!("{},{};q=0.9", LANGUAGES[0], LANGUAGES[1]));
-        self.language.as_ref().map_or(&DEFAULT, |v| &v.header)
+    pub(super) fn languages(&self) -> Arc<Languages> {
+        self.language.clone().unwrap_or_else(default_list)
+    }
+
+    pub(crate) fn accept_language(&self) -> String {
+        self.languages().header.clone()
     }
 
     pub(crate) fn platform_header() -> &'static str {
         static VALUE: LazyLock<String> = LazyLock::new(|| format!(r#""{}""#, machine().2));
         &VALUE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Languages;
+
+    #[test]
+    fn a_language_list_is_weighted_in_order_and_refused_whole() {
+        let header = |list| Languages::list(list).map(|languages| languages.header);
+        assert_eq!(
+            header("zh-CN,zh, en-US,en").as_deref(),
+            Some("zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
+        );
+        let many = vec!["fr"; 12].join(",");
+        assert!(header(&many).is_some_and(|list| list.ends_with("fr;q=0.1,fr;q=0.1,fr;q=0.1")));
+        for wrong in ["", "en,", "en;q=1", "en\r\nHost: other", "e n"] {
+            assert_eq!(header(wrong), None, "{wrong:?}");
+        }
     }
 }

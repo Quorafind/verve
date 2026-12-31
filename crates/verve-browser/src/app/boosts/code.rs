@@ -1,16 +1,17 @@
-//! 轻量多行输入。复用网页输入框的 Draft，保留粘贴的换行、选区和输入法组合文本。
+//! Boosts 的代码框和取值框。编辑由共用的 [`LineEditor`] 完成，这里负责逐行绘制、滚动和平台输入。
 
 use std::ops::Range;
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent,
-    ShapedLine, TextAlign, TextRun, UTF16Selection, Window, canvas, div, fill, point, px, rgb,
-    rgba, size,
+    Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent, ShapedLine, TextAlign,
+    TextRun, UTF16Selection, Window, canvas, div, fill, point, px, rgb, rgba, size,
 };
-use verve_dom::Draft;
 
+use crate::shell::keys::KeyInput;
+use crate::shell::line::{LineEditor, LineUpdate};
+use crate::ui::line_input;
 use crate::ui::theme::BrowserTheme;
 
 const HEIGHT: f32 = 18.;
@@ -30,12 +31,10 @@ impl Line {
     }
 }
 
-pub(super) struct CodeEditor {
+pub(in crate::app) struct CodeEditor {
+    pub(super) dark: bool,
     focus: FocusHandle,
-    draft: Draft,
-    single_line: bool,
-    undo: Vec<Draft>,
-    redo: Vec<Draft>,
+    line: LineEditor,
     lines: Vec<Line>,
     scroll: Point<Pixels>,
     follow: bool,
@@ -43,17 +42,21 @@ pub(super) struct CodeEditor {
 }
 
 impl CodeEditor {
-    pub(super) fn new(focus: FocusHandle, text: &str, single_line: bool) -> Self {
-        let mut draft = Draft::new(text);
-        if single_line {
-            draft.select_all();
+    /// 单行取值会全部选中，直接输入即可替换。
+    pub(in crate::app) fn new(focus: FocusHandle, text: &str, single: bool, dark: bool) -> Self {
+        let mut line = if single {
+            LineEditor::text_field()
+        } else {
+            LineEditor::multiline()
+        };
+        line.reset(text);
+        if single {
+            let _ = line.select_all();
         }
         Self {
             focus,
-            draft,
-            single_line,
-            undo: Vec::new(),
-            redo: Vec::new(),
+            dark,
+            line,
             lines: Vec::new(),
             scroll: Point::default(),
             follow: true,
@@ -61,32 +64,26 @@ impl CodeEditor {
         }
     }
 
-    pub(super) fn text(&self) -> &str {
-        self.draft.text()
+    pub(in crate::app) fn text(&self) -> &str {
+        self.line.text()
     }
 
-    pub(super) fn composing(&self) -> bool {
-        self.draft.marked().is_some()
+    pub(in crate::app) fn composing(&self) -> bool {
+        self.line.is_composing()
     }
 
     pub(super) fn clear(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.checkpoint();
-        self.draft = Draft::default();
-        self.changed(window, cx);
+        let _ = self.line.select_all();
+        let update = self.line.insert("");
+        self.updated(update, window, cx);
     }
 
-    fn checkpoint(&mut self) {
-        let limit = (2 * 1024 * 1024 / self.text().len().max(1)).clamp(1, 64);
-        if self.undo.len() >= limit {
-            self.undo.drain(..=self.undo.len() - limit);
+    fn updated(&mut self, update: LineUpdate, window: &Window, cx: &mut Context<Self>) {
+        if matches!(update, LineUpdate::Propagate | LineUpdate::Handled) {
+            return;
         }
-        self.undo.push(self.draft.clone());
-        self.redo.clear();
-    }
-
-    fn changed(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.follow = true;
-        window.notify_text_input_changed(&self.focus);
+        line_input::notify(update, &self.focus, window);
         cx.notify();
     }
 
@@ -105,79 +102,30 @@ impl CodeEditor {
         window.request_virtual_keyboard();
         self.dragging = true;
         let byte = self.at(event.position);
-        match event.click_count {
-            2 => self.draft.select_word_around(byte),
-            3 => self.draft.select_line_at(byte),
-            _ if event.modifiers.shift => self.draft.extend_to(byte),
-            _ => self.draft.place(byte),
-        }
-        self.changed(window, cx);
+        self.line
+            .select_at(byte, event.modifiers.shift, event.click_count);
+        self.updated(LineUpdate::Moved, window, cx);
     }
 
-    pub(super) fn key(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
-        let ks = &event.keystroke;
-        let shift = ks.modifiers.shift;
-        let ctrl = ks.modifiers.control || ks.modifiers.platform;
-        match ks.key.as_str() {
-            "a" if ctrl => {
-                self.draft.select_all();
-            }
-            "c" | "x" if ctrl && self.draft.has_selection() => {
-                cx.write_to_clipboard(ClipboardItem::new_string(
-                    self.draft.selected_text().to_owned(),
-                ));
-                if ks.key == "x" {
-                    self.checkpoint();
-                    self.draft.take_selection();
-                }
-            }
-            "v" if ctrl => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.checkpoint();
-                    self.draft
-                        .insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
-                }
-            }
-            "z" | "y" if ctrl => {
-                let (from, to) = if shift || ks.key == "y" {
-                    (&mut self.redo, &mut self.undo)
-                } else {
-                    (&mut self.undo, &mut self.redo)
-                };
-                if let Some(old) = from.pop() {
-                    to.push(std::mem::replace(&mut self.draft, old));
-                }
-            }
-            "enter" | "backspace" | "delete" => {
-                self.checkpoint();
-                match ks.key.as_str() {
-                    "enter" => self.draft.insert("\n"),
-                    "delete" => {
-                        self.draft.delete();
-                    }
-                    _ if ctrl => {
-                        self.draft.backspace_word();
-                    }
-                    _ => {
-                        self.draft.backspace();
-                    }
-                }
-            }
-            "left" | "right" | "home" | "end" | "up" | "down" => {
-                move_caret(&mut self.draft, &ks.key, ctrl, shift);
-            }
-            // 普通字符和组合输入由 GPUI 的输入法桥接提交，不能再按 key_char 插入一遍。
-            _ if !ctrl || ks.modifiers.alt => return,
-            _ => {}
+    pub(in crate::app) fn key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = KeyInput::from(event);
+        let update = self.line.key(key, cx);
+        // 编辑期间窗口快捷键不生效，避免误关标签。普通字符由 GPUI 的输入法桥接提交。
+        if update != LineUpdate::Propagate || (key.accel() && !key.alt) {
+            cx.stop_propagation();
         }
-        cx.stop_propagation();
-        self.changed(window, cx);
+        self.updated(update, window, cx);
     }
 
     fn layout(&mut self, bounds: Bounds<Pixels>, window: &Window) {
         let height = bounds.size.height;
         let width = (bounds.size.width - px(3.)).max(px(1.));
-        let caret = self.draft.caret();
+        let caret = self.line.draft().caret();
         let row = self.text()[..caret].matches('\n').count();
         let n = self.text().matches('\n').count() + 1;
         self.scroll.y = self
@@ -192,13 +140,7 @@ impl CodeEditor {
         let style = window.text_style();
         let mut start = 0;
         self.lines.clear();
-        for (i, text) in self
-            .draft
-            .text()
-            .split('\n')
-            .take(first + count)
-            .enumerate()
-        {
+        for (i, text) in self.line.text().split('\n').take(first + count).enumerate() {
             if i >= first {
                 let run = TextRun {
                     len: text.len(),
@@ -249,9 +191,10 @@ impl CodeEditor {
             ElementInputHandler::new(bounds, cx.entity()),
             cx,
         );
-        let selected = self.draft.selection();
-        let caret = self.draft.caret();
-        let accent = BrowserTheme::from_appearance(window.appearance()).accent;
+        let draft = self.line.draft();
+        let selected = draft.selection();
+        let caret = draft.caret();
+        let accent = BrowserTheme::new(self.dark).accent;
         for line in &self.lines {
             let end = line.start + line.shape.len();
             let y = line.origin.y;
@@ -274,7 +217,7 @@ impl CodeEditor {
             let _ = line
                 .shape
                 .paint(line.origin, px(HEIGHT), TextAlign::Left, None, window, cx);
-            if let Some(marked) = self.draft.marked()
+            if let Some(marked) = draft.marked()
                 && line.start < marked.end
                 && end >= marked.start
             {
@@ -296,80 +239,20 @@ fn reveal(scroll: Pixels, at: Pixels, extent: Pixels, item: Pixels) -> Pixels {
     scroll.max(at + item - extent).min(at).max(px(0.))
 }
 
-fn move_caret(draft: &mut Draft, key: &str, ctrl: bool, shift: bool) {
-    match (key, ctrl, shift) {
-        ("left", true, true) => {
-            draft.extend_word_left();
-        }
-        ("right", true, true) => {
-            draft.extend_word_right();
-        }
-        ("left", true, false) => {
-            draft.word_left();
-        }
-        ("right", true, false) => {
-            draft.word_right();
-        }
-        ("left", false, true) => {
-            draft.extend_left();
-        }
-        ("right", false, true) => {
-            draft.extend_right();
-        }
-        ("left", false, false) => {
-            draft.left();
-        }
-        ("right", false, false) => {
-            draft.right();
-        }
-        _ => {
-            let (before, after) = draft.split();
-            let start = before.rfind('\n').map_or(0, |at| at + 1);
-            let end = draft.caret() + after.find('\n').unwrap_or(after.len());
-            let column = before[start..].chars().count();
-            let target = match key {
-                "home" if ctrl => 0,
-                "end" if ctrl => draft.text().len(),
-                "home" => start,
-                "end" => end,
-                "up" if start == 0 => 0,
-                "down" if end == draft.text().len() => end,
-                _ => {
-                    let next = if key == "up" {
-                        before[..start - 1].rfind('\n').map_or(0, |at| at + 1)
-                    } else {
-                        end + 1
-                    };
-                    let text = draft.text()[next..].split('\n').next().unwrap_or_default();
-                    next + text
-                        .char_indices()
-                        .nth(column)
-                        .map_or(text.len(), |(byte, _)| byte)
-                }
-            };
-            if shift {
-                draft.extend_to(target);
-            } else {
-                draft.place(target);
-            }
-        }
-    }
-}
-
 impl Render for CodeEditor {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = BrowserTheme::from_appearance(window.appearance());
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = BrowserTheme::new(self.dark);
         let input = cx.entity();
         div()
             .id("boost-code")
-            .h(px(if self.single_line { 40. } else { 198. }))
             .w_full()
             .flex_shrink_0()
             .overflow_hidden()
             .cursor_text()
-            .bg(rgb(theme.page))
             .text_color(rgb(theme.text))
-            .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
+            .h(px(if self.line.is_multiline() { 198. } else { 40. }))
+            .bg(rgb(theme.page))
+            .font_family(super::panel::MONO)
             .rounded(px(10.))
             .p(px(9.))
             .border_1()
@@ -377,8 +260,8 @@ impl Render for CodeEditor {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::click))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if this.dragging && event.pressed_button == Some(MouseButton::Left) {
-                    this.draft.extend_to(this.at(event.position));
-                    this.changed(window, cx);
+                    this.line.select_at(this.at(event.position), true, 1);
+                    this.updated(LineUpdate::Moved, window, cx);
                 } else {
                     this.dragging = false;
                 }
@@ -415,8 +298,9 @@ impl EntityInputHandler for CodeEditor {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let bytes = self.draft.range_from_utf16(range);
-        *actual = Some(self.draft.range_to_utf16(bytes.clone()));
+        let draft = self.line.draft();
+        let bytes = draft.range_from_utf16(range);
+        *actual = Some(draft.range_to_utf16(bytes.clone()));
         Some(self.text()[bytes].to_owned())
     }
 
@@ -426,9 +310,10 @@ impl EntityInputHandler for CodeEditor {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        let draft = self.line.draft();
         Some(UTF16Selection {
-            range: self.draft.range_to_utf16(self.draft.selection()),
-            reversed: self.draft.is_reversed(),
+            range: draft.range_to_utf16(draft.selection()),
+            reversed: draft.is_reversed(),
         })
     }
 
@@ -438,11 +323,8 @@ impl EntityInputHandler for CodeEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.draft
-            .select_range(self.draft.range_from_utf16(range), false);
-        self.follow = true;
-        window.notify_text_selection_changed(&self.focus);
-        cx.notify();
+        self.line.select_utf16(range, false);
+        self.updated(LineUpdate::Moved, window, cx);
     }
 
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
@@ -450,14 +332,13 @@ impl EntityInputHandler for CodeEditor {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.draft
-            .marked()
-            .map(|range| self.draft.range_to_utf16(range))
+        let draft = self.line.draft();
+        draft.marked().map(|range| draft.range_to_utf16(range))
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.draft.unmark();
-        self.changed(window, cx);
+        let update = self.line.unmark();
+        self.updated(update, window, cx);
     }
 
     fn replace_text_in_range(
@@ -467,11 +348,8 @@ impl EntityInputHandler for CodeEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.draft.marked().is_none() {
-            self.checkpoint();
-        }
-        self.draft.replace_utf16(range, text);
-        self.changed(window, cx);
+        let update = self.line.replace_utf16(range, text);
+        self.updated(update, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -482,11 +360,8 @@ impl EntityInputHandler for CodeEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.draft.marked().is_none() {
-            self.checkpoint();
-        }
-        self.draft.replace_and_mark_utf16(range, text, selected);
-        self.changed(window, cx);
+        let update = self.line.mark_utf16(range, text, selected);
+        self.updated(update, window, cx);
     }
 
     fn bounds_for_range(
@@ -496,7 +371,7 @@ impl EntityInputHandler for CodeEditor {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let bytes = self.draft.range_from_utf16(range);
+        let bytes = self.line.draft().range_from_utf16(range);
         let line = self
             .lines
             .iter()
@@ -515,26 +390,6 @@ impl EntityInputHandler for CodeEditor {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.draft.offset_to_utf16(self.at(position)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn moving_between_lines_preserves_unicode_columns_and_extends_selection() {
-        let mut draft = Draft::new("甲乙\nxy\n😀");
-        move_caret(&mut draft, "up", false, false);
-        assert_eq!(draft.split().0, "甲乙\nx");
-        move_caret(&mut draft, "up", false, true);
-        assert_eq!(draft.selected_text(), "乙\nx");
-        move_caret(&mut draft, "down", false, false);
-        assert_eq!(draft.split().0, "甲乙\nx");
-        move_caret(&mut draft, "home", false, false);
-        assert_eq!(draft.split().0, "甲乙\n");
-        move_caret(&mut draft, "end", true, false);
-        assert_eq!(draft.caret(), draft.text().len());
+        Some(self.line.draft().offset_to_utf16(self.at(position)))
     }
 }

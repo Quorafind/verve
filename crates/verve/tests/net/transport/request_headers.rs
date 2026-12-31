@@ -91,6 +91,7 @@ fn host_request_metadata_and_header_access_are_consumed_once() {
         RequestSource {
             origin: None,
             user_activated: true,
+            ..Default::default()
         },
         false,
         |cx| {

@@ -58,7 +58,8 @@ impl Paths {
             "sessionData" => user_data(),
             "temp" => folders.temp.clone(),
             "exe" | "module" => self.exe.clone(),
-            "assets" => self.exe.parent()?.to_path_buf(),
+            // Electron 39.8.10 has no such directory on macOS and throws.
+            "assets" if !cfg!(target_os = "macos") => self.exe.parent()?.to_path_buf(),
             "desktop" => folders.desktop.clone(),
             "documents" => folders.documents.clone(),
             "downloads" => folders.downloads.clone(),
@@ -134,10 +135,13 @@ mod tests {
     fn what_hangs_off_the_profile_follows_it() {
         let mut paths = paths(None);
         assert_eq!(paths.get("sessionData"), paths.get("userData"));
-        assert_eq!(
-            paths.get("logs"),
-            Some(PathBuf::from("/h/data/My App/logs"))
-        );
+        // The logs of a macOS app are the user's, whatever its profile.
+        let logs = if cfg!(target_os = "macos") {
+            "/h/home/Library/Logs/My App"
+        } else {
+            "/h/data/My App/logs"
+        };
+        assert_eq!(paths.get("logs"), Some(PathBuf::from(logs)));
         assert_eq!(
             paths.get("crashDumps"),
             Some(PathBuf::from("/h/data/My App/Crashpad"))
@@ -155,7 +159,8 @@ mod tests {
     fn the_executable_answers_exe_and_module_and_its_folder_assets() {
         let paths = paths(None);
         assert_eq!(paths.get("exe"), paths.get("module"));
-        assert_eq!(paths.get("assets"), Some(PathBuf::from("/x")));
+        let assets = (!cfg!(target_os = "macos")).then(|| PathBuf::from("/x"));
+        assert_eq!(paths.get("assets"), assets);
     }
 
     #[test]

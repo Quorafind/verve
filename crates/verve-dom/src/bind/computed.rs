@@ -12,8 +12,9 @@ use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, object::LegacyP
 use verve::native::js_text;
 
 use super::{Handle, Kind};
+use crate::Document;
 use crate::css::{PseudoElement, Style, style_of, style_of_part};
-use crate::dom::NodeId;
+use crate::dom::{Dom, NodeId};
 use crate::layout_provider::{BoxAnswer, BoxQuery, GridTracks, ResolvedLayout, fresh_unscrolled};
 use crate::state::shared;
 
@@ -1126,11 +1127,35 @@ fn blockify_display(
 
 /// `innerText` of `id`: see [`crate::inner_text`].
 pub fn rendered_text(context: &Context, id: NodeId) -> String {
-    let state = shared(context);
-    let mut state = state.borrow_mut();
-    let styler = state.styler();
-    let dom = &state.dom;
-    crate::inner_text::inner_text(dom, id, &|node| style_of(dom, &styler, node))
+    match Document::at(context) {
+        Some(document) => {
+            document.with_styles(|dom, style_of| crate::inner_text::inner_text(dom, id, style_of))
+        }
+        None => String::new(),
+    }
+}
+
+impl Document {
+    /// Gives `read` the document and each node's style, from the cascade where it holds the node.
+    fn with_styles<R>(&self, read: impl FnOnce(&Dom, &dyn Fn(NodeId) -> Arc<Style>) -> R) -> R {
+        self.absorb();
+        let mut state = self.state.borrow_mut();
+        let styler = state.styler();
+        let (dom, view) = (&state.dom, self.view.borrow());
+        read(dom, &|node| {
+            // The cascade may still hold the last style of a node that has left the document.
+            let held = dom.is_connected(node).then(|| view.computed.cascaded(node));
+            (held.flatten()).unwrap_or_else(|| Arc::new(style_of(dom, &styler, node)))
+        })
+    }
+
+    /// The selected text as it is rendered: what `Selection.toString()` reads.
+    pub fn selection_text(&self) -> String {
+        let selection = self.dom().selection();
+        selection.map_or_else(String::new, |(range, _)| {
+            self.with_styles(|dom, style_of| crate::inner_text::range_text(dom, range, style_of))
+        })
+    }
 }
 
 struct ComputedStyleProperties;

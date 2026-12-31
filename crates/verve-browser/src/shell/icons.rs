@@ -55,6 +55,7 @@ pub enum ChromeIcon {
     Clock,
     Brush,
     ChevronDown,
+    ChevronUp,
     Layers,
     Moon,
     Sun,
@@ -62,6 +63,11 @@ pub enum ChromeIcon {
     WindowMaximize,
     WindowRestore,
     WindowClose,
+    Download,
+    DockLeft,
+    DockBottom,
+    DockTop,
+    DockRight,
 }
 
 impl ChromeIcon {
@@ -80,7 +86,7 @@ impl ChromeIcon {
     }
 
     /// Complete list of chrome icons for exhaustive validation in tests.
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 56] = [
         Self::Back,
         Self::Forward,
         Self::Reload,
@@ -124,6 +130,7 @@ impl ChromeIcon {
         Self::Clock,
         Self::Brush,
         Self::ChevronDown,
+        Self::ChevronUp,
         Self::Layers,
         Self::Moon,
         Self::Sun,
@@ -131,6 +138,11 @@ impl ChromeIcon {
         Self::WindowMaximize,
         Self::WindowRestore,
         Self::WindowClose,
+        Self::Download,
+        Self::DockLeft,
+        Self::DockBottom,
+        Self::DockTop,
+        Self::DockRight,
     ];
 
     /// 内置单色 SVG，宿主按其主题着色。
@@ -185,6 +197,7 @@ impl ChromeIcon {
             Self::Restore => line_icon!(r#"<path d="M9 4l-6 6 6 6M3 10h11a6.5 6.5 0 0 1 6.5 6.5V20"/>"#),
             Self::More => line_icon!(r#"<path d="M5 12h.2M12 12h.2M19 12h.2" stroke-width="3.5"/>"#),
             Self::Archive => line_icon!(r#"<rect x="2.5" y="3.5" width="19" height="5" rx="1.5"/><path d="M4.5 8.5v10a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-10M10 13h4"/>"#),
+            Self::Download => line_icon!(r#"<path d="M12 3.5v11M7.5 10.5L12 15l4.5-4.5M4.5 20h15"/>"#),
             Self::External => line_icon!(r#"<path d="M13.5 3H21v7.5M21 3L10 14M10 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-5"/>"#),
             Self::Check => line_icon!(r#"<path d="M4 12l5 5L20 6"/>"#),
             Self::Chevron => line_icon!(r#"<path d="M9 5l7 7-7 7"/>"#),
@@ -201,6 +214,7 @@ impl ChromeIcon {
             Self::Clock => line_icon!(r#"<circle cx="12" cy="12" r="9.25"/><path d="M12 7v5.5l4 2"/>"#),
             Self::Brush => line_icon!(r#"<path d="M9 13l9-9a2.2 2.2 0 0 1 3 3l-9 9M4.5 16.5A3.75 3.75 0 1 1 12 17c-.3 3-3 4-6 4H2.5c1.5-1.2 2-2.5 2-4.5z"/>"#),
             Self::ChevronDown => line_icon!(r#"<path d="M5 9l7 7 7-7"/>"#),
+            Self::ChevronUp => line_icon!(r#"<path d="M5 15l7-7 7 7"/>"#),
             Self::Layers => line_icon!(r#"<path d="M12 2.5l10 5-10 5-10-5zM2 12l10 5 10-5M2 16.5l10 5 10-5"/>"#),
             Self::Moon => line_icon!(r#"<path d="M21 14a9.25 9.25 0 0 1-11-11A9.25 9.25 0 1 0 21 14z"/>"#),
             Self::Sun => line_icon!(r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4L19 5"/>"#),
@@ -216,6 +230,18 @@ impl ChromeIcon {
             Self::WindowClose => {
                 br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.35" stroke-linecap="round"><path d="M3.5 3.5l9 9"/><path d="M12.5 3.5l-9 9"/></svg>"##
             }
+            Self::DockLeft => line_icon!(
+                r#"<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9.5 3v18M6.25 6.5v11"/>"#
+            ),
+            Self::DockBottom => line_icon!(
+                r#"<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 14.5h18M6.5 17.75h11"/>"#
+            ),
+            Self::DockTop => line_icon!(
+                r#"<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9.5h18M6.5 6.25h11"/>"#
+            ),
+            Self::DockRight => line_icon!(
+                r#"<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M14.5 3v18M17.75 6.5v11"/>"#
+            ),
         }
     }
 }

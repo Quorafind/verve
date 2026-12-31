@@ -5,8 +5,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rune::{FileDialogOptions, FileDialogResult, Tx};
+use verve_browser::extensions::ExtensionChange;
 use verve_browser::locations::{Location, Locations};
-use verve_browser::shell::preferences::{Applied, Change, apply_rules};
+use verve_browser::shell::browsing_data::{Source, Task};
+use verve_browser::shell::preferences::{Applied, Change, Pick, apply_rules, notes};
 use verve_browser::url_bar::InternalPage;
 
 use super::{Browser, Document};
@@ -18,6 +20,11 @@ enum Update {
         message: &'static str,
     },
     Folders(Box<Locations>),
+    Data(&'static str),
+    Extension {
+        invalidate: bool,
+        message: &'static str,
+    },
 }
 
 type ResultNote = Result<&'static str, String>;
@@ -31,7 +38,7 @@ pub(super) struct Pending {
 const POLL: Duration = Duration::from_millis(16);
 
 impl Browser {
-    pub(super) fn choose_path(&mut self, doc: &Document, kind: Option<Location>, tx: &mut Tx) {
+    pub(super) fn choose_path(&mut self, doc: &Document, kind: Pick, tx: &mut Tx) {
         self.settings.pending = Some(Pending {
             origin: doc.clone(),
             worker: None,
@@ -46,24 +53,30 @@ impl Browser {
             }
             match answer {
                 Ok(Some(path)) => match kind {
-                    Some(kind) => s.change_location(doc, kind, Some(path), tx),
-                    None => s.change_rules(doc, Change::Load(path), tx),
+                    Pick::Location(kind) => s.change_location(doc, kind, Some(path), tx),
+                    Pick::Downloads => {
+                        let outcome = s.workspace.choose_download_folder(&path);
+                        s.persist_workspace();
+                        s.settings_result(doc, outcome.map_err(Into::into));
+                    }
+                    Pick::Rules => s.change_rules(doc, Change::Load(path), tx),
+                    Pick::UnpackedExtension => {
+                        s.change_extension(doc, ExtensionChange::LoadUnpacked(path), tx)
+                    }
+                    Pick::ExtensionPackage => {
+                        s.change_extension(doc, ExtensionChange::LoadPackage(path), tx)
+                    }
                 },
                 Ok(None) => {}
                 Err(error) => s.settings_result(doc, Err(error.to_string())),
             }
         };
         let options = FileDialogOptions {
-            title: if kind.is_some() {
-                "Choose folder"
-            } else {
-                "Import rules"
-            }
-            .into(),
+            title: kind.title().into(),
             add_to_recent: false,
             ..Default::default()
         };
-        if kind.is_some() {
+        if kind.is_folder() {
             tx.open_folder(options, callback);
         } else {
             tx.open_file(options, callback);
@@ -87,7 +100,7 @@ impl Browser {
         self.settings_job(doc, tx, move || {
             locations
                 .set(kind, path)
-                .map_err(|error| format!("Could not change folder · {error}"))?;
+                .map_err(|error| notes::folder_failed(&error))?;
             Ok(Update::Folders(Box::new(locations)))
         });
     }
@@ -111,6 +124,42 @@ impl Browser {
                 message,
             })
         });
+    }
+
+    pub(super) fn change_extension(
+        &mut self,
+        doc: &Document,
+        change: ExtensionChange,
+        tx: &mut Tx,
+    ) {
+        let extensions = self.cookies.extensions().clone();
+        let invalidate = matches!(
+            change,
+            ExtensionChange::LoadUnpacked(_)
+                | ExtensionChange::LoadPackage(_)
+                | ExtensionChange::Remove(_)
+        );
+        self.settings_job(doc, tx, move || {
+            let message = change.apply(&extensions)?;
+            Ok(Update::Extension {
+                invalidate,
+                message,
+            })
+        });
+    }
+
+    /// 清除数据或切换保存方式。任务只持有自己的状态，关闭设置页也会执行完。
+    pub(super) fn run_data_task(&mut self, doc: &Document, task: Task, tx: &mut Tx) {
+        let work = task.prepare(
+            doc.profile,
+            &Source {
+                workspace: &self.workspace,
+                locations: self.locations.as_ref(),
+                timeline: self.timeline.as_ref(),
+                cookies: &self.cookies,
+            },
+        );
+        self.settings_job(doc, tx, move || work().map(Update::Data));
     }
 
     fn settings_job(
@@ -175,10 +224,21 @@ impl Browser {
 
     fn finish_settings(&mut self, doc: &Document, update: Update) -> ResultNote {
         match update {
+            Update::Data(message) => Ok(message),
+            Update::Extension {
+                invalidate,
+                message,
+            } => {
+                if invalidate {
+                    self.settings
+                        .invalidate(InternalPage::Extensions, Some(doc.profile));
+                }
+                Ok(message)
+            }
             Update::Folders(locations) => {
                 self.locations = Some(*locations);
                 self.settings.invalidate(InternalPage::Storage, None);
-                Ok("Folder saved for the next launch. Existing files stay in place.")
+                Ok(notes::FOLDER_SAVED)
             }
             Update::Rules {
                 applied,
@@ -198,7 +258,7 @@ impl Browser {
         if self.tabs.iter().any(|tab| doc.matches(tab)) {
             self.settings_page_mut(doc).note = Some(result);
         } else if result.is_err() {
-            self.toast("A settings change could not be saved.");
+            self.toast(notes::NOT_SAVED);
         }
     }
 }

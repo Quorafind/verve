@@ -11,19 +11,23 @@ mod tiles;
 mod trace;
 mod visible;
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
-use verve_dom::{DropEffect, NodeId, Rect, Snapshot, Update};
+use verve_dom::{DropEffect, HostSnapshot, NodeId, Rect, Snapshot, Update};
 use verve_layout::{DisplayList, ImageTable, PaintItem, PaintItems};
 use verve_page::{PageView, VideoFrameTable};
 use verve_webview::plan::paint_plan_within;
 use verve_webview::screenshot::{GlyphRaster, LayerRaster};
 
-use interaction::{Hit, Hits, Select, finite};
+use super::zoom::{Zoom, grown};
+pub(crate) use interaction::ProjectedOverlay;
+use interaction::{ExtractedSlots, Hit, Hits, Overlays, RemoteFrames, Scrollers, Select, finite};
 use tiles::{Fingerprints, Grid, MAX_TILES, Patch, Tiles};
+pub(crate) use tiles::{MAX_VIEWPORT, SLOT_STRIDE as FRAME_SLOT_STRIDE};
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -48,11 +52,16 @@ pub struct Frame {
     open_select: Option<NodeId>,
     snapshot: Option<projection::Projection>,
     scale: f32,
+    /// 这一帧的页面缩放。没有缩放时，页面坐标就是窗口坐标。
+    zoom: Option<Zoom>,
     full: bool,
     #[serde(deserialize_with = "verve_dom::bounded_vec::<_, _, MAX_TILES>")]
     tiles: Vec<Patch>,
     hits: Option<Arc<Hits>>,
     select: Option<Select>,
+    scrollers: Option<Arc<Scrollers>>,
+    overlays: Option<Arc<Overlays>>,
+    remote_frames: Option<Arc<RemoteFrames>>,
 }
 
 /// 画面、命中和可见文档投影都不变时，仍须逐次归还输入序号和帧请求。
@@ -74,6 +83,9 @@ impl Frame {
             && self.tiles.is_empty()
             && self.hits.is_none()
             && self.select.is_none()
+            && self.scrollers.is_none()
+            && self.overlays.is_none()
+            && self.remote_frames.is_none()
             && self.open_select.is_none()
             && self.ime_rect.is_none()
             && self.drop_effect.is_none()
@@ -103,11 +115,35 @@ impl Frame {
             tile.measure_rows(enable);
         }
     }
+
+    /// 将能容纳的图块像素直接打包到共享内存切片，避免像素载荷经管道二次拷贝。
+    /// 共享内存空间不足时，剩余图块自动保留在管道内联传输，不中断绘制。
+    pub fn externalize_to_shm(&mut self, shm: &mut verve_page::shm::ShmChild) -> usize {
+        let slice = shm.as_mut_slice();
+        let mut cursor = 0usize;
+        for tile in &mut self.tiles {
+            tile.externalize(slice, &mut cursor);
+        }
+        cursor
+    }
+
+    /// 宿主在校验与展开前先把共享内存中的图块完整复制到宿主私有缓冲区，
+    /// 消除渲染子进程并发改写共享内存引发的 TOCTOU 竞态。
+    pub(crate) fn materialize_from_shm(
+        &mut self,
+        shm: Option<&verve_page::shm::ShmHost>,
+    ) -> io::Result<()> {
+        for tile in &mut self.tiles {
+            tile.materialize(shm)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
 pub struct Encoder {
     scale: Option<f32>,
+    zoom: Option<Zoom>,
     viewport: Option<(f32, f32)>,
     grid: Option<Grid>,
     revision: Option<u64>,
@@ -122,6 +158,21 @@ pub struct Encoder {
     snapshot: Option<Snapshot>,
     projection: projection::Sender,
     hits: Arc<Hits>,
+    scrollers: Arc<Scrollers>,
+    overlays: Arc<Overlays>,
+    remote_frames: Arc<RemoteFrames>,
+    direct_nodes: HashSet<NodeId>,
+    remote_frame_nodes: HashSet<NodeId>,
+    underlay_holes: HashSet<NodeId>,
+    direct_dirty: bool,
+}
+
+struct Drawn {
+    tiles: Vec<Patch>,
+    hits: Option<Arc<Hits>>,
+    scrollers: Option<Arc<Scrollers>>,
+    overlays: Option<Arc<Overlays>>,
+    remote_frames: Option<Arc<RemoteFrames>>,
 }
 
 impl Encoder {
@@ -141,11 +192,38 @@ impl Encoder {
         self.scale = Some(scale);
     }
 
+    /// 同时更新绘制倍率。之后的帧按窗口坐标交给宿主。
+    pub fn set_zoom(&mut self, zoom: Zoom) {
+        self.scale = Some(zoom.scale());
+        self.zoom = (zoom.factor != 1.).then_some(zoom);
+    }
+
+    /// 同步当前走跨进程直通通道（无需图块回读）的视频与 GPU 画布节点集合。
+    pub fn set_direct_nodes(&mut self, nodes: HashSet<NodeId>) {
+        if nodes != self.direct_nodes {
+            self.direct_nodes = nodes;
+            self.direct_dirty = true;
+        }
+    }
+
+    /// 同步当前已委派给跨进程 OOPIF 的 `<iframe>` 宿主节点集合。
+    pub fn set_remote_frames(&mut self, nodes: HashSet<NodeId>) {
+        if nodes != self.remote_frame_nodes {
+            self.remote_frame_nodes = nodes;
+            self.direct_dirty = true;
+        }
+    }
+
     pub(super) fn reset(&mut self) {
         let rgba = self.stamps.rgba;
+        let direct_nodes = std::mem::take(&mut self.direct_nodes);
+        let remote_frame_nodes = std::mem::take(&mut self.remote_frame_nodes);
         *self = Self {
             scale: self.scale,
+            zoom: self.zoom,
             transparent: self.transparent,
+            direct_nodes,
+            remote_frame_nodes,
             ..Self::default()
         };
         self.stamps.rgba = rgba;
@@ -196,7 +274,13 @@ impl Encoder {
             .ok_or_else(|| invalid("missing initial renderer scale"))?;
         let grid = Grid::new(viewport, scale)?;
         let full = self.grid != Some(grid);
-        let (tiles, hits) = self.draw(list, &view, grid, glyphs, dark, full, trace.as_mut())?;
+        let Drawn {
+            tiles,
+            hits,
+            scrollers,
+            overlays,
+            remote_frames,
+        } = self.draw(list, &view, grid, glyphs, dark, full, trace.as_mut())?;
         if let Some(t) = &mut trace {
             t.lap();
         }
@@ -232,10 +316,17 @@ impl Encoder {
             open_select: view.open_select,
             snapshot,
             scale,
+            zoom: self.zoom.map(|zoom| Zoom {
+                window: zoom.window_of(viewport),
+                ..zoom
+            }),
             full,
             tiles,
             hits,
             select,
+            scrollers,
+            overlays,
+            remote_frames,
         })
     }
 
@@ -249,7 +340,7 @@ impl Encoder {
         dark: bool,
         full: bool,
         mut trace: Option<&mut trace::Trace>,
-    ) -> io::Result<(Vec<Patch>, Option<Arc<Hits>>)> {
+    ) -> io::Result<Drawn> {
         let new_list = self.revision != Some(list.revision);
         let new_images = self.images.as_ptr() != Arc::as_ptr(&view.images);
         if let Some(t) = &mut trace {
@@ -264,17 +355,22 @@ impl Encoder {
         }
         let mut tiles = Vec::new();
         let mut hits = None;
+        let mut scrollers = None;
+        let mut overlays = None;
+        let mut remote_frames = None;
+        let direct_dirty = std::mem::take(&mut self.direct_dirty);
         // 输入确认和调度标志经常单独变化。弱引用既可识别资源换代，也不会
         // 在后台页面释放图片与视频时继续占用它们的像素。
         if full
             || new_list
+            || direct_dirty
             || self.dark != dark
             || new_images
             || self.videos.as_ptr() != Arc::as_ptr(&view.videos)
         {
             // 滚动由清单版本标记，视口与缩放由网格标记。图片异步解码或画布换帧
             // 不改变命令和命中区域，直接借用损伤比较已有的基线，不再保留第二份清单。
-            let refresh = full || new_list;
+            let refresh = full || new_list || direct_dirty;
             let cached = self
                 .damage
                 .commands()
@@ -283,6 +379,29 @@ impl Encoder {
                 let window = grid.window();
                 let mut plan = paint_plan_within(list, &|_| None, window, refresh);
                 visible::prune(&mut plan.commands, grid);
+                let prev_overlays = (!full).then_some(self.overlays.as_ref());
+                let prev_frames = (!full).then_some(self.remote_frames.as_ref());
+                let ExtractedSlots {
+                    overlays: next_overlays,
+                    remote_frames: next_frames,
+                    underlay_holes: holes,
+                } = Overlays::extract(
+                    &mut plan.commands,
+                    &self.direct_nodes,
+                    &self.remote_frame_nodes,
+                    window,
+                    prev_overlays,
+                    prev_frames,
+                );
+                if let Some(next) = next_overlays {
+                    self.overlays = Arc::new(next);
+                    overlays = Some(self.overlays.clone());
+                }
+                if let Some(next) = next_frames {
+                    self.remote_frames = Arc::new(next);
+                    remote_frames = Some(self.remote_frames.clone());
+                }
+                self.underlay_holes = holes;
                 if let Some(t) = &mut trace {
                     t.project_us = t.lap();
                     t.commands = plan.commands.len();
@@ -300,6 +419,11 @@ impl Encoder {
                         self.hits = Arc::new(Hits(next));
                         hits = Some(self.hits.clone());
                     }
+                    let prev_scrollers = (!full).then_some(self.scrollers.as_ref());
+                    if let Some(next) = Scrollers::capture(list, window, prev_scrollers) {
+                        self.scrollers = Arc::new(next);
+                        scrollers = Some(self.scrollers.clone());
+                    }
                     if let Some(t) = &mut trace {
                         t.hits_us = t.lap();
                     }
@@ -312,12 +436,11 @@ impl Encoder {
                 .expect("fresh or cached renderer commands");
             let background = if self.transparent {
                 [0.; 4]
-            } else if dark {
-                [0.1, 0.1, 0.1, 1.]
             } else {
-                [1.; 4]
+                verve_layout::canvas_color(self.snapshot.as_ref(), dark)
             };
-            let force = full || self.dark != dark || glyphs.is_none();
+            let has_holes = !self.underlay_holes.is_empty();
+            let force = full || direct_dirty || self.dark != dark || glyphs.is_none();
             if let Some(t) = &mut trace {
                 t.force = force;
                 t.lap();
@@ -337,7 +460,7 @@ impl Encoder {
             let local = self
                 .scene
                 .as_ref()
-                .filter(|_| !unchanged && !force)
+                .filter(|_| !unchanged && !force && !has_holes)
                 .and_then(|s| {
                     // 同一清单在解码完成后再提交，只有图片表换代。按旧清单
                     // 的所有引用求损伤，不沿用解码前的底图。
@@ -397,7 +520,13 @@ impl Encoder {
                                 })
                         } else {
                             raster
-                                .render_patch(commands, region.origin, region.size, background)
+                                .render_patch_with_holes(
+                                    commands,
+                                    region.origin,
+                                    region.size,
+                                    background,
+                                    &self.underlay_holes,
+                                )
                                 .map(|image| image.take())
                         }
                     }
@@ -412,7 +541,7 @@ impl Encoder {
                     .map(|image| image.take()),
                 }
                 .ok_or_else(|| invalid("cannot rasterize renderer viewport"))?;
-                if self.transparent {
+                if self.transparent || has_holes {
                     // 光栅输出预乘 RGBA，纯色和位图图块均使用非预乘通道。
                     verve_dom::canvas::unpremultiply(&mut pixels);
                 }
@@ -450,26 +579,49 @@ impl Encoder {
             self.videos = Arc::downgrade(&view.videos);
             self.dark = dark;
         }
-        Ok((tiles, hits))
+        Ok(Drawn {
+            tiles,
+            hits,
+            scrollers,
+            overlays,
+            remote_frames,
+        })
     }
 }
 
 #[derive(Default)]
 pub struct Decoder {
     viewport: Option<(f32, f32)>,
+    zoom: Option<Zoom>,
     tiles: Tiles,
     projection: projection::Receiver,
     list: Option<Arc<DisplayList>>,
     visuals: Arc<[PaintItem]>,
     hits: Arc<[PaintItem]>,
     select: Option<PaintItem>,
+    raw_scrollers: Arc<Scrollers>,
+    raw_overlays: Arc<Overlays>,
+    raw_remote_frames: Arc<RemoteFrames>,
+    scaled_remote_frames: Arc<[ProjectedOverlay]>,
+    scrollers_items: Arc<[PaintItem]>,
+    scrolls: HashMap<NodeId, [f32; 2]>,
+    sticky_scrolls: Arc<Vec<NodeId>>,
+    predict_root: Option<NodeId>,
     videos: Arc<VideoFrameTable>,
 }
 
 impl Decoder {
     pub fn receive(&mut self, packet: FramePacket) -> io::Result<PageView> {
+        self.receive_with_shm(packet, None)
+    }
+
+    pub fn receive_with_shm(
+        &mut self,
+        packet: FramePacket,
+        shm: Option<&verve_page::shm::ShmHost>,
+    ) -> io::Result<PageView> {
         // 复用常规校验与提交路径。不能因没有像素就跳过缩放、菜单关闭或输入确认。
-        let frame = match packet {
+        let mut frame = match packet {
             FramePacket::Update(frame) => *frame,
             FramePacket::Repeat {
                 applied,
@@ -485,12 +637,17 @@ impl Decoder {
                 open_select: None,
                 snapshot: revision.map(projection::Projection::Reuse),
                 scale,
+                zoom: self.zoom,
                 full: false,
                 tiles: Vec::new(),
                 hits: None,
                 select: None,
+                scrollers: None,
+                overlays: None,
+                remote_frames: None,
             },
         };
+        frame.materialize_from_shm(shm)?;
         self.decode(frame)
     }
 
@@ -515,14 +672,24 @@ impl Decoder {
         self.tiles.rgba = true;
     }
 
+    pub(crate) fn set_slot_base(&mut self, slot_base: u32) {
+        self.tiles.slot_base = slot_base;
+    }
+
+    pub(crate) fn remote_frames(&self) -> &[ProjectedOverlay] {
+        &self.scaled_remote_frames
+    }
+
     pub(super) fn reset(&mut self) {
         let rgba = self.tiles.rgba;
+        let slot_base = self.tiles.slot_base;
         *self = Self::default();
         self.tiles.rgba = rgba;
+        self.tiles.slot_base = slot_base;
     }
 
     pub fn decode(&mut self, frame: Frame) -> io::Result<PageView> {
-        let update = frame
+        let mut update = frame
             .snapshot
             .map(|projection| self.projection.decode(projection))
             .transpose()?
@@ -536,6 +703,14 @@ impl Decoder {
             .or(self.viewport)
             .ok_or_else(|| invalid("missing initial renderer snapshot"))?;
         let grid = Grid::new(viewport, frame.scale)?;
+        if (frame.zoom).is_some_and(|zoom| !zoom.is_valid() || zoom.scale() != frame.scale) {
+            return Err(invalid("invalid renderer zoom"));
+        }
+        // 从这里起都换成窗口坐标，宿主不需要知道页面有没有缩放。
+        let factor = frame.zoom.map_or(1., |zoom| zoom.factor);
+        if let (Some(zoom), Some(update)) = (frame.zoom, &mut update) {
+            update.snapshot = HostSnapshot::resized(&update.snapshot, zoom.window, zoom.density);
+        }
         if frame.ime_rect.is_some_and(|rect| !finite(rect))
             || frame.gliding.len() > 65_536
             || (frame.full && frame.hits.is_none())
@@ -545,37 +720,64 @@ impl Decoder {
         if let Some(hits) = &frame.hits {
             Hit::validate(&hits.0)?;
         }
-        let select = frame.select.map(Select::into_item).transpose()?;
+        if let Some(scrollers) = &frame.scrollers {
+            scrollers.validate()?;
+        }
+        if let Some(overlays) = &frame.overlays {
+            overlays.validate()?;
+        }
+        if let Some(remote_frames) = &frame.remote_frames {
+            remote_frames.validate()?;
+        }
+        let select = (frame.select.map(|select| select.into_item(factor))).transpose()?;
         let select_changed = update.is_some() && select != self.select;
-        let rebuild = self.tiles.apply(grid, frame.full, frame.tiles)?;
+        let zoomed = self.zoom != frame.zoom;
+        let scrollers_changed = frame.scrollers.is_some() || zoomed;
+        let overlays_changed = frame.overlays.is_some();
+        let remote_frames_changed = frame.remote_frames.is_some() || zoomed;
+        let next_scrollers = frame.scrollers.as_ref().unwrap_or(&self.raw_scrollers);
+        let next_predict_root = next_scrollers
+            .predict_root
+            .then_some(next_scrollers.root)
+            .flatten();
+        let predict_changed = next_predict_root != self.predict_root;
+        let rebuild = self.tiles.apply(grid, frame.full, frame.tiles)?
+            || zoomed
+            || predict_changed
+            || overlays_changed;
         self.viewport = Some(viewport);
-        if rebuild || frame.hits.is_some() || select_changed {
-            if let Some(hits) = frame.hits {
-                self.hits = hits.0.iter().map(Hit::item).collect();
-            }
-            // 命中框独立成段。输入区域变化仍更新清单版本，不必重建所有图块和窗口图层。
-            if rebuild || select_changed {
-                if select_changed {
-                    self.select = select;
-                }
-                let mut items = Vec::new();
-                // 控件仅作菜单锚点。已绘制的页面图块覆盖它，避免再绘制原生控件。
-                items.extend(self.select.iter().cloned());
-                self.tiles.append(&mut items);
-                self.visuals = items.into();
-            }
-            self.list = Some(Arc::new(DisplayList {
-                revision: NEXT_REVISION.fetch_sub(1, Ordering::Relaxed),
-                items: PaintItems::from_segments(vec![self.visuals.clone(), self.hits.clone()]),
-                ..Default::default()
-            }));
+        self.zoom = frame.zoom;
+        if let Some(scrollers) = frame.scrollers {
+            self.raw_scrollers = scrollers;
+        }
+        if let Some(overlays) = frame.overlays {
+            self.raw_overlays = overlays;
+        }
+        if let Some(remote_frames) = frame.remote_frames {
+            self.raw_remote_frames = remote_frames;
+        }
+        if remote_frames_changed {
+            self.scaled_remote_frames = self.raw_remote_frames.scaled(factor);
+        }
+        self.predict_root = next_predict_root;
+        if rebuild || frame.hits.is_some() || select_changed || scrollers_changed {
+            self.rebuild_list(
+                frame.hits,
+                select,
+                select_changed,
+                rebuild,
+                predict_changed,
+                scrollers_changed,
+                factor,
+                frame.zoom,
+            );
         }
         Ok(PageView {
             applied: frame.applied,
             update,
             wants_frame: frame.wants_frame,
             gliding: frame.gliding,
-            ime_rect: frame.ime_rect,
+            ime_rect: frame.ime_rect.map(|rect| grown(rect, factor)),
             drop_effect: frame.drop_effect,
             display_list: self.list.clone(),
             images: self.tiles.images.clone(),
@@ -583,4 +785,89 @@ impl Decoder {
             open_select: frame.open_select,
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_list(
+        &mut self,
+        hits: Option<Arc<Hits>>,
+        select: Option<PaintItem>,
+        select_changed: bool,
+        rebuild: bool,
+        predict_changed: bool,
+        scrollers_changed: bool,
+        factor: f32,
+        zoom: Option<Zoom>,
+    ) {
+        if let Some(hits) = hits {
+            self.hits =
+                wrap_scroll_segment(hits.0.iter().map(|hit| hit.item(factor)), self.predict_root);
+        } else if predict_changed && !self.hits.is_empty() {
+            self.hits = rewrap_scroll_segment(&self.hits, self.predict_root);
+        }
+        // 命中框独立成段。输入区域变化仍更新清单版本，不必重建所有图块和窗口图层。
+        if rebuild || select_changed {
+            if select_changed {
+                self.select = select;
+            }
+            let mut items = Vec::new();
+            if let Some(root) = self.predict_root {
+                items.push(PaintItem::PushScroll { node: root });
+            }
+            // 控件仅作菜单锚点。已绘制的页面图块覆盖它，避免再绘制原生控件。
+            items.extend(self.select.iter().cloned());
+            self.raw_overlays.append(&mut items, factor, true);
+            self.tiles.append(&mut items, zoom);
+            self.raw_overlays.append(&mut items, factor, false);
+            if self.predict_root.is_some() {
+                items.push(PaintItem::PopScroll);
+            }
+            self.visuals = items.into();
+        }
+        if scrollers_changed {
+            let (items, scrolls, sticky) = self.raw_scrollers.build(factor);
+            self.scrollers_items = items.into();
+            self.scrolls = scrolls;
+            self.sticky_scrolls = Arc::new(sticky);
+        }
+        let mut segments = vec![self.visuals.clone(), self.hits.clone()];
+        if !self.scrollers_items.is_empty() {
+            segments.push(self.scrollers_items.clone());
+        }
+        self.list = Some(Arc::new(DisplayList {
+            revision: NEXT_REVISION.fetch_sub(1, Ordering::Relaxed),
+            items: PaintItems::from_segments(segments),
+            root: self.raw_scrollers.root,
+            scrolls: self.scrolls.clone(),
+            baked_scrolls: self.scrolls.clone(),
+            sticky_scrolls: self.sticky_scrolls.clone(),
+            ..Default::default()
+        }));
+    }
+}
+
+fn wrap_scroll_segment(
+    items: impl ExactSizeIterator<Item = PaintItem>,
+    predict_root: Option<NodeId>,
+) -> Arc<[PaintItem]> {
+    if items.len() == 0 {
+        return Arc::from([]);
+    }
+    let Some(root) = predict_root else {
+        return items.collect();
+    };
+    let mut out = Vec::with_capacity(items.len() + 2);
+    out.push(PaintItem::PushScroll { node: root });
+    out.extend(items);
+    out.push(PaintItem::PopScroll);
+    out.into()
+}
+
+fn rewrap_scroll_segment(existing: &[PaintItem], predict_root: Option<NodeId>) -> Arc<[PaintItem]> {
+    let inner = match (existing.first(), existing.last()) {
+        (Some(PaintItem::PushScroll { .. }), Some(PaintItem::PopScroll)) if existing.len() >= 2 => {
+            &existing[1..existing.len() - 1]
+        }
+        _ => existing,
+    };
+    wrap_scroll_segment(inner.iter().cloned(), predict_root)
 }

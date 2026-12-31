@@ -10,6 +10,8 @@
 
 pub(crate) mod cors;
 pub(crate) mod dns;
+#[cfg(any(feature = "native-http", feature = "node"))]
+mod failure;
 pub(crate) mod fetch;
 pub(crate) mod focus;
 #[cfg(any(feature = "native-http", feature = "node"))]

@@ -219,7 +219,7 @@ pub(crate) fn connect(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsR
     };
     let id = attach(&target, cx)?;
     put(this, "connecting", true, cx)?;
-    put(this, "__networkHost", js_text(&host), cx)?;
+    super::failure::remember(this, &host, port, cx)?;
     if let Some(config) = tls {
         put(this, "__tlsIdentityHost", js_text(&config.host), cx)?;
         super::send(cx, Command::TlsClient(id, config));
@@ -363,6 +363,41 @@ fn finish_server_close(server: &JsValue, cx: &mut Context) -> JsResult<()> {
     }
     Ok(())
 }
+/// The error a socket or a server is told of.
+fn error_of(this: &JsValue, event: Event, cx: &mut Context) -> JsResult<JsValue> {
+    let code = match event {
+        Event::Failed(code) => code,
+        Event::Error(code, message) if message.starts_with("getaddrinfo") => {
+            let target = super::failure::target(this, cx)?;
+            let host = target.as_ref().map(|(host, _)| host.as_str());
+            return super::failure::lookup(&code, host, cx);
+        }
+        Event::Error(code, message) => {
+            return Ok(coded_error_value(cx, &format!("{code}: {message}"), &code));
+        }
+        _ => "EIO",
+    };
+    let server = get(this, "__networkConnections", cx)?.is_object();
+    let syscall = if server {
+        if get(this, "listening", cx)?.to_boolean() {
+            "accept"
+        } else {
+            "listen"
+        }
+    } else if get(this, "connecting", cx)?.to_boolean() {
+        "connect"
+    } else if get(this, "__networkWriteCallback", cx)?.is_callable() {
+        "write"
+    } else {
+        "read"
+    };
+    let target = match syscall {
+        "listen" | "connect" => super::failure::target(this, cx)?,
+        _ => None,
+    };
+    let peer = target.as_ref().map(|(host, port)| (host.as_str(), *port));
+    super::failure::system(syscall, code, peer, cx)
+}
 pub(crate) const SERVER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("listen", 3, |this, args, cx| {
         let Some((host, port, _)) = endpoint(args, true, cx)? else {
@@ -420,6 +455,7 @@ pub(crate) const SERVER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             put(this, "__networkClosing", false, cx)?;
             put(this, "__networkListenerClosed", false, cx)?;
             put(this, "__networkCloseEmitted", false, cx)?;
+            super::failure::remember(this, &ip.to_string(), port, cx)?;
             let id = attach(&target, cx)?;
             super::send(
                 cx,
@@ -701,8 +737,8 @@ pub(crate) fn deliver(id: Id, target: &JsObject, event: Event, cx: &mut Context)
             put(&error, "statusCode", status, cx)?;
             invoke(&this, "destroy", &[error], cx)?;
         }
-        Event::Error(code, message) => {
-            let error = coded_error_value(cx, &format!("{code}: {message}"), &code);
+        Event::Error(..) | Event::Failed(_) => {
+            let error = error_of(&this, event, cx)?;
             if get(&this, "_readableState", cx)?.is_object() {
                 invoke(&this, "destroy", &[error], cx)?;
             } else {

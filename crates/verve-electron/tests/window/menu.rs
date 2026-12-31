@@ -325,8 +325,11 @@ app.whenReady().then(() => {
     let window = app.window("w").unwrap();
     let own =
         |app: &App| (app.shell.menu_of(window.id)).is_some_and(|menu| menu.items[0].label == "Own");
-    assert!(app.run_until(own, TIMEOUT));
-    if !cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") {
+        // The menu bar is the app's there, and `setMenu` does nothing.
+        assert!(!app.run_until(own, Duration::from_millis(300)));
+    } else {
+        assert!(app.run_until(own, TIMEOUT));
         app.eval_main("global.win.removeMenu()");
         assert!(app.run_until(|app| app.shell.menu_of(window.id).is_none(), TIMEOUT));
     }

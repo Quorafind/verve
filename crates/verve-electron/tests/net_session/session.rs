@@ -685,8 +685,11 @@ fn the_main_processs_own_requests_pass_the_listeners_without_a_page() {
     // `onCompleted` is told when the body has been read, which the `text()` above waited for.
     let heard = |app: &App| app.eval_main("globalThis.heard").contains("completed");
     assert!(app.run_until(heard, TIMEOUT));
+    // The window's own page may have begun to load by now: its requests come after these two.
+    let first = "JSON.stringify(globalThis.heard.slice(0, 2))";
+    let first: String = serde_json::from_str(&app.eval_main(first)).unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&app.eval_main("globalThis.heard")).unwrap(),
+        serde_json::from_str::<Value>(&first).unwrap(),
         json!([["send", false, "other"], ["completed", 200, "net::OK"]])
     );
     assert_eq!(headers_of(&seen, "/viamain")["x-main"], "1");

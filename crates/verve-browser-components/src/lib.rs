@@ -1,11 +1,28 @@
 //! 浏览器与 Electron 共用的窗口组件。此层只处理布局和编辑意图，
 //! 不持有网页、账户、窗口句柄或应用的脚本回调。
 
+mod chord;
 mod control;
+#[cfg(target_os = "macos")]
+pub mod default_app;
+#[cfg(target_os = "macos")]
+pub mod dock;
 mod edit;
+pub mod file_name;
 mod geometry;
+#[cfg(target_os = "macos")]
+pub mod keychain;
+#[cfg(target_os = "linux")]
+#[path = "keychain_linux.rs"]
+pub mod keychain;
+#[cfg(all(test, not(target_os = "linux")))]
+mod keychain_linux;
 mod menu;
+pub mod mime;
+#[cfg(target_os = "macos")]
+pub mod pasteboard;
 
+pub use chord::chord;
 pub use control::Control;
 pub use edit::{Edit, Editor};
 pub use geometry::{

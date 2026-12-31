@@ -6,7 +6,7 @@ use crate::workspace::Experiments;
 
 fn submit(cx: &mut VisualTestContext, input: &str) {
     cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(input.into())));
-    cx.simulate_keystrokes("ctrl-v enter");
+    cx.simulate_keystrokes("secondary-v enter");
     cx.run_until_parked();
 }
 
@@ -15,7 +15,7 @@ fn settings_and_flags_reuse_their_tabs_and_return_to_the_opener(cx: &mut TestApp
     let (browser, cx) = open_test_browser(vec!["about:blank".into(), START_URL.into()], cx);
     let original = browser.read_with(cx, |b, _| Rc::clone(&b.tabs[b.active].session));
     let generation = original.borrow().generation();
-    cx.simulate_keystrokes("ctrl-, ctrl-, right right");
+    cx.simulate_keystrokes("secondary-, secondary-, right right");
     let id = browser.read_with(cx, |b, _| {
         assert_eq!(b.tabs.len(), 3);
         assert!(!b.interaction_blocked());
@@ -24,18 +24,19 @@ fn settings_and_flags_reuse_their_tabs_and_return_to_the_opener(cx: &mut TestApp
         assert!(tab.session.borrow().can_back());
         tab.id
     });
-    cx.simulate_keystrokes("ctrl-1 ctrl-,");
+    cx.simulate_keystrokes("secondary-1 secondary-,");
     browser.read_with(cx, |b, _| {
         assert_eq!(b.tabs[b.active].id, id);
         assert_eq!(b.active_settings().unwrap().section, Section::Extensions);
     });
-    cx.simulate_keystrokes("alt-left");
+    cx.simulate_keystrokes(BACK);
     browser.read_with(cx, |b, _| {
         assert_eq!(b.active_settings().unwrap().section, Section::Protection)
     });
-    cx.simulate_keystrokes("alt-right ctrl-r ctrl-t");
+    cx.simulate_keystrokes(FORWARD);
+    cx.simulate_keystrokes("secondary-r secondary-t");
     submit(cx, "verve://flags/");
-    cx.simulate_keystrokes("ctrl-t");
+    cx.simulate_keystrokes("secondary-t");
     submit(cx, ">flags");
     browser.read_with(cx, |b, _| {
         assert_eq!(b.tabs.len(), 4);
@@ -44,9 +45,9 @@ fn settings_and_flags_reuse_their_tabs_and_return_to_the_opener(cx: &mut TestApp
         assert!(!session.is_loading());
         assert_eq!(b.active_settings().unwrap().section, Section::Flags);
     });
-    cx.simulate_keystrokes("ctrl-w");
+    cx.simulate_keystrokes("secondary-w");
     browser.read_with(cx, |b, _| assert_eq!(b.tabs[b.active].id, id));
-    cx.simulate_keystrokes("ctrl-w");
+    cx.simulate_keystrokes("secondary-w");
     browser.read_with(cx, |b, _| {
         assert_eq!(b.tabs.len(), 2);
         assert!(Rc::ptr_eq(&b.tabs[b.active].session, &original));
@@ -57,7 +58,7 @@ fn settings_and_flags_reuse_their_tabs_and_return_to_the_opener(cx: &mut TestApp
 #[gpui::test]
 fn searching_for_an_experiment_focuses_it_without_switching_it_on(cx: &mut TestAppContext) {
     let (browser, cx) = open_test_browser(vec![START_URL.into()], cx);
-    cx.simulate_keystrokes("ctrl-t");
+    cx.simulate_keystrokes("secondary-t");
     submit(cx, ">recent tab switcher");
     browser.read_with(cx, |b, _| {
         assert_eq!(b.active_settings().unwrap().section, Section::Flags);
@@ -152,7 +153,7 @@ fn split_pages_route_clicks_and_keyboard_to_the_correct_document(cx: &mut TestAp
         .debug_bounds("settings-heading-0")
         .expect("general title");
     cx.simulate_click(title.center(), Modifiers::default());
-    cx.simulate_keystrokes("ctrl-l");
+    cx.simulate_keystrokes("secondary-l");
     cx.simulate_click(title.center(), Modifiers::default());
     cx.simulate_keystrokes("right");
     browser.read_with(cx, |b, _| {
@@ -215,27 +216,28 @@ fn shield_uses_only_the_explicit_source_host_in_the_current_space(cx: &mut TestA
 #[gpui::test]
 fn address_bar_crosses_native_document_boundaries_in_both_directions(cx: &mut TestAppContext) {
     let (browser, cx) = open_test_browser(vec!["about:blank".into()], cx);
-    cx.simulate_keystrokes("alt-d");
+    cx.simulate_keystrokes(LOCATION);
     submit(cx, "VERVE://SETTINGS/storage/");
     browser.read_with(cx, |b, _| {
         assert_eq!(b.tabs.len(), 1);
         assert_eq!(b.active_settings().unwrap().section, Section::Storage);
     });
-    cx.simulate_keystrokes("ctrl-shift-c");
+    cx.simulate_keystrokes("secondary-shift-c");
     assert_eq!(
         cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
         Some("verve://settings/storage")
     );
-    cx.simulate_keystrokes("alt-left");
+    cx.simulate_keystrokes(BACK);
     browser.read_with(cx, |b, _| {
         assert!(b.active_settings().is_none());
         assert_eq!(b.tabs[b.active].session.borrow().url(), "about:blank");
     });
-    cx.simulate_keystrokes("alt-right left");
+    cx.simulate_keystrokes(FORWARD);
+    cx.simulate_keystrokes("left");
     browser.read_with(cx, |b, _| {
         assert_eq!(b.active_settings().unwrap().section, Section::Extensions)
     });
-    cx.simulate_keystrokes("ctrl-l");
+    cx.simulate_keystrokes("secondary-l");
     submit(cx, "about:blank");
     browser.read_with(cx, |b, _| assert!(b.active_settings().is_none()));
 }

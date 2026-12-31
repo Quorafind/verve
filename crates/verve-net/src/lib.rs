@@ -26,10 +26,12 @@ mod request;
 mod service;
 mod stream;
 mod tls;
+mod upgrade;
 mod wire;
 
 pub use cache::CacheConfig;
 pub use service::{NetConfig, NetService, Resolve};
+pub use upgrade::{UpgradeRequest, UpgradeSink};
 
 use url::Url;
 

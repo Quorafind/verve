@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use verve_dom::Rect;
 use verve_layout::{BoxItem, ImageTable, ObjectFit, PaintItem, canvas_key};
+use verve_page::shm::ShmHost;
 use verve_webview::WindowTile;
 use verve_webview::screenshot::raster_target;
 
@@ -16,13 +17,18 @@ mod blocks;
 mod partial;
 
 use self::partial::PatchArea;
-use super::{damage::Region, invalid};
+use super::{Zoom, damage::Region, invalid};
 use crate::shell::frame::{MAX_PIXELS, MAX_SIDE};
 
 pub(super) const SIDE: u32 = 256;
+/// 页面视口单边的上限，单位为页面像素。
+pub(crate) const MAX_VIEWPORT: f32 = 16_384.;
 pub(super) const MAX_TILES: usize = (MAX_SIDE.div_ceil(SIDE) * MAX_SIDE.div_ceil(SIDE)) as usize;
 const BAND_HEIGHT: u32 = 64;
 const BANDS: usize = (SIDE / BAND_HEIGHT) as usize;
+/// Disjoint `canvas_key` slot stride per frame (`4 * MAX_TILES`) so host-side OOPIF compositing
+/// merges parent and subframe `ImageTable`s with zero key collisions.
+pub(crate) const SLOT_STRIDE: u32 = (BANDS * MAX_TILES) as u32;
 
 // 每一行条带占用独立的图像键区间，首条沿用原键。不可用同一画布的不同代次。
 fn band_slot(slot: usize, row: usize) -> u32 {
@@ -40,7 +46,7 @@ pub(super) struct Grid {
 impl Grid {
     pub fn new((w, h): (f32, f32), scale: f32) -> io::Result<Self> {
         if ![w, h, scale].into_iter().all(|v| v.is_finite() && v > 0.)
-            || w.max(h) > 16_384.
+            || w.max(h) > MAX_VIEWPORT
             || scale > 32.
         {
             return Err(invalid("invalid renderer viewport"));
@@ -269,18 +275,24 @@ impl Tile {
     }
 
     fn pack(self, data: &[u8], width: u32, rgba: bool) -> Vec<u8> {
+        let mut bytes = vec![0u8; self.len()];
+        self.pack_into(data, width, rgba, &mut bytes);
+        bytes
+    }
+
+    fn pack_into(self, data: &[u8], width: u32, rgba: bool, out: &mut [u8]) {
         #[cfg(test)]
         PACKS.set(PACKS.get() + 1);
-        let mut bytes = Vec::with_capacity(self.len());
-        for row in self.rows(data, width) {
-            bytes.extend_from_slice(row);
+        debug_assert_eq!(out.len(), self.len());
+        let row_bytes = (self.w * 4) as usize;
+        for (dst, row) in out.chunks_exact_mut(row_bytes).zip(self.rows(data, width)) {
+            dst.copy_from_slice(row);
         }
         if !rgba {
-            for pixel in bytes.as_chunks_mut::<4>().0 {
+            for pixel in out.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
             }
         }
-        bytes
     }
 
     fn len(&self) -> usize {
@@ -377,11 +389,17 @@ impl TileSource<'_> {
     }
 }
 
-// 两种接收缓冲都只分配一次。大图按行打包的来源只存在于发送端。
+// 两种接收缓冲都只分配一次。大图按行打包的来源只存在于发送端；
+// 启用跨进程共享内存时，像素直接打包至 Shm 切片，管道只传轻量偏移描述符。
 #[derive(Deserialize)]
 enum Buffer {
     Packed(#[serde(deserialize_with = "read_tile")] Vec<u8>),
     Shared(#[serde(deserialize_with = "read_tile")] Arc<[u8]>),
+    Shm {
+        offset: u32,
+        len: u32,
+        shared: bool,
+    },
     #[serde(skip)]
     Rows {
         raster: Arc<RasterSource>,
@@ -394,10 +412,15 @@ enum Buffer {
 }
 
 impl Buffer {
+    fn is_shm(&self) -> bool {
+        matches!(self, Self::Shm { .. })
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Packed(bytes) | Self::PackedShared(bytes) => bytes.len(),
             Self::Shared(bytes) => bytes.len(),
+            Self::Shm { len, .. } => *len as usize,
             Self::Rows { area, .. } => area.len(),
         }
     }
@@ -406,6 +429,7 @@ impl Buffer {
         match self {
             Self::Packed(bytes) | Self::PackedShared(bytes) => std::borrow::Cow::Borrowed(bytes),
             Self::Shared(bytes) => std::borrow::Cow::Borrowed(bytes),
+            Self::Shm { .. } => unreachable!("unmaterialized renderer shm tile"),
             Self::Rows { raster, area, .. } => {
                 std::borrow::Cow::Owned(area.pack(&raster.pixels, raster.width, raster.rgba))
             }
@@ -416,19 +440,103 @@ impl Buffer {
         match self {
             Self::Packed(bytes) | Self::PackedShared(bytes) => bytes,
             Self::Shared(bytes) => bytes.to_vec(),
+            Self::Shm { .. } => unreachable!("unmaterialized renderer shm tile"),
             Self::Rows { raster, area, .. } => area.pack(&raster.pixels, raster.width, raster.rgba),
         }
+    }
+
+    fn externalize(&mut self, shm: &mut [u8], cursor: &mut usize) -> bool {
+        if self.is_shm() {
+            return true;
+        }
+        let len = self.len();
+        let offset = (*cursor + 7) & !7;
+        let Some(end) = offset.checked_add(len) else {
+            return false;
+        };
+        if len == 0 || end > shm.len() || end > u32::MAX as usize {
+            return false;
+        }
+        let dst = &mut shm[offset..end];
+        let shared = match self {
+            Self::Packed(bytes) => {
+                dst.copy_from_slice(bytes);
+                false
+            }
+            Self::PackedShared(bytes) => {
+                dst.copy_from_slice(bytes);
+                true
+            }
+            Self::Shared(bytes) => {
+                dst.copy_from_slice(bytes);
+                true
+            }
+            Self::Rows { raster, area, .. } => {
+                area.pack_into(&raster.pixels, raster.width, raster.rgba, dst);
+                raster.rgba
+            }
+            Self::Shm { .. } => unreachable!(),
+        };
+        *cursor = end;
+        *self = Self::Shm {
+            offset: offset as u32,
+            len: len as u32,
+            shared,
+        };
+        true
+    }
+
+    fn materialize(&mut self, shm: Option<&ShmHost>) -> io::Result<()> {
+        let Self::Shm {
+            offset,
+            len,
+            shared,
+        } = *self
+        else {
+            return Ok(());
+        };
+        let len = len as usize;
+        if len == 0 || len > (SIDE * SIDE * 4) as usize || !len.is_multiple_of(4) {
+            return Err(invalid("invalid renderer shm tile length"));
+        }
+        let shm = shm.ok_or_else(|| invalid("unexpected renderer shm tile"))?;
+        *self = if shared {
+            let arc = shm
+                .copy_to_arc(offset as usize, len)
+                .ok_or_else(|| invalid("out-of-bounds renderer shm tile"))?;
+            Self::Shared(arc)
+        } else {
+            let vec = shm
+                .copy_to_vec(offset as usize, len)
+                .ok_or_else(|| invalid("out-of-bounds renderer shm tile"))?;
+            Self::Packed(vec)
+        };
+        Ok(())
     }
 }
 
 impl Serialize for Buffer {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Self::Shm {
+            offset,
+            len,
+            shared,
+        } = self
+        {
+            use serde::ser::SerializeStructVariant;
+            let mut state = serializer.serialize_struct_variant("Buffer", 2, "Shm", 3)?;
+            state.serialize_field("offset", offset)?;
+            state.serialize_field("len", len)?;
+            state.serialize_field("shared", shared)?;
+            return state.end();
+        }
         // 字节串长度仅由字节数决定。计数时借等长片段，真正写入时才拼接图块。
         let packed;
         let (shared, bytes): (_, &[u8]) = match self {
             Self::Packed(bytes) => (false, bytes),
             Self::PackedShared(bytes) => (true, bytes),
             Self::Shared(bytes) => (true, bytes),
+            Self::Shm { .. } => unreachable!(),
             Self::Rows {
                 raster,
                 area,
@@ -494,6 +602,26 @@ impl Patch {
     pub(super) fn measure_rows(&mut self, enable: bool) {
         if let Some(Buffer::Rows { measuring, .. }) = self.buffer_mut() {
             *measuring = enable;
+        }
+    }
+
+    pub(super) fn externalize(&mut self, shm: &mut [u8], cursor: &mut usize) -> bool {
+        match &mut self.pixels {
+            Pixels::Solid(_) => true,
+            Pixels::Blocks(_, blocks) => blocks.externalize(shm, cursor),
+            Pixels::Raster(buf) | Pixels::Inset(_, buf) | Pixels::Partial(_, buf) => {
+                buf.externalize(shm, cursor)
+            }
+        }
+    }
+
+    pub(super) fn materialize(&mut self, shm: Option<&ShmHost>) -> io::Result<()> {
+        match &mut self.pixels {
+            Pixels::Solid(_) => Ok(()),
+            Pixels::Blocks(_, blocks) => blocks.materialize(shm),
+            Pixels::Raster(buf) | Pixels::Inset(_, buf) | Pixels::Partial(_, buf) => {
+                buf.materialize(shm)
+            }
         }
     }
 
@@ -638,6 +766,7 @@ enum Raster {
 #[derive(Default)]
 pub(super) struct Tiles {
     pub(super) rgba: bool,
+    pub(super) slot_base: u32,
     grid: Option<Grid>,
     cells: Vec<Cell>,
     pub images: Arc<ImageTable>,
@@ -661,17 +790,19 @@ impl Tiles {
             let tile = grid.tile(index);
             match &patch.pixels {
                 Pixels::Solid(_) => {}
-                Pixels::Raster(bytes) if bytes.len() == tile.len() => {}
+                Pixels::Raster(bytes) if !bytes.is_shm() && bytes.len() == tile.len() => {}
                 Pixels::Blocks(trim, blocks)
                     if tile
                         .region_for(*trim)
                         .is_some_and(|area| blocks.valid(area)) => {}
                 Pixels::Inset(trim, bytes)
-                    if tile
-                        .cropped(*trim)
-                        .is_some_and(|area| area.len() == bytes.len()) => {}
+                    if !bytes.is_shm()
+                        && tile
+                            .cropped(*trim)
+                            .is_some_and(|area| area.len() == bytes.len()) => {}
                 Pixels::Partial(area, bytes)
                     if !full
+                        && !bytes.is_shm()
                         && area
                             .rect(tile)
                             .is_some_and(|part| part.len() == bytes.len()) => {}
@@ -741,11 +872,12 @@ impl Tiles {
     }
 
     fn rebuild_images(&mut self) {
+        let base = self.slot_base;
         let cells = self.cells.iter().enumerate();
         self.images = Arc::new(if self.rgba {
             ImageTable::from_rgba_tiles(cells.filter_map(|(slot, cell)| match cell {
                 Cell::Image(_, Raster::Rgba(w, h, bytes)) => {
-                    Some((canvas_key(slot as u32, 0), *w, *h, bytes.clone()))
+                    Some((canvas_key(base + slot as u32, 0), *w, *h, bytes.clone()))
                 }
                 _ => None,
             }))
@@ -757,34 +889,42 @@ impl Tiles {
                     Cell::Bands(bands) => bands,
                     _ => &[],
                 };
-                bands
-                    .iter()
-                    .enumerate()
-                    .map(move |(row, band)| (canvas_key(band_slot(slot, row), 0), band.clone()))
+                bands.iter().enumerate().map(move |(row, band)| {
+                    (canvas_key(base + band_slot(slot, row), 0), band.clone())
+                })
             }))
         });
     }
 
-    pub fn append(&self, items: &mut Vec<PaintItem>) {
+    pub fn append(&self, items: &mut Vec<PaintItem>, zoom: Option<Zoom>) {
         let Some(grid) = self.grid else { return };
+        // 图块按物理像素切分，除以窗口的像素比就是窗口坐标。画面超出像素预算时采样率更低。
+        let density = zoom.map_or(grid.scale, |zoom| {
+            if grid.scale == zoom.scale() {
+                zoom.density
+            } else {
+                grid.scale / zoom.factor
+            }
+        });
+        let base = self.slot_base;
         items.reserve(self.cells.len());
         for (slot, cell) in self.cells.iter().enumerate() {
             let tile = grid.tile(slot);
             let solid = |rgba: [u8; 4]| {
                 PaintItem::Box(Box::new(BoxItem::solid(
                     0,
-                    tile.bounds(grid.scale),
+                    tile.bounds(density),
                     [0.; 4],
                     rgba.map(|c| f32::from(c) / 255.),
                 )))
             };
-            let image = |area: Tile, key| {
-                let bounds = area.bounds(grid.scale);
+            let image = |area: Tile, key: u32| {
+                let bounds = area.bounds(density);
                 PaintItem::Image {
                     node: 0,
                     bounds,
                     clip: bounds,
-                    image: canvas_key(key, 0),
+                    image: canvas_key(base + key, 0),
                     fit: ObjectFit::Fill,
                     frame: 0,
                 }
@@ -944,7 +1084,7 @@ mod tests {
                 .unwrap()
         );
         let mut items = Vec::new();
-        tiles.append(&mut items);
+        tiles.append(&mut items, None);
         let list = DisplayList {
             items: items.into(),
             ..Default::default()
@@ -966,7 +1106,7 @@ mod tests {
                 .unwrap()
         );
         let mut items = Vec::new();
-        tiles.append(&mut items);
+        tiles.append(&mut items, None);
         let Some(PaintItem::Image { bounds, .. }) = items.last() else {
             panic!("missing cropped image")
         };

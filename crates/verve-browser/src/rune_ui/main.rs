@@ -3,22 +3,28 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod address;
+mod appearance;
 mod background;
 mod boosts;
 mod browser;
 mod capture;
+mod clipboard;
 mod commands;
 #[cfg(feature = "devtools")]
 mod console;
 mod customize;
 mod desk;
+mod dialogs;
+mod downloads;
 mod events;
+mod find;
 mod fonts;
 mod glass;
 mod icons;
 mod input;
 mod journal;
 mod layout_actions;
+mod line;
 mod little;
 mod menu;
 mod panes;
@@ -42,8 +48,9 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tempfile::NamedTempFile;
+use verve_browser::shell::launch::{Launch, Taken};
 use verve_browser::shell::{inbox, layout::TOP_FRAME_HEIGHT};
-use verve_browser::url_bar::{START_URL, normalize_input};
+use verve_browser::url_bar::START_URL;
 use verve_browser::{locations, workspace};
 
 use browser::Browser;
@@ -55,9 +62,10 @@ Usage: verve-browser-rune [URL | --demo] [--dark] [--cpu] [Rune options]
   --demo            Open the built-in offline interaction sample
   --in-memory       Start a temporary workspace
   --data-dir DIR    Use a specific workspace directory
+  --load-extension  Load a Chrome extension folder, .zip, or .crx at startup
   --little          Open a compact window
   --external URL    Open a single HTTP(S) link in a compact window
-  --dark            Start with dark browser chrome and prefer dark pages
+  --dark            Treat the system as dark when Appearance is set to System
   --cpu             Use Rune's software window renderer
   --snap FILE.png   Capture the whole window after all visible pages load (30s timeout)
   --settle-ms MS    Extra time after load for automatic capture (HTTP(S) 350, local 0)
@@ -71,13 +79,10 @@ Interactive windows use a separate Rune profile. Demo and tooling runs default t
 
 #[derive(Default)]
 struct Options {
-    url: Option<String>,
+    launch: Launch,
     dark: bool,
     cpu: bool,
     demo: bool,
-    little: bool,
-    in_memory: bool,
-    data_dir: Option<PathBuf>,
     rune: Vec<String>,
     wait_for_page: bool,
     settle_ms: Option<u32>,
@@ -90,41 +95,12 @@ impl Options {
         let mut snap = false;
         let mut script = false;
         while let Some(arg) = args.next() {
-            let url = match arg.as_str() {
-                "--help" | "-h" => {
-                    println!("{HELP}");
-                    return Ok(None);
-                }
-                "--version" | "-V" => {
-                    println!("Verve Browser {} (Rune)", env!("CARGO_PKG_VERSION"));
-                    return Ok(None);
-                }
-                "--cpu" => {
-                    options.cpu = true;
-                    continue;
-                }
-                "--dark" => {
-                    options.dark = true;
-                    continue;
-                }
+            match arg.as_str() {
+                "--cpu" => options.cpu = true,
+                "--dark" => options.dark = true,
                 "--demo" => {
                     options.demo = true;
-                    demo_url()
-                }
-                "--little" => {
-                    options.little = true;
-                    continue;
-                }
-                "--external" => {
-                    let url = args
-                        .next()
-                        .and_then(|url| inbox::external_url(&url))
-                        .ok_or("--external requires an HTTP(S) URL")?;
-                    if options.little || options.url.is_some() || args.peek().is_some() {
-                        return Err("--external must be followed by a single URL".into());
-                    }
-                    options.little = true;
-                    url
+                    options.launch.urls.push(demo_url());
                 }
                 "--settle-ms" => {
                     let ms = args
@@ -132,34 +108,29 @@ impl Options {
                         .and_then(|s| s.parse().ok())
                         .ok_or("--settle-ms requires a non-negative integer")?;
                     options.settle_ms = Some(ms);
-                    continue;
                 }
-                "--in-memory" => {
-                    options.in_memory = true;
-                    continue;
-                }
-                "--data-dir" => {
-                    let value = args
-                        .next_if(|s| !s.starts_with('-') && !s.is_empty())
-                        .ok_or("--data-dir requires a directory")?;
-                    options.data_dir = Some(PathBuf::from(value));
-                    continue;
-                }
-                _ if arg.starts_with('-') => {
-                    snap |= arg == "--snap";
-                    script |= arg == "--script";
-                    options.rune_option(arg, &mut args)?;
-                    continue;
-                }
-                _ => normalize_input(&arg),
-            };
-            if options.url.replace(url).is_some() {
+                _ => match options.launch.take(&arg, &mut args)? {
+                    Taken::Yes => {}
+                    Taken::Help => {
+                        println!("{HELP}");
+                        return Ok(None);
+                    }
+                    Taken::Version => {
+                        println!("Verve Browser {} (Rune)", env!("CARGO_PKG_VERSION"));
+                        return Ok(None);
+                    }
+                    Taken::No => {
+                        snap |= arg == "--snap";
+                        script |= arg == "--script";
+                        options.rune_option(arg, &mut args)?;
+                    }
+                },
+            }
+            if options.launch.urls.len() > 1 {
                 return Err("Please specify one startup URL or --demo.".to_owned());
             }
         }
-        if options.in_memory && options.data_dir.is_some() {
-            return Err("Choose either --in-memory or --data-dir".into());
-        }
+        options.launch.check()?;
         options.wait_for_page = snap && !script;
         if options.settle_ms.is_some() && !options.wait_for_page {
             return Err("--settle-ms applies to --snap without a custom --script".into());
@@ -191,14 +162,11 @@ impl Options {
     }
 
     fn data_root(&self) -> Option<PathBuf> {
-        if let Some(dir) = &self.data_dir {
-            return Some(dir.clone());
-        }
         // 日常截屏、脚本和演示不读写交互窗口的会话。
-        if self.in_memory || self.demo || !self.rune.is_empty() {
-            return None;
-        }
-        workspace::default_data_dir().map(|dir| dir.with_file_name("Browser-Rune"))
+        self.launch
+            .data_root(self.demo || !self.rune.is_empty(), || {
+                workspace::default_data_dir().map(|dir| dir.with_file_name("Browser-Rune"))
+            })
     }
 
     fn prepare_capture(&mut self) -> Result<Option<NamedTempFile>, String> {
@@ -241,6 +209,7 @@ fn run() -> Result<(), String> {
         std::env::current_exe().map_err(|error| error.to_string())?,
         verve_browser::page_guest::process::Mode::Rune,
     );
+    verve_browser::web_language::use_system();
     // 文件要保留到 Rune 的事件循环完成读取。
     let _wait_script = options.prepare_capture()?;
     #[cfg(windows)]
@@ -254,11 +223,12 @@ fn run() -> Result<(), String> {
     let capture = capture::Capture::new(options.capture_delay());
     let root = match locations::initialize(options.data_root()) {
         Ok(root) => root,
-        Err(e) if options.data_dir.is_some() => return Err(e.to_string()),
+        Err(e) if options.launch.data_dir.is_some() => return Err(e.to_string()),
         Err(_) => None,
     };
-    let mut browser = if options.little {
-        let url = options.url.unwrap_or_else(|| START_URL.into());
+    let url = options.launch.urls.pop();
+    let mut browser = if options.launch.little {
+        let url = url.unwrap_or_else(|| START_URL.into());
         if root.as_deref().is_some_and(|dir| inbox::forward(dir, &url)) {
             return Ok(());
         }
@@ -267,12 +237,14 @@ fn run() -> Result<(), String> {
         browser.init_little();
         browser
     } else {
-        Browser::new(options.url, options.dark, root)?
+        Browser::new(url, options.dark, root)?
     };
+    browser.startup_extensions = options.launch.extensions;
     if let Some(error) = locations::startup_error() {
         browser.toast(error);
     }
     browser.cpu_only = options.cpu;
+    browser.follows_system = options.rune.is_empty();
     browser.capture = capture;
     // Rune 默认快速退出。正常析构才能等待后台数据写入和字体线程结束。
     rune::orderly_exit();
@@ -379,14 +351,11 @@ mod tests {
             "1",
         ]);
         assert!(opts.cpu);
-        assert_eq!(
-            opts.url.as_deref(),
-            Some(normalize_input("example.org").as_str())
-        );
+        assert_eq!(opts.launch.urls, ["https://example.org"]);
         assert_eq!(opts.rune, ["--snap", "example.png", "--scale", "1"]);
-        assert!(options(&["--snap", "empty.png"]).url.is_none());
+        assert!(options(&["--snap", "empty.png"]).launch.urls.is_empty());
         assert!(Options::parse(["--demo".into(), "other".into()]).is_err());
-        let url = options(&["--demo"]).url.unwrap();
+        let url = options(&["--demo"]).launch.urls.remove(0);
         assert!(url.starts_with("data:text/html"));
         assert!(!url.contains(['#', '+']));
     }
@@ -405,7 +374,11 @@ mod tests {
             options(&["--data-dir", "profile", "--snap", "a.png"]).data_root(),
             Some(PathBuf::from("profile"))
         );
-        assert!(options(&["--external", "https://example.org/"]).little);
+        assert!(
+            options(&["--external", "https://example.org/"])
+                .launch
+                .little
+        );
         for args in [
             &["--data-dir", "a", "--in-memory"][..],
             &["--external", "file:///"],
@@ -428,7 +401,7 @@ mod tests {
         ];
         let mut opts = options(&args);
         assert!(opts.prepare_capture().unwrap().is_none());
-        assert_eq!(opts.url.unwrap(), normalize_input("example.org"));
+        assert_eq!(opts.launch.urls, ["https://example.org"]);
         assert_eq!(opts.rune, args[..6]);
         assert!(!opts.cpu);
         assert!(!options(&["--demo"]).wait_for_page);

@@ -26,7 +26,10 @@ renderer-process = ["dep:serde", "verve-dom/renderer-process"]
 verve = { path = "../verve", default-features = false }
 verve-dom = { path = "../verve-dom", default-features = false }
 verve-layout = { path = "../verve-layout", default-features = false }
+verve-sandbox = { path = "../verve-sandbox" }
+lz4_flex = { version = "0.14.0", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 image = { workspace = true }
+sys-locale = "0.3.2"
 web-time = "1.1"
 serde = { version = "1", features = ["derive", "rc"], optional = true }
 
@@ -36,7 +39,6 @@ verve = { path = "../verve", default-features = false, features = ["native-http"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 
 [target.'cfg(windows)'.dependencies]
-lz4_flex = { version = "0.14.0", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_System_JobObjects",
     "Win32_System_Memory", "Win32_System_Threading", "Win32_System_SystemInformation",

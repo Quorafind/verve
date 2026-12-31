@@ -1,0 +1,21 @@
+[
+  { "t": 0.05, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.1, "type": "move", "key": "page-title:Source", "wait_s": 5 },
+  { "t": 0.11, "type": "key", "name": "=", "cmd": true },
+  { "t": 0.12, "type": "key", "name": "=", "cmd": true },
+  { "t": 0.13, "type": "key", "name": "=", "cmd": true },
+  { "t": 0.145, "type": "move", "key": "page-zoom", "wait_s": 5 },
+  { "t": 0.15, "type": "key", "name": "b", "cmd": true, "shift": true },
+  { "t": 0.25, "type": "move", "key": "boosts-panel", "wait_s": 5 },
+  { "t": 0.3, "type": "click", "key": "boosts-elements", "hold": 0.035 },
+  { "t": 0.45, "type": "move", "key": "boosts-pick", "wait_s": 5 },
+  { "t": 0.5, "type": "click", "key": "boosts-pick", "hold": 0.035 },
+  { "t": 0.65, "type": "move", "key": "boosts-picker", "wait_s": 5 },
+  { "t": 0.75, "type": "move", "x": 523, "y": 157 },
+  { "t": 0.85, "type": "click", "x": 523, "y": 157 },
+  { "t": 1.0, "type": "move", "key": "boosts-part-2", "wait_s": 5 },
+  { "t": 1.05, "type": "click", "key": "boosts-part-2", "hold": 0.035 },
+  { "t": 1.2, "type": "move", "key": "boosts-preset-6", "wait_s": 5 },
+  { "t": 1.25, "type": "click", "key": "boosts-preset-6", "hold": 0.035 },
+  { "t": 1.4, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

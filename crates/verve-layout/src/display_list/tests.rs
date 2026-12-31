@@ -158,3 +158,69 @@ fn a_border_is_visible_when_a_side_draws() {
     border.colors[1] = [0., 0., 0., 1.];
     assert!(border.is_visible());
 }
+
+#[test]
+fn baked_scrolls_shifts_only_by_predicted_delta_and_chains_nested_projected_scrollers() {
+    let scroller = |node: NodeId, viewport: Rect, content: [f32; 2]| PaintItem::Scroller {
+        node,
+        viewport,
+        content,
+        back: [false; 2],
+        scrollbar: false,
+        scrollbar_style: None,
+    };
+    let mut list = DisplayList {
+        revision: u64::MAX,
+        root: Some(1),
+        items: vec![
+            PaintItem::PushScroll { node: 1 },
+            PaintItem::Hitbox {
+                node: 10,
+                bounds: Rect::new(20., 100., 60., 30.),
+                cursor: Cursor::Pointer,
+                app_region: None,
+            },
+            PaintItem::PopScroll,
+            scroller(1, Rect::new(0., 0., 400., 300.), [400., 1200.]),
+            scroller(2, Rect::new(0., 0., 150., 300.), [150., 600.]),
+        ]
+        .into(),
+        scrolls: HashMap::from([(1, [0., 200.]), (2, [0., 250.])]),
+        baked_scrolls: HashMap::from([(1, [0., 200.]), (2, [0., 250.])]),
+        sticky_scrolls: Arc::new(vec![2]),
+        ..DisplayList::default()
+    };
+
+    // Steady state: items baked at offset 200 remain at exact viewport coordinates.
+    let steady = list.resolved_hitboxes(&|_| None);
+    assert_eq!(steady[0].bounds.y, 100.);
+    assert_eq!(list.hit_test(30., 110., &|_| None), Some(10));
+
+    // Predicted root scroll +60 shifts both resolved hitboxes and hit_test up by 60px (not 260px).
+    let predicted = |node: NodeId| (node == 1).then_some([0., 260.]);
+    let shifted = list.resolved_hitboxes(&predicted);
+    assert_eq!(shifted[0].bounds.y, 40.);
+    assert_eq!(list.hit_test(30., 50., &predicted), Some(10));
+    assert_eq!(list.hit_test(30., 110., &predicted), None);
+
+    // Wheel inside nested scroller 2 hits 2 first (250 -> 300, max 300).
+    assert_eq!(
+        list.wheel(50., 50., [0., 80.], &|_| None),
+        Some((2, [0., 300.]))
+    );
+    // Once nested scroller 2 is at its end, wheel chains to root 1.
+    let nested_end = |node: NodeId| (node == 2).then_some([0., 300.]);
+    assert_eq!(
+        list.wheel(50., 50., [0., 80.], &nested_end),
+        Some((1, [0., 280.]))
+    );
+    // Wheel outside nested scroller 2 goes straight to root 1.
+    assert_eq!(
+        list.wheel(250., 50., [0., 80.], &|_| None),
+        Some((1, [0., 280.]))
+    );
+
+    // `capture_list`-style override of `scrolls` keeps `baked_scrolls` intact, so delta is still 60.
+    list.scrolls.insert(1, [0., 260.]);
+    assert_eq!(list.resolved_hitboxes(&|_| None)[0].bounds.y, 40.);
+}

@@ -13,7 +13,9 @@
 
 ## 快速上手
 
-从[浏览器发布页](https://github.com/Quorafind/verve/releases?q=browser-v) 下载与操作系统和处理器架构（x64 或 arm64）对应的 `verve-browser-v…` 压缩包。解压后，Windows 用户双击 `verve-browser.exe`，macOS 和 Linux 用户在解压目录运行 `./verve-browser`。
+从[浏览器发布页](https://github.com/Quorafind/verve/releases?q=browser-v) 下载与操作系统和处理器架构（x64 或 arm64）对应的 `verve-browser-v…` 压缩包。解压后，Windows 用户双击 `verve-browser.exe`，macOS 用户双击 **Verve Browser**，Linux 用户在解压目录运行 `./verve-browser`。0.2.2 及更早的 macOS 压缩包没有应用，请运行其中的 `./verve-browser`。
+
+macOS 版本尚未经过 Apple 公证。如果系统提示无法验证，请先关闭提示，再到 **系统设置 → 隐私与安全性** 选择 **仍要打开**。
 
 将 `verve-browser` 加入 PATH 后，可以从命令行打开网站，也可以离线截取内置起始页。
 

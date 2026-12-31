@@ -71,6 +71,66 @@ fn copying_a_selection_writes_its_text_and_markup() {
     });
 }
 
+/// What `Selection.toString()` answered in Electron 39.8.10 for the same document and selections.
+#[test]
+fn a_selection_reads_as_the_page_shows_it() {
+    on_page(|| {
+        let mut page = page(
+            "<style>.up{text-transform:uppercase}.hid{visibility:hidden}</style>\
+             <h1 id=h>Title  here</h1>\n<p id=a>one <b>two</b> three</p><p id=p2>second<br>line \
+             <span class=up>up</span></p>\n<script>var ignored = 1;</script><style>.x{}</style>\
+             <div style='display:none'>none</div>\n<ul id=u><li>first</li><li>second</li></ul>\n\
+             <table id=t><tr><td>a1</td><td>b1</td></tr><tr><td>a2</td><td>b2</td></tr></table>\n\
+             <div id=v>see <span class=hid>not</span> it</div>\n<div id=f>fa <button>press</button> \
+             <input value=typed> <textarea>area</textarea> <select><option>o1</select> fz</div>\
+             <div id=d><div>d1</div><div>d2</div>d3</div><div id=w>   lead and   gaps   </div>",
+        );
+        page.eval(
+            "for (const id of 'h a p2 u t v f d w'.split(' ')) globalThis[id] = document.getElementById(id);
+             globalThis.s = getSelection();
+             globalThis.read = (a, i, b, j) => { s.setBaseAndExtent(a, i, b, j); return s.toString(); };",
+        );
+        for (selected, want) in [
+            ("a.childNodes[2], 0, a.childNodes[2], 6", " three"),
+            ("a.childNodes[0], 0, a.childNodes[0], 4", "one "),
+            ("a.childNodes[2], 0, a.childNodes[2], 1", " "),
+            ("h.firstChild, 3, h.firstChild, 10", "le her"),
+            ("a.childNodes[2], 1, p2.firstChild, 3", "three\n\nsec"),
+            ("p2, 0, p2, p2.childNodes.length", "second\nline UP"),
+            ("a, 0, p2, 0", "one two three\n\n"),
+            ("h, 0, a, 1", "Title here\none "),
+            (
+                "u.children[0].firstChild, 2, u.children[1].firstChild, 3",
+                "rst\nsec",
+            ),
+            (
+                "t.rows[0].cells[1].firstChild, 0, t.rows[1].cells[0].firstChild, 2",
+                "b1\na2",
+            ),
+            ("t.rows[0], 0, t.rows[0], 2", "a1\tb1"),
+            ("v, 0, v, 3", "see  it"),
+            ("f, 0, f, f.childNodes.length", "fa press    fz"),
+            ("d, 0, d, 3", "d1\nd2\nd3"),
+            ("w.firstChild, 0, w.firstChild, 9", "lead a"),
+            (
+                "document.body, 0, document.body, document.body.childNodes.length",
+                "Title here\none two three\n\nsecond\nline UP\n\nfirst\nsecond\na1\tb1\na2\tb2\nsee  it\n\
+                 fa press    fz\nd1\nd2\nd3\nlead and gaps",
+            ),
+        ] {
+            assert_eq!(page.eval(&format!("read({selected})")), want, "{selected}");
+        }
+        // A range reads its text as it stands, and a copy writes plain spaces.
+        assert_eq!(
+            page.eval("s.getRangeAt(0).toString().includes('ignored')"),
+            "true"
+        );
+        page.eval("w.innerHTML = 'a&nbsp;b'; s.selectAllChildren(w)");
+        assert!(page.document.copy(&mut page.runtime));
+        assert_eq!(writes(&mut page), [written("a b", Some("a&nbsp;b"))]);
+    });
+}
+
 #[test]
 fn copying_nothing_writes_nothing() {
     on_page(|| {

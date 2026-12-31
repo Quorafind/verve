@@ -1,6 +1,8 @@
 //! 只为通过作用域筛选的候选项借用标题和地址。匹配时不克隆会话快照。
 
-use super::{Action, Mode, Name, Section, TabInfo, Tabs};
+use super::{Action, Mode, Name, Section, Step, TabInfo, Tabs};
+use crate::shell::app_menu::CLEAR_DATA;
+use crate::shell::components::chord;
 use crate::shell::icons::ChromeIcon as Icon;
 use crate::shell::palette::{Row, fuzzy_score};
 use crate::url_bar::is_search_input;
@@ -37,21 +39,33 @@ impl CommandTab for SavedTab {
 }
 
 fn shortcut(key: &str) -> String {
-    let modifier = if cfg!(target_os = "macos") {
-        "Cmd"
-    } else {
-        "Ctrl"
-    };
-    format!("{modifier}+{key}")
+    chord(&format!("Ctrl+{key}"))
 }
 
-struct Results<'a> {
+/// 按查询筛选并排序的候选项。得分相同时保留加入顺序。
+pub(in crate::shell) struct Results<'a> {
     query: &'a str,
     rows: Vec<(i64, Row, Action)>,
 }
 
+impl<'a> Results<'a> {
+    pub(in crate::shell) fn new(query: &'a str) -> Self {
+        Self {
+            query: query.trim(),
+            rows: Vec::new(),
+        }
+    }
+}
+
 impl Results<'_> {
-    fn push(&mut self, icon: Icon, title: &str, detail: &str, hint: &str, action: Action) {
+    pub(in crate::shell) fn push(
+        &mut self,
+        icon: Icon,
+        title: &str,
+        detail: &str,
+        hint: &str,
+        action: Action,
+    ) {
         let score = if self.query.is_empty() {
             Some(0)
         } else {
@@ -224,7 +238,7 @@ impl Results<'_> {
         );
     }
 
-    fn finish(mut self) -> (Vec<Row>, Vec<Action>) {
+    pub(in crate::shell) fn finish(mut self) -> (Vec<Row>, Vec<Action>) {
         self.rows
             .sort_by_key(|(rank, _, _)| std::cmp::Reverse(*rank));
         self.rows
@@ -243,10 +257,7 @@ impl<T: CommandTab> Tabs<'_, T> {
         } else {
             ("", input)
         };
-        let mut list = Results {
-            query,
-            rows: Vec::new(),
-        };
+        let mut list = Results::new(query);
         match mode {
             Mode::Search => self.search_results(prefix, &mut list),
             Mode::Name(target) => {
@@ -263,7 +274,7 @@ impl<T: CommandTab> Tabs<'_, T> {
                                 Name::NewSubfolder(_) => "Create subfolder",
                                 _ => "Save name",
                             },
-                            "Enter",
+                            chord("Enter"),
                         ),
                         Action::Name(target),
                     ));
@@ -279,7 +290,8 @@ impl<T: CommandTab> Tabs<'_, T> {
             Mode::MoveFolder(id) => self.move_folder_results(id, &mut list),
             Mode::Expiry => self.expiry_results(&mut list),
             Mode::Archive => self.archive_results(&mut list),
-            Mode::History(_) => {}
+            // 内容来自异步历史查询和下载列表，由宿主提供。
+            Mode::History(_) | Mode::Downloads | Mode::Download(_) => {}
         }
         list.finish()
     }
@@ -288,16 +300,21 @@ impl<T: CommandTab> Tabs<'_, T> {
         let input = list.query;
         if prefix.is_empty() {
             let row = if input.is_empty() {
-                Row::new(Icon::Plus, "New tab", "Open the start page", "Enter")
+                Row::new(Icon::Plus, "New tab", "Open the start page", chord("Enter"))
             } else if is_search_input(input) {
                 Row::new(
                     Icon::Search,
                     input,
                     format!("Search {}", self.workspace.search_engine.name()),
-                    "Enter",
+                    chord("Enter"),
                 )
             } else {
-                Row::new(Icon::Globe, input, "Open address in a new tab", "Enter")
+                Row::new(
+                    Icon::Globe,
+                    input,
+                    "Open address in a new tab",
+                    chord("Enter"),
+                )
             };
             list.rows.push((i64::MAX, row, Action::Go));
         }
@@ -753,6 +770,13 @@ impl<T: CommandTab> Tabs<'_, T> {
         );
         self.history_results(list);
         list.push(
+            Icon::Download,
+            "Downloads",
+            "Saved files and transfers in progress",
+            &shortcut("J"),
+            Action::Mode(Mode::Downloads),
+        );
+        list.push(
             Icon::Folder,
             "New folder",
             "Organize pinned tabs",
@@ -777,18 +801,45 @@ impl<T: CommandTab> Tabs<'_, T> {
             }
         }
         list.push(
+            Icon::Search,
+            "Find in page",
+            "Search the text of this page",
+            &shortcut("F"),
+            Action::Find,
+        );
+        list.push(
             Icon::Copy,
             "Copy URL",
             "Copy the current address",
             &shortcut("Shift+C"),
             Action::CopyUrl,
         );
-        list.push(Icon::Back, "Back", "Previous page", "Alt+←", Action::Back);
+        for (title, key, step) in [
+            ("Zoom in", "=", Step::In),
+            ("Zoom out", "-", Step::Out),
+            ("Actual size", "0", Step::Reset),
+        ] {
+            let detail = "Page zoom for this site";
+            list.push(
+                Icon::View,
+                title,
+                detail,
+                &shortcut(key),
+                Action::Zoom(step),
+            );
+        }
+        // macOS 的 Option 加方向键用于移动光标。
+        let (back, forward) = if cfg!(target_os = "macos") {
+            (shortcut("["), shortcut("]"))
+        } else {
+            ("Alt+←".to_owned(), "Alt+→".to_owned())
+        };
+        list.push(Icon::Back, "Back", "Previous page", &back, Action::Back);
         list.push(
             Icon::Forward,
             "Forward",
             "Next page",
-            "Alt+→",
+            &forward,
             Action::Forward,
         );
         list.push(
@@ -805,7 +856,7 @@ impl<T: CommandTab> Tabs<'_, T> {
             Icon::History,
             "History",
             "Every recorded visit in this profile",
-            &shortcut("H"),
+            &shortcut(if cfg!(target_os = "macos") { "Y" } else { "H" }),
             Action::Mode(Mode::History(false)),
         );
         list.push(
@@ -828,6 +879,13 @@ impl<T: CommandTab> Tabs<'_, T> {
             "AI · Rendered bounds and click points as JSON",
             "",
             Action::Elements,
+        );
+        list.push(
+            Icon::Settings,
+            "Clear browsing data",
+            "Site data, history or web cache",
+            &chord(CLEAR_DATA),
+            Action::Settings(Section::Storage),
         );
         list.push(
             Icon::Archive,

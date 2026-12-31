@@ -22,13 +22,14 @@ use crate::html::{Step, StreamParser};
 use crate::{Document, FontFaceId, FontOutcome, Request};
 
 mod frame_parse;
-mod frame_policy;
+pub(crate) mod frame_policy;
 mod frame_tree;
-mod frames;
+pub(crate) mod frames;
 mod handlers;
 mod modules;
 mod net;
 mod preload;
+mod referrer;
 mod requests;
 mod script;
 mod sheets;
@@ -43,6 +44,8 @@ pub(crate) use frames::go_from as frame_go_from;
 pub(crate) use frames::mime_essence;
 pub(crate) use frames::navigate as navigate_frame;
 pub(crate) use frames::shown as frame_shown;
+pub use net::Navigation;
+pub(crate) use referrer::Referral;
 pub(crate) use requests::is_load_request;
 pub(crate) use sheets::link_has_sheet;
 
@@ -491,6 +494,8 @@ pub(crate) struct Load {
     pub ready: Ready,
     pub events: Vec<LoadEvent>,
     track_in_page_urls: bool,
+    /// The page the document under way was asked for from, and the address it was asked at.
+    asked_from: Option<(verve::browser_net::PageReferrer, Url)>,
     pub current_script: Option<crate::dom::NodeId>,
     /// A parser-inserted script is running, or one it ran: the one time `document.write` is
     /// taken while the page is read.
@@ -648,7 +653,11 @@ impl Document {
         url: &str,
         source: RequestSource,
     ) {
-        self.navigate(runtime, url, source, None, |_| {});
+        let navigation = Navigation {
+            source,
+            ..Default::default()
+        };
+        self.navigate_initial_as(runtime, url, navigation, |_| {});
     }
 
     /// [`Document::navigate_initial`], running `before` once the document is loading
@@ -660,26 +669,26 @@ impl Document {
         url: &str,
         before: impl FnOnce(&mut verve::Runtime),
     ) {
-        self.navigate(runtime, url, RequestSource::default(), None, before);
+        self.navigate_initial_as(runtime, url, Navigation::default(), before);
     }
 
-    fn navigate(
+    /// [`Document::navigate_initial_with`], asked for as `navigation` says.
+    pub fn navigate_initial_as(
         &self,
         runtime: &mut verve::Runtime,
         url: &str,
-        source: RequestSource,
-        post: Option<crate::FormPost>,
+        navigation: Navigation,
         before: impl FnOnce(&mut verve::Runtime),
     ) {
         let Ok(parsed) = Url::parse(url) else {
             return self.fail(url, -300, "ERR_INVALID_URL");
         };
-        if post.is_some() && !matches!(parsed.scheme(), "http" | "https") {
-            return self.fail(url, -301, "ERR_DISALLOWED_URL_SCHEME");
-        }
         self.start_load(runtime, &parsed);
+        let referrer = navigation.source.referrer.clone();
+        let asked = referrer.map(|page| (page, parsed.clone()));
+        self.state.borrow_mut().load.asked_from = asked;
         before(runtime);
-        net::start_document(runtime.context(), parsed, source, post);
+        net::start_document(runtime.context(), parsed, navigation);
         self.pump_loads(runtime);
     }
 
@@ -1233,6 +1242,9 @@ impl Document {
         if let Some(ms) = last_modified {
             state.last_modified.insert(document, ms);
         }
+        let asked = state.load.asked_from.take();
+        let referral = Referral::new(headers, &url, asked.as_ref());
+        state.referrals.insert(document, referral);
         state
             .load
             .events
@@ -1249,13 +1261,8 @@ impl Document {
             // The browser saves what it is told to save and shows nothing: the load fails, and
             // the embedder is asked to download the address.
             let url = result.url.to_string();
-            self.state
-                .borrow_mut()
-                .requests
-                .push(crate::Request::Download {
-                    url: url.clone(),
-                    filename: None,
-                });
+            let save = net::save_request(url.clone(), result);
+            self.state.borrow_mut().requests.push(save);
             return self.fail(&url, -2, "ERR_FAILED");
         }
         match result.body {

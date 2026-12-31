@@ -4915,6 +4915,7 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
@@ -8992,10 +8993,12 @@ dependencies = [
  "getrandom 0.3.4",
  "gpui",
  "gpui_platform",
+ "libc",
  "mimalloc-safe",
  "postcard",
  "roxmltree 0.21.2",
  "rune",
+ "rune-objc",
  "rustybuzz",
  "serde",
  "serde_bytes",
@@ -9007,6 +9010,7 @@ dependencies = [
  "verve",
  "verve-browser-components",
  "verve-dom",
+ "verve-extensions",
  "verve-layout",
  "verve-net",
  "verve-page",
@@ -9018,6 +9022,11 @@ dependencies = [
 name = "verve-browser-components"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "security-framework",
  "serde",
  "serde_json",
 ]
@@ -9037,6 +9046,7 @@ dependencies = [
  "roxmltree 0.21.2",
  "rustybuzz",
  "serde",
+ "serde_bytes",
  "serde_json",
  "skrifa 0.36.0",
  "tiny-skia 0.11.4",
@@ -9057,6 +9067,9 @@ dependencies = [
  "getrandom 0.3.4",
  "image",
  "libc",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "postcard",
  "serde",
  "serde_bytes",
@@ -9071,6 +9084,27 @@ dependencies = [
  "verve-layout",
  "verve-page",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "verve-extensions"
+version = "0.2.2"
+dependencies = [
+ "base64 0.23.1",
+ "boa_engine",
+ "boa_heap",
+ "crc32fast",
+ "flate2",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "url",
+ "verve",
+ "verve-browser-components",
+ "verve-dom",
+ "verve-sandbox",
 ]
 
 [[package]]
@@ -9105,6 +9139,7 @@ dependencies = [
  "url",
  "verve",
  "verve-browser",
+ "verve-browser-components",
  "verve-dom",
  "verve-electron",
  "verve-layout",
@@ -9170,12 +9205,24 @@ dependencies = [
  "lz4_flex",
  "postcard",
  "serde",
+ "sys-locale",
  "verve",
  "verve-dom",
  "verve-layout",
+ "verve-sandbox",
  "web-time",
  "windows",
  "windows-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "verve-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 
@@ -9210,6 +9257,7 @@ dependencies = [
  "tiny-skia 0.11.4",
  "url",
  "verve",
+ "verve-browser-components",
  "verve-dom",
  "verve-layout",
  "verve-page",

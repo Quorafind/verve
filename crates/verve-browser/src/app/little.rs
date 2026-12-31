@@ -6,22 +6,24 @@ mod inbox;
 mod tests;
 
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, ClickEvent, Context, KeyDownEvent, Task, TitlebarOptions, Window, WindowBounds,
-    WindowControlArea, WindowHandle, WindowOptions, div, px, rgb, size,
+    WindowHandle, WindowOptions, div, point, px, rgb, size,
 };
 use verve_webview::GpuiMeasurer;
 
 use super::BrowserWindow;
 use crate::cookies::BrowserCookies;
 use crate::shell::keys::{KeyInput, LittleShortcut};
+use crate::shell::layout::TitlebarStyle as Bar;
+use crate::shell::little::{KEPT_WITH_EDITS, NOT_KEPT, Origin};
 use crate::shell::navigation::APP_NAME;
 use crate::ui::chrome::{
-    NavButtons, TOP_FRAME_HEIGHT, render_canvas_frame, render_window_controls,
+    NavButtons, TOP_FRAME_HEIGHT, drag_region, render_canvas_frame, render_window_controls,
+    traffic_light_inset,
 };
 use crate::ui::icons::{ChromeIcon, render_icon};
 use crate::ui::theme::BrowserTheme;
@@ -35,55 +37,15 @@ type Handle = WindowHandle<BrowserWindow>;
 #[derive(Clone)]
 pub(super) struct Source {
     opener: Option<Handle>,
-    context: Rc<Workspace>,
+    pub(super) origin: Origin,
 }
 
 impl Source {
     fn new(workspace: &Workspace, opener: Option<Handle>) -> Self {
         Self {
             opener,
-            context: Rc::new(workspace.for_little()),
+            origin: Origin::of(workspace),
         }
-    }
-
-    // 编号只在一个工作区内唯一。即使新建的工作区也有 Profile 1，
-    // 只有持久身份一致时才允许恢复该账号的页面。
-    fn profile_in(&self, workspace: &Workspace) -> Option<u64> {
-        let identity = self.context.profiles[0].identity;
-        workspace
-            .profiles
-            .iter()
-            .find(|p| p.identity == identity)
-            .map(|p| p.id)
-    }
-
-    fn space_in(&self, workspace: &Workspace, profile: u64) -> Option<u64> {
-        workspace
-            .spaces
-            .iter()
-            .filter(|space| space.profile == profile)
-            .max_by_key(|space| space.id == self.context.active)
-            .map(|space| space.id)
-    }
-
-    pub(super) fn bind(&self, workspace: &mut Workspace, loaded: bool) {
-        if !loaded {
-            // 空目录或纯内存启动时不能使用第二次随机生成的默认身份。
-            workspace.clone_from(&self.context);
-            return;
-        }
-        let profile = self.profile_in(workspace).unwrap_or_else(|| {
-            // 冷启动小窗和保留之间，另一个进程可能已创建了同编号的新工作区。
-            // 为来源分配空闲编号，已有账号、Boosts、标签和空间绑定都保持不变。
-            let mut original = self.context.profiles[0].clone();
-            original.id = workspace.next_id();
-            let id = original.id;
-            workspace.profiles.push(original);
-            id
-        });
-        workspace.active = self.space_in(workspace, profile).unwrap_or_else(|| {
-            workspace.create_space(self.context.current().name.clone(), Some(profile))
-        });
     }
 
     fn target(&self, dir: Option<&Path>, cx: &App) -> Option<Handle> {
@@ -97,7 +59,7 @@ impl Source {
                 w.read(cx).is_ok_and(|b| {
                     b.little.is_none()
                         && b.data_dir.as_deref() == dir
-                        && self.profile_in(&b.workspace).is_some()
+                        && self.origin.profile_in(&b.workspace).is_some()
                 })
             })
     }
@@ -140,11 +102,25 @@ pub fn launch(
         data_dir,
         cx,
     );
+    #[cfg(target_os = "macos")]
+    super::menu::install(cx);
+    // 菜单退出和关闭最后一个窗口都会经过这里，停止传输并保存下载记录。
+    cx.on_app_quit(|_| {
+        crate::downloads::Downloads::shared().shut_down();
+        async {}
+    })
+    .detach();
     cx.spawn(async move |cx| {
         if task.await.is_none() {
             cx.update(|cx| cx.quit());
             return;
         }
+        // 从终端启动时系统不会自动激活应用。窗口被终端挡住后不再刷新，看起来是一片空白。
+        cx.update(|cx| {
+            if allow_focus() {
+                cx.activate(true);
+            }
+        });
         while let Ok(url) = links.recv().await {
             cx.update(|cx| {
                 let target = main_window(cx).or_else(|| {
@@ -197,10 +173,15 @@ fn window_options(little: bool, cx: &App) -> WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some(APP_NAME.into()),
             appears_transparent: true,
-            ..TitlebarOptions::default()
+            traffic_light_position: Some(point(
+                px(Bar::TRAFFIC_LIGHT_ORIGIN.0),
+                px(Bar::TRAFFIC_LIGHT_ORIGIN.1),
+            )),
         }),
         window_decorations: cfg!(target_os = "linux").then_some(gpui::WindowDecorations::Client),
         window_min_size: Some(size(px(min_width), px(min_height))),
+        // 顶栏放有按钮。由应用处理拖动，系统无需等待双击判定才交付点击。
+        app_owns_titlebar_drag: cfg!(target_os = "macos"),
         focus: allow_focus(),
         show: true,
         inactive_frame_interval: None,
@@ -344,17 +325,13 @@ impl BrowserWindow {
         if let Some(target) = source.target(self.data_dir.as_deref(), cx) {
             let opened = target
                 .update(cx, |browser, window, cx| {
-                    // 切换空间后再保留，绝不将链接无意打开到另一个账号。
-                    let Some(profile) = source.profile_in(&browser.workspace) else {
-                        return false;
-                    };
-                    let Some(space) = source.space_in(&browser.workspace, profile) else {
+                    let Some(space) = source.origin.space_in(&browser.workspace) else {
                         return false;
                     };
                     if browser.workspace.active != space {
                         browser.switch_space(space, window, cx);
                     }
-                    if browser.active_profile() != profile {
+                    if !source.origin.is_current(&browser.workspace) {
                         return false;
                     }
                     browser.open_tab(url, true, window, cx);
@@ -396,15 +373,9 @@ impl BrowserWindow {
         little.opening = false;
         // 页面会在目标窗口重新加载。用户输入过内容时保留原窗，避免丢失表单。
         if !opened {
-            self.toast(
-                "Couldn't open this link in its original profile.".to_owned(),
-                cx,
-            );
+            self.toast(NOT_KEPT, cx);
         } else if self.tabs[self.active].session.borrow().has_edited_input() {
-            self.toast(
-                "Opened in Verve. Your edits are still in this window.".to_owned(),
-                cx,
-            );
+            self.toast(KEPT_WITH_EDITS, cx);
         } else {
             window.remove_window();
         }
@@ -452,11 +423,10 @@ impl BrowserWindow {
             .flex()
             .items_center()
             .child(
-                div()
+                drag_region(div())
                     .h_full()
-                    .w(px(if cfg!(target_os = "macos") { 78. } else { 24. }))
-                    .flex_shrink_0()
-                    .window_control_area(WindowControlArea::Drag),
+                    .w(px((traffic_light_inset(window) - 8.).max(24.)))
+                    .flex_shrink_0(),
             )
             .child(nav.back)
             .child(nav.forward)

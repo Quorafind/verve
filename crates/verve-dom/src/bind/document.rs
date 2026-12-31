@@ -809,7 +809,14 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
         }),
         Some(|_, _, _| Ok(JsValue::undefined())),
     ),
-    ("referrer", Some(|_, _, _| Ok(js_text(""))), None),
+    (
+        "referrer",
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            Ok(js_text(&shared(cx).borrow().document_referrer(doc)))
+        }),
+        None,
+    ),
     (
         "lastModified",
         Some(|this, _, cx| {

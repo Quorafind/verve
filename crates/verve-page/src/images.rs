@@ -525,6 +525,9 @@ impl PageImages {
     fn sync_surfaces(&mut self, canvases: &HashMap<NodeId, CanvasFrame>) {
         let mut live = HashMap::new();
         for (node, frame) in canvases {
+            if frame.pixels.is_empty() {
+                continue;
+            }
             let key = canvas_key(*node, frame.generation);
             if self.named.contains(&key) {
                 live.insert(key, frame);

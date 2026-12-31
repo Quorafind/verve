@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
-use verve_electron::msg::{Display, Rect, WindowOptions};
+use verve_electron::msg::{Display, Rect, WindowOp, WindowOptions};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFEC
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging as w;
 
-use gpui::AsyncApp;
+use gpui::{App, AsyncApp};
 
 use super::{Target, taskbar};
 use crate::report::Observed;
@@ -272,6 +272,12 @@ impl Native {
     }
 
     /// Gives the focus to the next window down, as Chromium's `Deactivate` does.
+    /// The owner a window is made with is the one it keeps.
+    pub fn set_owner(&self, _: Option<&Native>) {}
+
+    /// The main process remembers these and answers for them; the window is as it was made.
+    pub fn set_property(&self, _: WindowOp) {}
+
     pub fn blur(&self) {
         if sys!(w::GetForegroundWindow()) != self.hwnd {
             return;
@@ -782,7 +788,7 @@ unsafe extern "system" fn collect(handle: HMONITOR, _: HDC, _: *mut RECT, list: 
 }
 
 /// The displays the system has now.
-pub(crate) fn displays(_: &AsyncApp) -> Vec<Display> {
+pub(crate) fn displays(_: &App) -> Vec<Display> {
     let mut handles: Vec<HMONITOR> = Vec::new();
     let list = &mut handles as *mut Vec<HMONITOR> as LPARAM;
     sys!(EnumDisplayMonitors(

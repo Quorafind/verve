@@ -178,6 +178,56 @@ fn os_and_constants() {
     );
 }
 
+/// What `os` and `process` say of the machine is what the system's own commands say.
+#[cfg(unix)]
+#[test]
+fn os_answers_for_this_machine() {
+    let told = |program: &str, args: &[&str]| {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .expect("the command runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let (log, _) = run(
+        "os-machine",
+        r#"
+        const os = require('os');
+        const loopback = Object.values(os.networkInterfaces()).flat().find((a) => a.address === '127.0.0.1');
+        log.push(os.release(), os.version(), os.hostname(), process.getuid(), process.getegid(), os.userInfo().uid, process.ppid);
+        log.push(JSON.stringify(loopback), os.uptime() > 60, os.loadavg().some((n) => n > 0));
+        log.push(os.constants.signals.SIGUSR1, os.constants.signals.SIGSTOP, os.constants.errno.EAGAIN);
+        "#,
+        0.,
+    );
+    let uid = told("id", &["-u"]);
+    let loopback = r#"{"address":"127.0.0.1","netmask":"255.0.0.0","family":"IPv4","mac":"00:00:00:00:00:00","internal":true,"cidr":"127.0.0.1/8"}"#;
+    let parent = std::os::unix::process::parent_id().to_string();
+    let numbers = if cfg!(target_os = "macos") {
+        ["30", "17", "35"]
+    } else {
+        ["10", "19", "11"]
+    };
+    expect(
+        &log,
+        &[
+            &told("uname", &["-r"]),
+            &told("uname", &["-v"]),
+            &told("hostname", &[]),
+            &uid,
+            &told("id", &["-g"]),
+            &uid,
+            &parent,
+            loopback,
+            "true",
+            "true",
+            numbers[0],
+            numbers[1],
+            numbers[2],
+        ],
+    );
+}
+
 #[test]
 fn timers_and_timer_promises() {
     let (log, _) = run(

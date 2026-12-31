@@ -6,6 +6,37 @@ use verve::native::js_text;
 use crate::dom::NodeId;
 use crate::{Document, Draft, Key, bind};
 
+impl crate::state::State {
+    /// 记下用户首次改动 `field` 前的文字。
+    pub(crate) fn note_edit(&mut self, field: NodeId, before: &str) {
+        if self
+            .field_edited
+            .as_ref()
+            .is_none_or(|(id, _)| *id != field)
+        {
+            self.field_edited = Some((field, before.to_owned()));
+        }
+    }
+}
+
+/// 用户编辑完 `field`（离开或按下回车）：文字与编辑前不同则触发一次 `change`。
+pub(crate) fn commit_field(
+    cx: &mut boa_engine::Context,
+    field: NodeId,
+) -> boa_engine::JsResult<()> {
+    let changed = {
+        let state = crate::state::shared(cx);
+        let mut state = state.borrow_mut();
+        let edited = state.field_edited.take().filter(|(id, _)| *id == field);
+        let now = (state.dom.get(field)).and_then(|node| node.draft());
+        edited.is_some_and(|(_, before)| now.is_some_and(|now| now.text() != before))
+    };
+    if changed {
+        bind::events::fire_at(cx, field, "Event", "change", &[], true)?;
+    }
+    Ok(())
+}
+
 impl Document {
     /// Text typed key by key into whatever has the focus: each character's `keydown`,
     /// `keypress`, `beforeinput`, `input` and `keyup`, as a person's typing makes them.
@@ -78,13 +109,8 @@ impl Document {
     /// A value the person changed, as the controls announce it: `input`, then `change`.
     pub(crate) fn fire_input_and_change(&self, runtime: &mut verve::Runtime, node: NodeId) {
         self.fire(runtime, node, "Event", "input", &[]);
+        self.state.borrow_mut().field_edited = None;
         self.fire(runtime, node, "Event", "change", &[]);
-    }
-
-    /// The person is done with a field: its `change`.
-    pub fn commit_field(&self, runtime: &mut verve::Runtime, node: NodeId) {
-        self.fire(runtime, node, "Event", "change", &[]);
-        runtime.run_microtasks();
     }
 
     /// One of a `<select>`'s options chosen, by its value: `input` and `change`.

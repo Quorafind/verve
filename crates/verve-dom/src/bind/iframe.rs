@@ -105,6 +105,7 @@ pub(crate) fn navigate(context: &mut Context, iframes: &[NodeId]) {
             crate::load::navigate_frame(context, iframe);
             continue;
         };
+        crate::load::frames::clear_remote_if_needed(context, iframe);
         let address = url.clone();
         let url = url::Url::parse(&url).ok();
         let (doc, reads) = match xml_type {
@@ -189,6 +190,9 @@ pub(crate) fn content_document(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let id = node_of(this)?;
+    if read_dom(context, |dom| dom.is_remote_iframe(id)) {
+        return Ok(JsValue::null());
+    }
     let doc = with_dom(context, |dom| dom.ensure_iframe_document(id));
     let doc = doc.filter(|doc| super::frames::may_reach(context, *doc));
     Ok(wrap_opt(context, doc))
@@ -205,6 +209,8 @@ pub(crate) fn content_window(
     if !read_dom(context, |dom| dom.is_connected_iframe(id)) {
         return Ok(JsValue::null());
     }
-    let _ = with_dom(context, |dom| dom.ensure_iframe_document(id));
+    if !read_dom(context, |dom| dom.is_remote_iframe(id)) {
+        let _ = with_dom(context, |dom| dom.ensure_iframe_document(id));
+    }
     Ok(super::window_proxy::proxy(context, super::window_proxy::Browsing::Frame(id)).into())
 }

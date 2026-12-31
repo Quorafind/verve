@@ -40,7 +40,9 @@ pub(crate) fn make(context: &mut Context) -> JsResult<JsValue> {
             ("writeImage", 1, write_image),
             ("readBookmark", 0, read_bookmark),
             ("writeBookmark", 2, write_bookmark),
-            ("readFindText", 0, |_, _, _| Ok(native::js_text(""))),
+            ("readFindText", 0, |_, _, _| {
+                Ok(native::js_text(&Clipboard::find_text()))
+            }),
             ("writeFindText", 1, write_find_text),
             ("readBuffer", 1, read_buffer),
             ("writeBuffer", 2, write_buffer),
@@ -82,9 +84,9 @@ fn write_image(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsVal
 }
 
 fn read_bookmark(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let url = Clipboard::bookmark();
+    let (url, title) = Clipboard::bookmark();
     let fields = [
-        ("title", native::js_text("")),
+        ("title", native::js_text(&title)),
         ("url", native::js_text(&url)),
     ];
     Ok(super::define::record(context, &fields)?.into())
@@ -92,13 +94,14 @@ fn read_bookmark(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<
 
 fn write_bookmark(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let args = Args::new(args);
-    args.string(0, "title", context)?;
-    put(&[Clip::Bookmark(args.string(1, "url", context)?)])
+    let title = args.string(0, "title", context)?;
+    let url = args.string(1, "url", context)?;
+    put(&[Clip::Bookmark { url, title }])
 }
 
-/// `writeFindText` is macOS's find pasteboard; there is none to write.
+/// `writeFindText` is macOS's find pasteboard; elsewhere there is none to write.
 fn write_find_text(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    Args::new(args).string(0, "text", context)?;
+    Clipboard::set_find_text(&Args::new(args).string(0, "text", context)?);
     Ok(JsValue::undefined())
 }
 
@@ -142,8 +145,8 @@ fn write(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVal
         let image = object.get(boa_engine::js_string!("image"), context)?;
         clips.extend(image_of(&image).map(Clip::Image));
     }
-    if let (Some(_), Some(url)) = (fields.string("bookmark", context)?, text) {
-        clips.push(Clip::Bookmark(url));
+    if let (Some(title), Some(url)) = (fields.string("bookmark", context)?, text) {
+        clips.push(Clip::Bookmark { url, title });
     }
     put(&clips)
 }

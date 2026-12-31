@@ -1,10 +1,14 @@
 //! Per-tab navigation history stack (`back`, `forward`, `push`, `replace`).
 
+use verve::browser_net::PageReferrer;
+
 /// One entry in a tab's navigation history.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub url: String,
     pub title: String,
+    /// 打开这一条时的来源页面，后退、前进和刷新时继续使用。
+    pub referrer: Option<PageReferrer>,
 }
 
 /// Linear navigation history stack with an active cursor.
@@ -21,6 +25,7 @@ impl History {
             entries: vec![HistoryEntry {
                 url: initial_url,
                 title,
+                referrer: None,
             }],
             index: 0,
         }
@@ -47,7 +52,11 @@ impl History {
             self.entries.truncate(self.index + 1);
         }
         let title = fallback_title(&url);
-        self.entries.push(HistoryEntry { url, title });
+        self.entries.push(HistoryEntry {
+            url,
+            title,
+            referrer: None,
+        });
         self.index = self.entries.len() - 1;
     }
 
@@ -59,6 +68,13 @@ impl History {
             entry.url = url;
         } else {
             self.push(url);
+        }
+    }
+
+    /// 重定向和单页应用更新地址时不改变来源。
+    pub fn set_referrer(&mut self, referrer: Option<PageReferrer>) {
+        if let Some(entry) = self.entries.get_mut(self.index) {
+            entry.referrer = referrer;
         }
     }
 

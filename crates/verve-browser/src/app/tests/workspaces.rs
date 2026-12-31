@@ -172,7 +172,7 @@ fn dropping_on_a_webpage_previews_and_splits_only_the_chosen_half(cx: &mut TestA
 
 pub(super) fn submit(query: &str, cx: &mut VisualTestContext) {
     cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(query.into())));
-    cx.simulate_keystrokes("ctrl-v enter");
+    cx.simulate_keystrokes("secondary-v enter");
     cx.run_until_parked();
 }
 
@@ -193,14 +193,14 @@ fn commands_filter_tabs_and_spaces_create_isolated_accounts_and_preserve_session
             Rc::clone(&b.tabs[1].session),
         )
     });
-    cx.simulate_keystrokes("ctrl-t");
+    cx.simulate_keystrokes("secondary-t");
     submit("@mtgnts", cx);
     view.read_with(cx, |b, _| {
         assert_eq!(b.tabs.len(), 2);
         assert_eq!(b.active, 1);
         assert!(Rc::ptr_eq(&original, &b.tabs[b.active].session));
     });
-    cx.simulate_keystrokes("ctrl-t");
+    cx.simulate_keystrokes("secondary-t");
     submit("#new space", cx);
     assert!(view.read_with(cx, |b, _| b.palette_open()));
     submit("项目空间", cx);
@@ -215,13 +215,17 @@ fn commands_filter_tabs_and_spaces_create_isolated_accounts_and_preserve_session
         b.run_action(Action::Color(SpaceColor::Rose), "", window, cx);
         b.workspace.active
     });
-    cx.simulate_keystrokes("ctrl-shift-left");
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "alt-cmd-left"
+    } else {
+        "ctrl-shift-left"
+    });
     view.read_with(cx, |b, _| {
         assert_eq!(b.workspace.active, first);
         assert!(Rc::ptr_eq(&b.tabs[b.active].session, &original));
         assert_eq!(b.cookies.get("https://site.test/"), "account=first");
     });
-    cx.simulate_keystrokes("ctrl-t");
+    cx.simulate_keystrokes("secondary-t");
     submit("#项目", cx);
     view.update_in(cx, |b, window, cx| {
         assert_eq!(b.workspace.active, next);
@@ -235,7 +239,7 @@ fn commands_filter_tabs_and_spaces_create_isolated_accounts_and_preserve_session
         b.switch_profile(previous, window, cx);
         assert_eq!(b.cookies.get("https://site.test/"), "account=second");
     });
-    cx.simulate_keystrokes("ctrl-t");
+    cx.simulate_keystrokes("secondary-t");
     submit(">tglsdb", cx);
     assert!(!view.read_with(cx, |b, _| b.sidebar_open));
 }
@@ -245,7 +249,7 @@ fn favorites_share_the_entry_and_only_share_the_instance_with_the_same_profile(
     cx: &mut TestAppContext,
 ) {
     let (view, cx) = open_test_browser(vec![START_URL.into(), "about:blank".into()], cx);
-    cx.simulate_keystrokes("ctrl-shift-d");
+    cx.simulate_keystrokes("secondary-shift-d");
     view.update_in(cx, |b, window, cx| {
         let favorite = b.workspace.favorites[0].id;
         let first = b.workspace.active;
@@ -284,7 +288,7 @@ fn automatic_archive_ignores_visible_and_fixed_tabs_and_restores_as_a_new_sessio
         let mut add = |url: &str, tier: Tier| {
             let mut tab = b.fresh_tab(url.to_owned(), tier);
             tab.last_seen = now_ms().saturating_sub(13 * 3_600_000);
-            b.push_tab(tab, false, false, true, window, cx)
+            b.push_tab(tab, false, Opening::default(), true, window, cx)
         };
         add("https://example.test/old", Tier::Today);
         add("https://example.test/fixed", Tier::Pinned(None));
@@ -450,6 +454,7 @@ fn preview_is_transient_modal_and_keeps_its_original_page_session(cx: &mut TestA
             b.tabs[0].id,
             TabAction::Peek {
                 url: "about:blank".into(),
+                opening: Default::default(),
             },
             w,
             cx,
@@ -478,7 +483,7 @@ fn preview_is_transient_modal_and_keeps_its_original_page_session(cx: &mut TestA
         let keep = cx.debug_bounds("keep-peek").expect("keep button");
         cx.simulate_click(keep.center(), Modifiers::default());
     } else {
-        cx.simulate_keystrokes("ctrl-shift-enter");
+        cx.simulate_keystrokes("secondary-shift-enter");
     }
     view.read_with(cx, |b, _| {
         assert_eq!(b.current_indices(), [0, 1]);

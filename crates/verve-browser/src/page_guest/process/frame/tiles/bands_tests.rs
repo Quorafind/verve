@@ -4,7 +4,7 @@ use verve_webview::screenshot::render_with;
 
 fn assert_pixels(tiles: &Tiles, images: &ImageTable, expected: &[u8]) {
     let mut items = Vec::new();
-    tiles.append(&mut items);
+    tiles.append(&mut items, None);
     let list = DisplayList {
         items: items.into(),
         ..Default::default()

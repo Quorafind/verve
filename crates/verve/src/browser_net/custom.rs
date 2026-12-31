@@ -9,7 +9,7 @@ use boa_engine::builtins::promise::ResolvingFunctions;
 use boa_engine::object::builtins::JsPromise;
 use boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
 
-use super::{BrowserNet, Inbound, NetError, RequestHead, Responder, ResponseHead};
+use super::{BrowserNet, FailureStyle, Inbound, NetError, RequestHead, Responder, ResponseHead};
 use crate::fetch::{Fetched, FetchedBody, OutgoingBody};
 use crate::native::{closure, get, invoke, js_text};
 use crate::network::fetch::{plain_error, type_error_with_cause};
@@ -18,6 +18,8 @@ use crate::streams::{error_value, reject, resolve, source_close, source_enqueue,
 /// One request the host is answering.
 pub(crate) struct Custom {
     net: Rc<dyn BrowserNet>,
+    /// How the request rejects when it fails.
+    style: FailureStyle,
     /// Until the host has been asked.
     head: Option<RequestHead>,
     method: String,
@@ -38,7 +40,7 @@ pub(crate) struct Custom {
 /// Starts the host answering `head`; `body` is read whole first when it is a stream. The answer
 /// settles `resolvers`, unless `signal` aborts first, and is opaque when `opaque` says so.
 pub(crate) fn begin(
-    net: Rc<dyn BrowserNet>,
+    (net, style): (Rc<dyn BrowserNet>, FailureStyle),
     head: RequestHead,
     body: OutgoingBody,
     (signal, resolvers, opaque): (JsValue, ResolvingFunctions, bool),
@@ -47,6 +49,7 @@ pub(crate) fn begin(
     let id = head.id;
     let custom = Custom {
         net,
+        style,
         method: head.method.clone(),
         url: head.url.clone(),
         head: Some(head),
@@ -127,7 +130,9 @@ pub(crate) fn heard(id: u64, what: Inbound, cx: &mut Context) {
             fail(id, &error, cx);
             Ok(())
         }
-        Inbound::Request(_) | Inbound::Response(_) | Inbound::Broke { .. } => Ok(()),
+        Inbound::Request(_) | Inbound::Response(_) | Inbound::Broke { .. } | Inbound::Ws(_) => {
+            Ok(())
+        }
     };
     if let Err(error) = result {
         let reason = error_value(error, cx);
@@ -228,7 +233,7 @@ fn end(id: u64, cx: &mut Context) -> JsResult<()> {
             (None, Some(resolvers)) => {
                 let error = NetError::from_code(-324);
                 let cause = plain_error(cx, &error.name, Some(error.short_name()));
-                let reason = super::gate::failure(cx, custom.net.failure_style(), cause, &error);
+                let reason = super::gate::failure(cx, custom.style, cause, &error);
                 reject(&resolvers, reason, cx);
             }
             (None, None) => {}
@@ -245,7 +250,7 @@ fn fail(id: u64, error: &NetError, cx: &mut Context) {
     };
     let cause = plain_error(cx, &error.name, Some(error.short_name()));
     if let Some(resolvers) = custom.resolvers {
-        let reason = super::gate::failure(cx, custom.net.failure_style(), cause, error);
+        let reason = super::gate::failure(cx, custom.style, cause, error);
         reject(&resolvers, reason, cx);
     } else if let Some(stream) = custom.stream {
         let reason = type_error_with_cause(cx, "terminated", cause);

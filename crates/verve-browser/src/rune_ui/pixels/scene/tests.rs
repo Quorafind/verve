@@ -117,7 +117,7 @@ fn projected_scene_reuses_layers_only_for_matching_geometry_and_environment() {
             sink: None,
             glyphs: &Counter::default(),
             viewport: (2., 1., scale),
-            dark,
+            background: if dark { [0.1, 0.1, 0.1, 1.] } else { [1.; 4] },
             gpu,
         }));
         let scene = page.scene.as_ref().unwrap();

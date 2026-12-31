@@ -56,6 +56,32 @@ fn resizing_a_window_tells_the_page_and_lays_it_out_again() {
 }
 
 #[test]
+fn the_next_document_of_a_window_knows_its_size_focus_and_visibility() {
+    let main = "const { BrowserWindow } = require('electron');
+        globalThis.win = new BrowserWindow({ width: 500, height: 300, frame: false });
+        win.loadURL('data:text/html,<title>one</title>');";
+    let app = App::launch_script(main, &[]);
+    assert!(app.run_until(|app| app.window("one").is_some(), TIMEOUT));
+    let contents = app.window("one").expect("the window was made").contents;
+    let look = "[document.title, innerWidth, innerHeight, document.hasFocus(), document.visibilityState].join()";
+    let told = |want: &str| {
+        let want = format!("\"{want}\"");
+        let same = |app: &App| app.eval_renderer(contents, look) == want;
+        assert!(
+            app.run_until(same, TIMEOUT),
+            "{want}: {}",
+            app.eval_renderer(contents, look)
+        );
+    };
+    told("one,500,300,true,visible");
+    app.eval_main("win.loadURL('data:text/html,<title>two</title>'); 1");
+    told("two,500,300,true,visible");
+    app.eval_main("win.hide(); 1");
+    app.eval_main("win.loadURL('data:text/html,<title>three</title>'); 1");
+    told("three,500,300,false,hidden");
+}
+
+#[test]
 fn a_framed_window_shows_a_page_as_big_as_its_content() {
     // Electron 39.8.10 on Windows, a 600 x 400 window shows a 584 x 361 page, and with
     // `useContentSize` a 600 x 400 one (and is 616 x 465 outside there; Verve's frame is

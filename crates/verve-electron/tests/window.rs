@@ -16,6 +16,9 @@ mod input;
 mod inspector;
 #[path = "window/js_profile.rs"]
 mod js_profile;
+#[cfg(target_os = "macos")]
+#[path = "window/mac.rs"]
+mod mac;
 #[path = "window/menu.rs"]
 mod menu;
 #[path = "window/pseudo_hit.rs"]

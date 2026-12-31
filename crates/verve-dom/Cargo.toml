@@ -24,6 +24,7 @@ unicode-segmentation = "1.12"
 # `localStorage`, kept on disk when the embedder says where.
 serde_json = "1"
 serde = { version = "1", features = ["derive", "rc"], optional = true }
+serde_bytes = { version = "0.11", optional = true }
 # canvas 2D: paths, strokes, gradients, blending — rasterised on the CPU in the renderer
 # thread, so a script's `fillRect` lands in pixels before it returns.
 tiny-skia = { optional = true, version = "0.11", default-features = false, features = ["std", "simd"] }
@@ -65,7 +66,7 @@ node = ["verve/node", "web-platform"]
 canvas = ["dep:tiny-skia", "dep:fontdb", "dep:rustybuzz", "dep:skrifa"]
 # GPU-accelerated `<canvas>` contexts (`webgpu`, `webgl`, `webgl2`) and `navigator.gpu`.
 gpu = ["canvas", "dep:verve-gpu"]
-renderer-process = ["dep:serde"]
+renderer-process = ["dep:serde", "dep:serde_bytes"]
 
 # `verve-dom run`: `verve run`, with a document in the realm.
 [[bin]]

@@ -9,12 +9,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::runtime::{Builder, Handle, Runtime};
-use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::mpsc::{self, Sender, UnboundedSender};
 use tokio::task::AbortHandle;
 
 use crate::cache::{Cache, CacheConfig};
+use crate::connect::Dialer;
 use crate::guarded::Guarded;
 use crate::pool::{self, Handle as Pools};
+use crate::upgrade::{self, GuardedUpgrade, UpgradeRequest, UpgradeSink};
 use crate::{Request, Sink, request};
 
 /// Maps a host name to an address the system's resolver would not give, for the hosts the
@@ -73,12 +75,41 @@ pub struct NetService {
     /// Kept to be shut down in `drop`, without waiting for the threads.
     runtime: Option<Runtime>,
     handle: Handle,
+    dialer: Arc<Dialer>,
     pools: Pools,
     cache: Arc<Cache>,
     jobs: Arc<Jobs>,
+    upgrades: Arc<UpgradeJobs>,
 }
 
 type Jobs = Mutex<HashMap<u64, Job>>;
+type UpgradeJobs = Mutex<HashMap<u64, UpgradeJob>>;
+
+const UPGRADE_WRITE_QUEUE: usize = 64;
+
+struct UpgradeJob {
+    abort: AbortHandle,
+    writes: Option<Sender<Vec<u8>>>,
+    sink: GuardedUpgrade,
+}
+
+struct RegisteredUpgrade {
+    upgrades: Arc<UpgradeJobs>,
+    id: u64,
+    sink: GuardedUpgrade,
+}
+
+impl Drop for RegisteredUpgrade {
+    fn drop(&mut self) {
+        let mut upgrades = self.upgrades.lock().unwrap_or_else(PoisonError::into_inner);
+        if upgrades
+            .get(&self.id)
+            .is_some_and(|job| job.sink.is(&self.sink))
+        {
+            upgrades.remove(&self.id);
+        }
+    }
+}
 
 /// A request in flight, as `pull` and `cancel` reach it.
 struct Job {
@@ -133,13 +164,16 @@ impl NetService {
             .enable_all()
             .build()?;
         let handle = runtime.handle().clone();
-        let pools = pool::spawn(&handle, &config);
+        let dialer = Arc::new(Dialer::new(&config));
+        let pools = pool::spawn(&handle, &config, Arc::clone(&dialer));
         Ok(Self {
             runtime: Some(runtime),
             handle,
+            dialer,
             pools,
             cache: Arc::new(Cache::new(&config.cache, config.purge, fields)),
             jobs: Arc::default(),
+            upgrades: Arc::default(),
         })
     }
 
@@ -150,6 +184,12 @@ impl NetService {
         if let Ok(key) = pool::PoolKey::for_url(url, route, credentials) {
             self.pools.preconnect(key);
         }
+    }
+
+    /// Forgets every stored response, of all partitions, in memory and on disk. It waits for the
+    /// disk, so call it off the threads that must not. A response on its way is still stored.
+    pub fn clear_cache(&self) -> io::Result<()> {
+        self.cache.clear()
     }
 
     /// Sends `request` and answers `sink`. The first 512 KB of the body reach the sink as they are
@@ -218,6 +258,73 @@ impl NetService {
             // The sink goes first. The task stops only when it next yields, and may be running on
             // a worker now; it must not tell the sink what it finds, nor that its pulls are gone
             // (`job.pulls` is dropped below).
+            job.sink.withdraw();
+            job.abort.abort();
+        }
+    }
+
+    /// Opens a dedicated HTTP/1.1 `Upgrade` stream (such as a WebSocket) on the service runtime.
+    pub fn open_upgrade(&self, request: UpgradeRequest, sink: Box<dyn UpgradeSink>) {
+        let id = request.id;
+        let (tx, rx) = mpsc::channel(UPGRADE_WRITE_QUEUE);
+        let sink = GuardedUpgrade::new(sink);
+        let registered = RegisteredUpgrade {
+            upgrades: Arc::clone(&self.upgrades),
+            id,
+            sink: sink.clone(),
+        };
+        let dialer = Arc::clone(&self.dialer);
+        let task_sink = sink.clone();
+        let mut upgrades = self.upgrades.lock().unwrap_or_else(PoisonError::into_inner);
+        let task = self.handle.spawn(async move {
+            upgrade::run(dialer, request, task_sink, rx).await;
+            drop(registered);
+        });
+        upgrades.insert(
+            id,
+            UpgradeJob {
+                abort: task.abort_handle(),
+                writes: Some(tx),
+                sink,
+            },
+        );
+    }
+
+    /// Enqueues raw upgraded bytes to send on `id`. Returns `false` if `id` is closed or its
+    /// bounded outbound queue is saturated.
+    pub fn write_upgrade(&self, id: u64, bytes: Vec<u8>) -> bool {
+        let tx = self
+            .upgrades
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .and_then(|job| job.writes.clone());
+        let Some(tx) = tx else {
+            return false;
+        };
+        tx.try_send(bytes).is_ok()
+    }
+
+    /// Half-closes the outbound side of upgrade stream `id` after flushing already-queued frames.
+    pub fn close_upgrade(&self, id: u64) {
+        if let Some(job) = self
+            .upgrades
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&id)
+        {
+            job.writes = None;
+        }
+    }
+
+    /// Immediately aborts upgrade stream `id`, withdrawing its sink so no further callbacks start.
+    pub fn cancel_upgrade(&self, id: u64) {
+        let job = self
+            .upgrades
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        if let Some(job) = job {
             job.sink.withdraw();
             job.abort.abort();
         }

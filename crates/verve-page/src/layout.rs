@@ -74,7 +74,7 @@ fn lay_out(engine: &mut LayoutEngine, update: &verve_dom::Update) -> Layout {
 
 /// The layout of one page.
 pub struct PageLayout {
-    engine: Rc<RefCell<LayoutEngine>>,
+    pub(crate) engine: Rc<RefCell<LayoutEngine>>,
     /// The revision of the display list the shell was last given.
     published: u64,
     /// The field that had the focus when the page was last published.
@@ -185,6 +185,10 @@ impl PageLayout {
         let fields = Rc::clone(&engine);
         document.set_field_position_provider(Some(Box::new(move |field, x, y| {
             fields.borrow().field_offset_at(field, x, y)
+        })));
+        let lines = Rc::clone(&engine);
+        document.set_line_provider(Some(Box::new(move |within, from, step, x| {
+            lines.borrow().line_step(within, from, step, x)
         })));
         let lists = Rc::clone(&engine);
         document.set_list_row_provider(Some(Box::new(move |select| {
@@ -378,6 +382,26 @@ impl PageLayout {
     /// 空闲调度只需判断是否仍有滚动，避免为每次轮询分配节点列表。
     pub(crate) fn has_glides(&self) -> bool {
         self.glides.nodes().next().is_some()
+    }
+
+    /// 让一处匹配进入视野，立即到位。
+    pub(crate) fn reveal_match(
+        &mut self,
+        runtime: &mut Runtime,
+        document: &Document,
+        found: &verve_layout::TextMatch,
+    ) {
+        self.settle_glides();
+        let plan = self.engine.borrow().plan_reveal_match(found);
+        for (node, _, [left, top]) in plan {
+            self.glides.end(node);
+            let step = ScrollRequest::To {
+                node,
+                left: Some(left),
+                top: Some(top),
+            };
+            self.scroll(runtime, document, &step);
+        }
     }
 
     fn scroll(&self, runtime: &mut Runtime, document: &Document, request: &ScrollRequest) {

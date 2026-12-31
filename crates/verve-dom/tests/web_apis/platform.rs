@@ -17,13 +17,13 @@ fn review_navigation_and_forms_only_queue_http_urls() {
                 try { location.href = url; } catch (_) {}
                 const a = document.createElement('a'); a.href = url;
                 try { a.click(); } catch (_) {}
-                const f = document.createElement('form'); f.action = url;
+                const f = document.createElement('form'); f.action = url; document.body.append(f);
                 try { f.submit(); } catch (_) {}
                 try { f.requestSubmit(); } catch (_) {}
             }
         "#);
         assert!(page.document.take_requests().is_empty());
-        page.eval("location.href = '/next'; window.open('https://example.test/ok'); const f = document.createElement('form'); f.action = '/send'; f.submit()");
+        page.eval("location.href = '/next'; window.open('https://example.test/ok'); const f = document.createElement('form'); f.action = '/send'; f.submit(); document.body.append(f); f.submit()");
         let requests = page.document.take_requests();
         assert_eq!(requests.len(), 3);
         assert!(
@@ -32,9 +32,12 @@ fn review_navigation_and_forms_only_queue_http_urls() {
         assert!(
             matches!(&requests[1], verve_dom::Request::Open { url, name, features } if url == "https://example.test/ok" && name.is_empty() && features.is_empty())
         );
-        assert!(matches!(&requests[2], verve_dom::Request::Submit(_)));
-        page.eval("f.submit(); f.action = 'file:///C:/Windows/win.ini'");
-        assert!(page.document.take_requests().is_empty());
+        // A form in no document goes nowhere; the address is the form's as it is submitted.
+        let sent = |request: &verve_dom::Request| matches!(request, verve_dom::Request::Navigate { url, .. } if url == "https://example.test/send?");
+        assert!(sent(&requests[2]), "{:?}", requests[2]);
+        page.eval("f.submit(); f.action = 'file:///C:/Windows/win.ini'; f.submit()");
+        let requests = page.document.take_requests();
+        assert!(requests.len() == 1 && sent(&requests[0]), "{requests:?}");
     });
 }
 
@@ -431,5 +434,117 @@ fn a_frame_shows_the_blob_its_src_names_and_its_srcdoc() {
             page.eval("seen.sort().join('|')"),
             "from a blob|from srcdoc"
         );
+    });
+}
+
+#[test]
+fn alert_confirm_and_prompt_use_the_handler_and_respect_iframe_sandbox() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use verve_dom::{DialogAnswer, DialogKind, DialogRequest, Request};
+
+    on_page(|| {
+        // Without a handler they fall back to queuing Request::Alert and returning blocked values.
+        let mut plain = Page::new(Options {
+            url: "https://plain.test/".into(),
+            ..Options::default()
+        });
+        assert_eq!(
+            plain.eval("JSON.stringify([alert('a'), confirm('b'), prompt('c', 'd')])"),
+            "[null,false,null]"
+        );
+        assert_eq!(
+            plain.document.take_requests(),
+            vec![
+                Request::Alert("a".into()),
+                Request::Alert("b".into()),
+                Request::Alert("c".into()),
+            ]
+        );
+
+        let mut page = Page::new(Options {
+            url: "https://site.test/app".into(),
+            ..Options::default()
+        });
+        let seen = Rc::new(RefCell::new(Vec::<DialogRequest>::new()));
+        let log = seen.clone();
+        let doc = page.document.clone();
+        page.document.set_dialog_handler(move |req| {
+            // Re-entrancy check: reading DOM state while inside the handler must not panic.
+            let _ = doc.url();
+            let answer = match &req.kind {
+                DialogKind::Alert => DialogAnswer::Ok(None),
+                DialogKind::Confirm => {
+                    if req.message == "yes" {
+                        DialogAnswer::Ok(None)
+                    } else {
+                        DialogAnswer::Cancel
+                    }
+                }
+                DialogKind::Prompt { default } => {
+                    if req.message == "cancel" {
+                        DialogAnswer::Cancel
+                    } else {
+                        DialogAnswer::Ok(Some(format!("{default}!")))
+                    }
+                }
+            };
+            log.borrow_mut().push(req);
+            answer
+        });
+
+        assert_eq!(
+            page.eval(
+                r#"
+                alert();
+                alert(null);
+                JSON.stringify([
+                    confirm('yes'),
+                    confirm('no'),
+                    prompt('name', 'ada'),
+                    prompt('empty', undefined),
+                    prompt('cancel', 'x'),
+                ])
+                "#
+            ),
+            r#"[true,false,"ada!","!",null]"#
+        );
+
+        // Sandboxed iframe without allow-modals is ignored; with allow-modals it reaches the handler.
+        page.document.load_html(
+            &mut page.runtime,
+            "https://site.test/app",
+            r#"<!doctype html><body>
+            <iframe id="blocked" sandbox="allow-scripts"
+                srcdoc="<script>alert('nope'); confirm('yes'); prompt('name', 'b');</script>"></iframe>
+            <iframe id="allowed" sandbox="allow-scripts allow-modals"
+                srcdoc="<script>alert('from-sandbox');</script>"></iframe>
+            </body>"#,
+        );
+        for _ in 0..8 {
+            page.document.pump_loads(&mut page.runtime);
+            page.runtime.run_microtasks();
+        }
+
+        let requests = seen.borrow();
+        assert_eq!(requests.len(), 8);
+        assert_eq!(requests[0].origin, "https://site.test");
+        assert_eq!(requests[0].message, "");
+        assert_eq!(requests[1].message, "null");
+        assert_eq!(
+            requests[4].kind,
+            DialogKind::Prompt {
+                default: "ada".into()
+            }
+        );
+        assert_eq!(
+            requests[5].kind,
+            DialogKind::Prompt {
+                default: String::new()
+            }
+        );
+        assert_eq!(requests[7].origin, "null");
+        assert_eq!(requests[7].message, "from-sandbox");
+        assert!(page.document.take_requests().is_empty());
     });
 }

@@ -107,6 +107,9 @@ pub mod npm;
 pub mod origin;
 #[cfg(feature = "node")]
 mod os;
+/// What macOS says of the machine and of this process, for a host that reports it too.
+#[cfg(all(feature = "node", target_os = "macos"))]
+pub use os::mac as machine;
 mod package_json;
 #[cfg(feature = "node")]
 mod path;
@@ -187,7 +190,13 @@ pub use embed::{
 };
 pub use esm::{ImportBase, ModuleRules, is_parse_failure};
 pub use import_map::{ImportMap, is_relative, url_like};
-pub use navigator::{CHROME_VERSION, ELECTRON_VERSION, electron_user_agent};
+#[cfg(feature = "indexeddb")]
+pub use indexeddb::IdbBackend;
+pub use messaging::BroadcastRelay;
+pub use navigator::{
+    CHROME_VERSION, ELECTRON_VERSION, browser_identity_headers, default_languages,
+    electron_user_agent, set_default_languages,
+};
 pub use network::dns::{map_host, mapped_host};
 pub use network::focus::Focus;
 pub use network::{ListenPermission, NetworkDiagnostics, NetworkRule, ProxyEnv};
@@ -1117,6 +1126,39 @@ impl Runtime {
     #[cfg(feature = "indexeddb")]
     pub fn set_storage_dir(&mut self, dir: Option<PathBuf>) {
         indexeddb::set_dir(&self.context, dir);
+    }
+
+    /// Installs a host-managed, origin-partitioned IndexedDB backend (used by sandboxed browser
+    /// renderers to proxy IndexedDB over host IPC). Inherited by Dedicated Workers.
+    #[cfg(feature = "indexeddb")]
+    pub fn set_idb_backend(&mut self, backend: Option<std::sync::Arc<dyn indexeddb::IdbBackend>>) {
+        indexeddb::set_backend(&self.context, backend);
+    }
+
+    /// Installs a cross-process `BroadcastChannel` relay shared by this realm, its frames, and
+    /// any Dedicated Workers it spawns.
+    pub fn set_broadcast_relay(
+        &mut self,
+        relay: Option<std::sync::Arc<dyn messaging::BroadcastRelay>>,
+    ) {
+        shared(&self.context).broadcast.borrow().set_relay(relay);
+    }
+
+    /// Delivers a serialized [`clone::Cloned`] `BroadcastChannel` message received from another
+    /// OS renderer process into matching open channels in this isolate and its workers.
+    pub fn deliver_broadcast(
+        &self,
+        origin: origin::OriginValue,
+        name: &str,
+        payload: &[u8],
+    ) -> bool {
+        let Ok(data) = clone::Cloned::from_bytes(payload) else {
+            return false;
+        };
+        shared(&self.context)
+            .broadcast
+            .borrow()
+            .deliver_external(name, &origin, data)
     }
 
     /// One beat of the workers this realm started: their messages delivered both ways, their

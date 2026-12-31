@@ -1,11 +1,18 @@
 //! 文档和同一宿主启动的全部渲染器分层限额，宿主本身不加入 Job。
 //! JS 在安全点回收，Windows Job 另管文档进程及其后代的提交量。
 
-use std::{ffi::OsStr, sync::OnceLock};
+use std::{
+    ffi::OsStr,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
 #[cfg(feature = "renderer-process")]
 use std::{
     io,
+    path::PathBuf,
     process::{Child, Command},
 };
 
@@ -37,24 +44,20 @@ impl Monitor {
     }
 
     pub(crate) fn poll(&mut self) -> Pressure {
-        #[cfg(all(windows, feature = "renderer-process"))]
+        let now = std::time::Instant::now();
+        if self
+            .checked
+            .is_some_and(|t| now.duration_since(t).as_millis() < 500)
         {
-            let now = std::time::Instant::now();
-            if self
-                .checked
-                .is_some_and(|t| now.duration_since(t).as_millis() < 500)
-            {
-                return Pressure::Normal;
-            }
-            self.checked = Some(now);
-            if let Some((used, limit)) = job::usage() {
-                return self.update(used, limit, now);
-            }
+            return Pressure::Normal;
+        }
+        self.checked = Some(now);
+        if let Some((used, limit)) = process_memory_usage() {
+            return self.update(used, limit, now);
         }
         Pressure::Normal
     }
 
-    #[cfg(any(test, all(windows, feature = "renderer-process")))]
     pub(crate) fn update(
         &mut self,
         used: usize,
@@ -91,13 +94,121 @@ impl Monitor {
 #[cfg(all(windows, feature = "renderer-process"))]
 mod job;
 
+/// 查询当前进程（或 Windows 全局渲染池 Job）的实时内存占用与限额。
+fn process_memory_usage() -> Option<(usize, usize)> {
+    #[cfg(all(windows, feature = "renderer-process"))]
+    {
+        job::usage()
+    }
+    #[cfg(unix)]
+    {
+        let used = verve_sandbox::memory::current_memory_usage()?;
+        let limit = configured_limit().unwrap_or(DEFAULT);
+        Some((used, limit))
+    }
+    #[cfg(not(any(unix, all(windows, feature = "renderer-process"))))]
+    {
+        None
+    }
+}
+
 /// 从宿主启动文档进程，保留 stdin 管道用于后续页面协议。
 #[cfg(feature = "renderer-process")]
 pub fn spawn_renderer(command: &mut Command) -> io::Result<Child> {
+    verve_sandbox::scrub_command_env(command);
     #[cfg(windows)]
     return job::spawn(command);
     #[cfg(not(windows))]
     command.spawn()
+}
+
+/// 在子进程启动后启用统一的内核态 OS 沙箱（macOS Seatbelt / Linux seccomp-bpf / Windows Job UI + 低完整性令牌）。
+#[cfg(feature = "renderer-process")]
+pub fn harden_renderer_sandbox(
+    policy: &verve_sandbox::OsSandboxPolicy,
+) -> io::Result<verve_sandbox::OsSandboxReport> {
+    use verve_sandbox::OsSandbox;
+    verve_sandbox::PlatformOsSandbox::new(policy.clone())
+        .harden_current_process()
+        .map_err(io::Error::from)
+}
+
+/// Lock-free single-frame credit shared by browser and Electron renderer workers.
+///
+/// Only the presentation thread takes frames (`take`) and only the IPC reader thread returns
+/// credit (`consumed`), guaranteeing at most one frame in flight at a time so shared-memory
+/// tile buffers cannot be overwritten before the host finishes decoding.
+pub struct FrameCredit(AtomicU8);
+
+impl FrameCredit {
+    const READY: u8 = 0;
+    const BUSY: u8 = 1;
+    const DEFERRED: u8 = 2;
+
+    pub fn new() -> Self {
+        Self(AtomicU8::new(Self::READY))
+    }
+
+    pub fn take<T>(&self, visible: bool, take_view: impl FnOnce() -> Option<T>) -> Option<T> {
+        if !visible {
+            drop(take_view());
+            let _ = self.0.compare_exchange(
+                Self::DEFERRED,
+                Self::BUSY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return None;
+        }
+        let state = self.0.compare_exchange(
+            Self::BUSY,
+            Self::DEFERRED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if state != Err(Self::READY) {
+            return None;
+        }
+        let view = take_view()?;
+        self.0.store(Self::BUSY, Ordering::Release);
+        Some(view)
+    }
+
+    pub fn consumed(&self) -> bool {
+        self.0.swap(Self::READY, Ordering::AcqRel) == Self::DEFERRED
+    }
+}
+
+impl Default for FrameCredit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 使用默认 `PageRenderer` 策略收紧当前网页渲染子进程的内核态 OS 沙箱。
+#[cfg(feature = "renderer-process")]
+pub fn harden_page_renderer_sandbox(allow_outbound_network: bool) -> io::Result<()> {
+    let policy = verve_sandbox::OsSandboxPolicy::for_page_renderer(None, allow_outbound_network);
+    let _ = harden_renderer_sandbox(&policy)?;
+    Ok(())
+}
+
+/// 使用 `ElectronRenderer` 策略收紧沙箱化 Electron 渲染子进程的内核态 OS 沙箱，仅放行
+/// 应用只读资源与指定的缓存/用户数据目录，阻断其余宿主文件系统写入与高危系统调用。
+#[cfg(feature = "renderer-process")]
+pub fn harden_electron_renderer_sandbox(
+    read_only_paths: Vec<PathBuf>,
+    writable_paths: Vec<PathBuf>,
+    allow_outbound_network: bool,
+) -> io::Result<()> {
+    let mut policy = verve_sandbox::OsSandboxPolicy::for_electron_renderer(
+        "verve-electron-renderer",
+        allow_outbound_network,
+    );
+    policy.read_only_paths = read_only_paths;
+    policy.writable_paths = writable_paths;
+    let _ = harden_renderer_sandbox(&policy)?;
+    Ok(())
 }
 
 const SETTING: &str = "VERVE_RENDERER_MEMORY_MIB";
@@ -145,7 +256,16 @@ pub fn limit_renderer_process() -> io::Result<()> {
     #[cfg(windows)]
     job::wait_and_limit(bytes)?;
     #[cfg(not(windows))]
-    let _ = bytes;
+    {
+        #[cfg(unix)]
+        verve_sandbox::memory::prime_memory_monitor();
+        // 非 Windows 渲染子进程同样执行 rlimit（禁用核心转储、约束文件句柄上限）与
+        // Linux PR_SET_NO_NEW_PRIVS；更严格的 Seatbelt/seccomp 由具体角色在字体初始化后按策略收紧。
+        let mut policy =
+            verve_sandbox::OsSandboxPolicy::for_page_renderer(Some(bytes as u64), true);
+        policy.enforce_kernel_sandbox = false;
+        let _ = harden_renderer_sandbox(&policy)?;
+    }
     Ok(())
 }
 
@@ -198,6 +318,24 @@ mod tests {
             runtime.context().runtime_limits().heap_size_limit(),
             Some(MIB)
         );
+    }
+
+    #[test]
+    fn frame_credit_coalesces_views_and_respects_visibility() {
+        let credit = FrameCredit::new();
+        assert_eq!(credit.take(true, || Some(1)), Some(1));
+        assert!(!credit.consumed());
+        assert_eq!(credit.take(true, || None::<u64>), None);
+        assert_eq!(credit.take(true, || Some(2)), Some(2));
+        let mut slot = Some(3);
+        assert_eq!(credit.take(true, || slot.take()), None);
+        assert_eq!(slot, Some(3));
+        assert!(credit.consumed());
+        assert!(!credit.consumed());
+        assert_eq!(credit.take(true, || slot.take()), Some(3));
+        slot = Some(4);
+        assert_eq!(credit.take(false, || slot.take()), None);
+        assert!(slot.is_none());
     }
 
     #[cfg(all(windows, feature = "renderer-process"))]

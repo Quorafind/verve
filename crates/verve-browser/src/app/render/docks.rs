@@ -10,9 +10,9 @@ use super::{ActiveTabSnapshot, BrowserTheme, BrowserWindow, render_canvas_frame}
 use crate::app::resize::SidebarDrag;
 use crate::shell::brand::Logo;
 use crate::shell::components::{Component, Config, Dock, Edit, Resolved, TOP_ROW_HEIGHT};
-use crate::shell::layout::{FRAME_PAD, TitlebarStyle as Bar, truncate_title};
+use crate::shell::layout::{FRAME_PAD, TOP_FRAME_HEIGHT, TitlebarStyle as Bar, truncate_title};
 use crate::shell::sidebar::{GUTTER, Row};
-use crate::ui::chrome::render_sidebar_header;
+use crate::ui::chrome::{drag_region, render_sidebar_header, traffic_light_inset};
 use crate::ui::components::{LayoutHost, Tab, grip, panel, tab_bar};
 
 struct Desktop<'a> {
@@ -153,20 +153,22 @@ impl BrowserWindow {
             .when(dock == Dock::Right || !frame.floating, |d| {
                 d.on_drag_move(cx.listener(Self::drag_sidebar))
             });
-        #[cfg(target_os = "macos")]
-        if dock == Dock::Left {
+        let components: Vec<_> = frame.config.visible(dock).collect();
+        // 导航排在首位时与红绿灯同排，其他布局为这组按钮单独留出一行。
+        let spacer = dock == Dock::Left
+            && components.first() != Some(&Component::Navigation)
+            && traffic_light_inset(frame.window) > 0.;
+        if spacer {
             column = column.child(
-                div()
+                drag_region(div())
                     .w_full()
-                    .h(px(28.))
-                    .flex_shrink_0()
-                    .window_control_area(gpui::WindowControlArea::Drag),
+                    .h(px(TOP_FRAME_HEIGHT))
+                    .flex_shrink_0(),
             );
         }
-        let components: Vec<_> = frame.config.visible(dock).collect();
         // 相邻标签分组放进同一虚拟列表。即使两个分组中间插入工具，顺序也由用户决定。
         let mut rest = components.as_slice();
-        let mut index = usize::from(cfg!(target_os = "macos") && dock == Dock::Left);
+        let mut index = usize::from(spacer);
         while let Some(&item) = rest.first() {
             if list_component(item) {
                 let count = rest.iter().take_while(|&&c| list_component(c)).count();
@@ -268,6 +270,12 @@ impl BrowserWindow {
                         .child(buttons.row(&frame.config, 4))
                         .into_any_element();
                 }
+                let first = frame.config.visible(dock).next() == Some(Component::Navigation);
+                let inset = if dock == Dock::Left && first {
+                    traffic_light_inset(frame.window)
+                } else {
+                    0.
+                };
                 row.child(render_sidebar_header(
                     dock,
                     Box::new(move |this: &mut Self, window, cx| {
@@ -276,6 +284,7 @@ impl BrowserWindow {
                     buttons,
                     &frame.config,
                     logo,
+                    (width, inset),
                     theme,
                     cx,
                 ))

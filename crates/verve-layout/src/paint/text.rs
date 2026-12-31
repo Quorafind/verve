@@ -4,8 +4,6 @@
 //! Everything is placed from the block's content origin, in the space of the frames the block's
 //! content is in (which, for a block that scrolls, includes its own frame).
 
-use std::collections::HashMap;
-
 use verve_dom::css::{PseudoElement, color_with};
 use verve_dom::{NodeId, Rect, Snapshot};
 
@@ -14,6 +12,7 @@ use crate::controls::{self, ControlKind, ControlLook, shifted};
 use crate::display_list::{
     Border, BoxItem, ControlItem, DecorationKind, GlyphOrientation, PaintItem, Rgba,
 };
+use crate::find::Highlights;
 use crate::inline::{Fragment, LineAxes, LineBox, SpanBox, SpanPaint, TextFragment};
 use crate::measure::{Glyphs, TextMeasurer};
 use crate::paint_style::Outline;
@@ -37,14 +36,21 @@ pub(crate) struct Text<'a> {
     pub measurer: &'a dyn TextMeasurer,
     /// The document being painted, which the form controls are read from.
     pub snapshot: &'a verve_dom::Snapshot,
-    /// The selected parts of each block's lines, by box, from the block's content origin.
-    pub selection: &'a HashMap<usize, Vec<Rect>>,
+    /// 选区和页内查找覆盖的部分，按盒索引，相对块的内容原点。
+    pub selection: &'a Highlights,
     /// The collapsed caret of a focused `contenteditable` host, if one is visible.
     pub caret: Option<EditableCaret>,
 }
 
 /// What a selection is drawn in: Chromium's highlight blue, half see-through so the text shows.
 pub(crate) const SELECTION: Rgba = [0.2, 0.565, 1., 0.45];
+/// 页内查找的底色，依次为普通匹配和当前匹配。文字一律画成黑色，深色页面上也能看清。
+pub(crate) const FOUND: Rgba = [1., 0.918, 0.2, 1.];
+pub(crate) const FOUND_ACTIVE: Rgba = [1., 0.588, 0.196, 1.];
+const FOUND_TEXT: Rgba = [0., 0., 0., 1.];
+
+/// 一行里换了颜色的文字，起止位置沿行的方向。
+type Tint = (f32, f32, Rgba);
 
 impl Painter<'_> {
     /// The items for the inline content of box `index`, if it holds any.
@@ -78,7 +84,10 @@ impl Painter<'_> {
                 layout,
             )
         });
-        let selected = own.as_ref().or_else(|| self.text.selection.get(&index));
+        let selected = own
+            .as_ref()
+            .or_else(|| self.text.selection.selected.get(&index));
+        let found = self.text.selection.found.get(&index);
         let owner_paint = &tree.boxes[owner].props.paint;
         let text_clip_fills = if owner_paint.clip_text {
             let owner_rect = self.placed.paint_rect[owner];
@@ -127,12 +136,13 @@ impl Painter<'_> {
                     self.items.push(item);
                 }
             }
+            let on_line = |part: &Rect| {
+                part.y >= line.rect.y - 0.01 && part.y < line.rect.y + line.rect.height - 0.01
+            };
             let line_parts: Vec<Rect> = selected
                 .into_iter()
                 .flatten()
-                .filter(|part| {
-                    part.y >= line.rect.y - 0.01 && part.y < line.rect.y + line.rect.height - 0.01
-                })
+                .filter(|part| on_line(part))
                 .copied()
                 .collect();
             let owner_node = tree.boxes[owner].node;
@@ -156,17 +166,21 @@ impl Painter<'_> {
                     sel_bg.unwrap_or(SELECTION),
                 );
             }
+            let mut found_tints: Vec<Tint> = Vec::new();
+            for part in found.into_iter().flatten().filter(|p| on_line(&p.rect)) {
+                let color = if part.active { FOUND_ACTIVE } else { FOUND };
+                self.selection(
+                    whole_pixels(shifted(axes.on_page(part.rect), origin)),
+                    color,
+                );
+                let Rect { x, width, .. } = part.rect;
+                found_tints.push((x, x + width, FOUND_TEXT));
+            }
             for fragment in &line.fragments {
                 if let Fragment::Text(text) = fragment {
-                    self.glyphs_in_line(
-                        text,
-                        origin,
-                        &axes,
-                        glyph_orientation(axes.mode, text.sideways),
-                        line,
-                        &line_parts,
-                        owner_node,
-                    );
+                    let tints = self.tints(text, &line_parts, &found_tints, owner_node);
+                    let orientation = glyph_orientation(axes.mode, text.sideways);
+                    self.glyphs_in_line(text, origin, &axes, orientation, line, &tints);
                 }
             }
             for span in &line.spans {
@@ -327,9 +341,50 @@ impl Painter<'_> {
         ))));
     }
 
-    /// Paints `text`, applying authored `::selection { color }` over any part of the fragment
-    /// covered by `line_parts`.
-    #[allow(clippy::too_many_arguments)]
+    /// `text` 中需要换色的部分，从左到右且互不重叠。查找结果盖在选区之上。
+    fn tints(
+        &self,
+        text: &TextFragment,
+        selected: &[Rect],
+        found: &[Tint],
+        owner_node: NodeId,
+    ) -> Vec<Tint> {
+        if (selected.is_empty() && found.is_empty())
+            || text.bullet().is_some()
+            || text.glyphs.is_empty()
+        {
+            return Vec::new();
+        }
+        let (left, right) = (text.x, text.x + text.width);
+        let within = |(from, to, color): Tint| {
+            let (from, to) = (from.max(left), to.min(right));
+            (to > from + 0.01).then_some((from, to, color))
+        };
+        let mut tints: Vec<Tint> = found.iter().copied().filter_map(within).collect();
+        tints.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if selected.is_empty() {
+            return tints;
+        }
+        let host = selection_host(self.text.snapshot, text.node, owner_node);
+        let (_, authored) = selection_colors(self.text.snapshot, host);
+        let Some(color) = authored.filter(|&c| c != text.paint.color) else {
+            return tints;
+        };
+        let covered = tints.clone();
+        for part in selected {
+            let mut from = part.x;
+            let end = part.x + part.width;
+            for (start, stop, _) in &covered {
+                tints.extend(within((from, end.min(*start), color)));
+                from = from.max(*stop);
+            }
+            tints.extend(within((from, end, color)));
+        }
+        tints.sort_by(|a, b| a.0.total_cmp(&b.0));
+        tints
+    }
+
+    /// Paints `text`, with the parts of it in `tints` in their own colours.
     fn glyphs_in_line(
         &mut self,
         text: &TextFragment,
@@ -337,75 +392,45 @@ impl Painter<'_> {
         axes: &LineAxes,
         orientation: GlyphOrientation,
         line: &LineBox,
-        line_parts: &[Rect],
-        owner_node: NodeId,
+        tints: &[Tint],
     ) {
-        if line_parts.is_empty() || text.bullet().is_some() || text.glyphs.is_empty() {
-            self.glyphs(text, origin, axes, orientation, text.paint.color);
-            return;
-        }
-        let frag_left = text.x;
-        let frag_right = text.x + text.width;
-        let mut ranges: Vec<(f32, f32)> = line_parts
-            .iter()
-            .filter_map(|p| {
-                let l = p.x.max(frag_left);
-                let r = (p.x + p.width).min(frag_right);
-                (r > l + 0.01).then_some((l, r))
-            })
-            .collect();
-        if ranges.is_empty() {
-            self.glyphs(text, origin, axes, orientation, text.paint.color);
-            return;
-        }
-        let host = selection_host(self.text.snapshot, text.node, owner_node);
-        let (_, sel_fg) = selection_colors(self.text.snapshot, host);
-        let Some(sel_color) = sel_fg.filter(|&c| c != text.paint.color) else {
-            self.glyphs(text, origin, axes, orientation, text.paint.color);
-            return;
-        };
-        ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let full_cover =
-            ranges.len() == 1 && ranges[0].0 <= frag_left + 0.5 && ranges[0].1 >= frag_right - 0.5;
-        if full_cover {
-            self.glyphs(text, origin, axes, orientation, sel_color);
-            return;
+        let left = text.x;
+        let right = text.x + text.width;
+        match tints {
+            [] => {
+                self.glyphs(text, origin, axes, orientation, text.paint.color);
+                return;
+            }
+            [(from, to, color)] if *from <= left + 0.5 && *to >= right - 0.5 => {
+                self.glyphs(text, origin, axes, orientation, *color);
+                return;
+            }
+            _ => {}
         }
         // Partial selection: clip each unselected/selected inline span so colors never bleed.
         let clip_local_y = line.rect.y - text.size;
         let clip_local_h = line.rect.height + 2. * text.size;
-        let clip_rect = |a: f32, b: f32| {
-            shifted(
-                axes.on_page(Rect::new(a, clip_local_y, b - a, clip_local_h)),
-                origin,
-            )
-        };
-        let mut cursor = frag_left;
-        for (l, r) in ranges {
-            if l > cursor + 0.01 {
-                self.items.push(PaintItem::PushClip {
-                    bounds: clip_rect(cursor, l),
-                    radii: [0.; 4],
-                });
-                self.glyphs(text, origin, axes, orientation, text.paint.color);
-                self.items.push(PaintItem::PopClip);
+        let mut span = |a: f32, b: f32, color: Rgba| {
+            if b <= a + 0.01 {
+                return;
             }
             self.items.push(PaintItem::PushClip {
-                bounds: clip_rect(l, r),
+                bounds: shifted(
+                    axes.on_page(Rect::new(a, clip_local_y, b - a, clip_local_h)),
+                    origin,
+                ),
                 radii: [0.; 4],
             });
-            self.glyphs(text, origin, axes, orientation, sel_color);
+            self.glyphs(text, origin, axes, orientation, color);
             self.items.push(PaintItem::PopClip);
-            cursor = cursor.max(r);
+        };
+        let mut cursor = left;
+        for (from, to, color) in tints {
+            span(cursor, *from, text.paint.color);
+            span(*from, *to, *color);
+            cursor = cursor.max(*to);
         }
-        if frag_right > cursor + 0.01 {
-            self.items.push(PaintItem::PushClip {
-                bounds: clip_rect(cursor, frag_right),
-                radii: [0.; 4],
-            });
-            self.glyphs(text, origin, axes, orientation, text.paint.color);
-            self.items.push(PaintItem::PopClip);
-        }
+        span(cursor, right, text.paint.color);
     }
 
     /// One piece of text: its shadow, its glyphs, then the lines drawn through it.
@@ -679,6 +704,17 @@ fn span_outline(
         },
         Vec::new(),
     )))
+}
+
+/// 四边对齐到整像素。跨元素的一处匹配由几块相接的底色组成，边缘抗锯齿会在中间留下细缝。
+fn whole_pixels(rect: Rect) -> Rect {
+    let (left, top) = (rect.x.round(), rect.y.round());
+    Rect {
+        x: left,
+        y: top,
+        width: (rect.x + rect.width).round() - left,
+        height: (rect.y + rect.height).round() - top,
+    }
 }
 
 /// The element that owns `::selection` for a text fragment (`text_node` may be a text node whose

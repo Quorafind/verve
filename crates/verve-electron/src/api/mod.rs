@@ -33,7 +33,6 @@ pub(crate) mod menu_roles;
 pub(crate) mod menu_state;
 pub(crate) mod menu_window;
 pub(crate) mod message_port_main;
-pub(crate) mod mime;
 pub(crate) mod native_image;
 pub(crate) mod native_theme;
 pub(crate) mod navigation;
@@ -72,6 +71,8 @@ pub(crate) mod window_methods;
 pub(crate) mod window_open;
 pub(crate) mod window_options;
 pub(crate) mod windows;
+
+pub(crate) use verve_browser_components::mime;
 
 use std::rc::Rc;
 use std::sync::Arc;

@@ -228,6 +228,16 @@ impl Document {
         bind::range::selection_bounds(runtime.context())
     }
 
+    /// 选中两个位置之间的内容，页面会收到与拖选相同的 `selectionchange`。
+    pub fn select_between(
+        &self,
+        runtime: &mut verve::Runtime,
+        anchor: crate::Boundary,
+        focus: crate::Boundary,
+    ) {
+        bind::node::with_dom(runtime.context(), |dom| dom.select_between(anchor, focus));
+    }
+
     /// How many ranges the document holds: the selection's, and one for each `Range` object not
     /// yet collected.
     pub fn live_ranges(&self) -> usize {
@@ -347,6 +357,169 @@ impl Document {
             });
         }
         runtime.run_microtasks();
+    }
+
+    /// Dispatches a trusted `StorageEvent` (`storage`) on `window` for every connected document
+    /// (main document and connected same-origin iframes) whose origin matches `origin`.
+    pub fn dispatch_storage_event(
+        &self,
+        runtime: &mut verve::Runtime,
+        origin: &verve::origin::OriginValue,
+        delta: &crate::StorageDelta,
+        url: &str,
+    ) {
+        if origin.is_opaque() {
+            return;
+        }
+        let context = runtime.context();
+        let documents = {
+            let state = self.state.borrow();
+            let mut documents = vec![(verve::MAIN_WORLD, state.dom.document)];
+            documents.extend(verve::live_worlds(context).into_iter().filter_map(|world| {
+                let document = state.load.frames.document_of_world(world)?;
+                let iframe = state.dom.iframe_host(document)?;
+                state
+                    .dom
+                    .is_connected_iframe(iframe)
+                    .then_some((world, document))
+            }));
+            documents
+        };
+        for (world, document) in documents {
+            let matches_origin = {
+                let mut state = self.state.borrow_mut();
+                let alive = world == verve::MAIN_WORLD
+                    || (state.load.frames.document_of_world(world) == Some(document)
+                        && state
+                            .dom
+                            .iframe_host(document)
+                            .is_some_and(|iframe| state.dom.is_connected_iframe(iframe)));
+                alive && state.document_origin_value(document).is_same_origin(origin)
+            };
+            if !matches_origin {
+                continue;
+            }
+            let Some(realm) = verve::world_realm(context, world) else {
+                continue;
+            };
+            verve::in_realm(context, &realm, |cx| {
+                let global = cx.global_object();
+                let storage_area = global
+                    .get(boa_engine::js_string!("localStorage"), cx)
+                    .unwrap_or_else(|_| JsValue::null());
+                let key = delta
+                    .key
+                    .as_deref()
+                    .map_or_else(JsValue::null, verve::native::js_text);
+                let old_value = delta
+                    .old_value
+                    .as_deref()
+                    .map_or_else(JsValue::null, verve::native::js_text);
+                let new_value = delta
+                    .new_value
+                    .as_deref()
+                    .map_or_else(JsValue::null, verve::native::js_text);
+                let init = [
+                    ("key", key),
+                    ("oldValue", old_value),
+                    ("newValue", new_value),
+                    ("url", verve::native::js_text(url)),
+                    ("storageArea", storage_area),
+                ];
+                let target: JsValue = global.into();
+                if let Err(error) =
+                    bind::events::fire_event(cx, &target, "StorageEvent", "storage", &init, true)
+                {
+                    verve::report(cx, &error);
+                }
+            });
+        }
+        runtime.run_microtasks();
+    }
+
+    /// Installs or clears the cross-process `window.open` / `window.opener` bridge.
+    pub fn set_window_bridge(&self, bridge: Option<std::sync::Arc<dyn crate::RemoteWindowBridge>>) {
+        bind::remote_window::set_window_bridge(&self.state, bridge);
+    }
+
+    /// Binds `window.opener` on the top-level document to a remote window handle (or clears it).
+    pub fn set_opener_window(&self, runtime: &mut verve::Runtime, opener_id: Option<u64>) {
+        bind::remote_window::set_opener(runtime.context(), opener_id);
+        runtime.run_microtasks();
+    }
+
+    /// Delivers a host-forwarded cross-process `postMessage` to the top-level window.
+    pub fn dispatch_remote_window_message(
+        &self,
+        runtime: &mut verve::Runtime,
+        source_id: u64,
+        source_origin: &verve::origin::OriginValue,
+        target_origin: Option<&str>,
+        payload: &[u8],
+    ) {
+        bind::remote_window::dispatch_remote_message(
+            runtime.context(),
+            source_id,
+            source_origin,
+            target_origin,
+            payload,
+        );
+        runtime.run_microtasks();
+    }
+
+    /// Marks remote window `id` as closed so `proxy.closed` immediately returns `true`.
+    pub fn mark_remote_window_closed(&self, id: u64) {
+        self.state.borrow_mut().closed_remote_windows.insert(id);
+    }
+
+    /// Installs or clears the out-of-process cross-origin `<iframe>` (OOPIF) host bridge.
+    pub fn set_remote_frame_bridge(
+        &self,
+        bridge: Option<std::sync::Arc<dyn crate::RemoteFrameBridge>>,
+    ) {
+        self.state.borrow_mut().frame_bridge = bridge;
+    }
+
+    /// Delivers a host-forwarded cross-process frame `postMessage` to this document's window,
+    /// binding `event.source` to the matching `WindowProxy`.
+    pub fn dispatch_remote_frame_message(
+        &self,
+        runtime: &mut verve::Runtime,
+        source: crate::RemoteFrameSource,
+        source_origin: &verve::origin::OriginValue,
+        target_origin: Option<&str>,
+        payload: &[u8],
+    ) {
+        bind::remote_window::dispatch_remote_frame_message(
+            runtime.context(),
+            source,
+            source_origin,
+            target_origin,
+            payload,
+        );
+        runtime.run_microtasks();
+    }
+
+    /// Fires the `load` event on a connected remote `<iframe>` element after the host reports that
+    /// the OOPIF document finished loading.
+    pub fn notify_remote_frame_loaded(
+        &self,
+        runtime: &mut verve::Runtime,
+        owner_node: crate::NodeId,
+    ) {
+        let live = {
+            let state = self.state.borrow();
+            state.dom.is_connected_iframe(owner_node) && state.dom.is_remote_iframe(owner_node)
+        };
+        if live {
+            crate::load::frames::fire_load(runtime.context(), owner_node);
+            runtime.run_microtasks();
+        }
+    }
+
+    /// Marks remote ancestor/sibling frame `token` as closed so `proxy.closed` returns `true`.
+    pub fn mark_remote_frame_closed(&self, token: crate::FrameToken) {
+        self.state.borrow_mut().closed_remote_frames.insert(token);
     }
 
     /// The window is about to close: `beforeunload` is dispatched at it. Answers whether the page

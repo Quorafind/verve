@@ -62,6 +62,26 @@ fn a_press_asks_for_files_and_a_script_click_asks_only_inside_a_persons_activati
 }
 
 #[test]
+fn show_picker_opens_the_dialog_inside_an_activation_and_says_why_not_otherwise() {
+    let mut page = page();
+    let show = |page: &mut Page, before: &str| {
+        let script = format!(
+            "(() => {{ const f = document.getElementById('f'); {before};
+               try {{ f.showPicker(); return 'shown' }} catch (e) {{ return e.name }} }})()"
+        );
+        page.eval(&script).trim_matches('\'').to_owned()
+    };
+    assert_eq!(show(&mut page, ""), "NotAllowedError");
+    assert_eq!(show(&mut page, "f.disabled = true"), "InvalidStateError");
+    assert!(asked(&page).is_empty());
+    let m = node(&mut page, "m");
+    page.document.press(&mut page.runtime, m);
+    asked(&page);
+    assert_eq!(show(&mut page, "f.disabled = false"), "shown");
+    assert!(matches!(asked(&page)[..], [Request::ChooseFiles(_)]));
+}
+
+#[test]
 fn enter_and_space_ask_after_the_click_as_a_press_does() {
     let mut page = page();
     page.eval("document.getElementById('f').focus()");

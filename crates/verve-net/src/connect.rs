@@ -31,6 +31,8 @@ pub(crate) struct Dialer {
     connect_timeout: Duration,
     /// Built on the first TLS connection, off the workers: the system's roots take a while.
     tls: OnceCell<Arc<ClientConfig>>,
+    /// HTTP/1.1-only TLS config for `Upgrade` handshakes (WebSockets).
+    tls_http1: OnceCell<Arc<ClientConfig>>,
 }
 
 impl Dialer {
@@ -40,7 +42,12 @@ impl Dialer {
             extra_roots: config.extra_roots.clone(),
             connect_timeout: config.connect_timeout,
             tls: OnceCell::new(),
+            tls_http1: OnceCell::new(),
         }
+    }
+
+    pub(crate) fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
     }
 
     /// Starts loading Mozilla + OS root certificates off the worker threads so the first HTTPS
@@ -66,15 +73,61 @@ impl Dialer {
             .unwrap_or_else(|_| Err(Failure::timed_out(&format!("{}:{}", key.host, key.port))))
     }
 
+    /// Opens a dedicated HTTP/1.1 connection for an `Upgrade` handshake (such as WebSockets).
+    /// Always tunnels through an HTTP proxy with `CONNECT` (for both `ws:` and `wss:`) and uses
+    /// HTTP/1.1-only ALPN when `secure` is true.
+    pub(crate) async fn open_upgrade(
+        &self,
+        host: &str,
+        port: u16,
+        secure: bool,
+        route: &Route,
+    ) -> Result<Stream, Failure> {
+        let tcp = match route {
+            Route::Direct => self.tcp(host, port).await?,
+            Route::Proxy {
+                host: proxy_host,
+                port: proxy_port,
+                ..
+            } => self.tcp(proxy_host, *proxy_port).await?,
+        };
+        timeout(
+            self.connect_timeout,
+            self.secure_upgrade(tcp, host, port, secure, route),
+        )
+        .await
+        .unwrap_or_else(|_| Err(Failure::timed_out(&format!("{host}:{port}"))))
+    }
+
+    async fn secure_upgrade(
+        &self,
+        mut tcp: TcpStream,
+        host: &str,
+        port: u16,
+        secure: bool,
+        route: &Route,
+    ) -> Result<Stream, Failure> {
+        if let Route::Proxy { authorization, .. } = route {
+            tunnel_target(&mut tcp, host, port, authorization.as_deref()).await?;
+        }
+        if secure {
+            let config = self.tls_http1_config().await?;
+            handshake_with(config, tcp, host).await
+        } else {
+            Ok(Stream::Plain(tcp))
+        }
+    }
+
     /// The tunnel and the TLS of a connection, as its route and scheme want them.
     async fn secure(&self, mut tcp: TcpStream, key: &PoolKey) -> Result<Stream, Failure> {
         if let Route::Proxy { authorization, .. } = &key.route
             && key.secure
         {
-            tunnel(&mut tcp, key, authorization.as_deref()).await?;
+            tunnel_target(&mut tcp, &key.host, key.port, authorization.as_deref()).await?;
         }
         if key.secure {
-            self.handshake(tcp, &key.host).await
+            let config = self.tls_config().await?;
+            handshake_with(config, tcp, &key.host).await
         } else {
             Ok(Stream::Plain(tcp))
         }
@@ -113,17 +166,6 @@ impl Dialer {
         Ok(found.collect())
     }
 
-    async fn handshake(&self, tcp: TcpStream, host: &str) -> Result<Stream, Failure> {
-        let config = self.tls_config().await?;
-        let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())
-            .map_err(|_| Failure::new("ERR_INVALID_URL", format!("Invalid host: {host}")))?;
-        let stream = TlsConnector::from(Arc::clone(config))
-            .connect(name, tcp)
-            .await
-            .map_err(|error| Failure::tls(&error))?;
-        Ok(Stream::Tls(Box::new(stream)))
-    }
-
     async fn tls_config(&self) -> Result<&Arc<ClientConfig>, Failure> {
         self.tls
             .get_or_try_init(|| async {
@@ -135,15 +177,42 @@ impl Dialer {
             })
             .await
     }
+
+    async fn tls_http1_config(&self) -> Result<&Arc<ClientConfig>, Failure> {
+        self.tls_http1
+            .get_or_try_init(|| async {
+                let roots = self.extra_roots.clone();
+                let built = spawn_blocking(move || tls::client_config_http1(&roots))
+                    .await
+                    .map_err(|error| Failure::new("ERR_TLS_CERT_INVALID", error.to_string()))?;
+                built.map_err(|error| Failure::new("ERR_TLS_CERT_INVALID", error.to_string()))
+            })
+            .await
+    }
 }
 
-/// Asks the proxy on `tcp` for a tunnel to the origin of `key`, and reads its answer's head.
-async fn tunnel(
+async fn handshake_with(
+    config: &Arc<ClientConfig>,
+    tcp: TcpStream,
+    host: &str,
+) -> Result<Stream, Failure> {
+    let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())
+        .map_err(|_| Failure::new("ERR_INVALID_URL", format!("Invalid host: {host}")))?;
+    let stream = TlsConnector::from(Arc::clone(config))
+        .connect(name, tcp)
+        .await
+        .map_err(|error| Failure::tls(&error))?;
+    Ok(Stream::Tls(Box::new(stream)))
+}
+
+/// Asks the proxy on `tcp` for a `CONNECT` tunnel to `host:port`, and reads its answer's head.
+async fn tunnel_target(
     tcp: &mut TcpStream,
-    key: &PoolKey,
+    host: &str,
+    port: u16,
     authorization: Option<&str>,
 ) -> Result<(), Failure> {
-    let target = format!("{}:{}", key.host, key.port);
+    let target = format!("{host}:{port}");
     let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some(authorization) = authorization {
         request.push_str("Proxy-Authorization: ");

@@ -16,9 +16,11 @@ use crate::bind::events::{fire_at, fire_with};
 use crate::bind::node::{read_dom, with_dom, wrap};
 use crate::bind::range::static_range;
 use crate::dom::{Direction, Dom, Edit, NodeId, RangeData};
-use crate::layout_provider::Boundary;
+use crate::key_input::deletion_type;
+use crate::layout_provider::{Boundary, line_step};
 use crate::selection::Granularity;
-use crate::{Document, Key};
+use crate::text_keys::{Motion, TextKey};
+use crate::{Document, Key, LineStep};
 
 /// One change of a host, to undo: the mutations it made and the selection around it.
 pub(crate) struct Step {
@@ -72,6 +74,8 @@ pub struct EditState {
     /// The box last worked out for the input method's candidate window, and what it was for:
     /// the target, the selection's revision and the layout's key.
     pub(crate) caret: Option<CaretBox>,
+    /// 上下移动后停下的位置和横坐标，连续移动时保持在同一列。
+    pub(crate) column: Option<(Boundary, f32)>,
     /// Text fields whose selection moved and have yet to be told so (`selectionchange`).
     pub(crate) field_changes: Vec<NodeId>,
 }
@@ -472,11 +476,12 @@ fn insert_line_break(cx: &mut Context, host: NodeId, user: bool) -> JsResult<boo
 fn delete(
     cx: &mut Context,
     host: NodeId,
+    motion: Motion,
     forward: bool,
-    unit: Granularity,
     user: bool,
 ) -> JsResult<bool> {
     ensure_selection(cx, host);
+    let unit = unit_of(motion);
     let Some(range) = replaced(cx) else {
         return Ok(false);
     };
@@ -502,12 +507,7 @@ fn delete(
     if range.start == range.end {
         return Ok(false);
     }
-    let input_type = match (forward, unit == Granularity::Word) {
-        (false, false) => "deleteContentBackward",
-        (false, true) => "deleteWordBackward",
-        (true, false) => "deleteContentForward",
-        (true, true) => "deleteWordForward",
-    };
+    let input_type = deletion_type(motion, forward);
     let plain = read_dom(cx, |dom| dom.is_plaintext_only(host));
     let targets = if plain { Vec::new() } else { vec![range] };
     perform_planned(
@@ -694,8 +694,8 @@ pub(crate) fn exec_command(
         "inserttext" => insert_text(cx, host, value, user),
         "insertparagraph" => insert_paragraph(cx, host, user),
         "insertlinebreak" => insert_line_break(cx, host, user),
-        "delete" => delete(cx, host, false, Granularity::Character, user),
-        "forwarddelete" => delete(cx, host, true, Granularity::Character, user),
+        "delete" => delete(cx, host, Motion::Character, false, user),
+        "forwarddelete" => delete(cx, host, Motion::Character, true, user),
         "undo" => travel(cx, host, false, user),
         "redo" => travel(cx, host, true, user),
         "createlink" => format(
@@ -1160,50 +1160,80 @@ fn typed_key(cx: &mut Context, host: NodeId, key: &Key, printable: bool) -> JsRe
     Ok(true)
 }
 
-/// A caret key: the selection moves, or grows when Shift is held.
-fn move_caret(cx: &mut Context, host: NodeId, key: &Key, word: Granularity) {
+/// 光标键在可编辑区域内移动或扩展选区。排版能回答时按视觉行移动。
+fn move_caret(cx: &mut Context, host: NodeId, motion: Motion, forward: bool, extend: bool) {
     ensure_selection(cx, host);
-    let chord = key.modifiers.ctrl || key.modifiers.meta;
-    let (unit, forward) = match key.key.as_str() {
-        "ArrowLeft" => (word, false),
-        "ArrowRight" => (word, true),
-        "Home" if chord => (Granularity::Document, false),
-        "End" if chord => (Granularity::Document, true),
-        "Home" => (Granularity::LineBoundary, false),
-        "End" => (Granularity::LineBoundary, true),
-        "ArrowUp" => (Granularity::Paragraph, false),
-        _ => (Granularity::Paragraph, true),
+    let step = match (motion, forward) {
+        (Motion::Line, false) => Some(LineStep::Start),
+        (Motion::Line, true) => Some(LineStep::End),
+        (Motion::Row, false) => Some(LineStep::Up),
+        (Motion::Row, true) => Some(LineStep::Down),
+        _ => None,
     };
-    let extend = key.modifiers.shift;
-    with_dom(cx, |dom| dom.modify_selection(extend, forward, unit));
+    let from = read_dom(cx, |dom| {
+        if extend {
+            return dom.selection_focus();
+        }
+        let (range, _) = dom.selection()?;
+        Some(if forward { range.end } else { range.start })
+    });
+    let state = crate::state::shared(cx);
+    if motion != Motion::Row {
+        state.borrow_mut().editing.column = None;
+    }
+    let to = step
+        .zip(from)
+        .and_then(|(step, from)| line_step(&state, host, from, step));
+    with_dom(cx, |dom| match to {
+        Some(Some(to)) => {
+            let anchor = dom.selection_anchor().filter(|_| extend);
+            dom.select_between(anchor.unwrap_or(to), to);
+        }
+        // 已经是第一行或最后一行。
+        Some(None) if cfg!(windows) => {}
+        Some(None) => dom.modify_selection(extend, forward, Granularity::Document),
+        None => dom.modify_selection(extend, forward, unit_of(motion)),
+    });
+}
+
+fn unit_of(motion: Motion) -> Granularity {
+    match motion {
+        Motion::Character => Granularity::Character,
+        Motion::Word => Granularity::Word,
+        Motion::Line => Granularity::LineBoundary,
+        Motion::Paragraph | Motion::Row => Granularity::Paragraph,
+        Motion::Text => Granularity::Document,
+    }
 }
 
 /// What a key does in `host`; whether it was one editing handles.
 fn key_action(cx: &mut Context, host: NodeId, key: &Key) -> JsResult<bool> {
     let chord = key.modifiers.ctrl || key.modifiers.meta;
-    let word = if key.modifiers.ctrl || key.modifiers.alt {
-        Granularity::Word
-    } else {
-        Granularity::Character
-    };
     let printable = key.key.chars().count() == 1 && !chord && !key.modifiers.alt;
     if printable || key.key == "Enter" {
         return typed_key(cx, host, key, printable);
     }
-    let lower = key.key.to_ascii_lowercase();
-    match key.key.as_str() {
-        "Backspace" => delete(cx, host, false, word, true).map(|_| true),
-        "Delete" => delete(cx, host, true, word, true).map(|_| true),
-        "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End" => {
-            move_caret(cx, host, key, word);
-            Ok(true)
+    match TextKey::of(&key.key, key.modifiers) {
+        Some(TextKey::Delete { motion, forward }) => {
+            return delete(cx, host, motion, forward, true).map(|_| true);
         }
-        _ if chord && lower == "a" => select_all(cx, host),
-        _ if chord && lower == "z" => travel(cx, host, key.modifiers.shift, true),
-        _ if chord && lower == "y" => travel(cx, host, true, true),
-        _ if chord && lower == "b" => exec_command(cx, "bold", "", true),
-        _ if chord && lower == "i" => exec_command(cx, "italic", "", true),
-        _ if chord && lower == "u" => exec_command(cx, "underline", "", true),
+        Some(TextKey::Move {
+            motion,
+            forward,
+            extend,
+        }) => {
+            move_caret(cx, host, motion, forward, extend);
+            return Ok(true);
+        }
+        Some(TextKey::SelectAll) => return select_all(cx, host),
+        None => {}
+    }
+    match key.key.to_ascii_lowercase().as_str() {
+        "z" if chord => travel(cx, host, key.modifiers.shift, true),
+        "y" if chord => travel(cx, host, true, true),
+        "b" if chord => exec_command(cx, "bold", "", true),
+        "i" if chord => exec_command(cx, "italic", "", true),
+        "u" if chord => exec_command(cx, "underline", "", true),
         _ => Ok(false),
     }
 }
@@ -1262,7 +1292,12 @@ impl Document {
                 .is_some_and(|node| node.draft().is_some())
         {
             let done = self.is_text_field(field)
-                && self.delete_in(runtime, field, name.eq_ignore_ascii_case("delete"), false);
+                && self.delete_in(
+                    runtime,
+                    field,
+                    Motion::Character,
+                    name.eq_ignore_ascii_case("forwardDelete"),
+                );
             runtime.run_microtasks();
             return done;
         }

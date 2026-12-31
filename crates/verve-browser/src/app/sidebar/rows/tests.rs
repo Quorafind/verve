@@ -336,6 +336,7 @@ fn collapsed_folder_keeps_only_the_active_tab_and_its_peek_source(cx: &mut TestA
             b.tabs[1].id,
             crate::page_guest::TabAction::Peek {
                 url: "about:blank".into(),
+                opening: Default::default(),
             },
             window,
             cx,

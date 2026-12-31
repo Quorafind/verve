@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use verve_browser::page_guest::process::frame::{Encoder, FramePacket};
+use verve_browser::page_guest::process::zoom::Zoom;
 use verve_browser::paint::screenshot::GlyphRaster;
 use verve_layout::TextMeasurer;
 
@@ -68,7 +69,16 @@ impl Output {
 struct Display {
     applied: u64,
     dark: bool,
-    scale: f32,
+    zoom: Zoom,
+}
+
+impl Display {
+    /// 超出 Chromium 范围的比例按最近的边界绘制。
+    fn set_factor(&mut self, factor: f64) {
+        if factor > 0. {
+            self.zoom.factor = factor.clamp(0.25, 5.) as f32;
+        }
+    }
 }
 
 struct Pending {
@@ -87,6 +97,7 @@ pub(in crate::hub) struct Worker {
     pending: Mutex<Pending>,
     trace_frames: bool,
     background_throttling: bool,
+    credit: verve_page::FrameCredit,
     retired: Mutex<Option<mpsc::Sender<()>>>,
     wake: mpsc::SyncSender<()>,
 }
@@ -114,7 +125,12 @@ impl Worker {
 
     pub(in crate::hub) fn events(&self, events: Vec<FromRenderer>) {
         let mut batch = Vec::new();
+        let zoom = lock(&self.display).zoom;
         for mut value in events {
+            if let FromRenderer::ContextMenu(params) = &mut value {
+                params.x *= zoom.factor;
+                params.y *= zoom.factor;
+            }
             match value {
                 FromRenderer::Gone { .. } => std::process::exit(1),
                 FromRenderer::SendSync {
@@ -162,6 +178,11 @@ impl Worker {
                     .try_send(answer)
                     .map_err(|_| invalid("unexpected renderer session reply"))?,
                 Command::Port(packet) => self.ports.receive(packet)?,
+                Command::FrameConsumed => {
+                    if self.credit.consumed() {
+                        self.wake();
+                    }
+                }
                 Command::Sync(value) => {
                     let reply = lock(&self.sync)
                         .take()
@@ -181,6 +202,21 @@ impl Worker {
                         && *TRACE_RESUME
                     {
                         trace_resume(contents, format_args!("stage=script_received call={call}"));
+                    }
+                    if let ToRenderer::SetZoomFactor(factor) = value {
+                        let app = Arc::clone(hub);
+                        hub.on_renderer(contents, move |guest| {
+                            let worker = app.worker().expect("worker role");
+                            let zoom = {
+                                let mut display = lock(&worker.display);
+                                display.set_factor(factor);
+                                display.zoom
+                            };
+                            // 窗口还没报告尺寸时，随后的第一个视口会带上这个比例。
+                            if zoom.is_valid() {
+                                guest.input(zoom.input());
+                            }
+                        });
                     }
                     // 保留同步 XHR 的 Lane 分流。子进程永不负责导航换代。
                     if hub.to_renderer(contents, value) {
@@ -210,8 +246,16 @@ impl Worker {
                         match &mut input {
                             ToRendererInput::Pointer { target, .. }
                             | ToRendererInput::Wheel { target, .. } => *target = None,
-                            ToRendererInput::Viewport { scale, .. } => {
-                                lock(&worker.display).scale = *scale
+                            ToRendererInput::Viewport {
+                                width,
+                                height,
+                                scale,
+                            } => {
+                                let mut display = lock(&worker.display);
+                                // 窗口可以小到只剩标题栏，页面仍至少有一个像素可画。
+                                display.zoom.window = (width.max(1.), height.max(1.));
+                                display.zoom.density = *scale;
+                                input = display.zoom.input();
                             }
                             ToRendererInput::ColorScheme { dark } => {
                                 lock(&worker.display).dark = *dark
@@ -226,6 +270,8 @@ impl Worker {
                             }
                             _ => {}
                         }
+                        let zoom = lock(&worker.display).zoom;
+                        zoom.enter_input(&mut input);
                         guest.input(input);
                         lock(&worker.display).applied = serial;
                         if person {
@@ -238,6 +284,43 @@ impl Worker {
     }
 }
 
+fn maybe_harden_electron_sandbox(
+    contents: ContentsId,
+    generation: u64,
+    prefs: &crate::msg::WebPreferences,
+    mut ro_paths: Vec<std::path::PathBuf>,
+    rw_paths: Vec<std::path::PathBuf>,
+) -> io::Result<()> {
+    let enabled = prefs.sandbox
+        && !prefs.node_integration
+        && !prefs.node_integration_in_worker
+        && !prefs.node_integration_in_sub_frames
+        && !matches!(
+            std::env::var_os("VERVE_ELECTRON_SANDBOX")
+                .map(|v| v.to_string_lossy().trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        );
+    if !enabled {
+        return Ok(());
+    }
+    if let Some(preload) = &prefs.preload {
+        let dir = preload
+            .parent()
+            .map_or_else(|| preload.clone(), std::path::PathBuf::from);
+        if !dir.as_os_str().is_empty() && !ro_paths.contains(&dir) {
+            ro_paths.push(dir);
+        }
+    }
+    verve_page::memory::harden_electron_renderer_sandbox(ro_paths, rw_paths, true).inspect_err(
+        |err| {
+            crate::log::stderr!(
+                "electron renderer {contents}/{generation} OS sandbox failed: {err}"
+            );
+        },
+    )
+}
+
 fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
     let (input, output) = pipe::worker_stdio()?;
     let mut reader = BufReader::new(input);
@@ -247,7 +330,9 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
         generation,
         prefs,
         graphical,
+        frame_shm,
     } = pipe::read(&mut reader)?;
+    let (ro_paths, rw_paths) = start.sandbox_paths();
     let hub = start.open()?;
     let glyphs = if graphical {
         let (measurer, glyphs) = fonts();
@@ -256,6 +341,12 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
     } else {
         None
     };
+    // 在启用内核态 OS 沙箱前映射宿主帧共享内存；映射在沙箱内持续有效。
+    let mut frame_shm = verve_page::shm::open_renderer_frame_shm(
+        frame_shm.as_ref(),
+        &format!("electron renderer {contents}/{generation}"),
+    );
+    maybe_harden_electron_sandbox(contents, generation, &prefs, ro_paths, rw_paths)?;
     let output = Output(Arc::new(Mutex::new(output)));
     let session = output.clone();
     let answers = start::connect(&hub, &prefs, move |query| {
@@ -265,11 +356,16 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
     let relay = output.clone();
     let (wake, signal) = mpsc::sync_channel(1);
     let (retired, done) = mpsc::channel();
-    let display = Display {
+    let mut display = Display {
         applied: 0,
         dark: hub.dark(),
-        scale: 1.,
+        zoom: Zoom {
+            factor: 1.,
+            window: (0., 0.),
+            density: 1.,
+        },
     };
+    display.set_factor(prefs.zoom_factor);
     let worker = Worker {
         generation,
         ports: Ports::new(move |packet| relay.send(Event::Port(packet))),
@@ -284,6 +380,7 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
         }),
         trace_frames: pipe::frame_trace(),
         background_throttling: prefs.background_throttling,
+        credit: verve_page::FrameCredit::new(),
         retired: Mutex::new(Some(retired)),
         wake,
     };
@@ -331,8 +428,17 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
     while signal.recv().is_ok() {
         let (view, display, trim, published) = {
             let mut pending = lock(&worker.pending);
+            let is_hidden = pending
+                .view
+                .as_ref()
+                .is_some_and(|v| v.display_list.is_none());
+            let view = if is_hidden {
+                pending.view.take()
+            } else {
+                worker.credit.take(true, || pending.view.take())
+            };
             (
-                pending.view.take(),
+                view,
                 pending.display,
                 std::mem::take(&mut pending.trim),
                 pending.published.take(),
@@ -343,8 +449,11 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
                 output.send(Event::Hidden(view.applied));
             } else {
                 let started = published.map(|_| Instant::now());
-                encoder.set_scale(display.scale);
-                let frame = encoder.encode(view, glyphs.as_deref(), display.dark)?;
+                encoder.set_zoom(display.zoom);
+                let mut frame = encoder.encode(view, glyphs.as_deref(), display.dark)?;
+                if let Some(shm) = &mut frame_shm {
+                    frame.externalize_to_shm(shm);
+                }
                 let event = Event::Frame(frame.into_packet());
                 let repeat = matches!(&event, Event::Frame(FramePacket::Repeat { .. }));
                 if let (Some(published), Some(started)) = (published, started) {

@@ -231,14 +231,21 @@ fn modify_steps_by_character_word_and_line_end() {
             "var out = []; for (var i = 0; i < 3; i++) { s.modify('extend', 'forward', 'word'); out.push(s.focusOffset); }
              s.modify('extend', 'forward', 'character'); out.push(s.focusOffset); out.join()",
         );
-        assert_eq!(steps, "6,11,13,14");
-        assert_eq!(page.eval("s.toString()"), "hello world, f");
+        // macOS 停在单词末尾，不越过后面的空格。
+        let mac = cfg!(target_os = "macos");
+        let (offsets, text) = if mac {
+            ("5,11,12,13", "hello world, ")
+        } else {
+            ("6,11,13,14", "hello world, f")
+        };
+        assert_eq!(steps, offsets);
+        assert_eq!(page.eval("s.toString()"), text);
         let moves = page.eval(
             "s.collapse(t, 0); s.modify('move', 'forward', 'word'); var w1 = s.focusOffset;
              s.modify('move', 'forward', 'word'); var w2 = s.focusOffset;
              s.modify('move', 'backward', 'word'); [w1, w2, s.focusOffset].join()",
         );
-        assert_eq!(moves, "6,11,6");
+        assert_eq!(moves, if mac { "5,11,6" } else { "6,11,6" });
         assert_eq!(
             page.eval(
                 "s.collapse(t, 3); s.modify('move', 'forward', 'lineboundary'); s.focusOffset"

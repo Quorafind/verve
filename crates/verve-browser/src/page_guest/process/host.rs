@@ -1,10 +1,12 @@
 //! 浏览器进程只持有本次文档的会话、最新可见帧和私有管道。
 //! 收包线程同时负责等待与回收子进程，无轮询、无 UI 线程 wait。
+mod extensions;
 mod queue;
 mod receive;
 #[cfg(windows)]
 mod writer;
 
+use std::collections::HashSet;
 use std::io::{self, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,24 +15,40 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use verve_page::PageView;
+use verve_extensions::{ExtensionId, HostToRenderer, encode_bounded_ipc};
+use verve_page::{LiveVideoFrames, PageView, shm, surface::LiveSurfaceControl};
 
-use super::super::job::{Complete, Job};
+use super::super::job::{Complete, Job, Reply};
 use super::super::{PageConfig, TabEvent, tab_session::Load};
-use super::wire::{self, Start, ToHost, ToPage};
+use super::frame::ProjectedOverlay;
+use super::wire::{self, BoundedExtBytes, FrameToHost, HostToFrame, Start, ToHost, ToPage};
 use super::{Mode, Observation, ROLE, Settings, frame::Decoder, invalid};
+use crate::extensions::{TabExtensionDispatch, TabPushSink};
+use crate::net::renderer::security::FrameSecurityContext;
 use crate::{cookies::renderer as profile, net::renderer as network};
 
 type CaptureSender = mpsc::SyncSender<Vec<u8>>;
+
+/// Host-authoritative configuration for spawning an out-of-process cross-origin `<iframe>` (OOPIF).
+pub(in crate::page_guest) struct SubframeConfig {
+    pub context: verve_dom::RemoteFrameContext,
+    pub security: FrameSecurityContext,
+    pub slot_base: u32,
+    pub on_cross_origin_redirect: Option<Arc<dyn Fn(url::Url) + Send + Sync>>,
+}
 
 #[derive(Default)]
 struct Incoming {
     frame: Option<PageView>,
     observed: Option<Observation>,
+    dialog: Option<(u64, verve_dom::DialogRequest)>,
+    remote_frames: Option<Vec<ProjectedOverlay>>,
+    frame_events: Vec<FrameToHost>,
     visible: bool,
     visible_since: u64,
     events: Vec<TabEvent>,
     event_bytes: usize,
+    file_bytes: usize,
 }
 
 struct Pipes {
@@ -45,9 +63,19 @@ struct Connection {
     outgoing: queue::Queue,
     incoming: Mutex<Incoming>,
     capture: Mutex<Option<CaptureSender>>,
+    allowed_extensions: Arc<Mutex<HashSet<ExtensionId>>>,
+    committed_url: Mutex<String>,
     wake: verve::Waker,
     #[cfg(feature = "devtools")]
     console: Mutex<std::sync::Weak<crate::diag::LocalConsole>>,
+}
+
+pub(in crate::page_guest) struct Polled {
+    pub frame: Option<PageView>,
+    pub events: Vec<TabEvent>,
+    pub dialog: Option<(u64, verve_dom::DialogRequest)>,
+    pub remote_frames: Option<Vec<ProjectedOverlay>>,
+    pub frame_events: Vec<FrameToHost>,
 }
 
 pub(in crate::page_guest) struct RendererProcess {
@@ -64,27 +92,43 @@ impl RendererProcess {
         wake: verve::Waker,
         #[cfg(feature = "devtools")] console: std::sync::Weak<crate::diag::LocalConsole>,
     ) -> Self {
-        let link = Arc::new(Connection {
-            stopped: AtomicBool::new(false),
-            child: Mutex::default(),
-            outgoing: queue::Queue::default(),
-            incoming: Mutex::new(Incoming {
-                visible: config.visible,
-                ..Default::default()
-            }),
-            capture: Mutex::default(),
+        Self::start_with_subframe(
+            settings,
+            generation,
+            load,
+            config,
+            wake,
+            None,
+            #[cfg(feature = "devtools")]
+            console,
+        )
+    }
+
+    pub(in crate::page_guest) fn start_with_subframe(
+        settings: &'static Settings,
+        generation: u64,
+        load: Load,
+        config: PageConfig,
+        wake: verve::Waker,
+        subframe: Option<SubframeConfig>,
+        #[cfg(feature = "devtools")] console: std::sync::Weak<crate::diag::LocalConsole>,
+    ) -> Self {
+        let process = Self::unstarted(
+            load.url.clone(),
+            config.visible,
             wake,
             #[cfg(feature = "devtools")]
-            console: Mutex::new(console),
-        });
-        let reader = Arc::clone(&link);
+            console,
+        );
+        let link = &process.link;
+        let reader = Arc::clone(link);
         let id = load.tab_id;
         let result = thread::Builder::new()
             .name(format!("tab-{id}-reader"))
             .stack_size(2 * 1024 * 1024)
             .spawn(move || {
                 let guard = Reap(reader);
-                if let Err(error) = guard.0.run(settings, generation, load, config)
+                if let Err(error) = guard.0.run(settings, generation, load, config, subframe)
                     && !guard.0.stopped.load(Ordering::Acquire)
                 {
                     eprintln!("verve renderer {id}/{generation} disconnected: {error}");
@@ -94,10 +138,53 @@ impl RendererProcess {
             eprintln!("could not start renderer reader: {error}");
             link.stop();
         }
+        process
+    }
+
+    fn unstarted(
+        url: String,
+        visible: bool,
+        wake: verve::Waker,
+        #[cfg(feature = "devtools")] console: std::sync::Weak<crate::diag::LocalConsole>,
+    ) -> Self {
+        let link = Arc::new(Connection {
+            stopped: AtomicBool::new(false),
+            child: Mutex::default(),
+            outgoing: queue::Queue::default(),
+            incoming: Mutex::new(Incoming {
+                visible,
+                ..Default::default()
+            }),
+            capture: Mutex::default(),
+            allowed_extensions: Arc::default(),
+            committed_url: Mutex::new(url),
+            wake,
+            #[cfg(feature = "devtools")]
+            console: Mutex::new(console),
+        });
         Self {
             link,
             observation: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::page_guest) fn test_process(wake: verve::Waker) -> Self {
+        Self::unstarted(
+            String::new(),
+            true,
+            wake,
+            #[cfg(feature = "devtools")]
+            Default::default(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::page_guest) fn take_test_job(&self) -> Option<Job> {
+        let ToPage::Job { job, .. } = self.link.outgoing.try_next()? else {
+            panic!("expected job")
+        };
+        Some(job)
     }
 
     pub(in crate::page_guest) fn submit(&self, job: Job, callback: Option<Complete>) -> u64 {
@@ -128,7 +215,7 @@ impl RendererProcess {
         }
     }
 
-    pub(in crate::page_guest) fn poll(&mut self) -> Option<(Option<PageView>, Vec<TabEvent>)> {
+    pub(in crate::page_guest) fn poll(&mut self) -> Option<Polled> {
         if self.link.stopped.load(Ordering::Acquire) {
             return None;
         }
@@ -139,16 +226,38 @@ impl RendererProcess {
             .unwrap_or_else(PoisonError::into_inner);
         let received = state.frame.take();
         self.observation = state.observed.take();
+        let dialog = state.dialog.take();
+        let remote_frames = state.remote_frames.take();
+        let frame_events = std::mem::take(&mut state.frame_events);
         let consumed = received.is_some() || self.observation.is_some();
         // 切回前可能还在管道中的旧帧也要还额度，但不能再挂到这次显示上。
         let frame = received.filter(|view| state.visible && view.applied >= state.visible_since);
         let events = std::mem::take(&mut state.events);
         state.event_bytes = 0;
+        state.file_bytes = 0;
         drop(state);
         if consumed {
             self.link.send(ToPage::FrameConsumed);
         }
-        (!self.link.stopped.load(Ordering::Acquire)).then_some((frame, events))
+        (!self.link.stopped.load(Ordering::Acquire)).then_some(Polled {
+            frame,
+            events,
+            dialog,
+            remote_frames,
+            frame_events,
+        })
+    }
+
+    pub(in crate::page_guest) fn send_frame_command(&self, cmd: HostToFrame) {
+        self.link.send(ToPage::Frame(cmd));
+    }
+
+    pub(in crate::page_guest) fn answer_dialog(
+        &self,
+        ticket: u64,
+        answer: verve_dom::DialogAnswer,
+    ) {
+        self.link.send(ToPage::Dialog(ticket, answer));
     }
 
     pub(in crate::page_guest) fn pid(&self) -> Option<u32> {
@@ -195,6 +304,83 @@ impl RendererProcess {
 
     pub(in crate::page_guest) fn attach_diag(&self) {
         self.link.send(ToPage::Diagnostics);
+    }
+
+    /// Authorizes `id` on this `(tab_id, generation)` renderer process so content scripts or
+    /// dynamic injections for `id` may issue `ToHost::Extension` RPCs.
+    pub(in crate::page_guest) fn allow_extension(&self, id: &ExtensionId) {
+        self.link
+            .allowed_extensions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone());
+    }
+
+    /// Replaces the entire `allowed_extensions` whitelist for this renderer (used after a
+    /// server-side redirect commits a new URL so pre-redirect extensions are revoked).
+    pub(in crate::page_guest) fn replace_allowed_extensions(
+        &self,
+        ids: impl IntoIterator<Item = ExtensionId>,
+    ) {
+        let next: HashSet<ExtensionId> = ids.into_iter().collect();
+        *self
+            .link
+            .allowed_extensions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = next;
+    }
+
+    /// Returns the host-verified committed URL for this renderer process.
+    pub(in crate::page_guest) fn verified_url(&self) -> String {
+        self.link
+            .committed_url
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Builds a thread-safe [`TabExtensionDispatch`] forwarding `HostToRenderer` commands directly
+    /// to this renderer subprocess without holding any `HostState` or `TabSession` locks.
+    pub(in crate::page_guest) fn extension_dispatcher(&self) -> TabExtensionDispatch {
+        let link = Arc::clone(&self.link);
+        Arc::new(move |command| {
+            if link.stopped.load(Ordering::Acquire) {
+                return Err("Tab renderer process has exited.".to_owned());
+            }
+            link.authorize_command(&command);
+            let payload = serde_json::to_string(&command).map_err(|e| e.to_string())?;
+            let (tx, rx) = mpsc::sync_channel(1);
+            link.outgoing
+                .job(
+                    Job::Extension(payload),
+                    Some(Box::new(move |reply| {
+                        let parsed = match reply {
+                            Reply::Extension(text) => serde_json::from_str(&text)
+                                .map_err(|e| format!("Invalid extension reply: {e}")),
+                            _ => Err("Unexpected reply for extension job.".to_owned()),
+                        };
+                        let _ = tx.send(parsed);
+                    })),
+                )
+                .map_err(|e| format!("Failed to enqueue extension command: {e}"))?;
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "Extension tab command timed out.".to_owned())?
+        })
+    }
+
+    /// Builds a non-blocking [`TabPushSink`] pushing `Port` and `StorageChanged` frames directly
+    /// over `ToPage::Extension(0, ...)`.
+    pub(in crate::page_guest) fn extension_push_sink(&self) -> TabPushSink {
+        let link = Arc::clone(&self.link);
+        Arc::new(move |command| {
+            if link.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            link.authorize_command(&command);
+            if let Ok(bytes) = encode_bounded_ipc(&command) {
+                link.send(ToPage::Extension(0, BoundedExtBytes(bytes)));
+            }
+        })
     }
 
     #[cfg(feature = "devtools")]
@@ -269,19 +455,55 @@ impl Connection {
         }
     }
 
-    fn launch(&self, settings: &Settings, id: u64, generation: u64) -> io::Result<Option<Pipes>> {
+    fn set_committed_url(&self, url: &str) {
+        let mut slot = self
+            .committed_url
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        slot.clear();
+        slot.push_str(url);
+    }
+
+    fn authorize_command(&self, command: &HostToRenderer) {
+        let mut allowed = self
+            .allowed_extensions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match command {
+            HostToRenderer::SetContentScripts { bundles, .. } => {
+                allowed.clear();
+                for b in bundles {
+                    allowed.insert(b.extension_id.clone());
+                }
+            }
+            HostToRenderer::ExecuteScript(inj) => {
+                allowed.insert(inj.extension_id.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn launch(
+        &self,
+        settings: &'static Settings,
+        id: u64,
+        generation: u64,
+    ) -> io::Result<Option<Pipes>> {
         if self.stopped.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let mut child = verve_page::memory::spawn_renderer(
-            Command::new(&settings.executable)
-                .arg(ROLE)
-                .arg(format!("--tab-id={id}"))
-                .arg(format!("--generation={generation}"))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit()),
-        )?;
+        let mut child = match super::spare::take(settings) {
+            Some(spare) => spare,
+            None => verve_page::memory::spawn_renderer(
+                Command::new(&settings.executable)
+                    .arg(ROLE)
+                    .arg(format!("--tab-id={id}"))
+                    .arg(format!("--generation={generation}"))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::inherit()),
+            )?,
+        };
         let pid = child.id();
         let input = child.stdin.take().expect("piped stdin");
         let output = BufReader::new(child.stdout.take().expect("piped stdout"));
@@ -299,12 +521,35 @@ impl Connection {
         Ok(Some(Pipes { pid, input, output }))
     }
 
+    fn create_frame_shm(&self, mode: Mode) -> Option<(shm::ShmHost, shm::ShmDescriptor)> {
+        if matches!(mode, Mode::Check { .. }) {
+            return None;
+        }
+        let child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        shm::create_renderer_frame_shm(child.as_ref()?)
+    }
+
+    #[cfg(all(windows, feature = "media"))]
+    fn duplicate_dxgi(
+        &self,
+        texture: u64,
+        ready: u64,
+        release: u64,
+    ) -> io::Result<verve_page::surface::windows::ImportedDxgiHandles> {
+        let child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        let child = child
+            .as_ref()
+            .ok_or_else(|| invalid("renderer process exited before handle import"))?;
+        verve_page::surface::windows::duplicate_dxgi_from_child(child, texture, ready, release)
+    }
+
     fn run(
         self: &Arc<Self>,
-        settings: &Settings,
+        settings: &'static Settings,
         generation: u64,
         load: Load,
         config: PageConfig,
+        subframe: Option<SubframeConfig>,
     ) -> io::Result<()> {
         let id = load.tab_id;
         let Some(Pipes {
@@ -315,18 +560,85 @@ impl Connection {
         else {
             return Ok(());
         };
+        let (mut frame_shm, frame_shm_desc) = self.create_frame_shm(settings.mode).unzip();
+        let live_videos = Arc::new(LiveVideoFrames::new());
+        let live_waker = config
+            .frame_waker
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&self.wake));
+        live_videos.set_waker(Some(live_waker));
+        let size_tx = Arc::clone(self);
+        live_videos.set_display_size_observer(Some(Arc::new(move |node, width, height| {
+            size_tx.send(ToPage::LiveSurface(LiveSurfaceControl::DisplaySize {
+                node,
+                width,
+                height,
+            }));
+        })));
+        if let Some(slot) = &config.live_videos {
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&live_videos));
+        }
         let url = load.url.clone();
+        let zoom = load.zoom;
         let partition = config.cookies.partition();
-        partition.set(&url);
+        let (remote_frame_ctx, slot_base, is_subframe, sandbox, net_security, on_swap) =
+            match subframe {
+                Some(sf) => {
+                    if let Some(top_site) = &sf.security.top_level_site {
+                        partition.set(top_site);
+                    } else {
+                        partition.set(&url);
+                    }
+                    let sandbox = sf.context.sandbox;
+                    (
+                        Some(sf.context),
+                        sf.slot_base,
+                        true,
+                        sandbox,
+                        sf.security,
+                        sf.on_cross_origin_redirect,
+                    )
+                }
+                None => {
+                    partition.set(&url);
+                    (
+                        None,
+                        0,
+                        false,
+                        verve_dom::SandboxFlags::NONE,
+                        FrameSecurityContext::top_level(&url),
+                        None,
+                    )
+                }
+            };
+        let third_party = net_security.is_third_party(&url);
+        let frame_id = remote_frame_ctx.as_ref().map_or(0, |c| c.frame_id);
+        let (ext_bridge, initial_extensions) =
+            extensions::HostExtensionBridge::prepare_start_for_frame(
+                id,
+                frame_id,
+                &url,
+                sandbox,
+                config.cookies.extensions().clone(),
+                Arc::clone(&self.allowed_extensions),
+            );
         let tx = Arc::clone(self);
-        let net = network::Server::new(
+        let net = network::Server::new_with_security(
+            id,
+            url.clone(),
+            net_security,
+            on_swap,
             partition.clone(),
             config.cookies.clone(),
             Arc::new(move |reply| tx.send(ToPage::Network(reply))),
         );
         let tx = Arc::clone(self);
-        let mut profile = profile::Server::new(
+        let mut profile = profile::Server::new_with_security(
             config.cookies,
+            load.window_id,
+            &url,
+            sandbox,
+            third_party,
             Arc::new(move |rules| tx.send(ToPage::Profile(0, rules))),
         );
         let start = Start {
@@ -334,9 +646,11 @@ impl Connection {
             generation,
             viewport: config.viewport,
             scale: config.scale,
+            zoom,
             dark: config.dark,
             visible: config.visible,
             remote_fonts: config.remote_fonts,
+            languages: verve::default_languages(),
             network: net.available(),
             // 与同一窗口中的本地标签使用相同的代理探测与有效期。直连时
             // 不让每个子进程再次初始化 WinHTTP，不通过管道发送代理凭据。
@@ -346,6 +660,9 @@ impl Connection {
             mode: settings.mode,
             timings: verve::timing::enabled(),
             trace: verve_layout::trace::enabled(),
+            initial_extensions,
+            frame_shm: frame_shm_desc,
+            remote_frame: remote_frame_ctx,
         };
         wire::write(&mut input, &ToPage::Start(Box::new(start)))?;
         match wire::read::<ToHost>(&mut output)? {
@@ -355,6 +672,10 @@ impl Connection {
                 pid: process,
             } if (tab, gen_id, process) == (id, generation, pid) => {}
             _ => return Err(invalid("invalid renderer handshake")),
+        }
+        // 子进程已在 Ready 前完成共享内存映射并关闭描述符，宿主立即移除系统命名/临时链接。
+        if let Some(shm) = &mut frame_shm {
+            shm.unlink();
         }
         crate::diag::emit_lifecycle(
             id,
@@ -370,7 +691,22 @@ impl Connection {
             .name(format!("tab-{id}-writer"))
             .stack_size(2 * 1024 * 1024)
             .spawn(move || tx.write_packets(input))?;
-        receive::Inbox::new(id, pid, settings.mode, url, partition, net, profile).read(self, output)
+        receive::Inbox::new(
+            id,
+            pid,
+            settings.mode,
+            url,
+            partition,
+            net,
+            profile,
+            ext_bridge,
+            frame_shm,
+            live_videos,
+            slot_base,
+            is_subframe,
+            sandbox,
+        )
+        .read(self, output)
     }
 
     fn write_packets(self: Arc<Self>, mut input: ChildStdin) {

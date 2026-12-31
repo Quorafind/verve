@@ -18,6 +18,7 @@ use crate::engine_helpers::{
     placements, rects_of, reread_markers,
 };
 use crate::engine_paint::{build_located, scroll_steady};
+use crate::find::Highlights;
 use crate::fonts::{self, FontRegistry, Platform};
 use crate::incremental::{
     PreparedPatch, Reread, Step, UpdateStats, classify, install, install_patch, prepare_patch,
@@ -58,6 +59,8 @@ pub struct LayoutEngine {
     pub(crate) fonts: FontRegistry,
     /// The document's selection, as the DOM says its ends.
     pub(crate) selection: Option<Selection>,
+    /// 页内查找正在高亮的结果。
+    pub(crate) found: crate::find::Found,
     /// The boxes inside the inline SVGs of the last layout, by the text of the drawing.
     pub(crate) svg_cache: svg::Cache,
     /// Cross-layout cache of serialized inline `<svg>` drawings, keyed by root DOM node.
@@ -280,6 +283,7 @@ impl LayoutEngine {
             shapes,
             fonts: FontRegistry::default(),
             selection: None,
+            found: Default::default(),
             svg_cache: svg::Cache::new(),
             svg_drawings: svg::DrawingCache::new(),
             cache: LayoutCache::default(),
@@ -804,6 +808,7 @@ impl LayoutEngine {
             || state.sticky
             || state.painted.has_static_sticky
             || self.selection.is_some()
+            || self.highlights_text()
             || state.snapshot_offsets != snapshot.scroll_offsets
             || state.list.is_none()
             || state.drawings.is_none()
@@ -880,7 +885,7 @@ impl LayoutEngine {
             dirty: container..new_end,
             ancestors,
         };
-        let selection = HashMap::new();
+        let selection = Highlights::default();
         let caret = editable_caret(snapshot, &*self.measurer, &state.tree, self.selection);
         let text = Text {
             measurer: &*self.measurer,
@@ -1066,7 +1071,7 @@ impl LayoutEngine {
         // What the old looks put outside the blocks' chunks (an outline, a group of opacity) is
         // not painted again by them, so the new looks have to keep it: `install` overwrites them.
         // A selection that highlights something is what the painter's tables here do not know.
-        let quiet = self.selection.is_none_or(|(from, to)| from == to)
+        let quiet = !self.highlights_text()
             && rereads.iter().all(|read| {
                 !state.tree.boxes[read.index].atomic
                     && !crate::incremental::inside_an_atom(&state.tree, read.index)
@@ -1275,7 +1280,7 @@ impl LayoutEngine {
         let caret_box = caret.map(|c| c.box_index);
         dirty.extend(prior_caret);
         dirty.extend(caret_box);
-        let selection = HashMap::new();
+        let selection = Highlights::default();
         let text = Text {
             measurer: &*self.measurer,
             snapshot,
@@ -1331,8 +1336,8 @@ impl LayoutEngine {
         let scroll = snapshot.scroll_offsets.clone();
         let placing = trace::span("layout", "place");
         let placed = Arc::new(place(&tree, &laid, &scrollers, &scroll));
-        let has_selection = self.selection.is_some();
-        let blocks = (!defer_paint && has_selection)
+        let highlights = self.highlights_text();
+        let blocks = (!defer_paint && highlights)
             .then(|| placements(&tree, &laid, |index| placed.rect[index]));
         drop(placing);
         let ranks = OnceLock::new();
@@ -1387,8 +1392,8 @@ impl LayoutEngine {
         before: Option<&DisplayList>,
     ) -> (HashMap<usize, Drawing>, Arc<DisplayList>, Option<usize>) {
         let selection = match blocks {
-            Some(blocks) => self.selection_boxes(snapshot, blocks, ranks),
-            None => HashMap::new(),
+            Some(blocks) => self.highlights(snapshot, blocks, ranks),
+            None => Highlights::default(),
         };
         let caret = editable_caret(snapshot, &*self.measurer, tree, self.selection);
         let text = Text {

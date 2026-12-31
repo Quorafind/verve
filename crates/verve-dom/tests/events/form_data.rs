@@ -104,7 +104,6 @@ fn browser(markup: &str) -> Page {
         url: "https://forum.test/topic/1".into(),
         ..Options::default()
     });
-    page.document.enable_form_navigation();
     page.eval(&format!(
         "document.body.innerHTML = {markup:?}; globalThis.form = document.querySelector('form');"
     ));
@@ -127,15 +126,25 @@ fn scripted_post_snapshots_the_form_before_removal_and_redacts_its_body() {
          form.remove();",
     );
     let requests = page.document.take_requests_with_sources();
-    let [(Request::PostForm { url, body }, source)] = requests.as_slice() else {
+    let [
+        (
+            Request::Submit {
+                url,
+                body,
+                window: None,
+            },
+            source,
+        ),
+    ] = requests.as_slice()
+    else {
         panic!("{requests:?}");
     };
     assert_eq!(url, "https://forum.test/auth/provider?from=login");
     assert_eq!(source.origin.as_deref(), Some("https://forum.test"));
     assert!(!source.user_activated);
     assert!(!format!("{body:?}").contains("field"));
-    #[cfg(feature = "renderer-process")]
-    assert_eq!(serde_json::to_value(body).unwrap(), "field=after");
+    assert_eq!(body.content_type, "application/x-www-form-urlencoded");
+    assert_eq!(body.bytes, b"field=after");
 }
 
 #[test]
@@ -149,15 +158,25 @@ fn submit_button_overrides_method_target_action_and_encoding_with_activation() {
     let button = page.find("button");
     page.document.press(&mut page.runtime, button);
     let requests = page.document.take_requests_with_sources();
-    let [(Request::PostForm { url, body }, source)] = requests.as_slice() else {
+    let [
+        (
+            Request::Submit {
+                url,
+                body,
+                window: None,
+            },
+            source,
+        ),
+    ] = requests.as_slice()
+    else {
         panic!("{requests:?}");
     };
     assert_eq!(url, "https://forum.test/auth");
     assert!(source.user_activated);
     assert_eq!(source.origin.as_deref(), Some("https://forum.test"));
     assert!(!format!("{body:?}").contains("send"));
-    #[cfg(feature = "renderer-process")]
-    assert_eq!(serde_json::to_value(body).unwrap(), "send=yes");
+    assert_eq!(body.content_type, "application/x-www-form-urlencoded");
+    assert_eq!(body.bytes, b"send=yes");
 }
 
 #[test]
@@ -186,7 +205,7 @@ fn get_replaces_the_query_and_encodes_formdata_in_order() {
 }
 
 #[test]
-fn unsupported_submissions_never_fall_back_to_top_level_get() {
+fn form_submissions_never_fall_back_to_top_level_get() {
     let mut page = browser("<form method=post><input name=token value=private></form>");
     page.eval(
         "form.enctype = 'multipart/form-data'; form.submit();
@@ -205,5 +224,12 @@ fn unsupported_submissions_never_fall_back_to_top_level_get() {
          frame.contentDocument.body.innerHTML = '<form action=\"https://other.test\" target=_top></form>';
          frame.contentDocument.querySelector('form').submit();",
     );
-    assert!(page.document.take_requests().is_empty());
+    let requests = page.document.take_requests();
+    // 多种编码和新窗口目标现已支持，均应保持 POST。脚本地址、断开的表单和受限帧不导航。
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert!(
+        requests
+            .iter()
+            .all(|r| matches!(r, Request::Submit { body, .. } if !body.bytes.is_empty()))
+    );
 }

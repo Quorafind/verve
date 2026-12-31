@@ -59,12 +59,15 @@ mod permissions;
 mod person;
 mod pointer_input;
 mod rect;
+mod remote_frame;
 mod request;
+mod sandbox;
 mod schemes;
 pub mod selection;
 mod snapshot;
 mod state;
 mod storage;
+pub mod text_keys;
 mod update;
 mod window_state;
 pub mod woff;
@@ -75,8 +78,9 @@ mod xml;
 
 pub use layout_provider::{
     Boundary, BoxAnswer, BoxQuery, BoxQueryProvider, FieldPositionProvider, Geometry,
-    GeometryProvider, GridTracks, HitProvider, Layout, LayoutProvider, ListRowProvider, ListRows,
-    OffsetBox, PositionProvider, RangeProvider, ResolvedLayout, SvgBox, SvgProvider,
+    GeometryProvider, GridTracks, HitProvider, Layout, LayoutProvider, LineProvider, LineStep,
+    LineTarget, ListRowProvider, ListRows, OffsetBox, PositionProvider, RangeProvider,
+    ResolvedLayout, SvgBox, SvgProvider,
 };
 pub use update::{Changes, Update};
 pub use window_state::{
@@ -93,7 +97,10 @@ use crate::fxhash::FxHashSet;
 use boa_engine::{Context, JsValue};
 use verve::browser_net::RequestSource;
 
-pub use clipboard::ClipboardData;
+pub use bind::remote_window::RemoteWindowBridge;
+#[cfg(feature = "gpu")]
+pub use canvas::gpu_store::{DirectGpuSurfaceRemover, DirectGpuSurfaceWriter};
+pub use clipboard::{ClipboardData, is_paste_key};
 pub use controls::file_input::FileRequest;
 pub use controls::media_controls::{
     MEDIA_THUMB_RADIUS, MediaBarHit, MediaBarLayout, VIDEO_BAR_HEIGHT,
@@ -113,8 +120,13 @@ pub use input::native_paths;
 pub use input::{Key, Modifiers, Pointer};
 pub use install::install;
 pub(crate) use install::install_classes;
+pub use load::frame_policy::{
+    Refusal as FramingRefusal, check_framing_policy, console_text as framing_console_text,
+    refused_document as framing_refused_document,
+};
 pub use load::{
-    CorsMode, Destination, FrameEvent, LoadError, LoadEvent, LoadRequest, LoadResult, Loader, Ready,
+    CorsMode, Destination, FrameEvent, LoadError, LoadEvent, LoadRequest, LoadResult, Loader,
+    Navigation, Ready,
 };
 pub use media::{
     AppendMode, EndOfStreamError, MediaCommand, MediaCommandKind, MediaError, MediaSettings,
@@ -126,13 +138,19 @@ pub use options::Options;
 pub use permissions::PermissionBackend;
 pub(crate) use pointer_input::hit_test;
 pub use rect::Rect;
-pub use request::{FormPost, Request};
+pub use remote_frame::{
+    FrameToken, RemoteFrameBridge, RemoteFrameContext, RemoteFrameRequest, RemoteFrameSource,
+    RemoteFrameTarget,
+};
+pub use request::{DialogAnswer, DialogKind, DialogRequest, FormBody, Request};
+pub use sandbox::SandboxFlags;
 pub use snapshot::{Snapshot, SnapshotData};
 pub use state::FrameClock;
 pub use storage::{
-    FileStorage, StorageBackend, StorageChange, StorageOperation, StorageRead, StorageReply,
-    WebStorageArea,
+    FileStorage, StorageBackend, StorageChange, StorageDelta, StorageOperation, StorageRead,
+    StorageReply, WebStorageArea,
 };
+pub use text_keys::{Motion, TextKey};
 pub use world::{create_world, insert_stylesheet, remove_stylesheet};
 
 use state::{Shared, SheetOwner, shared};
@@ -246,19 +264,6 @@ impl Document {
         state
             .requests
             .extract_if(|request| !loading || !load::is_load_request(request))
-            .filter(|(request, _)| {
-                let Request::Submit(form) = request else {
-                    return true;
-                };
-                if !state.dom.exists(*form) {
-                    return false;
-                }
-                let action = state.dom.get_attr(*form, "action").unwrap_or_default();
-                state
-                    .url
-                    .join(&action)
-                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
-            })
             .map(project)
             .collect()
     }
@@ -677,6 +682,21 @@ impl Document {
             let _ = (unconnected_idle, connected_idle);
             0
         }
+    }
+
+    /// Installs optional out-of-band direct GPU surface export callbacks for WebGL / WebGPU
+    /// `<canvas>` elements so frames bypass CPU `CanvasFrame` copies and tile re-rasterization.
+    #[cfg(feature = "gpu")]
+    pub fn set_direct_gpu_surface_hooks(
+        &self,
+        writer: Option<DirectGpuSurfaceWriter>,
+        remover: Option<DirectGpuSurfaceRemover>,
+    ) {
+        self.state
+            .borrow_mut()
+            .canvas
+            .gpu
+            .set_direct_surface_hooks(writer, remover);
     }
 
     /// Immediately drops every WebGL context owned by this document and reclaims the shared GPU
@@ -1296,6 +1316,282 @@ mod tests {
                 )
                 .expect("fill with bound gradient");
             assert_eq!(verve::print(&red), "255");
+        });
+    }
+
+    #[test]
+    fn dispatch_storage_event_fires_trusted_storage_event_only_on_same_origin() {
+        on_big_stack(|| {
+            let mut runtime = verve::Runtime::new();
+            let doc = crate::install(
+                &mut runtime,
+                crate::Options {
+                    url: "https://app.example.test/page".into(),
+                    ..crate::Options::default()
+                },
+            )
+            .expect("install dom");
+            runtime
+                .eval(
+                    r#"
+                    globalThis.seen = [];
+                    window.addEventListener('storage', (e) => {
+                        globalThis.seen.push({
+                            type: e.type,
+                            trusted: e.isTrusted,
+                            bubbles: e.bubbles,
+                            cancelable: e.cancelable,
+                            composed: e.composed,
+                            key: e.key,
+                            oldValue: e.oldValue,
+                            newValue: e.newValue,
+                            url: e.url,
+                            sameArea: e.storageArea === window.localStorage,
+                            isStorageEvent: e instanceof StorageEvent,
+                        });
+                    });
+                    "#,
+                )
+                .expect("attach listener");
+
+            let same_origin =
+                verve::origin::OriginValue::parse("https://app.example.test").expect("same origin");
+            let other_origin = verve::origin::OriginValue::parse("https://other.example.test")
+                .expect("other origin");
+
+            // Cross-origin event must be ignored.
+            doc.dispatch_storage_event(
+                &mut runtime,
+                &other_origin,
+                &crate::StorageDelta {
+                    key: Some("secret".into()),
+                    old_value: None,
+                    new_value: Some("nope".into()),
+                },
+                "https://other.example.test/",
+            );
+            // Same-origin event must fire with exact fields.
+            doc.dispatch_storage_event(
+                &mut runtime,
+                &same_origin,
+                &crate::StorageDelta {
+                    key: Some("theme".into()),
+                    old_value: Some("light".into()),
+                    new_value: Some("dark".into()),
+                },
+                "https://app.example.test/settings",
+            );
+            // Clear event delivers null key/oldValue/newValue.
+            doc.dispatch_storage_event(
+                &mut runtime,
+                &same_origin,
+                &crate::StorageDelta {
+                    key: None,
+                    old_value: None,
+                    new_value: None,
+                },
+                "https://app.example.test/reset",
+            );
+
+            let report = runtime
+                .eval("JSON.stringify(globalThis.seen)")
+                .expect("read seen");
+            let text = verve::print(&report);
+            assert!(text.contains(r#""type":"storage""#), "{text}");
+            assert!(text.contains(r#""trusted":true"#), "{text}");
+            assert!(text.contains(r#""bubbles":false"#), "{text}");
+            assert!(text.contains(r#""cancelable":false"#), "{text}");
+            assert!(text.contains(r#""composed":false"#), "{text}");
+            assert!(text.contains(r#""key":"theme""#), "{text}");
+            assert!(text.contains(r#""oldValue":"light""#), "{text}");
+            assert!(text.contains(r#""newValue":"dark""#), "{text}");
+            assert!(
+                text.contains(r#""url":"https://app.example.test/settings""#),
+                "{text}"
+            );
+            assert!(text.contains(r#""sameArea":true"#), "{text}");
+            assert!(text.contains(r#""isStorageEvent":true"#), "{text}");
+            assert!(
+                text.contains(r#""key":null,"oldValue":null,"newValue":null"#),
+                "{text}"
+            );
+            assert!(!text.contains("secret"), "{text}");
+        });
+    }
+
+    #[test]
+    fn remote_window_proxy_supports_oauth_popup_roundtrip_noopener_and_close() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering},
+        };
+
+        struct MockBridge {
+            next: AtomicU64,
+            posted: Mutex<Vec<(u64, Option<String>, Vec<u8>)>>,
+            closed: Mutex<Vec<u64>>,
+        }
+
+        impl crate::RemoteWindowBridge for MockBridge {
+            fn allocate_child(&self) -> Option<u64> {
+                Some(self.next.fetch_add(1, Ordering::Relaxed) + 1)
+            }
+
+            fn post_message(&self, target: u64, target_origin: Option<String>, payload: Vec<u8>) {
+                self.posted
+                    .lock()
+                    .expect("lock")
+                    .push((target, target_origin, payload));
+            }
+
+            fn close_window(&self, target: u64) {
+                self.closed.lock().expect("lock").push(target);
+            }
+        }
+
+        on_big_stack(|| {
+            let parent_bridge = Arc::new(MockBridge {
+                next: AtomicU64::new(100),
+                posted: Mutex::default(),
+                closed: Mutex::default(),
+            });
+            let mut parent_rt = verve::Runtime::new();
+            let parent_doc = crate::install(
+                &mut parent_rt,
+                crate::Options {
+                    url: "https://app.example/login".into(),
+                    ..crate::Options::default()
+                },
+            )
+            .expect("install parent");
+            parent_doc.set_window_bridge(Some(parent_bridge.clone()));
+
+            // noopener must return null and emit unlinked Request::Open.
+            let noop = parent_rt
+                .eval("window.open('https://auth.example/a', '_blank', 'noopener,width=500')")
+                .expect("noopener open");
+            assert!(noop.is_null());
+            let reqs = parent_doc.take_requests();
+            assert!(matches!(reqs.as_slice(), [crate::Request::Open { .. }]));
+
+            // Normal window.open returns a live RemoteWindowProxy and emits OpenLinked(handle=101).
+            parent_rt
+                .eval(
+                    r#"
+                    globalThis.popup = window.open('https://auth.example/oauth', 'oauth', 'width=500');
+                    globalThis.fromPopup = [];
+                    window.addEventListener('message', (e) => {
+                        globalThis.fromPopup.push({
+                            data: e.data,
+                            origin: e.origin,
+                            sameSource: e.source === globalThis.popup,
+                            trusted: e.isTrusted,
+                        });
+                    });
+                    popup.postMessage({ step: 'init' }, 'https://auth.example');
+                    "#,
+                )
+                .expect("open and post");
+            let reqs = parent_doc.take_requests();
+            assert!(matches!(
+                reqs.as_slice(),
+                [crate::Request::OpenLinked { handle: 101, .. }]
+            ));
+            let posted = parent_bridge.posted.lock().expect("lock").clone();
+            assert_eq!(posted.len(), 1);
+            assert_eq!(posted[0].0, 101);
+            assert_eq!(posted[0].1.as_deref(), Some("https://auth.example"));
+
+            // Child popup receives opener=10, checks targetOrigin, posts back to opener, and calls window.close().
+            let child_bridge = Arc::new(MockBridge {
+                next: AtomicU64::new(200),
+                posted: Mutex::default(),
+                closed: Mutex::default(),
+            });
+            let mut child_rt = verve::Runtime::new();
+            let child_doc = crate::install(
+                &mut child_rt,
+                crate::Options {
+                    url: "https://auth.example/oauth".into(),
+                    ..crate::Options::default()
+                },
+            )
+            .expect("install child");
+            child_doc.set_window_bridge(Some(child_bridge.clone()));
+            child_doc.set_opener_window(&mut child_rt, Some(10));
+            child_rt
+                .eval(
+                    r#"
+                    globalThis.gotInit = null;
+                    window.addEventListener('message', (e) => {
+                        globalThis.gotInit = e.data.step + '@' + e.origin + ':' + (e.source === window.opener);
+                        window.opener.postMessage({ token: 'ok-123' }, 'https://app.example');
+                        window.close();
+                    });
+                    "#,
+                )
+                .expect("setup child");
+
+            let app_origin = verve::origin::OriginValue::parse("https://app.example").unwrap();
+            // Wrong targetOrigin must be dropped.
+            child_doc.dispatch_remote_window_message(
+                &mut child_rt,
+                10,
+                &app_origin,
+                Some("https://wrong.example"),
+                &posted[0].2,
+            );
+            assert_eq!(
+                verve::print(&child_rt.eval("String(globalThis.gotInit)").unwrap()),
+                "null"
+            );
+            // Matching targetOrigin fires and replies to opener + requests close(0).
+            child_doc.dispatch_remote_window_message(
+                &mut child_rt,
+                10,
+                &app_origin,
+                posted[0].1.as_deref(),
+                &posted[0].2,
+            );
+            assert_eq!(
+                verve::print(&child_rt.eval("globalThis.gotInit").unwrap()),
+                "init@https://app.example:true"
+            );
+            assert_eq!(*child_bridge.closed.lock().expect("lock"), vec![0]);
+
+            // Deliver child's reply back to parent; check e.source === popup and popup.closed.
+            let reply = child_bridge.posted.lock().expect("lock").clone();
+            assert_eq!(reply.len(), 1);
+            assert_eq!(reply[0].0, 10);
+            let auth_origin = verve::origin::OriginValue::parse("https://auth.example").unwrap();
+            parent_doc.dispatch_remote_window_message(
+                &mut parent_rt,
+                101,
+                &auth_origin,
+                reply[0].1.as_deref(),
+                &reply[0].2,
+            );
+            assert_eq!(
+                verve::print(&parent_rt.eval("popup.closed").unwrap()),
+                "false"
+            );
+            parent_doc.mark_remote_window_closed(101);
+            assert_eq!(
+                verve::print(&parent_rt.eval("popup.closed").unwrap()),
+                "true"
+            );
+            let got_parent = verve::print(
+                &parent_rt
+                    .eval("JSON.stringify(globalThis.fromPopup)")
+                    .unwrap(),
+            );
+            assert!(
+                got_parent.contains(r#""token":"ok-123""#)
+                    && got_parent.contains(r#""origin":"https://auth.example""#)
+                    && got_parent.contains(r#""sameSource":true"#)
+                    && got_parent.contains(r#""trusted":true"#),
+                "{got_parent}"
+            );
         });
     }
 }
