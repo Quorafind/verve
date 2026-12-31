@@ -17,7 +17,7 @@ Download the `verve-browser-v…` archive for your operating system and architec
 
 Windows also has online and offline installers. To try Rune on Windows x64, extract `verve-browser-rune-v…-win32-x64.zip` and run `verve-browser-rune.exe`.
 
-If macOS says it could not verify the app, close the message, open **System Settings → Privacy & Security** and choose **Open Anyway**. The macOS build is not notarized yet.
+The macOS packages for [Browser 0.2.3](https://github.com/Quorafind/verve/releases/tag/browser-v0.2.3) and [Electron 39.2.0-verve.8](https://github.com/Quorafind/verve/releases/tag/electron-v39.2.0-verve.8) are signed with Developer ID and notarized by Apple. If you downloaded an earlier copy, download the `darwin` archive for your Mac again and verify it against the updated `SHASUMS256.txt`. Files ending in `.bak` are backups from before notarization.
 
 With `verve-browser` on your PATH, open a site or capture the built-in start page offline.
 
@@ -280,3 +280,7 @@ For the full real-app gap list and compatibility tracking, see [docs/electron/co
 Contributions, bug reports, and real-app compatibility reports are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 Dual-licensed under **[MIT](LICENSE-MIT)** OR **[Apache-2.0](LICENSE-APACHE)**, at your option.
+
+## Friends
+
+- [LINUX DO](https://linux.do/)

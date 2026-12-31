@@ -17,7 +17,7 @@
 
 Windows 支持在线和离线安装。Windows x64 用户也可以下载单独的 Rune 压缩包 `verve-browser-rune-v…-win32-x64.zip`，解压后运行 `verve-browser-rune.exe`。
 
-macOS 版本尚未经过 Apple 公证。如果系统提示无法验证，请先关闭提示，再到 **系统设置 → 隐私与安全性** 选择 **仍要打开**。
+[Browser 0.2.3](https://github.com/Quorafind/verve/releases/tag/browser-v0.2.3) 和 [Electron 39.2.0-verve.8](https://github.com/Quorafind/verve/releases/tag/electron-v39.2.0-verve.8) 的 macOS 包已使用 Developer ID 签名并通过 Apple 公证。如果之前下载过这两个版本，请重新下载对应架构的 `darwin` 压缩包，并用更新后的 `SHASUMS256.txt` 校验。以 `.bak` 结尾的文件是公证前的备份。
 
 将 `verve-browser` 加入 PATH 后，可以从命令行打开网站，也可以离线截取内置起始页。
 
