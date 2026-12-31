@@ -229,7 +229,7 @@ impl Control {
                     }
                 }
                 ToPage::Extension(ticket, raw) => self.ext_calls.answer(ticket, raw)?,
-                ToPage::LiveSurface(ctrl) => self.surfaces.handle_control(ctrl),
+                ToPage::LiveSurface(ctrl) => self.handle_surface_control(ctrl),
                 ToPage::Frame(cmd) => self.handle_frame_command(cmd),
                 ToPage::Network(response) => self.net.receive(response),
                 ToPage::Diagnostics => self.diagnostics.store(true, Ordering::Release),
@@ -348,6 +348,24 @@ impl Control {
                     });
                 }
             }
+        }
+    }
+
+    fn handle_surface_control(&self, ctrl: verve_page::surface::LiveSurfaceControl) {
+        use verve_page::surface::LiveSurfaceControl;
+        self.surfaces.handle_control(ctrl);
+        if let LiveSurfaceControl::Disable { node } = ctrl {
+            // 暂停视频和静态画布没有后续帧，必须主动重新发布软件画面。
+            self.page
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(move |guest, _| {
+                    #[cfg(feature = "gpu")]
+                    guest.document.fallback_gpu_canvas(node);
+                    #[cfg(not(feature = "gpu"))]
+                    let _ = node;
+                    guest.publish.needs_publish = true;
+                });
         }
     }
 
@@ -491,6 +509,11 @@ impl Control {
                     encoder.set_direct_nodes(self.surfaces.active_nodes());
                     encoder.set_remote_frames(self.frames.active_children());
                     let mut frame = encoder.encode(view, glyphs, display.dark)?;
+                    for node in encoder.take_surface_fallbacks() {
+                        self.handle_surface_control(
+                            verve_page::surface::LiveSurfaceControl::Disable { node },
+                        );
+                    }
                     if let Some(shm) = &mut frame_shm {
                         frame.externalize_to_shm(shm);
                     }
@@ -562,10 +585,7 @@ fn make_guest(
         }
     })));
     #[cfg(all(windows, feature = "media"))]
-    let media = {
-        let mgr = Arc::clone(&surfaces);
-        media::deferred_with_live(Arc::new(move |live| mgr.attach_windows_live(live)))
-    };
+    let media = surfaces.media();
     #[cfg(all(windows, not(feature = "media")))]
     let media = media::deferred();
     #[cfg(not(windows))]
@@ -807,7 +827,7 @@ impl Control {
         let wake: verve::Waker = Arc::new(move || {
             let _ = tx.try_send(());
         });
-        let surfaces = surfaces::LiveSurfaceManager::new(Arc::clone(&wake));
+        let surfaces = surfaces::LiveSurfaceManager::new(Arc::clone(&wake), start.direct_surfaces);
         let frames = frames::RemoteFrameClient::new(Arc::clone(&wake));
         let client = Arc::clone(&profile);
         let dialog_client = Arc::clone(&dialogs);

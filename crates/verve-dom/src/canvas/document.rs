@@ -193,6 +193,32 @@ impl Document {
         true
     }
 
+    #[cfg(all(windows, feature = "gpu"))]
+    pub fn set_dxgi_canvas_hooks(
+        &self,
+        writer: crate::DxgiCanvasWriter,
+        remover: crate::DirectGpuSurfaceRemover,
+    ) {
+        self.state
+            .borrow_mut()
+            .canvas
+            .gpu
+            .set_dxgi_hooks(writer, remover);
+    }
+
+    /// 导入失败可能发生在最后一次绘制之后。即使没有新的 JS 绘制也要恢复画面。
+    #[cfg(feature = "gpu")]
+    pub fn fallback_gpu_canvas(&self, node: NodeId) {
+        if self.state.borrow_mut().canvas.gpu.fallback(node) {
+            let state = self.state.borrow();
+            if state.dom.exists(node) {
+                let mut view = self.view.borrow_mut();
+                view.changed.insert(node);
+                view.partitions.insert(state.dom.partition_of(node));
+            }
+        }
+    }
+
     /// Hands the drawer the canvases painted since the last frame, as changes of their nodes. A
     /// drawer that lays the page out itself calls it before the layout, so that a canvas redrawn
     /// by a task is laid out with its new surface.

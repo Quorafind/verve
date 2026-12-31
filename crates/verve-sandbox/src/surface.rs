@@ -46,6 +46,7 @@ pub enum SharedSurfaceDescriptor {
         ready_handle: usize,
         release_handle: usize,
         ready_value: u64,
+        release_value: u64,
         width: u32,
         height: u32,
         format: SharedSurfaceFormat,
@@ -90,13 +91,28 @@ impl SharedSurfaceDescriptor {
                 texture_handle,
                 ready_handle,
                 release_handle,
+                ready_value,
+                release_value,
                 width,
                 height,
                 format,
                 ..
             } => {
-                if texture_handle == 0 || ready_handle == 0 || release_handle == 0 {
-                    return Err(invalid("null DXGI shared handle"));
+                if [texture_handle, ready_handle, release_handle]
+                    .iter()
+                    .any(|&h| h == 0 || h > isize::MAX as usize)
+                    || texture_handle == ready_handle
+                    || texture_handle == release_handle
+                    || ready_handle == release_handle
+                {
+                    return Err(invalid("invalid DXGI shared handles"));
+                }
+                if ready_value == 0
+                    || ready_value == u64::MAX
+                    || release_value == u64::MAX
+                    || format == SharedSurfaceFormat::Rgba8
+                {
+                    return Err(invalid("invalid DXGI fence or texture format"));
                 }
                 (width, height, format == SharedSurfaceFormat::Nv12)
             }
@@ -165,10 +181,15 @@ pub enum LiveSurfaceEvent {
 }
 
 /// Host-to-renderer control messages managing shared GPU surface leases and sizing.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LiveSurfaceControl {
     /// Host finished importing/presenting `(node, seq)` and released its lease.
-    Release { node: u32, seq: u64 },
+    Release {
+        node: u32,
+        seq: u64,
+        /// Windows 上最后一次绘制的 GPU 完成值，MAX 表示资源必须退役。
+        release_value: u64,
+    },
     /// Host compositor reported the quantized physical display size of `node`.
     DisplaySize { node: u32, width: u32, height: u32 },
     /// Host GPU import failed for `node`; renderer should disable direct surfaces for it.
@@ -723,5 +744,36 @@ mod tests {
             .acquire(64, 32, SharedSurfaceFormat::Bgra8)
             .expect("reused slot");
         assert_eq!(reused.id(), first_id);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dxgi_rejects_invalid_fence_values_formats_and_aliases() {
+        let descriptor =
+            |texture_handle, ready_value, release_value, format| SharedSurfaceDescriptor::Dxgi {
+                texture_handle,
+                ready_handle: 8,
+                release_handle: 12,
+                ready_value,
+                release_value,
+                width: 128,
+                height: 64,
+                format,
+                bt601: false,
+            };
+        use SharedSurfaceFormat::{Bgra8, Nv12, Rgba8};
+        assert!(descriptor(4, 1, 0, Nv12).validate().is_ok());
+        assert!(descriptor(4, 2, 7, Bgra8).validate().is_ok());
+        for raw in [0, 8, 12, usize::MAX] {
+            assert!(descriptor(raw, 1, 0, Nv12).validate().is_err());
+        }
+        for bad in [
+            descriptor(4, 0, 0, Bgra8),
+            descriptor(4, u64::MAX, 0, Nv12),
+            descriptor(4, 1, u64::MAX, Nv12),
+            descriptor(4, 1, 0, Rgba8),
+        ] {
+            assert!(bad.validate().is_err());
+        }
     }
 }

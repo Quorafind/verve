@@ -1,4 +1,4 @@
-//! 隔离页只传软件帧。保持普通页面的轮询和唤醒器注册不触发 Media Foundation。
+//! 首次播放时再安装窗口共享纹理回调，普通页面不加载 Media Foundation。
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use verve_page::media::{
     MediaTypeCheck, MediaUpdate, VideoFrame, VideoFrameTable, default_media_backend,
 };
 
-type OnLiveCallback = Arc<dyn Fn(Arc<LiveVideoFrames>) + Send + Sync>;
+type OnLiveCallback = Arc<dyn Fn(Arc<LiveVideoFrames>, Option<Waker>) + Send + Sync>;
 
 pub(in crate::page_guest) fn deferred() -> Box<dyn MediaBackend> {
     Box::new(Deferred::new(default_media_backend, None))
@@ -79,12 +79,12 @@ impl MediaBackend for Deferred {
         let backend = self.backend.get_or_insert_with(|| {
             let mut backend = (self.create)();
             self.check.get_or_init(|| backend.capability_checker());
-            backend.set_waker(self.waker.take());
             backend.set_hidden(self.hidden);
             if let (Some(on_live), Some(live)) = (self.on_live.take(), backend.live_video_frames())
             {
-                on_live(live);
+                on_live(live, self.waker.clone());
             }
+            backend.set_waker(self.waker.take());
             backend
         });
         backend.submit(command, source);

@@ -98,6 +98,8 @@ use boa_engine::{Context, JsValue};
 use verve::browser_net::RequestSource;
 
 pub use bind::remote_window::RemoteWindowBridge;
+#[cfg(all(windows, feature = "gpu"))]
+pub use canvas::gpu_store::DxgiCanvasWriter;
 #[cfg(feature = "gpu")]
 pub use canvas::gpu_store::{DirectGpuSurfaceRemover, DirectGpuSurfaceWriter};
 pub use clipboard::{ClipboardData, is_paste_key};
@@ -151,6 +153,8 @@ pub use storage::{
     StorageReply, WebStorageArea,
 };
 pub use text_keys::{Motion, TextKey};
+#[cfg(all(windows, feature = "gpu"))]
+pub use verve_gpu::dxgi::CanvasTexture;
 pub use world::{create_world, insert_stylesheet, remove_stylesheet};
 
 use state::{Shared, SheetOwner, shared};

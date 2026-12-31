@@ -150,6 +150,7 @@ pub(super) struct Inbox {
     decoder: Decoder,
     frame_shm: Option<verve_page::shm::ShmHost>,
     live_videos: Arc<LiveVideoFrames>,
+    direct_surfaces: bool,
     active_surfaces: HashSet<NodeId>,
     last_remote_frames: Vec<ProjectedOverlay>,
     is_subframe: bool,
@@ -171,6 +172,7 @@ impl Inbox {
         extensions: HostExtensionBridge,
         frame_shm: Option<verve_page::shm::ShmHost>,
         live_videos: Arc<LiveVideoFrames>,
+        direct_surfaces: bool,
         slot_base: u32,
         is_subframe: bool,
         sandbox: verve_dom::SandboxFlags,
@@ -193,6 +195,7 @@ impl Inbox {
             decoder,
             frame_shm,
             live_videos,
+            direct_surfaces,
             active_surfaces: HashSet::new(),
             last_remote_frames: Vec::new(),
             is_subframe,
@@ -343,26 +346,38 @@ impl Inbox {
             LiveSurfaceEvent::Present {
                 node,
                 seq,
-                kind: _,
+                kind,
                 desc,
             } => {
-                if self.is_subframe {
-                    // OOPIF 不接入宿主顶层 LiveVideoFrames 轮询，拒绝直通后子进程自动回落到
-                    // 自身 SHM 瓦片光栅化，保证 iframe 内视频/WebGL 100% 可见且不泄漏跨进程句柄。
+                if !self.direct_surfaces {
+                    // CPU 窗口、无头检查和子帧使用自身瓦片，不复制共享句柄。
                     link.send(ToPage::LiveSurface(LiveSurfaceControl::Release {
                         node,
                         seq,
+                        release_value: 0,
                     }));
                     link.send(ToPage::LiveSurface(LiveSurfaceControl::Disable { node }));
                     return Ok(());
                 }
                 desc.validate()?;
+                #[cfg(windows)]
+                if matches!(kind, verve_page::surface::SharedSurfaceKind::GpuCanvas)
+                    && !matches!(
+                        desc,
+                        verve_page::surface::SharedSurfaceDescriptor::Dxgi {
+                            format: verve_page::surface::SharedSurfaceFormat::Bgra8,
+                            ..
+                        }
+                    )
+                {
+                    return Err(invalid("invalid DXGI canvas format"));
+                }
                 if !self.active_surfaces.contains(&node)
                     && self.active_surfaces.len() >= MAX_LIVE_SURFACES_PER_TAB
                 {
                     return Err(invalid("renderer exceeded live surface limit"));
                 }
-                self.import_live_surface(link, node, seq, desc);
+                self.import_live_surface(link, node, seq, kind, desc);
                 Ok(())
             }
         }
@@ -373,6 +388,7 @@ impl Inbox {
         link: &Arc<Connection>,
         node: NodeId,
         seq: u64,
+        kind: verve_page::surface::SharedSurfaceKind,
         desc: verve_page::surface::SharedSurfaceDescriptor,
     ) {
         use verve_page::surface::SharedSurfaceDescriptor;
@@ -384,6 +400,7 @@ impl Inbox {
                 ready_handle,
                 release_handle,
                 ready_value,
+                release_value,
                 width,
                 height,
                 format,
@@ -409,6 +426,7 @@ impl Inbox {
                         handles.ready,
                         handles.release,
                         ready_value,
+                        release_value,
                         Some(on_disable),
                         Some(on_drop),
                     );
@@ -432,7 +450,7 @@ impl Inbox {
                     bt601,
                     surface,
                     Some(on_disable),
-                    Some(on_drop),
+                    Some(Box::new(move || on_drop(0))),
                 );
                 verve_page::media::VideoSample::IoSurface(frame)
             }),
@@ -440,12 +458,18 @@ impl Inbox {
             _ => None,
         };
         if let Some(sample) = imported {
+            if trace_surfaces() {
+                eprintln!("[renderer-surface] import {kind:?} node={node} seq={seq}");
+            }
             self.active_surfaces.insert(node);
             self.live_videos.set_sample(node, sample);
         } else {
+            self.active_surfaces.remove(&node);
+            self.live_videos.remove_frame(node);
             link.send(ToPage::LiveSurface(LiveSurfaceControl::Release {
                 node,
                 seq,
+                release_value: 0,
             }));
             link.send(ToPage::LiveSurface(LiveSurfaceControl::Disable { node }));
         }
@@ -560,22 +584,37 @@ impl Inbox {
     }
 }
 
+fn trace_surfaces() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("VERVE_VIDEO_TRACE").is_some())
+}
+
 #[cfg(any(target_os = "macos", all(windows, feature = "media")))]
 #[allow(clippy::type_complexity)]
 fn surface_callbacks(
     link: &Arc<Connection>,
     node: NodeId,
     seq: u64,
-) -> (Arc<dyn Fn() + Send + Sync>, Box<dyn FnOnce() + Send + Sync>) {
+) -> (
+    Arc<dyn Fn() + Send + Sync>,
+    Box<dyn FnOnce(u64) + Send + Sync>,
+) {
     let disable_tx = Arc::clone(link);
     let drop_tx = Arc::clone(link);
     let on_disable: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if trace_surfaces() {
+            eprintln!("[renderer-surface] disable node={node} seq={seq}");
+        }
         disable_tx.send(ToPage::LiveSurface(LiveSurfaceControl::Disable { node }));
     });
-    let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+    let on_drop = Box::new(move |release_value| {
+        if trace_surfaces() {
+            eprintln!("[renderer-surface] release node={node} seq={seq} value={release_value}");
+        }
         drop_tx.send(ToPage::LiveSurface(LiveSurfaceControl::Release {
             node,
             seq,
+            release_value,
         }));
     });
     (on_disable, on_drop)

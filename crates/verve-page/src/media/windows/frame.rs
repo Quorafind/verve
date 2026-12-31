@@ -4,7 +4,8 @@ use std::sync::Arc;
 use windows::Win32::Foundation::{E_FAIL, RECT};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Texture2D,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
@@ -106,8 +107,8 @@ impl FrameGrabber {
             let desc = description(size, VideoOutput::Bgra.format());
             self.software = Some(Software {
                 size,
-                render: create(gpu, &desc).ok()?,
-                staging: staging(gpu, desc).ok()?,
+                render: create(&gpu.device, &desc).ok()?,
+                staging: staging(&gpu.device, desc).ok()?,
             });
         }
         let sw = self.software.as_ref()?;
@@ -115,14 +116,16 @@ impl FrameGrabber {
         if trace() {
             eprintln!("[video-texture] software seq={seq}");
         }
+        let _guard = gpu.ctx_lock.lock().unwrap_or_else(|e| e.into_inner());
         copy_pixels(
-            gpu,
+            &gpu.ctx,
             &sw.render,
             &sw.staging,
             size,
             VideoOutput::Bgra,
             false,
             seq,
+            true,
         )
         .map(VideoSample::Bgra)
     }
@@ -149,16 +152,16 @@ pub(super) fn description(
     }
 }
 
-fn create(gpu: &SharedD3d11Media, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
+fn create(device: &ID3D11Device, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
     let mut texture = None;
     // SAFETY: 描述符及输出指针在调用期间有效。
-    unsafe { gpu.device.CreateTexture2D(desc, None, Some(&mut texture))? };
+    unsafe { device.CreateTexture2D(desc, None, Some(&mut texture))? };
     texture.ok_or_else(|| E_FAIL.into())
 }
 
-fn staging(gpu: &SharedD3d11Media, desc: D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
+fn staging(device: &ID3D11Device, desc: D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
     create(
-        gpu,
+        device,
         &D3D11_TEXTURE2D_DESC {
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
@@ -203,28 +206,51 @@ pub(super) fn readback(
     bt601: bool,
     seq: u64,
 ) -> Option<Arc<VideoFrame>> {
-    let staging = staging(gpu, description(size, format.format())).ok()?;
-    copy_pixels(gpu, texture, &staging, size, format, bt601, seq)
+    let staging = staging(&gpu.device, description(size, format.format())).ok()?;
+    let _guard = gpu.ctx_lock.lock().unwrap_or_else(|e| e.into_inner());
+    copy_pixels(&gpu.ctx, texture, &staging, size, format, bt601, seq, true)
 }
 
+pub(super) fn readback_imported(
+    device: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    frame: &super::SharedVideoFrame,
+    format: VideoOutput,
+) -> Option<Arc<VideoFrame>> {
+    let size = (frame.width, frame.height);
+    let staging = staging(device, description(size, format.format())).ok()?;
+    // 画布 BGRA 的透明度属于网页内容，不能像 MF 输出一样强制写为 255。
+    copy_pixels(
+        ctx,
+        texture,
+        &staging,
+        size,
+        format,
+        frame.bt601,
+        frame.seq,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn copy_pixels(
-    gpu: &SharedD3d11Media,
+    ctx: &ID3D11DeviceContext,
     src: &ID3D11Texture2D,
     staging: &ID3D11Texture2D,
     (width, height): (u32, u32),
     format: VideoOutput,
     bt601: bool,
     seq: u64,
+    opaque: bool,
 ) -> Option<Arc<VideoFrame>> {
     let (w, h) = (width as usize, height as usize);
     let mut out = crate::media::take_video_pixel_buf(w.checked_mul(h)?.checked_mul(4)?);
-    let _guard = gpu.ctx_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     // SAFETY: 同一设备上的等尺寸同格式纹理；上下文受锁保护，staging 允许 CPU 读。
     unsafe {
-        gpu.ctx.CopyResource(staging, src);
-        gpu.ctx
-            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        ctx.CopyResource(staging, src);
+        ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
             .ok()?;
     }
     let pitch = mapped.RowPitch as usize;
@@ -246,12 +272,11 @@ fn copy_pixels(
         }
     }
     // SAFETY: 与上面成功的 Map 配对，之后不再使用任何映射地址。
-    unsafe { gpu.ctx.Unmap(staging, 0) };
-    drop(_guard);
+    unsafe { ctx.Unmap(staging, 0) };
     if !valid {
         return None;
     }
-    if format == VideoOutput::Bgra {
+    if opaque && format == VideoOutput::Bgra {
         for pixel in out.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
