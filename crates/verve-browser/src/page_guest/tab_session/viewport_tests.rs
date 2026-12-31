@@ -179,3 +179,31 @@ fn viewport_pending_on_retired_page_cannot_swallow_next_resize() {
     release.send(()).expect("release retired page");
     assert_eq!(read(&tab, "innerWidth + 'x' + innerHeight"), "820x620");
 }
+
+/// 宿主在收到新视口之前会挡住网页输入，静态页面也必须及时发布。
+#[test]
+fn a_height_only_resize_of_a_static_page_publishes_the_new_viewport() {
+    let mut tab = page();
+    let end = Instant::now() + WAIT;
+    let wait = |tab: &mut TabSession, size: (f32, f32)| {
+        loop {
+            let (view, _) = tab.poll();
+            if view
+                .and_then(|view| view.update)
+                .is_some_and(|update| update.snapshot.viewport == size)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "viewport {size:?} was never published"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait(&mut tab, (640., 480.));
+    for height in [440., 520., 480.] {
+        tab.set_viewport(640., height, 1.);
+        wait(&mut tab, (640., height));
+    }
+}

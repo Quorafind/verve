@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 use super::{Dom, MAX_GENERATION, Node, NodeId, NodeKind, Slot, atoms, split};
+use crate::css::takes_dark;
 use crate::{Computed, Draft, Snapshot, SnapshotData, Style, utf8_offset_to_utf16};
 
 const MAX_NODES: usize = 4096;
@@ -45,10 +46,42 @@ pub struct HostSnapshot {
     url: String,
     base: Option<String>,
     roots: [NodeId; 3],
+    /// 根元素声明支持的配色，决定宿主在网页下方铺什么底色。
+    #[serde(default)]
+    scheme: Scheme,
     focused: Option<NodeId>,
     field: Option<Field>,
     #[serde(deserialize_with = "bounded_vec::<_, _, MAX_NODES>")]
     nodes: Vec<HostNode>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+enum Scheme {
+    #[default]
+    Light,
+    Dark,
+    Either,
+}
+
+impl Scheme {
+    fn capture(snapshot: &Snapshot) -> Self {
+        let Some(scheme) = snapshot.style(snapshot.dom.html, "color-scheme") else {
+            return Self::Light;
+        };
+        match (takes_dark(scheme, true), takes_dark(scheme, false)) {
+            (true, true) => Self::Dark,
+            (true, false) => Self::Either,
+            _ => Self::Light,
+        }
+    }
+
+    fn style(self) -> Option<&'static str> {
+        match self {
+            Self::Light => None,
+            Self::Dark => Some("dark"),
+            Self::Either => Some("light dark"),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -140,6 +173,7 @@ impl HostSnapshot {
             url,
             base,
             roots,
+            scheme,
             focused,
             field,
             nodes: _,
@@ -147,6 +181,7 @@ impl HostSnapshot {
         *viewport == previous.viewport
             && *dpr == previous.dpr
             && *roots == previous.roots
+            && *scheme == previous.scheme
             && *focused == previous.focused
             && url == &previous.url
             && base == &previous.base
@@ -285,6 +320,7 @@ impl HostSnapshot {
                     dom.document
                 }
             }),
+            scheme: Scheme::capture(snapshot),
             focused,
             field: focused.and_then(|id| Field::capture(dom.get(id)?)),
             nodes,
@@ -299,7 +335,7 @@ impl HostSnapshot {
     }
 
     // 输入编号可能稀疏、跨代或伪造。只允许指向已验证的父节点，整个过程无需递归。
-    fn tree(nodes: Vec<HostNode>) -> io::Result<(Dom, Computed)> {
+    fn tree(nodes: Vec<HostNode>, (html, scheme): (NodeId, Scheme)) -> io::Result<(Dom, Computed)> {
         if nodes.is_empty() || nodes.len() > MAX_NODES {
             return Err(invalid());
         }
@@ -349,6 +385,12 @@ impl HostSnapshot {
                 overrides.insert(id, style);
             }
         }
+        if let Some(scheme) = scheme.style() {
+            overrides
+                .entry(html)
+                .or_default()
+                .insert("color-scheme".into(), scheme.into());
+        }
         let mut styles = Computed::default();
         styles.apply_overrides(&overrides);
         Ok((dom, styles))
@@ -365,7 +407,7 @@ impl HostSnapshot {
         {
             return Err(invalid());
         }
-        let (mut dom, styles) = Self::tree(self.nodes)?;
+        let (mut dom, styles) = Self::tree(self.nodes, (self.roots[0], self.scheme))?;
         if self
             .roots
             .into_iter()
@@ -415,6 +457,18 @@ impl HostSnapshot {
             previous.device_pixel_ratio,
             previous.url.clone(),
             previous.base_url.clone(),
+        )
+    }
+
+    /// 同一份投影换一个视口尺寸和像素比，用于把缩放后的页面放回窗口坐标。
+    pub fn resized(view: &Snapshot, viewport: (f32, f32), device_pixel_ratio: f32) -> Snapshot {
+        Self::assemble(
+            view.dom.clone(),
+            view.styles.clone(),
+            viewport,
+            device_pixel_ratio,
+            view.url.clone(),
+            view.base_url.clone(),
         )
     }
 
@@ -714,6 +768,25 @@ mod tests {
 
     fn small() -> HostSnapshot {
         HostSnapshot::capture(&snapshot(Dom::new()), [])
+    }
+
+    #[test]
+    fn the_root_color_scheme_reaches_the_host() {
+        let dom = Dom::new();
+        let html = dom.html;
+        for (declared, received) in [
+            ("normal", None),
+            ("only light", None),
+            ("dark", Some("dark")),
+            ("light dark", Some("light dark")),
+        ] {
+            let mut style = Style::default();
+            style.insert("color-scheme".into(), declared.into());
+            let source = snapshot(dom.clone()).with_style_overrides(&[(html, style)].into());
+            let sent = HostSnapshot::capture(&source, []);
+            let shown = sent.into_snapshot().expect("host projection");
+            assert_eq!(shown.style(html, "color-scheme"), received, "{declared}");
+        }
     }
 
     #[test]

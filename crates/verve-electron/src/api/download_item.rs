@@ -5,10 +5,11 @@
 use std::path::PathBuf;
 
 use boa_engine::{Context, JsObject, JsResult, JsValue};
+use verve::browser_net::PageReferrer;
 use verve::native::{self, ClassSpec, NewOnly, arg, js_text};
 
 use super::define::{self, Args, Fields, Kind};
-use super::download::{self, Start, State, with_item};
+use super::download::{self, Answer, Start, State, with_item};
 use super::session::session_of;
 use crate::ids::ContentsId;
 
@@ -254,6 +255,7 @@ pub(crate) fn download_url(
             url,
             headers,
             suggested: None,
+            answer: None,
         },
     );
     Ok(JsValue::undefined())
@@ -273,8 +275,12 @@ pub(crate) fn session_download_url(
 pub(crate) fn from_page(
     context: &mut Context,
     contents: ContentsId,
-    url: String,
-    suggested: Option<String>,
+    (url, suggested, referrer, answer): (
+        String,
+        Option<String>,
+        Option<PageReferrer>,
+        Option<Answer>,
+    ),
 ) {
     let Some(session) = super::shared(context).hub.session_of(contents) else {
         return;
@@ -284,11 +290,22 @@ pub(crate) fn from_page(
         Start {
             session,
             contents: Some(contents),
+            headers: referer(&url, referrer),
             url,
-            headers: Vec::new(),
             suggested,
+            answer,
         },
     );
+}
+
+/// The `Referer` of a request for `url` a page asked for.
+fn referer(url: &str, page: Option<PageReferrer>) -> Vec<(String, String)> {
+    let said = page.zip(url::Url::parse(url).ok());
+    let said = said.map(|(page, url)| page.said_to(&url, &url));
+    said.filter(|said| !said.is_empty())
+        .map(|said| ("Referer".to_owned(), said))
+        .into_iter()
+        .collect()
 }
 
 /// `webContents.downloadURL`, which the table of stubs leaves out.

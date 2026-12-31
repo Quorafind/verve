@@ -111,6 +111,7 @@ impl Document {
         let Some(after) = state.dom.get(field).and_then(|n| n.draft().cloned()) else {
             return;
         };
+        state.note_edit(field, before.text());
         state
             .field_history
             .entry(field)
@@ -180,6 +181,7 @@ pub(crate) fn undo_in(cx: &mut boa_engine::Context, field: NodeId, redo: bool) -
     });
     let step = now.and_then(|now| {
         let mut state = state.borrow_mut();
+        state.note_edit(field, now.text());
         (state.field_history.get_mut(&field)).and_then(|history| history.travel(now, redo))
     });
     let Some(step) = step else { return false };

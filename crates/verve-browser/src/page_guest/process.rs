@@ -6,6 +6,7 @@ mod inspection;
 mod trace;
 mod wire;
 mod worker;
+pub mod zoom;
 
 use std::io;
 use std::path::PathBuf;

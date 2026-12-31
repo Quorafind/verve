@@ -1,3 +1,5 @@
+use verve::browser_net::PageReferrer;
+
 use super::*;
 
 fn init(url: &str) -> TabInit {
@@ -23,7 +25,7 @@ fn start_color_follows_the_workspace_without_navigating_or_restyling_other_pages
         crate::workspace::Tier::Pinned(None),
         String::new(),
         false,
-        false,
+        Opening::default(),
     );
     let accent = |tab: &TabSession| {
         tab.eval_blocking(
@@ -58,7 +60,7 @@ fn workspace_session_applies_policies_before_first_show_and_locks_the_profile() 
         crate::workspace::Tier::Pinned(None),
         "Old title".into(),
         true,
-        true,
+        Opening::direct(true),
     );
     assert!(tab.is_discarded() && tab.pinned && tab.reduce_motion && !tab.shift_click);
     assert!(tab.bind_unused_profile(&BrowserCookies::new()));
@@ -125,24 +127,36 @@ fn crossing_the_native_boundary_retires_and_recreates_the_web_guest() {
     assert_native(&mut tab, InternalPage::Protection);
 }
 
+fn from_page(url: &str) -> RequestSource {
+    let page = url::Url::parse(url).unwrap();
+    RequestSource {
+        origin: Some(page.origin().ascii_serialization()),
+        user_activated: true,
+        referrer: Some(PageReferrer {
+            url: page.into(),
+            policy: String::new(),
+        }),
+    }
+}
+
 #[test]
 fn renderer_navigation_keeps_the_initiator_and_cannot_claim_a_direct_visit() {
     let mut tab = TabSession::new_discarded(init("https://top.test/"));
     let mut nav = None;
     let mut reload = None;
     let mut actions = Vec::new();
-    let source = page_source("https://frame.test/page", true);
+    let source = from_page("https://frame.test/page");
     tab.apply_event(
         TabEvent::NavigateRequest {
             url: "https://target.test/page".into(),
             replace: true,
-            source: source.clone(),
+            opening: source.clone().into(),
         },
         &mut actions,
         &mut nav,
         &mut reload,
     );
-    assert_eq!(nav.take().unwrap().2, source);
+    assert_eq!(nav.take().unwrap().2, source.into());
     for origin in [
         None,
         Some("invalid".into()),
@@ -153,6 +167,7 @@ fn renderer_navigation_keeps_the_initiator_and_cannot_claim_a_direct_visit() {
                 source: RequestSource {
                     origin,
                     user_activated: true,
+                    referrer: None,
                 },
             },
             &mut actions,
@@ -177,13 +192,16 @@ fn guest_events_cannot_install_native_routes_in_the_session_or_history() {
         TabEvent::NavigateRequest {
             url: raw.into(),
             replace: true,
-            source: page_source(tab.url(), true),
+            opening: from_page(tab.url()).into(),
         },
         TabEvent::OpenTab {
             url: raw.into(),
-            user_activated: true,
+            opening: from_page(tab.url()).into(),
         },
-        TabEvent::Peek { url: raw.into() },
+        TabEvent::Peek {
+            url: raw.into(),
+            opening: from_page(tab.url()).into(),
+        },
         TabEvent::Committed { url: raw.into() },
         TabEvent::InPageUrl { url: raw.into() },
         TabEvent::LoadFailed {

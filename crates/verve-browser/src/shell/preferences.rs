@@ -4,13 +4,29 @@ mod rows;
 
 use std::path::{Path, PathBuf};
 
+use crate::appearance::Appearance;
 use crate::locations::Location;
 use crate::protection::{Plugin, Protection, Settings as Rules};
+use crate::shell::browsing_data::{Data, Task};
 use crate::shell::commands::Action as Command;
 use crate::shell::keys::KeyInput;
 use crate::url_bar::{InternalPage, SearchEngine};
+use crate::web_language::WebLanguage;
 use crate::workspace::{Experiments, Expiry, Workspace};
 pub use rows::{Control, ControlKind, Preferences, Row};
+
+/// 设置页下方的结果提示。
+pub mod notes {
+    pub const FOLDER_SAVED: &str =
+        "Folder saved for the next launch. Existing files stay in place.";
+    pub const PATH_COPIED: &str = "Path copied";
+    /// 发起更改的页面已经关闭，改用窗口提示。
+    pub const NOT_SAVED: &str = "A settings change could not be saved.";
+
+    pub fn folder_failed(error: &std::io::Error) -> String {
+        format!("Could not change folder · {error}")
+    }
+}
 
 impl InternalPage {
     pub fn name(self) -> &'static str {
@@ -86,7 +102,10 @@ impl Experiment {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
+    DefaultBrowser,
     Search(SearchEngine),
+    Language(WebLanguage),
+    Appearance(Appearance),
     Expiry(Expiry),
     ShiftPeek,
     PinnedPeek,
@@ -98,6 +117,13 @@ pub enum Action {
     Import,
     History,
     Persistent,
+    /// 先在原处显示确认按钮。
+    AskClear(Data),
+    KeepData,
+    Clear(Data),
+    AskDownloads,
+    ChooseDownloads,
+    ResetDownloads,
     Choose(Location),
     Reset(Location),
     Copy(Location),
@@ -164,26 +190,71 @@ pub fn apply_rules(
     Ok(Applied { rules, error })
 }
 
+/// 需要系统选择器的设置项。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Rules,
+    Downloads,
+    Location(Location),
+}
+
+impl Pick {
+    pub fn is_folder(self) -> bool {
+        !matches!(self, Self::Rules)
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Rules => "Import rules",
+            Self::Downloads | Self::Location(_) => "Choose folder",
+        }
+    }
+}
+
 /// 设置的工作区变更同步完成。窗口执行返回的命令、保存任务或平台操作。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     Persist,
     SyncPreviews,
+    /// 保存后重新计算窗口和网页的深浅色。
+    Appearance,
     RefreshExperiments,
-    ProfileStorage,
+    /// 请系统询问用户。结果返回后重绘。
+    DefaultBrowser,
+    /// 只改变页面上的确认按钮。
+    Confirm,
+    /// 保存工作区后，在后台执行。
+    Data(Task),
     Command(Command),
     ExceptionsPage(usize),
     Rule(Change),
-    Pick(Option<Location>),
+    Pick(Pick),
     Reset(Location),
     Copy(Location),
 }
 
 impl Action {
+    /// 执行后等待确认的清除操作。其他操作都会取消此前的确认。
+    pub fn asks(&self) -> Option<Data> {
+        match self {
+            Self::AskClear(data) => Some(*data),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub fn apply(self, workspace: &mut Workspace) -> Effect {
         match self {
+            Self::DefaultBrowser => return Effect::DefaultBrowser,
             Self::Search(engine) => workspace.search_engine = engine,
+            Self::Language(choice) => {
+                workspace.web_language = choice;
+                choice.apply();
+            }
+            Self::Appearance(choice) => {
+                workspace.appearance = choice;
+                return Effect::Appearance;
+            }
             Self::Expiry(expiry) => return Effect::Command(Command::Expiry(expiry)),
             Self::Motion => {
                 return Effect::Command(Command::ReduceMotion(!workspace.reduce_motion));
@@ -211,13 +282,18 @@ impl Action {
                 let profile = workspace.current().profile;
                 if let Some(current) = workspace.profiles.iter_mut().find(|p| p.id == profile) {
                     current.persistent = !current.persistent;
-                    return Effect::ProfileStorage;
+                    return Effect::Data(Task::Keep);
                 }
             }
+            Self::AskClear(_) | Self::KeepData => return Effect::Confirm,
+            Self::Clear(data) => return Effect::Data(Task::Clear(data)),
             Self::ExceptionsPage(index) => return Effect::ExceptionsPage(index),
             Self::Rule(change) => return Effect::Rule(change),
-            Self::Import => return Effect::Pick(None),
-            Self::Choose(kind) => return Effect::Pick(Some(kind)),
+            Self::AskDownloads => workspace.downloads.ask = !workspace.downloads.ask,
+            Self::ResetDownloads => workspace.downloads.folder = None,
+            Self::ChooseDownloads => return Effect::Pick(Pick::Downloads),
+            Self::Import => return Effect::Pick(Pick::Rules),
+            Self::Choose(kind) => return Effect::Pick(Pick::Location(kind)),
             Self::Reset(kind) => return Effect::Reset(kind),
             Self::Copy(kind) => return Effect::Copy(kind),
         }
@@ -274,9 +350,33 @@ pub enum KeyAction {
 impl Preferences<'_> {
     /// 命令栏只定位实验开关，不会在打开搜索结果时改变偏好。
     pub fn experiment_position(&self, flag: Experiment) -> Option<(usize, usize)> {
-        controls(&self.rows(InternalPage::Flags))
+        self.position(InternalPage::Flags, |a| *a == Action::Toggle(flag))
+    }
+
+    /// 确认按钮的出现和消失会改变后续控件的索引。返回执行 `action` 后应选中的控件，
+    /// 停留在同一行，并落在不会删除数据的按钮上。`asked` 是此前等待确认的操作。
+    pub fn selection_after(
+        &self,
+        section: InternalPage,
+        action: &Action,
+        asked: Option<Data>,
+    ) -> Option<usize> {
+        let target = match (action, asked) {
+            (Action::AskClear(_), _) => &Action::KeepData,
+            (Action::KeepData | Action::Clear(_), Some(data)) => &Action::AskClear(data),
+            _ => action,
+        };
+        self.position(section, |a| a == target).map(|(i, _)| i)
+    }
+
+    fn position(
+        &self,
+        section: InternalPage,
+        found: impl Fn(&Action) -> bool,
+    ) -> Option<(usize, usize)> {
+        controls(&self.rows(section))
             .enumerate()
-            .find(|(_, (_, action))| **action == Action::Toggle(flag))
+            .find(|(_, (_, action))| found(action))
             .map(|(index, (row, _))| (index, row))
     }
 
@@ -325,6 +425,7 @@ impl Preferences<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::default_browser::DefaultBrowser;
 
     fn prefs(workspace: &Workspace) -> Preferences<'_> {
         Preferences {
@@ -335,6 +436,8 @@ mod tests {
             counts: Default::default(),
             site: None,
             exceptions_page: 0,
+            confirm: None,
+            default_browser: DefaultBrowser::Unavailable,
         }
     }
 
@@ -389,18 +492,14 @@ mod tests {
             key(
                 None,
                 KeyInput {
-                    control: true,
+                    platform: true,
                     key: "l",
                     ..down
                 }
             ),
             None
         );
-        for disabled in [
-            InternalPage::Storage,
-            InternalPage::Protection,
-            InternalPage::Extensions,
-        ] {
+        for disabled in [InternalPage::Protection, InternalPage::Extensions] {
             assert_eq!(
                 view.key(disabled, None, false, down),
                 Some(KeyAction::Consume)
@@ -445,6 +544,24 @@ mod tests {
     }
 
     #[test]
+    fn the_default_browser_is_offered_only_where_the_system_allows_it() {
+        let workspace = Workspace::default();
+        let first = |default_browser| {
+            let view = Preferences {
+                default_browser,
+                ..prefs(&workspace)
+            };
+            view.rows(InternalPage::Settings).swap_remove(0)
+        };
+        assert_eq!(first(DefaultBrowser::Unavailable).title, "Search engine");
+        let verve = first(DefaultBrowser::Verve);
+        assert!(verve.title == "Default browser" && verve.controls.is_empty());
+        let other = first(DefaultBrowser::Other("Safari".into()));
+        assert_eq!(other.detail, "Links from other apps open in Safari.");
+        assert_eq!(other.controls[0].action, Some(Action::DefaultBrowser));
+    }
+
+    #[test]
     fn exception_pages_exclude_the_source_host_and_clamp_after_removal() {
         let workspace = Workspace::default();
         let mut rules = Rules::default();
@@ -460,6 +577,45 @@ mod tests {
         assert_eq!(rows[4].controls[0].action, Some(Action::ExceptionsPage(0)));
         assert_eq!(rows[5].title, "21.test");
         assert_eq!(controls(&rows).count(), 5);
+    }
+
+    #[test]
+    fn clearing_data_is_confirmed_in_place_with_cancel_under_the_pointer() {
+        let mut workspace = Workspace::default();
+        let view = |confirm| Preferences {
+            confirm,
+            ..prefs(&workspace)
+        };
+        let actions = |confirm| {
+            let rows = view(confirm).rows(InternalPage::Storage);
+            let all: Vec<_> = controls(&rows).map(|(_, a)| a.clone()).collect();
+            all
+        };
+        let (site, cache) = (Data::Site, Data::Cache);
+        let ask = Action::AskClear(cache);
+        assert_eq!(actions(None), [Action::AskClear(site), ask.clone()]);
+        assert_eq!(
+            actions(Some(cache)),
+            [
+                Action::AskClear(site),
+                Action::Clear(cache),
+                Action::KeepData
+            ]
+        );
+        let after = |confirm, action: &Action, asked| {
+            view(confirm).selection_after(InternalPage::Storage, action, asked)
+        };
+        assert_eq!(after(ask.asks(), &ask, None), Some(2));
+        assert_eq!(after(None, &Action::KeepData, Some(cache)), Some(1));
+        assert_eq!(after(None, &Action::Clear(site), Some(site)), Some(0));
+        // 改为清除另一项时，上一行的确认按钮收起。
+        assert_eq!(after(ask.asks(), &ask, Some(site)), Some(2));
+        assert_eq!(Action::KeepData.asks(), None);
+        assert_eq!(ask.apply(&mut workspace), Effect::Confirm);
+        assert_eq!(
+            Action::Clear(cache).apply(&mut workspace),
+            Effect::Data(Task::Clear(cache))
+        );
     }
 
     #[test]

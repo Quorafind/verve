@@ -225,7 +225,7 @@ Windows 交互式 toast 激活器（COM 激活器注册，留到 P41 发现真�
 | `screen` | 完成 | `api/screen.rs`；Hub 保存最后一次 `FromShell::Displays`（`Hub::displays`），所以 `ready` 处理函数里就能 `getPrimaryDisplay()`（解决 P00 记的“启动时发出的显示器丢失”）；`display-added`/`display-removed`/`display-metrics-changed` 由前后两次报告的差异产生；无头 Shell 的 `set_displays` 注入并触发。`getCursorScreenPoint` 直接调 `GetCursorPos`。`dipToScreen*`/`screenToDip*` 只按所在显示器的缩放因子换算（没有物理原点，多显示器混合缩放时不精确） |
 | `nativeTheme` | 完成 | `api/native_theme.rs` + Hub：`Hub::set_theme_source` 给每个渲染器发 `ColorScheme`、给 Shell 发 `SetThemeSource`；`Hub::dark()` 是新渲染器 isolate（含 P20 每次导航新建的）初始 `prefers-color-scheme` 的来源（`RendererGuest::new` 读它）；Shell 报告的系统主题经 `Hub::input` 换成“强制值或系统值”。`'updated'` 在 `shouldUseDarkColors` 实际变化时触发一次（实测 Electron：`dark`→`light`→`system` 共 2 次）。高对比度、减少透明度读系统（`SystemParametersInfoW`、注册表）。Shell 侧不改窗口标题栏明暗（`SetThemeSource` 目前被忽略） |
 | `shell` | 大部分 | `openExternal`（`ShellExecuteW`）、`openPath`、`showItemInFolder`（`explorer /select`）、`trashItem`（`SHFileOperationW` + `FOF_ALLOWUNDO`；相对路径一律拒绝为 `Failed to parse path`，因为回收站只认完整路径，否则会直接永久删除）、`beep`。`writeShortcutLink`/`readShortcutLink` **未做**，调用抛 `ERR_NOT_SUPPORTED` |
-| `safeStorage` | 完成（Windows） | `src/oscrypt.rs`（格式：`v10` + nonce + AES-256-GCM + tag；`Local State` 里 `os_crypt.encrypted_key` = base64(`DPAPI` + DPAPI blob)，其他字段保留）、`api/safe_storage.rs`、`os::dpapi_*`。已用真实 Electron 39 做的样本验证能解开（见下）。macOS/Linux 返回“不可用”，**未实现** Keychain / Secret Service / `peanuts` |
+| `safeStorage` | 完成（Windows、macOS） | `src/oscrypt/dpapi.rs`（格式：`v10` + nonce + AES-256-GCM + tag；`Local State` 里 `os_crypt.encrypted_key` = base64(`DPAPI` + DPAPI blob)，其他字段保留）、`api/safe_storage.rs`、`os::dpapi_*`。已用真实 Electron 39 做的样本验证能解开（见下）。macOS 为 `src/oscrypt/mac.rs`，密码由 `verve_browser_components::keychain` 从用户钥匙串读取或新建，名称取自 Electron 39.2.0 源码；格式用 Node `crypto` 双向核对过。无界面进程和设置了 `VERVE_NO_SYSTEM_DIALOGS` 的测试不访问钥匙串，返回“不可用”。应用签名与创建条目的应用不同时，系统会先询问用户，拒绝后本次运行不再询问。Linux 返回“不可用”，**未实现** Secret Service / `peanuts` |
 | `powerSaveBlocker` | 完成 | `SetThreadExecutionState`（主进程线程，所有 blocker 汇总） |
 | `powerMonitor` | 只有查询 | `getSystemIdleState`/`getSystemIdleTime`/`getCurrentThermalState`/`isOnBatteryPower`/`onBatteryPower`；**事件（`suspend`/`resume`/`lock-screen`…）未做**（需要 Shell 的 `WM_POWERBROADCAST`） |
 | `systemPreferences` | Windows 形态 | 实测 Electron 39 的 Windows 版只有 `getAccentColor`、`getColor`、`getAnimationSettings`、`getMediaAccessStatus`，按此实现；任务书说的 macOS 方法/`askForMediaAccess`/`isAeroGlassEnabled` 在真实 Electron 的 Windows 版里是 `undefined`，所以**不定义** |
@@ -237,7 +237,7 @@ Windows 交互式 toast 激活器（COM 激活器注册，留到 P41 发现真�
 
 ### 没做的
 
-`shell.writeShortcutLink`/`readShortcutLink`、`app.getFileIcon`、`nativeImage.createThumbnailFromPath`、`Notification` 的系统 toast、`powerMonitor` 事件、`safeStorage` 的 macOS/Linux、`clipboard` 的 macOS/Linux 系统剪贴板、`FromShell::Theme` 的高对比度等字段（主进程直接读系统，所以没加这个变体；P02 表里写的 `FromShell::Theme(ThemeState)` 和 `ThemeState` 没有加）、`ToShell::Notification`、`securityScopedBookmarks`。`dialog` 的 `icon` 只认路径字符串，不认 `NativeImage`。
+`shell.writeShortcutLink`/`readShortcutLink`、`app.getFileIcon`、`nativeImage.createThumbnailFromPath`、`Notification` 的系统 toast、`powerMonitor` 事件、`safeStorage` 的 Linux、`clipboard` 的 macOS/Linux 系统剪贴板、`FromShell::Theme` 的高对比度等字段（主进程直接读系统，所以没加这个变体；P02 表里写的 `FromShell::Theme(ThemeState)` 和 `ThemeState` 没有加）、`ToShell::Notification`、`securityScopedBookmarks`。`dialog` 的 `icon` 只认路径字符串，不认 `NativeImage`。
 
 ### 冻结的 Electron 观测（Electron 39.8.10，Windows）
 

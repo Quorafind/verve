@@ -6,6 +6,16 @@ use verve_page::PointerKind;
 const DOCUMENT: &str = "https://home.test/path/";
 const EXTERNAL: &str = "https://other.test/article";
 
+/// 点击链接后打开了外部页面，并说明由用户在哪个网站操作。
+fn opens(action: &TabAction, peek: bool) -> bool {
+    let (url, opening) = match action {
+        TabAction::Peek { url, opening } if peek => (url, opening),
+        TabAction::OpenTab { url, opening } if !peek => (url, opening),
+        _ => return false,
+    };
+    url == EXTERNAL && opening.source.user_activated && opening.source.origin.is_some()
+}
+
 fn load(guest: &mut WebPageGuest) {
     guest.document.load_html(
         &mut guest.runtime,
@@ -234,17 +244,7 @@ fn preview_preferences_are_independent_on_live_reloaded_and_discarded_tabs() {
 
     fn check(tab: &mut TabSession, modifiers: Modifiers, peek: bool) {
         let actions = actions_after(tab, move |g| click(g, Some("out"), modifiers));
-        let expected = if peek {
-            TabAction::Peek {
-                url: EXTERNAL.into(),
-            }
-        } else {
-            TabAction::OpenTab {
-                url: EXTERNAL.into(),
-                user_activated: true,
-            }
-        };
-        assert!(actions.contains(&expected), "{actions:?}");
+        assert!(actions.iter().any(|a| opens(a, peek)), "{actions:?}");
     }
 
     let mut tab = lazy_tab("about:blank");
@@ -289,22 +289,10 @@ fn peek_survives_lazy_loading_and_unpin_restores_blank_target_without_history() 
         tab.set_pinned(pinned);
         let mut actions = actions_after(&mut tab, |g| click(g, Some("out"), Modifiers::default()));
         actions.retain(|action| !matches!(action, TabAction::MetaChanged));
-        if pinned {
-            assert_eq!(
-                actions,
-                [TabAction::Peek {
-                    url: EXTERNAL.into()
-                }]
-            );
-        } else {
-            assert_eq!(
-                actions,
-                [TabAction::OpenTab {
-                    url: EXTERNAL.into(),
-                    user_activated: true
-                }]
-            );
-        }
+        assert!(
+            actions.len() == 1 && opens(&actions[0], pinned),
+            "{actions:?}"
+        );
         assert_eq!(tab.generation(), generation);
         assert!(!tab.can_back());
     }

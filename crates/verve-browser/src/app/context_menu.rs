@@ -10,6 +10,7 @@ use super::BrowserWindow;
 use crate::page_guest::{MenuEdit, TabAction};
 pub(super) use crate::shell::context_menu::PageMenu;
 use crate::shell::context_menu::{Action, Item, KeyOutcome, MenuContext};
+use crate::shell::journal::CopyKind;
 use crate::shell::keys::TextClipboard;
 use crate::ui::palette::modal_shield;
 use crate::ui::theme::BrowserTheme;
@@ -46,6 +47,8 @@ impl BrowserWindow {
             can_back: session.can_back(),
             can_forward: session.can_forward(),
             loading: session.is_loading(),
+            boosts: crate::boosts::BoostEditor::available(&session),
+            search: self.workspace.search_engine,
             #[cfg(feature = "renderer-process")]
             renderer_pid: crate::shell::context_menu::show_renderer_pid()
                 .then(|| session.renderer_pid())
@@ -84,33 +87,34 @@ impl BrowserWindow {
             Reload => self.reload_or_stop(window, cx),
             #[cfg(feature = "renderer-process")]
             CopyRendererPid(pid) => cx.write_text(pid.to_string()),
-            CopyPageScreenshot => self.copy_page_screenshot(cx),
+            CopyPageScreenshot => self.copy_page(CopyKind::Screenshot, cx),
             CopyLink | CopyMedia => {
-                let text = if action == CopyLink {
-                    params.link_url
-                } else {
-                    params.src_url
-                };
-                cx.write_text(text);
+                if let Some(text) = action.address(&params) {
+                    cx.write_text(text);
+                }
             }
-            OpenLink | OpenMedia | Peek => {
-                let url = if action == OpenMedia {
-                    params.src_url
-                } else {
-                    params.link_url
-                };
-                if is_allowed_navigation(&url) {
+            SaveLink | SaveMedia => {
+                let session = &self.tabs[self.active].session;
+                let source = action.opening(&params).source;
+                let request = action
+                    .address(&params)
+                    .and_then(|url| session.borrow().save(url, &source));
+                if let Some(request) = request {
+                    self.page_download(self.active, request, false);
+                }
+            }
+            OpenLink | OpenMedia | Peek | Search(_) => {
+                if let Some(url) = action.address(&params).filter(|u| is_allowed_navigation(u)) {
+                    let opening = action.opening(&params);
                     let action = if action == Peek {
-                        TabAction::Peek { url }
+                        TabAction::Peek { url, opening }
                     } else {
-                        TabAction::OpenTab {
-                            url,
-                            user_activated: true,
-                        }
+                        TabAction::OpenTab { url, opening }
                     };
                     self.open_from_page(self.tabs[self.active].id, action, window, cx);
                 }
             }
+            StyleElement => self.style_element_at([params.x, params.y], window, cx),
             #[cfg(feature = "devtools")]
             Console => {
                 self.set_devtools_open(Some(true), window, cx);
@@ -123,10 +127,11 @@ impl BrowserWindow {
                     Copy => MenuEdit::Copy,
                     Cut => MenuEdit::Cut,
                     Paste => {
-                        let Some(text) = cx.read_text().filter(|s| !s.is_empty()) else {
+                        let data = verve_webview::clipboard::read(cx);
+                        if data == verve_dom::ClipboardData::default() {
                             return;
-                        };
-                        MenuEdit::Paste(text)
+                        }
+                        MenuEdit::Paste(Box::new(data))
                     }
                     _ => MenuEdit::SelectAll,
                 };
@@ -180,7 +185,7 @@ impl BrowserWindow {
             .rounded(px(5.))
             .flex()
             .items_center()
-            .child(caption);
+            .child(div().min_w_0().truncate().child(caption));
         if item.enabled {
             row = row
                 .when(selected, |row| row.bg(rgb(theme.tab_active)))

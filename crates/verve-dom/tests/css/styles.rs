@@ -1387,3 +1387,31 @@ fn focus_visible_ua_outline_and_outline_auto_shorthand() {
         );
     });
 }
+
+#[test]
+fn a_meta_color_scheme_themes_the_page_below_the_authors_rules() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.document.set_color_scheme(&mut page.runtime, true);
+        let look = "(() => { const s = getComputedStyle(document.documentElement);
+            return s.colorScheme + '|' + s.color; })()";
+        let after = |page: &mut Page, change: &str| page.eval(&format!("{change}; {look}"));
+        let (white, black) = ("rgb(255, 255, 255)", "rgb(0, 0, 0)");
+        assert_eq!(after(&mut page, ""), format!("normal|{black}"));
+        // The first one that says something valid counts.
+        let add = "document.head.innerHTML = '<meta name=color-scheme content=\"only\">\
+            <meta name=Color-Scheme content=\" light dark \"><meta name=color-scheme content=light>'";
+        assert_eq!(after(&mut page, add), format!("light dark|{white}"));
+        page.document.set_color_scheme(&mut page.runtime, false);
+        assert_eq!(after(&mut page, ""), format!("light dark|{black}"));
+        // A theme switch writes the attribute.
+        let set = "document.querySelectorAll('meta')[1].content = 'dark'";
+        assert_eq!(after(&mut page, set), format!("dark|{white}"));
+        let rule = "document.head.insertAdjacentHTML('beforeend',
+            '<style>:root { color-scheme: light }</style>')";
+        assert_eq!(after(&mut page, rule), format!("light|{black}"));
+        let drop = "document.querySelector('style').remove();
+            document.querySelectorAll('meta').forEach(meta => meta.remove())";
+        assert_eq!(after(&mut page, drop), format!("normal|{black}"));
+    });
+}

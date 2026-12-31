@@ -12,7 +12,7 @@ impl Options {
         }
         match self.settle_ms {
             Some(ms) => Duration::from_millis(ms.into()),
-            None if self.url.as_deref().is_some_and(web_url) => DEFAULT_SETTLE,
+            None if self.launch.urls.first().is_some_and(|url| web_url(url)) => DEFAULT_SETTLE,
             None => Duration::ZERO,
         }
     }

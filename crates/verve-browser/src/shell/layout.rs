@@ -26,6 +26,9 @@ impl TitlebarStyle {
     pub const ADDRESS_WIDTH: f32 = 420.;
     pub const MIN_ADDRESS_WIDTH: f32 = 160.;
     pub const MAX_TITLE_CHARS: usize = 72;
+    /// macOS 红绿灯的左上角与整组按钮连同间隔的宽度，在 `TOP_FRAME_HEIGHT` 内垂直居中。
+    pub const TRAFFIC_LIGHT_ORIGIN: (f32, f32) = (12., 11.);
+    pub const TRAFFIC_LIGHTS: f32 = 76.;
     pub const SHIELD_LABEL: &'static str = "Ad and tracking protection";
 
     pub fn shield_count(count: u64, room: f32) -> Option<ShieldCount> {

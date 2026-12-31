@@ -14,6 +14,14 @@ impl TextClipboard for Clipboard {
     }
 }
 
+fn edit(
+    model: &mut PaletteModel,
+    change: impl FnOnce(&mut LineEditor) -> LineUpdate,
+) -> PaletteUpdate {
+    let update = change(model.edit());
+    model.updated(update)
+}
+
 fn key(key: &str) -> KeyInput<'_> {
     KeyInput {
         key,
@@ -41,7 +49,11 @@ fn reset_and_replacement_select_only_current_results() {
     model.open("Search", "old");
     let mut clipboard = Clipboard::default();
     assert_eq!(model.on_key(key("tab"), 4, &mut clipboard), Handled);
-    assert_eq!(model.on_key(key("down"), 4, &mut clipboard), Propagate);
+    // 没有结果时，下方向键与普通单行输入一样移动光标。
+    assert_eq!(
+        model.on_key(key("down"), 4, &mut clipboard),
+        SelectionChanged
+    );
     assert_eq!(model.submit(), PaletteEvent::Submit(None, "old".into()));
     let rows = |n: usize| {
         (0..n)
@@ -79,25 +91,32 @@ fn composition_only_searches_after_commit() {
     let mut model = PaletteModel::default();
     let mut clipboard = Clipboard::default();
     model.open("", "old");
+    let mark = |model: &mut PaletteModel, text: &str| {
+        edit(model, |line| line.mark_utf16(None, text, None))
+    };
     assert_eq!(
-        model.replace_utf16(None, "🌱\t"),
+        edit(&mut model, |line| line.insert("🌱\t")),
         Event(PaletteEvent::Changed("🌱 ".into()))
     );
-    assert_eq!(model.mark_utf16(None, "g", None), Preedit);
-    assert_eq!(model.mark_utf16(None, "gong", Some(4..4)), Preedit);
+    assert_eq!(mark(&mut model, "g"), Preedit);
+    assert_eq!(mark(&mut model, "gong"), Preedit);
     for name in ["up", "enter", "escape", "backspace"] {
         assert_eq!(model.on_key(key(name), 4, &mut clipboard), Propagate);
     }
-    assert_eq!(model.replace_utf16(None, "\n"), Handled);
+    assert_eq!(edit(&mut model, |line| line.insert("\n")), Handled);
     assert_eq!(model.draft().text(), "🌱 gong");
     assert_eq!(
-        model.replace_utf16(None, "工作"),
+        edit(&mut model, |line| line.insert("工作")),
         Event(PaletteEvent::Changed("🌱 工作".into()))
     );
-    assert_eq!(model.mark_utf16(None, "", None), Handled);
-    assert_eq!(model.unmark(), Handled);
-    assert_eq!(model.mark_utf16(Some(3..5), "家", None), Preedit);
-    assert_eq!(model.unmark(), Event(PaletteEvent::Changed("🌱 家".into())));
+    assert_eq!(mark(&mut model, ""), Handled);
+    assert_eq!(edit(&mut model, LineEditor::unmark), Handled);
+    let home = |line: &mut LineEditor| line.mark_utf16(Some(3..5), "家", None);
+    assert_eq!(edit(&mut model, home), Preedit);
+    assert_eq!(
+        edit(&mut model, LineEditor::unmark),
+        Event(PaletteEvent::Changed("🌱 家".into()))
+    );
 }
 
 #[test]
@@ -105,12 +124,10 @@ fn editing_uses_graphemes_and_only_pastes_through_text_input() {
     let mut model = PaletteModel::default();
     let mut clipboard = Clipboard::default();
     model.open("", "foo 👨‍👩‍👧");
-    model.select_at(0, false, 2);
+    model.edit().select_at(0, false, 2);
+    model.edit().select_at(4, true, 1);
     assert_eq!(model.draft().selected_text(), "foo ");
-    let cut = KeyInput {
-        control: true,
-        ..key("x")
-    };
+    let cut = KeyInput::accel_key("x");
     assert_eq!(
         model.on_key(cut, 4, &mut clipboard),
         Event(PaletteEvent::Changed("👨‍👩‍👧".into()))
@@ -125,15 +142,12 @@ fn editing_uses_graphemes_and_only_pastes_through_text_input() {
         Event(PaletteEvent::Changed(String::new()))
     );
     clipboard.0 = Some("🌱\n工作".into());
-    let paste = KeyInput {
-        platform: true,
-        ..key("v")
-    };
+    let paste = KeyInput::accel_key("v");
     assert_eq!(
         model.on_key(paste, 4, &mut clipboard),
         Event(PaletteEvent::Changed("🌱 工作".into()))
     );
-    model.select_utf16(0..2, true);
+    model.edit().select_utf16(0..2, true);
     assert!(model.draft().is_reversed());
     assert_eq!(model.draft().selected_text(), "🌱");
     let regular = KeyInput {

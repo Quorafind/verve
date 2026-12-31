@@ -58,7 +58,7 @@ fn sidebar_actions_use_the_same_commands_as_the_palette(cx: &mut TestAppContext)
     let menu = cx.debug_bounds("sidebar-create-menu").expect("create menu");
     let button = cx.debug_bounds("sidebar-create").expect("create button");
     assert!(menu.bottom() <= button.top());
-    cx.simulate_keystrokes("ctrl-w enter");
+    cx.simulate_keystrokes("secondary-w enter");
     view.read_with(cx, |b, _| {
         assert_eq!(b.tabs.len(), 1);
         assert!(b.sidebar_menu.is_none());

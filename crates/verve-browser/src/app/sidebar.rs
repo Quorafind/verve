@@ -113,7 +113,7 @@ impl BrowserWindow {
     }
 }
 
-fn control(
+pub(super) fn control(
     key: &'static str,
     title: impl Into<SharedString>,
     theme: BrowserTheme,
@@ -187,6 +187,7 @@ impl BrowserWindow {
             }
         };
         let shield = take(config.control_visible(Control::PrivacyShield));
+        let downloads = take(self.downloads.watch.summary().is_some());
         let show_split = take(config.control_visible(Control::SplitView));
         let show_new = take(new_tab);
         let save = take(site && config.control_visible(Control::SaveSnapshot));
@@ -201,6 +202,9 @@ impl BrowserWindow {
                 theme,
                 cx,
             ));
+        }
+        if downloads {
+            tools = tools.children(self.downloads_button(theme, cx));
         }
         if save {
             tools = tools.child(button(

@@ -177,10 +177,13 @@ const CONTROL_METHODS: &[Method] = &[
         let id = node_of(this)?;
         Ok(check(cx, id)?.into())
     }),
-    // Nothing shows the problem to the person: the event is the report.
     ("reportValidity", 0, |this, _, cx| {
         let id = node_of(this)?;
-        Ok(check(cx, id)?.into())
+        let unheard = fails(cx, id)?;
+        if unheard == Some(true) {
+            report(cx, id)?;
+        }
+        Ok(unheard.is_none().into())
     }),
     ("setCustomValidity", 1, |this, args, cx| {
         let id = node_of(this)?;
@@ -249,17 +252,52 @@ fn matches_whole(context: &mut Context, pattern: &str, values: &[String]) -> boo
 /// `checkValidity()` of the control `id`: whether it passes its constraints (or is no
 /// candidate for them), with a cancelable `invalid` event at it when it does not.
 pub(crate) fn check(context: &mut Context, id: NodeId) -> JsResult<bool> {
+    Ok(fails(context, id)?.is_none())
+}
+
+/// [`check`], but `None` for a control that passes, and for one that does not whether the person
+/// is still to be told: no listener of its `invalid` event took that over.
+fn fails(context: &mut Context, id: NodeId) -> JsResult<Option<bool>> {
     if !read_dom(context, |dom| dom.will_validate(id)) || validity_of(context, id).valid() {
-        return Ok(true);
+        return Ok(None);
     }
     let init = [("cancelable", JsValue::from(true))];
-    super::events::fire_at(context, id, "Event", "invalid", &init, true)?;
-    Ok(false)
+    super::events::fire_at(context, id, "Event", "invalid", &init, true).map(Some)
+}
+
+/// `reportValidity()` of the form `form`, and what a submission asks first: [`check_form`], after
+/// which the person is taken to the first control that fails and told why.
+pub(crate) fn report_form(context: &mut Context, form: NodeId) -> JsResult<bool> {
+    let (passes, unheard) = failures(context, form)?;
+    if let Some(first) = unheard.first() {
+        report(context, *first)?;
+    }
+    Ok(passes)
+}
+
+/// Focuses the control `id` and has the embedder say what is wrong with it.
+fn report(context: &mut Context, id: NodeId) -> JsResult<()> {
+    let message = validation_message(context, id);
+    let control = super::node::wrap(context, id);
+    super::call_method(&control, "focus", &[], context)?;
+    let state = crate::state::shared(context);
+    let mut state = state.borrow_mut();
+    if !message.is_empty() {
+        let request = crate::Request::InvalidField { message };
+        state.requests.push(request);
+    }
+    state.touch();
+    Ok(())
 }
 
 /// `checkValidity()` of the form `form`: whether every control it owns passes, each that does
 /// not sent its `invalid` event, in tree order.
 pub(crate) fn check_form(context: &mut Context, form: NodeId) -> JsResult<bool> {
+    Ok(failures(context, form)?.0)
+}
+
+/// [`check_form`], and the controls no listener of the event took over from.
+fn failures(context: &mut Context, form: NodeId) -> JsResult<(bool, Vec<NodeId>)> {
     let controls = read_dom(context, |dom| dom.form_listed(form));
     let mut failing = Vec::new();
     for id in controls {
@@ -268,10 +306,14 @@ pub(crate) fn check_form(context: &mut Context, form: NodeId) -> JsResult<bool> 
         }
     }
     let init = [("cancelable", JsValue::from(true))];
-    for id in &failing {
-        super::events::fire_at(context, *id, "Event", "invalid", &init, true)?;
+    let passes = failing.is_empty();
+    let mut unheard = Vec::new();
+    for id in failing {
+        if super::events::fire_at(context, id, "Event", "invalid", &init, true)? {
+            unheard.push(id);
+        }
     }
-    Ok(failing.is_empty())
+    Ok((passes, unheard))
 }
 
 /// What `validationMessage` says: nothing for a control that passes or is no candidate, the

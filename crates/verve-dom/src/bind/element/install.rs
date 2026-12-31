@@ -128,7 +128,7 @@ fn install_form_classes(context: &mut Context) -> JsResult<()> {
         extend_prototype(
             context,
             &p,
-            &[("showPicker", 0, |_, _, _| Ok(JsValue::undefined()))],
+            &[("showPicker", 0, crate::controls::picker::show_picker)],
             INPUT_ACCESSORS,
         )
         .map(|_| p)

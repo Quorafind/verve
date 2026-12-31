@@ -16,13 +16,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
-use verve_dom::{DropEffect, NodeId, Rect, Snapshot, Update};
+use verve_dom::{DropEffect, HostSnapshot, NodeId, Rect, Snapshot, Update};
 use verve_layout::{DisplayList, ImageTable, PaintItem, PaintItems};
 use verve_page::{PageView, VideoFrameTable};
 use verve_webview::plan::paint_plan_within;
 use verve_webview::screenshot::{GlyphRaster, LayerRaster};
 
+use super::zoom::{Zoom, grown};
 use interaction::{Hit, Hits, Select, finite};
+pub(crate) use tiles::MAX_VIEWPORT;
 use tiles::{Fingerprints, Grid, MAX_TILES, Patch, Tiles};
 
 fn invalid(message: &'static str) -> io::Error {
@@ -48,6 +50,8 @@ pub struct Frame {
     open_select: Option<NodeId>,
     snapshot: Option<projection::Projection>,
     scale: f32,
+    /// 这一帧的页面缩放。没有缩放时，页面坐标就是窗口坐标。
+    zoom: Option<Zoom>,
     full: bool,
     #[serde(deserialize_with = "verve_dom::bounded_vec::<_, _, MAX_TILES>")]
     tiles: Vec<Patch>,
@@ -108,6 +112,7 @@ impl Frame {
 #[derive(Default)]
 pub struct Encoder {
     scale: Option<f32>,
+    zoom: Option<Zoom>,
     viewport: Option<(f32, f32)>,
     grid: Option<Grid>,
     revision: Option<u64>,
@@ -141,10 +146,17 @@ impl Encoder {
         self.scale = Some(scale);
     }
 
+    /// 同时更新绘制倍率。之后的帧按窗口坐标交给宿主。
+    pub fn set_zoom(&mut self, zoom: Zoom) {
+        self.scale = Some(zoom.scale());
+        self.zoom = (zoom.factor != 1.).then_some(zoom);
+    }
+
     pub(super) fn reset(&mut self) {
         let rgba = self.stamps.rgba;
         *self = Self {
             scale: self.scale,
+            zoom: self.zoom,
             transparent: self.transparent,
             ..Self::default()
         };
@@ -232,6 +244,10 @@ impl Encoder {
             open_select: view.open_select,
             snapshot,
             scale,
+            zoom: self.zoom.map(|zoom| Zoom {
+                window: zoom.window_of(viewport),
+                ..zoom
+            }),
             full,
             tiles,
             hits,
@@ -312,10 +328,8 @@ impl Encoder {
                 .expect("fresh or cached renderer commands");
             let background = if self.transparent {
                 [0.; 4]
-            } else if dark {
-                [0.1, 0.1, 0.1, 1.]
             } else {
-                [1.; 4]
+                verve_layout::canvas_color(self.snapshot.as_ref(), dark)
             };
             let force = full || self.dark != dark || glyphs.is_none();
             if let Some(t) = &mut trace {
@@ -457,6 +471,7 @@ impl Encoder {
 #[derive(Default)]
 pub struct Decoder {
     viewport: Option<(f32, f32)>,
+    zoom: Option<Zoom>,
     tiles: Tiles,
     projection: projection::Receiver,
     list: Option<Arc<DisplayList>>,
@@ -485,6 +500,7 @@ impl Decoder {
                 open_select: None,
                 snapshot: revision.map(projection::Projection::Reuse),
                 scale,
+                zoom: self.zoom,
                 full: false,
                 tiles: Vec::new(),
                 hits: None,
@@ -522,7 +538,7 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, frame: Frame) -> io::Result<PageView> {
-        let update = frame
+        let mut update = frame
             .snapshot
             .map(|projection| self.projection.decode(projection))
             .transpose()?
@@ -536,6 +552,14 @@ impl Decoder {
             .or(self.viewport)
             .ok_or_else(|| invalid("missing initial renderer snapshot"))?;
         let grid = Grid::new(viewport, frame.scale)?;
+        if (frame.zoom).is_some_and(|zoom| !zoom.is_valid() || zoom.scale() != frame.scale) {
+            return Err(invalid("invalid renderer zoom"));
+        }
+        // 从这里起都换成窗口坐标，宿主不需要知道页面有没有缩放。
+        let factor = frame.zoom.map_or(1., |zoom| zoom.factor);
+        if let (Some(zoom), Some(update)) = (frame.zoom, &mut update) {
+            update.snapshot = HostSnapshot::resized(&update.snapshot, zoom.window, zoom.density);
+        }
         if frame.ime_rect.is_some_and(|rect| !finite(rect))
             || frame.gliding.len() > 65_536
             || (frame.full && frame.hits.is_none())
@@ -545,13 +569,15 @@ impl Decoder {
         if let Some(hits) = &frame.hits {
             Hit::validate(&hits.0)?;
         }
-        let select = frame.select.map(Select::into_item).transpose()?;
+        let select = (frame.select.map(|select| select.into_item(factor))).transpose()?;
         let select_changed = update.is_some() && select != self.select;
-        let rebuild = self.tiles.apply(grid, frame.full, frame.tiles)?;
+        let zoomed = self.zoom != frame.zoom;
+        let rebuild = self.tiles.apply(grid, frame.full, frame.tiles)? || zoomed;
         self.viewport = Some(viewport);
+        self.zoom = frame.zoom;
         if rebuild || frame.hits.is_some() || select_changed {
             if let Some(hits) = frame.hits {
-                self.hits = hits.0.iter().map(Hit::item).collect();
+                self.hits = hits.0.iter().map(|hit| hit.item(factor)).collect();
             }
             // 命中框独立成段。输入区域变化仍更新清单版本，不必重建所有图块和窗口图层。
             if rebuild || select_changed {
@@ -561,7 +587,7 @@ impl Decoder {
                 let mut items = Vec::new();
                 // 控件仅作菜单锚点。已绘制的页面图块覆盖它，避免再绘制原生控件。
                 items.extend(self.select.iter().cloned());
-                self.tiles.append(&mut items);
+                self.tiles.append(&mut items, frame.zoom);
                 self.visuals = items.into();
             }
             self.list = Some(Arc::new(DisplayList {
@@ -575,7 +601,7 @@ impl Decoder {
             update,
             wants_frame: frame.wants_frame,
             gliding: frame.gliding,
-            ime_rect: frame.ime_rect,
+            ime_rect: frame.ime_rect.map(|rect| grown(rect, factor)),
             drop_effect: frame.drop_effect,
             display_list: self.list.clone(),
             images: self.tiles.images.clone(),

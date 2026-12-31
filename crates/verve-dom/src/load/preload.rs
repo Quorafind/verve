@@ -144,6 +144,8 @@ pub(super) struct Candidate {
     pub url: Url,
     pub destination: Destination,
     pub cors: CorsMode,
+    /// The referrer policy the element or a `<meta>` before it names.
+    pub policy: Option<&'static str>,
 }
 
 /// A speculative connection warmup (`<link rel="preconnect">` or `<link rel="dns-prefetch">`).
@@ -200,6 +202,8 @@ pub(super) struct Scanner {
     /// 实际文档源，不受跨域 <base> 影响。关闭 Web 安全检查时不区分来源。
     document_origin: Option<String>,
     preconnected: FxHashMap<String, WarmedPools>,
+    /// 已读到的 `<meta name="referrer">`。提前请求不能泄露页面不想发送的地址。
+    policy: Option<&'static str>,
 }
 
 impl Scanner {
@@ -357,6 +361,16 @@ impl Scanner {
         Some(end)
     }
 
+    fn with_policy(&self, candidate: Candidate, attrs: &str) -> Candidate {
+        let own = find_attr(attrs, "referrerpolicy");
+        Candidate {
+            policy: own
+                .and_then(|policy| verve::browser_net::policy_named(&policy))
+                .or(self.policy),
+            ..candidate
+        }
+    }
+
     fn handle_start_tag(
         &mut self,
         name: &str,
@@ -378,7 +392,7 @@ impl Scanner {
                 let base = self.base_url.as_ref().unwrap_or(doc_base);
                 if let Some(cand) = script_candidate(attr_slice, base) {
                     self.emitted += 1;
-                    out.candidates.push(cand);
+                    out.candidates.push(self.with_policy(cand, attr_slice));
                 }
             }
             self.raw_end = Some("</script");
@@ -400,6 +414,16 @@ impl Scanner {
             }
             return;
         }
+        if name.eq_ignore_ascii_case("meta") {
+            let names = |n: String| n.trim_ascii().eq_ignore_ascii_case("referrer");
+            if find_attr(attr_slice, "name").is_some_and(names)
+                && let Some(content) = find_attr(attr_slice, "content")
+                && let Some(policy) = super::referrer::policy_of_meta(&content)
+            {
+                self.policy = Some(policy);
+            }
+            return;
+        }
         if name.eq_ignore_ascii_case("link") {
             let hint = link_preconnect_hint(
                 attr_slice,
@@ -414,7 +438,7 @@ impl Scanner {
             let base = self.base_url.as_ref().unwrap_or(doc_base);
             if let Some(cand) = link_candidate(attr_slice, base, env) {
                 self.emitted += 1;
-                out.candidates.push(cand);
+                out.candidates.push(self.with_policy(cand, attr_slice));
             }
             return;
         }
@@ -426,7 +450,7 @@ impl Scanner {
             if let Some(cand) = image_candidate(attr_slice, base, env) {
                 self.image_emitted += 1;
                 self.emitted += 1;
-                out.candidates.push(cand);
+                out.candidates.push(self.with_policy(cand, attr_slice));
             }
         }
     }
@@ -511,13 +535,11 @@ pub(super) fn scan_ahead(doc: &Document, runtime: &mut verve::Runtime) {
         return;
     }
     let to_fetch = register_candidates(doc, batch.candidates);
-    let main_doc = doc.state.borrow().dom.document;
     for (cand, key) in to_fetch {
-        net::start_as(
+        net::start_preload(
             runtime.context(),
             (cand.url, cand.destination),
-            Vec::new(),
-            (cand.cors, Some(main_doc)),
+            (cand.cors, cand.policy),
             Wait::Preload(key),
         );
     }
@@ -837,6 +859,7 @@ fn script_candidate(attrs: &str, base: &Url) -> Option<Candidate> {
             url,
             destination: Destination::Module,
             cors,
+            policy: None,
         });
     }
     if has_attr(attrs, "nomodule") {
@@ -859,6 +882,7 @@ fn script_candidate(attrs: &str, base: &Url) -> Option<Candidate> {
         url,
         destination: Destination::Script,
         cors,
+        policy: None,
     })
 }
 
@@ -911,6 +935,7 @@ fn image_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candida
         url,
         destination: Destination::Image,
         cors,
+        policy: None,
     })
 }
 
@@ -939,6 +964,7 @@ fn link_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidat
             url,
             destination: Destination::Module,
             cors,
+            policy: None,
         });
     }
     if is_stylesheet && !is_alternate && !has_attr(attrs, "disabled") {
@@ -950,6 +976,7 @@ fn link_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidat
                 url,
                 destination: Destination::Style,
                 cors: CorsMode::of_attribute(find_attr(attrs, "crossorigin").as_deref()),
+                policy: None,
             });
         }
         return None;
@@ -964,6 +991,7 @@ fn link_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidat
                 url,
                 destination: Destination::Style,
                 cors: CorsMode::of_attribute(find_attr(attrs, "crossorigin").as_deref()),
+                policy: None,
             });
         }
         if trimmed.eq_ignore_ascii_case("script") {
@@ -974,6 +1002,7 @@ fn link_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidat
                 url,
                 destination: Destination::Script,
                 cors,
+                policy: None,
             });
         }
         if trimmed.eq_ignore_ascii_case("font") {
@@ -983,6 +1012,7 @@ fn link_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidat
                 url,
                 destination: Destination::Font,
                 cors: CorsMode::Cors { credentials: false },
+                policy: None,
             });
         }
         if trimmed.eq_ignore_ascii_case("image") {
@@ -1002,6 +1032,7 @@ fn link_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidat
                 url,
                 destination: Destination::Image,
                 cors,
+                policy: None,
             });
         }
     }

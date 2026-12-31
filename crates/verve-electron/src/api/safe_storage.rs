@@ -1,10 +1,15 @@
 //! `safeStorage`: strings encrypted so that only this user, on this machine, reads them, in the
 //! format Electron's `OSCrypt` writes ([`crate::oscrypt`]) so the ciphertexts of an app moved from
-//! Electron still open. The key is the profile's: `userData/Local State` holds it wrapped by the
-//! system, and is made on first use. Windows only so far; elsewhere the module says encryption is
-//! not available, as Electron does when it has no key store.
+//! Electron still open. The key is made on first use: Windows wraps it into `userData/Local State`,
+//! macOS keeps it in the user's Keychain. Elsewhere, and in a headless shell on macOS, the module
+//! says encryption is not available, as Electron does when it has no key store.
 
-use std::cell::RefCell;
+#[cfg(target_os = "macos")]
+#[path = "safe_storage/keychain.rs"]
+mod store;
+#[cfg(not(target_os = "macos"))]
+#[path = "safe_storage/local_state.rs"]
+mod store;
 
 use boa_engine::{Context, JsResult, JsValue};
 use verve::encoding::bytes_of;
@@ -13,11 +18,10 @@ use verve::native::{self, arg};
 use super::define::{self, Args};
 
 use super::shared;
-use crate::oscrypt::{self, OpenError};
+use crate::oscrypt::OpenError;
 
-/// The profile's key once it has been read or made.
-#[derive(Default)]
-struct Key(RefCell<Option<[u8; 32]>>);
+/// What the system answered when it was asked for the key.
+struct Key(Option<store::Key>);
 
 /// The `safeStorage` module.
 ///
@@ -53,52 +57,22 @@ fn backend(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     Ok(native::js_text("basic_text"))
 }
 
-/// The profile's key, read from `Local State` or made. `None` before `ready`, or where the system
-/// has no store to wrap it in.
-fn key(context: &mut Context) -> Option<[u8; 32]> {
+/// The app's key. `None` before `ready`, or where the system has no store to keep it in. The store
+/// is asked once: it may ask the user, who should not have to refuse again on every call.
+fn with_key<T>(context: &mut Context, run: impl FnOnce(&store::Key) -> T) -> Option<T> {
     let state = shared(context);
     if !state.app.is_ready() {
         return None;
     }
-    if let Some(key) = context.get_data::<Key>().and_then(|k| *k.0.borrow()) {
-        return Some(key);
+    if context.get_data::<Key>().is_none() {
+        let key = store::read(&state);
+        context.insert_data(Key(key));
     }
-    let path = state.app.paths.borrow().user_data().join("Local State");
-    let text = std::fs::read_to_string(&path).ok();
-    let known = text.as_deref().and_then(oscrypt::wrapped_key);
-    let key = known
-        .and_then(|wrapped| crate::os::dpapi_unprotect(&wrapped))
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-        .or_else(|| make_key(&path, text.as_deref()))?;
-    context.insert_data(Key(RefCell::new(Some(key))));
-    Some(key)
-}
-
-/// A new key, wrapped and written to `Local State` beside the fields already in it.
-fn make_key(path: &std::path::Path, text: Option<&str>) -> Option<[u8; 32]> {
-    let mut key = [0u8; 32];
-    getrandom::fill(&mut key).ok()?;
-    let wrapped = crate::os::dpapi_protect(&key)?;
-    std::fs::create_dir_all(path.parent()?).ok()?;
-    // Written beside and renamed over, so a crash leaves the old file, never half of a new one;
-    // synced first, so the rename cannot outrun the data.
-    let beside = path.with_extension("tmp");
-    let written = std::fs::File::create(&beside).and_then(|mut file| {
-        std::io::Write::write_all(
-            &mut file,
-            oscrypt::with_wrapped_key(text, &wrapped).as_bytes(),
-        )?;
-        file.sync_all()
-    });
-    if written.is_err() || std::fs::rename(&beside, path).is_err() {
-        let _ = std::fs::remove_file(&beside);
-        return None;
-    }
-    Some(key)
+    context.get_data::<Key>()?.0.as_ref().map(run)
 }
 
 fn is_available(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    Ok(key(context).is_some().into())
+    Ok(with_key(context, |_| ()).is_some().into())
 }
 
 fn not_ready() -> boa_engine::JsError {
@@ -110,14 +84,12 @@ fn encrypt_string(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
         return Err(not_ready());
     }
     let plain = Args::new(args).string(0, "plainText", context)?;
-    let Some(key) = key(context) else {
+    let Some(sealed) = with_key(context, |key| key.seal(plain.as_bytes())) else {
         return Err(define::error(
             "Error while encrypting the text provided to safeStorage.encryptString. Encryption is not available.",
         ));
     };
-    let mut nonce = [0u8; 12];
-    getrandom::fill(&mut nonce).map_err(|error| define::error(&error.to_string()))?;
-    define::buffer_of(context, oscrypt::seal(&key, &nonce, plain.as_bytes()))
+    define::buffer_of(context, sealed)
 }
 
 fn decrypt_string(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -140,10 +112,14 @@ fn decrypt_string(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
             "Error while decrypting the ciphertext provided to safeStorage.decryptString.{detail}"
         ))
     };
-    let Some(key) = key(context) else {
+    let opened = with_key(context, |key| match bytes.is_empty() {
+        true => Ok(Vec::new()),
+        false => key.open(&bytes),
+    });
+    let Some(opened) = opened else {
         return Err(failure(" Decryption is not available."));
     };
-    match oscrypt::open(&key, &bytes) {
+    match opened {
         Ok(plain) => Ok(native::js_text(&String::from_utf8_lossy(&plain))),
         Err(OpenError::NotEncrypted) => {
             Err(failure(" Ciphertext does not appear to be encrypted."))

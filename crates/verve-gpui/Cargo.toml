@@ -81,9 +81,11 @@ mimalloc-safe = { version = "=0.1.71", features = ["skip_collect_on_exit"] }
 # What macOS has of a window that GPUI does not give: `NSWindow`, as `gpui_macos` has it, so
 # cargo resolves one copy of each.
 [target.'cfg(target_os = "macos")'.dependencies]
+# The Dock icon and the pasteboard, which the browser uses too.
+verve-browser-components = { path = "../verve-browser-components" }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSButton", "NSControl", "NSGraphics", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSGeometry", "NSObject", "NSString", "objc2-core-foundation", "std"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSButton", "NSControl", "NSDocumentController", "NSGraphics", "NSMenu", "NSResponder", "NSRunningApplication", "NSScreen", "NSView", "NSWindow", "objc2-core-foundation"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSAttributedString", "NSDictionary", "NSGeometry", "NSNotification", "NSObject", "NSString", "NSURL", "NSValue", "objc2-core-foundation", "std"] }
 
 [features]
 default = ["renderer-process"]

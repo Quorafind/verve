@@ -201,7 +201,13 @@ fn all(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
 
 fn cursor(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let (x, y) = crate::os::cursor_position();
-    let (x, y) = to_dip(&displays(context), f64::from(x), f64::from(y));
+    let (x, y) = (f64::from(x), f64::from(y));
+    // macOS already counts in points.
+    let (x, y) = if cfg!(target_os = "macos") {
+        (x, y)
+    } else {
+        to_dip(&displays(context), x, y)
+    };
     point_value(context, x, y)
 }
 

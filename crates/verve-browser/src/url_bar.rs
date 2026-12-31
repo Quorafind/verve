@@ -1,4 +1,4 @@
-//! Address bar URL normalization and built-in start / error pages.
+//! Address bar URL normalization and the built-in start page.
 
 use serde::{Deserialize, Serialize};
 use url::form_urlencoded;
@@ -94,16 +94,18 @@ impl SearchEngine {
 
     pub fn normalize(self, raw: &str) -> String {
         let trimmed = raw.trim();
-        if let Some(address) = address(trimmed) {
-            return address;
-        }
+        address(trimmed).unwrap_or_else(|| self.search(trimmed))
+    }
+
+    /// 始终搜索。文字看起来像网址或路径时也不打开。
+    pub fn search(self, text: &str) -> String {
         let base = match self {
             Self::DuckDuckGo => "https://duckduckgo.com/?q=",
             Self::Google => "https://www.google.com/search?q=",
             Self::Bing => "https://www.bing.com/search?q=",
         };
         let mut target = String::from(base);
-        target.extend(form_urlencoded::byte_serialize(trimmed.as_bytes()));
+        target.extend(form_urlencoded::byte_serialize(text.trim().as_bytes()));
         target
     }
 }
@@ -115,7 +117,8 @@ pub fn is_search_input(raw: &str) -> bool {
 
 /// Normalizes user input from the address bar or CLI into a navigable URL.
 ///
-/// Local `file://` URLs are intentionally blocked by the browser's zero-trust web sandbox.
+/// Local `file://` URLs are intentionally blocked by the browser's zero-trust web sandbox. They
+/// stay addresses, so that a path on this computer is never sent to a search engine.
 pub fn normalize_input(raw: &str) -> String {
     SearchEngine::default().normalize(raw)
 }
@@ -130,15 +133,23 @@ fn address(trimmed: &str) -> Option<String> {
     if trimmed.eq_ignore_ascii_case("about:blank") || trimmed.eq_ignore_ascii_case(START_URL) {
         return Some(trimmed.to_ascii_lowercase());
     }
+    // 其他协议和本地文件也是地址。它们会停在本地的错误页，不能当成搜索词发给搜索引擎。
     if let Some((scheme, _)) = trimmed.split_once("://")
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
         && scheme
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
     {
-        let lower = scheme.to_ascii_lowercase();
-        if matches!(lower.as_str(), "http" | "https" | "verve") {
-            return Some(trimmed.to_owned());
-        }
+        return Some(trimmed.to_owned());
+    }
+    if trimmed
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+    {
+        return Some(trimmed.to_owned());
+    }
+    if let Ok(file) = url::Url::from_file_path(trimmed) {
+        return Some(file.into());
     }
     if trimmed.starts_with("data:") {
         return Some(trimmed.to_owned());
@@ -204,89 +215,6 @@ pub fn escape_html(input: &str) -> String {
 #[cfg(feature = "shell")]
 pub fn start_page_html() -> String {
     start_page::render()
-}
-
-/// 错误页使用透明线稿，描边与圆点需要和面板底色保持对比。
-#[cfg(feature = "shell")]
-fn error_palette_css(background: u32, accent: u32) -> String {
-    let palette = crate::shell::brand::BrandPalette::new(background, accent);
-    format!(
-        "--mark-bg: #{background:06x}; --accent: #{accent:06x}; \
-         --line-ink: #{:06x}; --line-dot: #{:06x};",
-        palette.mark, palette.mark_dot
-    )
-}
-
-/// Built-in error page rendered when a navigation fails.
-#[cfg(feature = "shell")]
-pub fn error_page_html(url: &str, code: i32, description: &str) -> String {
-    const MARK: &str = include_str!("../../../assets/verve-icons/verve-line-mark.svg");
-    let light = error_palette_css(0xffffff, 0x4b5563);
-    let dark = error_palette_css(0x242730, 0xc2cbdb);
-    let safe_url = escape_html(url);
-    let safe_desc = escape_html(description);
-    format!(
-        r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Unable to load page</title>
-<style>
-  :root {{ color-scheme: light dark; {light} }}
-  body {{
-    margin: 0;
-    padding: 72px 24px;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: #f8f9fb;
-    color: #1f2937;
-  }}
-  .box {{
-    max-width: 600px;
-    margin: 0 auto;
-    padding: 28px 32px;
-    background: var(--mark-bg);
-    border: 1px solid #e5e7eb;
-    border-radius: 12px;
-  }}
-  h1 {{
-    display: flex;
-    gap: 10px;
-    align-items: center;
-    margin: 0 0 12px;
-    font-size: 22px;
-    color: #b91c1c;
-  }}
-  h1 svg {{ display: block; width: 32px; height: 32px; }}
-  h1 svg g {{ stroke: var(--line-ink); }}
-  h1 svg circle {{ stroke: var(--line-dot); }}
-  p {{ margin: 0 0 10px; line-height: 1.6; color: var(--accent); }}
-  code {{
-    display: inline;
-    padding: 2px 6px;
-    background: #f3f4f6;
-    border-radius: 4px;
-    font-family: Consolas, monospace;
-    font-size: 13px;
-    color: #111827;
-  }}
-  @media (prefers-color-scheme: dark) {{
-    :root {{ {dark} }}
-    body {{ background: #15171d; color: #f4f6fc; }}
-    .box {{ border-color: #393f4c; }}
-    h1 {{ color: #ff9b96; }}
-    code {{ background: #181a22; color: #f4f6fc; }}
-  }}
-</style>
-</head>
-<body>
-  <div class="box">
-    <h1><span aria-hidden="true">{MARK}</span><span>This page could not be loaded</span></h1>
-    <p>Verve Browser could not open <code>{safe_url}</code>.</p>
-    <p>Error: <code>{safe_desc} ({code})</code></p>
-  </div>
-</body>
-</html>"#
-    )
 }
 
 #[cfg(test)]
@@ -384,23 +312,26 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "shell")]
-    fn escapes_error_page_inputs() {
-        let html = error_page_html("https://x/<script>", -105, "ERR_NAME & <bad>");
-        assert!(html.contains("&lt;script&gt;"));
-        assert!(html.contains("ERR_NAME &amp; &lt;bad&gt;"));
-    }
-
-    #[test]
-    #[cfg(feature = "shell")]
-    fn error_page_uses_one_inline_mark_for_both_panel_colors() {
-        let html = error_page_html("https://example.org", -1, "offline");
-        assert_eq!(html.matches("<svg ").count(), 1);
-        assert!(html.contains(&error_palette_css(0xffffff, 0x4b5563)));
-        assert!(html.contains(&error_palette_css(0x242730, 0xc2cbdb)));
-        assert!(html.contains("stroke: var(--line-ink)"));
-        assert!(html.contains("stroke: var(--line-dot)"));
-        assert!(html.contains("fill=\"none\""));
-        assert!(!html.contains("<script"));
+    fn files_and_other_apps_links_are_never_sent_to_a_search_engine() {
+        let path = if cfg!(windows) {
+            r"C:\Users\me\tax 2026.html"
+        } else {
+            "/Users/me/tax 2026.html"
+        };
+        for raw in [
+            "file:///Users/me/tax 2026.html",
+            "FILE:/etc/hosts",
+            "ftp://example.org/list",
+            "vscode://open?token=secret",
+            path,
+        ] {
+            assert!(!is_search_input(raw), "{raw}");
+            let target = normalize_input(raw);
+            assert!(!is_allowed_navigation(&target), "{target}");
+        }
+        assert!(normalize_input(path).starts_with("file:///"));
+        for query in ["what is file://", "1://2", "tcp/ip", "a: b"] {
+            assert!(is_search_input(query), "{query}");
+        }
     }
 }

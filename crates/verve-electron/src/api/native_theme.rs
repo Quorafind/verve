@@ -35,10 +35,10 @@ pub(crate) fn make(context: &mut Context) -> JsResult<JsValue> {
             ("shouldUseHighContrastColors", high_contrast, None),
             (
                 "shouldUseInvertedColorScheme",
-                |_, _, _| Ok(false.into()),
+                |_, _, _| Ok(crate::os::inverted_colors().into()),
                 None,
             ),
-            ("inForcedColorsMode", high_contrast, None),
+            ("inForcedColorsMode", forced_colors, None),
             ("prefersReducedTransparency", reduced_transparency, None),
         ],
     )?;
@@ -56,6 +56,11 @@ fn dark(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> 
 
 fn high_contrast(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     Ok(crate::os::high_contrast().into())
+}
+
+/// Forced colours are Windows' high contrast themes; macOS's setting only strengthens the contrast.
+fn forced_colors(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    Ok((cfg!(windows) && crate::os::high_contrast()).into())
 }
 
 fn reduced_transparency(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {

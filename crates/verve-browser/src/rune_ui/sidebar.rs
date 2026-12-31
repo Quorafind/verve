@@ -285,7 +285,7 @@ fn space_bar(s: &Browser, t: Theme, width: f32, dock: Dock) -> El {
         let color = Color::srgb(if active {
             t.accent
         } else {
-            space.color.accent(s.dark)
+            space.color.accent(s.dark.get())
         });
         let entry = el()
             .key(format!("switch-space-{id}"))

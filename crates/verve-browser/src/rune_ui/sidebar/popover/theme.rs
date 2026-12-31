@@ -46,7 +46,7 @@ fn header(s: &Browser, t: Theme) -> El {
             t,
             "theme",
             "Toggle dark appearance",
-            if s.dark { Icon::Sun } else { Icon::Moon },
+            if s.dark.get() { Icon::Sun } else { Icon::Moon },
             true,
             Browser::toggle_dark,
         ))
@@ -67,7 +67,7 @@ fn palette(s: &Browser, t: Theme, menu: &SidebarMenu) -> El {
             .child(
                 el().size(22., 22.)
                     .radius(11.)
-                    .fill(Color::srgb(color.accent(s.dark))),
+                    .fill(Color::srgb(color.accent(s.dark.get()))),
             )
             .hover(Color::srgb(t.tab_hover))
             .on_press(move |b: &mut Browser| {
@@ -147,7 +147,7 @@ fn buttons(s: &Browser, t: Theme) -> El {
                     "Done",
                     13.,
                     570.,
-                    if s.dark { 0x12131a } else { 0xffffff },
+                    if s.dark.get() { 0x12131a } else { 0xffffff },
                 ))
                 .on_press(|b: &mut Browser| b.choose_sidebar_item(MenuKey::Commit)),
         )

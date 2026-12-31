@@ -1,12 +1,11 @@
 //! 命令栏的匹配、选择与单行编辑。宿主只需提供按键、剪贴板、输入法更新和可见行数。
 //! 提交索引对应最近一次 `set_rows` 提供的顺序，切换搜索结果时从第一行重新开始。
 
-use std::ops::Range;
-
 use verve_dom::Draft;
 
 use super::icons::ChromeIcon;
 use super::keys::{KeyInput, TextClipboard};
+use super::line::{LineEditor, LineUpdate};
 
 /// 越大越匹配。优先完整词、前缀、词首，其次匹配连续子串和有序缩写。
 /// 单次线性扫描缩写，避免对长 URL 构造查询长度 × 候选长度的矩阵。
@@ -112,23 +111,29 @@ pub enum PaletteUpdate {
     Event(PaletteEvent),
 }
 
-#[derive(Default)]
 pub struct PaletteModel {
     placeholder: String,
-    draft: Draft,
+    line: LineEditor,
     rows: Vec<Row>,
     selected: usize,
 }
 
-fn single_line(text: &str) -> String {
-    text.replace(['\r', '\n', '\t'], " ")
+impl Default for PaletteModel {
+    fn default() -> Self {
+        Self {
+            placeholder: String::new(),
+            line: LineEditor::text_field(),
+            rows: Vec::new(),
+            selected: 0,
+        }
+    }
 }
 
 impl PaletteModel {
     pub fn open(&mut self, placeholder: &str, initial: &str) {
-        self.placeholder = single_line(placeholder);
-        self.draft = Draft::new(single_line(initial));
-        self.draft.select_all();
+        self.placeholder = placeholder.replace(['\r', '\n', '\t'], " ");
+        self.line.reset(initial);
+        let _ = self.line.select_all();
         self.set_rows(Vec::new());
     }
 
@@ -138,12 +143,18 @@ impl PaletteModel {
 
     /// 使用与网页相同的字素边界和 UTF-16 转换，供宿主排版、绘制和查询选区。
     pub fn draft(&self) -> &Draft {
-        &self.draft
+        self.line.draft()
     }
 
     pub fn set_rows(&mut self, rows: Vec<Row>) {
         self.rows = rows;
         self.selected = 0;
+    }
+
+    /// 同一份列表的内容更新，例如下载进度。保留当前选中的位置。
+    pub fn update_rows(&mut self, rows: Vec<Row>) {
+        self.selected = self.selected.min(rows.len().saturating_sub(1));
+        self.rows = rows;
     }
 
     pub fn rows(&self) -> &[Row] {
@@ -155,7 +166,7 @@ impl PaletteModel {
     }
 
     pub fn submit(&self) -> PaletteEvent {
-        PaletteEvent::Submit(self.selected(), self.draft.text().to_owned())
+        PaletteEvent::Submit(self.selected(), self.line.text().to_owned())
     }
 
     /// 结果异步刷新时，来自旧列表的越界点击不能提交当前文本。
@@ -165,14 +176,14 @@ impl PaletteModel {
         Some(self.submit())
     }
 
-    /// 普通字符由宿主的文本输入回调交给 replace_utf16，避免同时处理按键造成双写。
+    /// 普通字符由宿主的文本输入回调交给 [`PaletteModel::edit`]，避免同时处理按键造成双写。
     pub fn on_key(
         &mut self,
         key: KeyInput<'_>,
         visible_rows: usize,
         clipboard: &mut impl TextClipboard,
     ) -> PaletteUpdate {
-        if self.draft.marked().is_some() {
+        if self.line.is_composing() {
             return PaletteUpdate::Propagate;
         }
         let count = self.rows.len();
@@ -193,127 +204,31 @@ impl PaletteModel {
                 PaletteUpdate::Reveal(self.selected)
             }
             "tab" => PaletteUpdate::Handled,
-            _ => self.edit(key, clipboard),
-        }
-    }
-
-    fn edit(&mut self, key: KeyInput<'_>, clipboard: &mut impl TextClipboard) -> PaletteUpdate {
-        let accel = key.accel() && !key.alt;
-        let word = key.control || (cfg!(target_os = "macos") && key.alt);
-        let draft = &mut self.draft;
-        let changed = match key.key {
-            "c" | "x" if accel => {
-                if draft.has_selection() {
-                    clipboard.write_text(draft.selected_text().to_owned());
-                }
-                key.key == "x" && draft.take_selection()
-            }
-            "v" if accel => {
-                return clipboard
-                    .read_text()
-                    .map_or(PaletteUpdate::Handled, |text| {
-                        self.replace_utf16(None, &text)
-                    });
-            }
-            "backspace" if word => draft.backspace_word(),
-            "backspace" => draft.backspace(),
-            "delete" => draft.delete(),
             _ => {
-                let command = key.platform && cfg!(target_os = "macos");
-                let moved = match (key.key, key.shift) {
-                    ("a", _) if accel => draft.select_all(),
-                    ("home", false) => draft.home(),
-                    ("home", true) => draft.extend_home(),
-                    ("end", false) => draft.end(),
-                    ("end", true) => draft.extend_end(),
-                    ("left", false) if command => draft.home(),
-                    ("left", true) if command => draft.extend_home(),
-                    ("right", false) if command => draft.end(),
-                    ("right", true) if command => draft.extend_end(),
-                    ("left", false) if word => draft.word_left(),
-                    ("left", true) if word => draft.extend_word_left(),
-                    ("right", false) if word => draft.word_right(),
-                    ("right", true) if word => draft.extend_word_right(),
-                    ("left", false) => draft.left(),
-                    ("left", true) => draft.extend_left(),
-                    ("right", false) => draft.right(),
-                    ("right", true) => draft.extend_right(),
-                    _ => return PaletteUpdate::Propagate,
-                };
-                return if moved {
-                    PaletteUpdate::SelectionChanged
-                } else {
-                    PaletteUpdate::Handled
-                };
+                let update = self.line.key(key, clipboard);
+                self.updated(update)
             }
-        };
-        if changed {
-            self.changed()
-        } else {
-            PaletteUpdate::Handled
         }
     }
 
-    fn changed(&self) -> PaletteUpdate {
-        PaletteUpdate::Event(PaletteEvent::Changed(self.draft.text().to_owned()))
+    /// 编辑输入框里的文字，例如输入法、粘贴和鼠标选区，结果由 [`PaletteModel::updated`] 转换。
+    pub fn edit(&mut self) -> &mut LineEditor {
+        &mut self.line
     }
 
-    /// index 为排版系统命中的 UTF-8 字节偏移。拖动或按住 Shift 时沿用选区锚点。
-    pub fn select_at(&mut self, index: usize, extend: bool, click_count: usize) {
-        if extend {
-            self.draft.extend_to(index);
-        } else {
-            self.draft.place(index);
-        }
-        match click_count {
-            2 => self.draft.select_word_around(self.draft.caret()),
-            3.. => {
-                self.draft.select_all();
+    pub fn line(&self) -> &LineEditor {
+        &self.line
+    }
+
+    pub fn updated(&self, update: LineUpdate) -> PaletteUpdate {
+        match update {
+            LineUpdate::Propagate => PaletteUpdate::Propagate,
+            LineUpdate::Handled => PaletteUpdate::Handled,
+            LineUpdate::Moved => PaletteUpdate::SelectionChanged,
+            LineUpdate::Preedit => PaletteUpdate::Preedit,
+            LineUpdate::Changed => {
+                PaletteUpdate::Event(PaletteEvent::Changed(self.line.text().to_owned()))
             }
-            _ => {}
-        }
-    }
-
-    pub fn select_utf16(&mut self, range: Range<usize>, reversed: bool) {
-        self.draft
-            .select_range(self.draft.range_from_utf16(range), reversed);
-    }
-
-    pub fn unmark(&mut self) -> PaletteUpdate {
-        if self.draft.marked().is_none() {
-            return PaletteUpdate::Handled;
-        }
-        self.draft.unmark();
-        self.changed()
-    }
-
-    /// 未指定替换区间时，优先覆盖输入法拼写，否则替换当前选区。
-    pub fn replace_utf16(&mut self, range: Option<Range<usize>>, text: &str) -> PaletteUpdate {
-        // 确认候选时的单个换行或制表符不应覆盖拼写。
-        if range.is_none() && matches!(text, "\r" | "\n" | "\t") {
-            return PaletteUpdate::Handled;
-        }
-        self.draft.replace_utf16(range, &single_line(text));
-        self.changed()
-    }
-
-    /// selected 相对于新拼写，两个区间均使用 UTF-16。
-    pub fn mark_utf16(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        selected: Option<Range<usize>>,
-    ) -> PaletteUpdate {
-        // Windows 提交后还会发一条空的标记更新。
-        if text.is_empty() && range.is_none() && self.draft.marked().is_none() {
-            return PaletteUpdate::Handled;
-        }
-        self.draft
-            .replace_and_mark_utf16(range, &single_line(text), selected);
-        if self.draft.marked().is_none() {
-            self.changed()
-        } else {
-            PaletteUpdate::Preedit
         }
     }
 }

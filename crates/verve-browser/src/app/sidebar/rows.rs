@@ -8,7 +8,7 @@ use super::{
     Action, BrowserTheme, BrowserWindow, GUTTER, Icon, MenuKind, Mode, Name, button, clip, control,
     hint, render_icon, space_icon,
 };
-use crate::shell::components::TOP_ROW_HEIGHT;
+use crate::shell::components::{TOP_ROW_HEIGHT, chord};
 use crate::shell::sidebar::{ITEM_HEIGHT, ROW_HEIGHT, Row, Section, TabDrop, tab_drop};
 use crate::ui::chrome::{DraggedTab, DraggedTabPreview};
 use crate::ui::icons::site_symbol;
@@ -160,11 +160,7 @@ impl BrowserWindow {
         theme: BrowserTheme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let shortcut = if cfg!(target_os = "macos") {
-            "New Tab · ⌘ T"
-        } else {
-            "New Tab · Ctrl T"
-        };
+        let shortcut = format!("New Tab · {}", chord("Ctrl+T"));
         let create = control("new-tab", shortcut, theme)
             .flex_1()
             .min_w(px(0.))

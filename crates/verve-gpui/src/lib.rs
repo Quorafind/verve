@@ -136,10 +136,11 @@ fn run_inner(
     let capture_failed = Arc::clone(&failed);
     let (wake, woken) = async_channel::bounded(1);
     let inbox = Inbox::new(wake);
-    // The system's own error box when no window exists, unless the environment says no (the
-    // tests of this crate do, so none puts a box on the desktop).
+    // The system's own error box when no window exists, the user's clipboard and trash, unless the
+    // environment says no (the tests of this crate do, so none reaches the desktop).
     if native::touches_desktop() {
-        hub.allow_system_boxes();
+        hub.allow_desktop();
+        verve_webview::clipboard::use_system();
     }
     // The inspector is a window of the shell's: `openDevTools()` writes no element tree or console
     // to the terminal (`inspectElement` still writes its one line).
@@ -175,12 +176,23 @@ fn run_inner(
             opened.from_shell(verve_electron::msg::FromShell::App(event));
         }
     });
+    #[cfg(target_os = "macos")]
+    let quit_failed = {
+        verve_electron::use_macos_windows(platform::macos::window_frame());
+        let asked = Arc::clone(&hub);
+        platform::macos::ask_before_quitting(move || {
+            asked.from_shell(verve_electron::msg::FromShell::App(AppEvent::QuitRequested));
+        });
+        Arc::clone(&failed)
+    };
     application.run(move |cx: &mut App| {
         verve_electron::trace::mark(verve_electron::trace::Point::ShellRunning);
+        #[cfg(target_os = "macos")]
+        leave_with_the_apps_code(&app, quit_failed, cx);
         verve_electron::memtrace::count_thread_messages();
         verve_webview::finish_gpu_prewarm();
         if app.exit_code().is_some() {
-            cx.quit();
+            platform::quit(cx);
             return;
         }
         // Pages are laid out with GPUI's own text system, whose font ids the windows draw with.
@@ -208,7 +220,7 @@ fn run_inner(
         // Report displays synchronously before `announce_ready` so `screen` is populated before
         // `app.whenReady()` fires even when the entry script already finished during shell boot.
         app.from_shell(verve_electron::msg::FromShell::Displays(
-            platform::displays(&cx.to_async()),
+            platform::displays(cx),
         ));
         verve_electron::trace::mark(verve_electron::trace::Point::ShellReady);
         start(&app, Control(inbox));
@@ -218,6 +230,37 @@ fn run_inner(
         return 1;
     }
     hub.exit_code().unwrap_or(0)
+}
+
+/// Ends the process with the app's code, whole, after writing what the run recorded.
+pub fn finish(code: i32) -> ! {
+    use std::io::Write as _;
+    verve_electron::trace::report();
+    // The isolates are not dropped: their JavaScript profiles are written now.
+    verve::js_profile::flush();
+    verve_layout::trace::finish();
+    // A flush that fails has nowhere left to say so.
+    let _ = (std::io::stdout().flush(), std::io::stderr().flush());
+    std::process::exit(code)
+}
+
+/// AppKit ends the process itself, with 0, after the quit observers: [`run`] never returns on
+/// macOS, so the app's own code is given here.
+#[cfg(target_os = "macos")]
+fn leave_with_the_apps_code(hub: &Arc<Hub>, failed: Arc<AtomicBool>, cx: &mut App) {
+    let hub = Arc::clone(hub);
+    cx.on_app_quit(move |_| {
+        if platform::macos::leaving() {
+            let failed = failed.load(Ordering::SeqCst);
+            finish(if failed {
+                1
+            } else {
+                hub.exit_code().unwrap_or(0)
+            });
+        }
+        std::future::ready(())
+    })
+    .detach();
 }
 
 /// Wakes the shell every `period`, for what it waits for without anything telling it.

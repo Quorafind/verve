@@ -17,7 +17,7 @@ use std::cell::Cell;
 
 use super::icons::{ChromeIcon as Icon, render_icon};
 use super::theme::BrowserTheme;
-use crate::shell::components::{Component, Dock, Edit, Editor};
+use crate::shell::components::{Component, Dock, Edit, Editor, chord};
 
 /// 窗口事件始终回到原实体。Electron 的标签由应用标识，浏览器则使用工作区 ID。
 pub trait LayoutHost: Sized + 'static {
@@ -85,11 +85,7 @@ pub fn panel_row<V: LayoutHost>(
 }
 
 pub fn handle<V: LayoutHost>(theme: BrowserTheme, cx: &mut Context<V>) -> Stateful<Div> {
-    let help = if cfg!(target_os = "macos") {
-        "Customize layout  ⌘⇧U"
-    } else {
-        "Customize layout  Ctrl+Shift+U"
-    };
+    let help = format!("Customize layout  {}", chord("Ctrl+Shift+U"));
     hint(context(named("layout-handle"), None, cx), help, theme)
         .aria_label("Customize layout")
         .role(Role::Button)

@@ -1,0 +1,12 @@
+[
+  { "t": 0.05, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "move", "key": "page-title:Source", "wait_s": 5 },
+  { "t": 0.20, "type": "secondary-click", "x": 337, "y": 78, "hold": 0.03 },
+  { "t": 0.40, "type": "move", "key": "page-menu-item-9", "wait_s": 5 },
+  { "t": 0.50, "type": "click", "key": "page-menu-item-9", "hold": 0.03 },
+  { "t": 0.70, "type": "move", "key": "boosts-part-2", "wait_s": 5 },
+  { "t": 0.80, "type": "click", "key": "boosts-part-2", "hold": 0.035 },
+  { "t": 0.95, "type": "move", "key": "boosts-preset-6", "wait_s": 5 },
+  { "t": 1.00, "type": "click", "key": "boosts-preset-6", "hold": 0.035 },
+  { "t": 1.20, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

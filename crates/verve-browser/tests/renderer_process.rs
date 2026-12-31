@@ -163,16 +163,20 @@ fn respond(mut stream: TcpStream) -> io::Result<()> {
     let Some(first) = lines.next().transpose()? else {
         return Ok(());
     };
-    let mut cookies = String::new();
+    let (mut cookies, mut language) = (String::new(), String::new());
     for line in lines {
         let line = line?;
         if line.is_empty() {
             break;
         }
-        if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("cookie")
-        {
-            cookies = value.trim().to_owned();
+        match line.split_once(':') {
+            Some((name, value)) if name.eq_ignore_ascii_case("cookie") => {
+                cookies = value.trim().to_owned();
+            }
+            Some((name, value)) if name.eq_ignore_ascii_case("accept-language") => {
+                language = value.trim().to_owned();
+            }
+            _ => {}
         }
     }
     let has = |pair: &str| cookies.split(';').any(|s| s.trim() == pair);
@@ -182,6 +186,7 @@ fn respond(mut stream: TcpStream) -> io::Result<()> {
             "<title>Seed</title>First",
         ),
         Some("/probe") => ("", "allowed"),
+        Some("/language") => ("", language.as_str()),
         _ if has("private=host") && has("theme=green") => ("", "<title>Signed</title>Second"),
         _ if cookies.is_empty() => ("", "<title>Guest</title>Other"),
         _ => ("", "<title>Wrong cookies</title>Error"),
@@ -191,6 +196,33 @@ fn respond(mut stream: TcpStream) -> io::Result<()> {
         "HTTP/1.1 200 OK\r\n{header}Cache-Control: no-store\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
+}
+
+/// 宿主选定的语言要交给页面进程。导航请求、脚本请求、页面和 Worker 说法一致。
+#[test]
+fn a_page_process_asks_in_the_languages_of_its_host() {
+    let end = deadline();
+    with_site(|site| {
+        assert!(verve::set_default_languages("ja,zh-CN,zh,en"));
+        let mut page = Page::lazy(1, format!("{site}/language"), &BrowserCookies::new(), end);
+        page.tab.set_visible(true);
+        page.wait("the page", |tab, _| {
+            !tab.is_loading() && tab.renderer_pid().is_some()
+        });
+        assert_eq!(
+            page.eval("document.body.textContent"),
+            "ja,zh-CN;q=0.9,zh;q=0.8,en;q=0.7"
+        );
+        page.eval(
+            "const source = 'postMessage(navigator.languages.join())';
+             const worker = new Worker(URL.createObjectURL(new Blob([source])));
+             const heard = new Promise(done => worker.onmessage = e => done(e.data));
+             Promise.all([heard, fetch('/language').then(r => r.text())])
+               .then(all => document.title = [navigator.language, navigator.languages.length, ...all].join(' ')); 0",
+        );
+        let expected = "ja 4 ja,zh-CN,zh,en ja,zh-CN;q=0.9,zh;q=0.8,en;q=0.7";
+        page.wait(expected, |tab, _| tab.title() == expected);
+    });
 }
 
 fn with_site(visit: impl FnOnce(String)) {

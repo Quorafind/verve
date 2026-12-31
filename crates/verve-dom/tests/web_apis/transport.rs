@@ -24,6 +24,11 @@ use verve_dom::{LoadRequest, LoadResult, Loader, Options};
 #[path = "../../../verve/tests/support/transport.rs"]
 mod canned;
 
+#[path = "transport/forms.rs"]
+mod forms;
+#[path = "transport/referrer.rs"]
+mod referrer;
+
 use canned::{Answer, Fake};
 
 /// A page at `http://page.test/page` whose requests go through `fake`.
@@ -326,6 +331,7 @@ fn client_hints_follow_the_document_and_each_redirect_target() {
             verve::browser_net::RequestSource {
                 origin: Some("https://page.test".into()),
                 user_activated: false,
+                ..Default::default()
             },
         );
         assert_eq!(outcome(&mut page, 1), ["loaded"], "{}", page.console());
@@ -634,6 +640,7 @@ fn page_requests_carry_fetch_metadata_and_bcp47_accept_language() {
             verve::browser_net::RequestSource {
                 origin: None,
                 user_activated: true,
+                ..Default::default()
             },
         );
         page.eval("window.out = [];");

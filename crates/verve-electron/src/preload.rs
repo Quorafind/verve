@@ -53,7 +53,7 @@ pub(crate) struct Setup {
     node_globals: RefCell<Vec<(&'static str, JsValue)>>,
     /// Node globals stripped from `preload_world`, cached so multiple sandboxed preloads share them.
     isolated_node_globals: RefCell<Option<Vec<(&'static str, JsValue)>>>,
-    /// The zoom factor `webFrame` set; Electron's is 1.
+    /// The page's zoom factor: the preference's until `webFrame` or `webContents` sets one.
     pub(crate) zoom: Cell<f64>,
     /// How many stylesheets `webFrame.insertCSS` has added: the number its next key has.
     pub(crate) sheets: Cell<u32>,
@@ -276,7 +276,7 @@ pub(crate) fn prepare(
         exports: RefCell::new(HashMap::new()),
         node_globals: RefCell::new(Vec::new()),
         isolated_node_globals: RefCell::new(None),
-        zoom: Cell::new(1.),
+        zoom: Cell::new(prefs.zoom_factor),
         sheets: Cell::new(0),
         overlay,
         outbox: Rc::clone(outbox),

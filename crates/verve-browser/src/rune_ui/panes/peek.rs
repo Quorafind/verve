@@ -1,6 +1,7 @@
 //! Peek 是覆盖在来源页面上的临时标签。保留和转分屏都复用现有页面会话。
 
 use rune::{Color, El, col, el, row};
+use verve_browser::page_guest::Opening;
 use verve_browser::shell::icons::ChromeIcon as Icon;
 use verve_browser::shell::layout::truncate_title;
 use verve_browser::shell::navigation::Navigation;
@@ -11,13 +12,13 @@ use verve_browser::workspace::Tier;
 use super::{Browser, SPLIT_LIMIT, icon, view};
 
 impl Browser {
-    pub(crate) fn open_peek(&mut self, url: String) {
+    pub(crate) fn open_peek(&mut self, url: String, opening: Opening) {
         if self.is_little() {
-            self.open(url, true);
+            self.open_from(url, opening);
             return;
         }
         if self.model().peek_parent().is_some() {
-            self.navigate(Navigation::Link(&url));
+            self.navigate(Navigation::Link(&url, &opening));
             return;
         }
         self.cancel_pane_drag();
@@ -26,7 +27,7 @@ impl Browser {
             self.fullscreen = false;
         }
         let parent = self.current().meta.id;
-        let id = self.push_tab(url, Tier::Peek { parent }, true);
+        let id = self.push_tab(url, Tier::Peek { parent }, opening);
         if let Some(index) = self.model().tab_index(id) {
             self.activate(index);
         }

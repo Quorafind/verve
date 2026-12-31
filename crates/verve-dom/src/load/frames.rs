@@ -13,9 +13,12 @@ use boa_engine::Context;
 use encoding_rs::{Encoding, UTF_8};
 use url::Url;
 
-use super::{LoadResult, net};
+use verve::browser_net::PageReferrer;
+
+use super::{LoadResult, Referral, net};
 use crate::charset::{read_document, read_text, read_xml};
 use crate::dom::NodeId;
+use crate::request::FormBody;
 use crate::state::{State, shared};
 
 /// How deep frames may go inside frames.
@@ -29,6 +32,10 @@ pub(crate) struct Frames {
     /// The navigation each `<iframe>` is on: what comes for an older one is dropped.
     navigations: HashMap<NodeId, u64>,
     next: u64,
+    /// The page and the address each `<iframe>`'s navigation under way was asked with.
+    asked: HashMap<NodeId, (PageReferrer, Url)>,
+    /// What each `<iframe>`'s document that has come and is about to be read came with.
+    pub(super) arriving: HashMap<NodeId, Referral>,
     /// Each frame's document's base URL, with the revision of the tree it was found at: every
     /// URL its elements name is parsed against it.
     bases: RefCell<HashMap<NodeId, (u64, Url)>>,
@@ -41,7 +48,17 @@ impl Frames {
     pub(super) fn forget(&mut self, gone: &HashSet<NodeId>) {
         self.urls.retain(|doc, _| !gone.contains(doc));
         self.navigations.retain(|iframe, _| !gone.contains(iframe));
+        self.asked.retain(|iframe, _| !gone.contains(iframe));
+        self.arriving.retain(|iframe, _| !gone.contains(iframe));
         self.bases.borrow_mut().retain(|doc, _| !gone.contains(doc));
+    }
+
+    /// Notes what the navigation of `iframe` that starts is referred from.
+    pub(super) fn asked_from(&mut self, iframe: NodeId, asked: Option<(PageReferrer, Url)>) {
+        match asked {
+            Some(asked) => self.asked.insert(iframe, asked),
+            None => self.asked.remove(&iframe),
+        };
     }
 
     /// The world of the frame's document `doc`, if it has one yet.
@@ -137,6 +154,18 @@ impl Kind {
             _ => Self::Other,
         }
     }
+}
+
+/// Whether a browser saves a document of the `Content-Type` `mime`. Types Chromium sniffs, or
+/// cannot read, are still shown.
+pub(super) fn is_saved(mime: &str) -> bool {
+    let essence = mime_essence(mime);
+    Kind::of(Some(mime)) == Kind::Other
+        && essence.contains('/')
+        && !matches!(
+            essence.as_str(),
+            "unknown/unknown" | "application/unknown" | "*/*"
+        )
 }
 
 /// The MIME type essence (`type/subtype`, lower-cased, without parameters).
@@ -466,7 +495,7 @@ pub(crate) fn navigate(context: &mut Context, iframe: NodeId) {
         }
         // src 由承载 iframe 元素的父文档发起。
         Target::Fetch(url, navigation) => {
-            net::start_frame(context, url, (iframe, navigation), iframe, false);
+            net::start_frame(context, url, (iframe, navigation), (iframe, false), None);
         }
     }
 }
@@ -539,7 +568,7 @@ fn javascript_url(
 /// Location 赋值来自当前执行脚本的文档，它也可能通过 WindowProxy 导航其他帧。
 pub(crate) fn go(context: &mut Context, iframe: NodeId, url: Url) {
     let client = crate::bind::frames::window_document(context);
-    go_from(context, iframe, url, client, false);
+    go_from(context, iframe, url, client, false, None);
 }
 
 /// 链接即使以父帧为目标，发起方也始终是链接所在的文档。
@@ -549,6 +578,7 @@ pub(crate) fn go_from(
     url: Url,
     client: NodeId,
     user_activated: bool,
+    body: Option<FormBody>,
 ) {
     let navigation = {
         let state = shared(context);
@@ -556,9 +586,24 @@ pub(crate) fn go_from(
         if !state.load.active {
             return;
         }
+        // A fragment of the address the frame is at only moves it.
+        if body.is_none()
+            && url.fragment().is_some()
+            && let Some(doc) = state.dom.iframe_document(iframe)
+        {
+            let (mut at, mut to) = (state.document_url(doc), url.clone());
+            at.set_fragment(None);
+            to.set_fragment(None);
+            if at == to {
+                state.load.frames.move_to(doc, url);
+                state.touch();
+                return;
+            }
+        }
         state.load.frames.begin(iframe)
     };
-    net::start_frame(context, url, (iframe, navigation), client, user_activated);
+    let client = (client, user_activated);
+    net::start_frame(context, url, (iframe, navigation), client, body);
 }
 
 /// `iframe` shows a document other than one fetched for it (its `srcdoc`, a `blob:`): what was
@@ -574,7 +619,8 @@ pub(crate) fn shown(context: &mut Context, iframe: NodeId, doc: NodeId, url: Url
 /// document whose `X-Frame-Options` or `frame-ancestors` refuses the pages the frame is in is not:
 /// the frame shows one that says why, of an opaque origin, and the console says it.
 pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, result: LoadResult) {
-    let (markup, xml_type, encoding, last_modified, url, said) = {
+    let save;
+    let (markup, xml_type, encoding, last_modified, url, headers, said) = {
         let state = shared(context);
         let state = state.borrow();
         if !state.dom.is_connected_iframe(iframe)
@@ -582,7 +628,7 @@ pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, re
         {
             return;
         }
-        let url = result.url;
+        let url = result.url.clone();
         if let Some(refusal) = super::frame_policy::refusal(&state, iframe, &url, &result.headers) {
             let framing = state.document_origin(state.dom.node_document(iframe));
             let markup = super::frame_policy::refused_document(&refusal, &url, &framing);
@@ -611,9 +657,11 @@ pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, re
             .find(|(name, _)| name.eq_ignore_ascii_case("last-modified"))
             .and_then(|(_, value)| crate::cookies::parse_http_date(value))
             .map(|secs| secs as f64 * 1000.0);
+        save = (result.body.is_ok() && net::is_attachment(&result.headers))
+            .then(|| net::save_request(url.to_string(), result.clone()));
         let (markup, xml_type, encoding) = match &result.body {
             // What is to be saved, or did not come, shows an empty document.
-            Ok(bytes) if !net::is_attachment(&result.headers) => {
+            Ok(bytes) if save.is_none() => {
                 let mime = result.mime.as_deref();
                 let kind = Kind::of(mime);
                 // A document that says no encoding is in its parent's, when they share an origin.
@@ -630,13 +678,31 @@ pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, re
             }
             _ => (String::new(), None, UTF_8),
         };
-        (markup, xml_type, encoding, last_modified, url, said)
+        (
+            markup,
+            xml_type,
+            encoding,
+            last_modified,
+            url,
+            result.headers,
+            said,
+        )
     };
     let address = url.to_string();
+    if let Some(save) = save {
+        shared(context).borrow_mut().requests.push(save);
+    }
     if let Err((code, description)) = &said {
         let state = shared(context);
         let failure = (*code, description.as_str());
         state.borrow_mut().frame_failed(iframe, failure, &address);
+    }
+    {
+        let state = shared(context);
+        let frames = &mut state.borrow_mut().load.frames;
+        let asked = frames.asked.remove(&iframe);
+        let referral = Referral::new(&headers, &url, asked.as_ref());
+        frames.arriving.insert(iframe, referral);
     }
     // Its own parser reads it, and fires its `load` when it is in.
     let (doc, reads) = match xml_type {

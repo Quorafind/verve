@@ -242,6 +242,24 @@ fn context_menu_tracks_the_actual_element_and_current_base_after_dispatch() {
 }
 
 #[test]
+fn a_menu_over_selected_text_reads_the_words_that_are_shown() {
+    let (mut runtime, doc) = setup_input_doc();
+    runtime
+        .eval(
+            r#"document.body.innerHTML = '<p id="words">Shown <span id="gone">hidden </span>words</p>';
+            document.getElementById('gone').style.display = 'none';
+            const range = document.createRange();
+            range.selectNodeContents(document.getElementById('words'));
+            getSelection().addRange(range);"#,
+        )
+        .expect("selection");
+    let target = doc.dom().element_by_id(doc.document_node(), "words");
+    // The script's changes are not styled yet: the menu brings the styles up to date itself.
+    let params = verve_page::context_menu_params(&doc, &Pointer::default(), target);
+    assert_eq!(params.selection_text, "Shown words");
+}
+
+#[test]
 fn context_menu_shortcuts_respect_keydown_and_contextmenu_cancellation() {
     let (mut runtime, doc) = setup_input_doc();
     let field = doc.dom().element_by_id(doc.document_node(), "inp").unwrap();

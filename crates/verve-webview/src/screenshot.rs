@@ -14,7 +14,7 @@ use std::sync::Arc;
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use tiny_skia::{
     BlendMode as SkiaBlendMode, Color, FillRule, FilterQuality, Mask, Paint, Path as SkiaPath,
-    PathBuilder, Pattern, Pixmap, PixmapPaint, PremultipliedColorU8, SpreadMode, Transform,
+    PathBuilder, Pattern, Pixmap, PixmapPaint, SpreadMode, Transform,
 };
 use verve_dom::canvas::blur_pixels;
 #[cfg(feature = "png")]
@@ -28,13 +28,16 @@ use verve_page::VideoFrameTable;
 mod borders;
 mod filters;
 pub mod glyph;
+mod glyph_mask;
 mod skia;
 mod viewport;
 
 pub use crate::masked::layer_rect;
+pub use glyph_mask::GlyphMask;
 pub use viewport::{LayerRaster, raster_target, render_viewport_with_text};
 
 pub(crate) use filters::{apply_filters, filter_backdrop, filter_group_len, filter_margin};
+use glyph_mask::GlyphTint;
 pub(crate) use skia::rounded;
 use skia::{bgra_to_pixmap, linear, ring, rounded_elliptical, skia_blend, solid};
 
@@ -172,107 +175,6 @@ pub fn render_with_videos(
         || plan::plan(list, offset_of).commands,
         None,
     )
-}
-
-/// A glyph made into coverage for a screenshot: `width` x `height` bytes, one a pixel, row by
-/// row, with the top left corner `left`, `top` pixels from the pen position on the baseline.
-pub struct GlyphMask {
-    pub left: i32,
-    pub top: i32,
-    pub width: u32,
-    pub height: u32,
-    pub coverage: Vec<u8>,
-}
-
-/// 同一段文字共用颜色。只为实际出现过的覆盖值计算一次浮点预乘和取整。
-struct GlyphTint {
-    color: Rgba,
-    pixels: [Option<PremultipliedColorU8>; 256],
-}
-
-impl GlyphTint {
-    fn new(color: Rgba) -> Self {
-        Self {
-            color,
-            pixels: [None; 256],
-        }
-    }
-
-    fn pixel(&mut self, coverage: u8) -> PremultipliedColorU8 {
-        *self.pixels[coverage as usize].get_or_insert_with(|| {
-            let [r, g, b, a] = self.color;
-            let alpha = a * f32::from(coverage) / 255.;
-            let channel = |value: f32| (value * alpha * 255.).round() as u8;
-            PremultipliedColorU8::from_rgba(channel(r), channel(g), channel(b), channel(1.))
-                .unwrap_or(PremultipliedColorU8::TRANSPARENT)
-        })
-    }
-}
-
-impl GlyphMask {
-    /// 设备像素笔位先取整，再加字形偏移。损伤计算与实际绘制共用落点。
-    fn top_left(&self, px: f32, py: f32) -> (i32, i32) {
-        (
-            (px.round() as i32).saturating_add(self.left),
-            (py.round() as i32).saturating_add(self.top),
-        )
-    }
-
-    fn clipped_size(&self, (x, y): (i32, i32), (w, h): (u32, u32)) -> Option<(u32, u32)> {
-        let width = self
-            .width
-            .checked_sub(x.min(0).unsigned_abs())?
-            .min(w.saturating_sub(x.max(0) as u32));
-        let height = self
-            .height
-            .checked_sub(y.min(0).unsigned_abs())?
-            .min(h.saturating_sub(y.max(0) as u32));
-        (width > 0 && height > 0).then_some((width, height))
-    }
-
-    /// 未旋转字形在设备画布上可能覆盖的像素，不包含外部裁剪或变换。
-    #[cfg(feature = "renderer-process")]
-    pub fn visible_ink(&self, px: f32, py: f32, viewport: (u32, u32)) -> Option<Rect> {
-        let (x, y) = self.top_left(px, py);
-        let (width, height) = self.clipped_size((x, y), viewport)?;
-        Some(Rect::new(
-            x.max(0) as f32,
-            y.max(0) as f32,
-            width as f32,
-            height as f32,
-        ))
-    }
-
-    /// 按设备像素裁剪后再着色。把负原点直接传给图像采样会在局部画布边缘
-    /// 重复最外侧的笔画。旋转、缩放或平移的字形交由原变换路径处理。
-    fn tinted(
-        &self,
-        position: (i32, i32),
-        clip: Option<(u32, u32)>,
-        tint: &mut GlyphTint,
-    ) -> Option<(i32, i32, Pixmap)> {
-        let (mut x, mut y) = position;
-        let (mut width, mut height) = (self.width, self.height);
-        let (mut left, mut top) = (0, 0);
-        if let Some(viewport) = clip {
-            (width, height) = self.clipped_size(position, viewport)?;
-            left = x.min(0).unsigned_abs();
-            top = y.min(0).unsigned_abs();
-            x = x.max(0);
-            y = y.max(0);
-        }
-        let mut tinted = Pixmap::new(width, height)?;
-        let rows = self
-            .coverage
-            .chunks_exact(self.width as usize)
-            .skip(top as usize);
-        for (row, target) in rows.zip(tinted.pixels_mut().chunks_exact_mut(width as usize)) {
-            for (pixel, &cover) in target.iter_mut().zip(&row[left as usize..]) {
-                *pixel = tint.pixel(cover);
-            }
-        }
-        Some((x, y, tinted))
-    }
 }
 
 /// What draws the text of a screenshot: the text system that shaped the page, which knows the

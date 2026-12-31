@@ -68,6 +68,72 @@ fn each_document_has_its_own_renderer_and_a_crash_spares_the_other_window() {
 }
 
 #[test]
+fn a_zoomed_page_is_laid_out_smaller_and_hears_the_window_in_its_own_pixels() {
+    let script = r##"
+        const { app, BrowserWindow } = require('electron');
+        const same = (got, want, what) => {
+            [got, want] = [JSON.stringify(got), JSON.stringify(want)];
+            if (got !== want) throw Error(what + ': ' + got + ' instead of ' + want);
+        };
+        const page = 'data:text/html,' + encodeURIComponent(`<body style="margin:0">
+            <div id="box" style="position:absolute;left:100px;top:60px;width:40px;height:40px"></div>
+            <script>
+                window.clicks = [];
+                addEventListener('click', e => clicks.push([e.target.id, e.clientX, e.clientY]));
+            </` + `script>`);
+        app.whenReady().then(async () => {
+            const win = new BrowserWindow({
+                show: false, useContentSize: true, width: 800, height: 600,
+                webPreferences: { zoomFactor: 2, contextIsolation: false, nodeIntegration: true,
+                                  sandbox: false }
+            });
+            const wc = win.webContents;
+            const run = code => wc.executeJavaScript(code);
+            const size = '[innerWidth, innerHeight, devicePixelRatio]';
+            const until = async (code, want, what) => {
+                let got;
+                for (let i = 0; i < 100; i++) {
+                    got = await run(code);
+                    if (JSON.stringify(got) === JSON.stringify(want)) return;
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                }
+                same(got, want, what);
+            };
+            await wc.loadURL(page);
+            const density = await run('devicePixelRatio') / 2;
+            await until(size, [400, 300, 2 * density], 'zoomFactor preference');
+            same(await run("require('electron').webFrame.getZoomFactor()"), 2, 'webFrame');
+
+            wc.setZoomFactor(1.25);
+            await until(size, [640, 480, 1.25 * density], 'setZoomFactor');
+            same(await run("require('electron').webFrame.getZoomFactor()"), 1.25, 'webFrame');
+            const at = { x: 150, y: 100, button: 'left', clickCount: 1 };
+            wc.sendInputEvent({ type: 'mouseDown', ...at });
+            wc.sendInputEvent({ type: 'mouseUp', ...at });
+            await until('clicks', [['box', 120, 80]], 'click');
+            const menu = new Promise(resolve => wc.once('context-menu', (_, p) => resolve(p)));
+            const right = { x: 150, y: 100, button: 'right', clickCount: 1 };
+            wc.sendInputEvent({ type: 'mouseDown', ...right });
+            wc.sendInputEvent({ type: 'mouseUp', ...right });
+            const { x, y } = await menu;
+            same([x, y], [150, 100], 'context-menu');
+
+            // 下一份文档沿用当前比例。网页自己设置后，主进程读到同一个值。
+            await wc.loadURL(page + '%20');
+            await until(size, [640, 480, 1.25 * density], 'next document');
+            await run("require('electron').webFrame.setZoomFactor(1)");
+            await until(size, [800, 600, density], 'webFrame.setZoomFactor');
+            same(wc.getZoomFactor(), 1, 'getZoomFactor');
+            app.exit(31);
+        }).catch(error => {
+            console.error(error);
+            app.exit(7);
+        });
+    "##;
+    run_app("page-zoom", script);
+}
+
+#[test]
 fn a_queued_message_and_a_nested_port_cross_the_document_pipe() {
     let script = r#"
         const { app, BrowserWindow, MessageChannelMain } = require('electron');

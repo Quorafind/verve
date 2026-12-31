@@ -16,8 +16,11 @@ use gpui::{
 use verve_browser::address_bar::AddressKeyOutcome;
 use verve_browser::shell::components::{Component, Config, Dock, Edit, Resolved, TOP_ROW_HEIGHT};
 use verve_browser::shell::keys::KeyInput;
+use verve_browser::shell::line::{LineEditor, LineUpdate};
+use verve_browser::ui::address_bar::Address;
 use verve_browser::ui::components::{self, LayoutHost, TabAction};
 use verve_browser::ui::keys::handle_key;
+use verve_browser::ui::line_input::LineHost;
 use verve_browser::ui::theme::BrowserTheme as Theme;
 use verve_browser::workspace::SpaceColor;
 use verve_electron::msg::BrowserAction as Action;
@@ -32,6 +35,21 @@ fn shown(config: &Config, frame: &Resolved, top: f32, item: Component) -> bool {
             Dock::Right => frame.right.is_some(),
             Dock::Top => top > 0.,
         }
+}
+
+impl LineHost<Address> for ChromeRoot {
+    fn line(&self, _: Address) -> &LineEditor {
+        self.url_editor.line()
+    }
+
+    fn edit_line(&mut self, _: Address) -> &mut LineEditor {
+        self.url_editor.edit()
+    }
+
+    fn line_updated(&mut self, _: Address, _: LineUpdate, _: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_address();
+        cx.notify();
+    }
 }
 
 impl LayoutHost for ChromeRoot {

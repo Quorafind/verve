@@ -165,8 +165,13 @@ pub(crate) fn resolve_host(context: &mut Context, host: &str) -> JsResult<JsValu
     invoke(&lookup, "then", &[ok.into(), err.into()], context)
 }
 
-/// Whether some network interface that is up, is not the loopback and has an address exists.
+/// Whether there is a route to the internet, or an interface that is up has an address of a
+/// network: a computer on a network without internet is online too. The addresses an interface
+/// gives itself (macOS always has some) are not of a network.
 fn is_online(context: &mut Context) -> JsResult<bool> {
+    if verve::browser_net::online() {
+        return Ok(true);
+    }
     let os = verve::require(context, "os")?;
     let all = invoke(&os, "networkInterfaces", &[], context)?;
     let names = invoke(
@@ -177,7 +182,13 @@ fn is_online(context: &mut Context) -> JsResult<bool> {
     )?;
     for addresses in native::list_of(&names, context)? {
         for address in native::list_of(&addresses, context)? {
-            if !get(&address, "internal", context)?.to_boolean() {
+            let own = get(&address, "address", context)?;
+            let own = own.as_string().map(|text| text.to_std_string_escaped());
+            let own = own.unwrap_or_default();
+            if !get(&address, "internal", context)?.to_boolean()
+                && !own.starts_with("fe80:")
+                && !own.starts_with("169.254.")
+            {
                 return Ok(true);
             }
         }

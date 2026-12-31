@@ -258,6 +258,8 @@ pub struct State {
     /// Answers the value bytes of a text field under a point, if the page's layout can
     /// ([`crate::Document::set_field_position_provider`]).
     pub field_hook: Option<crate::layout_provider::FieldHook>,
+    /// 光标在视觉行之间的移动（[`crate::Document::set_line_provider`]）。
+    pub line_hook: Option<crate::layout_provider::LineHook>,
     /// The provider of [`crate::Document::list_rows`].
     pub list_hook: Option<crate::layout_provider::ListHook>,
     /// The on-demand SVG box provider ([`crate::Document::set_svg_provider`]).
@@ -279,6 +281,9 @@ pub struct State {
     pub scroll_offsets: HashMap<NodeId, [f32; 2]>,
     pub(crate) requests: Requests,
     pub link_preview_filter: Option<crate::request::LinkPreviewFilter>,
+    pub dialog_handler: Option<crate::request::DialogHandler>,
+    /// 顶层导航得到无法显示的类型时请求下载。
+    pub save_unshown: bool,
     /// The `FileList` each file input last answered `files` with, until its files change.
     pub file_lists: HashMap<NodeId, JsObject>,
     /// What editing keeps between calls: the undo histories and the composition.
@@ -356,6 +361,8 @@ pub struct State {
     pub open_documents: HashMap<NodeId, crate::html::StreamParser>,
     /// Each document's HTTP `Last-Modified` timestamp in milliseconds since the Unix epoch.
     pub last_modified: HashMap<NodeId, f64>,
+    /// What each document fetched was referred by, and the policy it came with.
+    pub referrals: HashMap<NodeId, crate::load::Referral>,
     /// Persistent opaque origin identity per document (`data:`, `about:blank`, sandboxed frames),
     /// kept stable for the lifetime of the document and distinct after navigation/reload.
     pub opaque_origins: HashMap<NodeId, u64>,
@@ -376,6 +383,8 @@ pub struct State {
     pub key_acted: bool,
     /// What each text field can be taken back to (Ctrl+Z).
     pub field_history: HashMap<crate::NodeId, crate::controls::field_undo::FieldHistory>,
+    /// 正在编辑的输入框，和用户首次改动前的文字。离开时据此决定是否触发 `change`。
+    pub field_edited: Option<(NodeId, String)>,
     /// The rectangles of the lines an inline box is broken over, as the drawer reported them;
     /// `getClientRects` answers these over the one border box.
     pub fragments: HashMap<NodeId, Vec<crate::Rect>>,
@@ -461,6 +470,7 @@ impl State {
             position_hook: None,
             hit_hook: None,
             field_hook: None,
+            line_hook: None,
             list_hook: None,
             svg_hook: None,
             font_hook: None,
@@ -471,6 +481,8 @@ impl State {
             scroll_offsets: HashMap::new(),
             requests: Requests::default(),
             link_preview_filter: None,
+            dialog_handler: None,
+            save_unshown: false,
             file_lists: HashMap::new(),
             editing: Default::default(),
             selection_seen: 0,
@@ -516,6 +528,7 @@ impl State {
             iframe_load_queued: false,
             open_documents: HashMap::new(),
             last_modified: HashMap::new(),
+            referrals: HashMap::new(),
             opaque_origins: HashMap::new(),
             fullscreen_prefixed: false,
             fonts: Default::default(),
@@ -525,6 +538,7 @@ impl State {
             picker_open: None,
             key_acted: false,
             field_history: HashMap::new(),
+            field_edited: None,
             fragments: HashMap::new(),
             svg_boxes: HashMap::new(),
             history_at: 0,
@@ -1280,8 +1294,10 @@ impl State {
             self.adopted.remove(id);
             self.link_sources.remove(id);
             self.field_history.remove(id);
+            self.field_edited.take_if(|(field, _)| field == id);
             self.file_lists.remove(id);
             self.last_modified.remove(id);
+            self.referrals.remove(id);
             self.dom.files.remove(id);
             self.dom.custom_validity.remove(id);
         }

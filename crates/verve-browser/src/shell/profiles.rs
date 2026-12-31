@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::cookies::BrowserCookies;
+use crate::downloads::Downloads;
 use crate::locations::{Location, Locations};
 use crate::protection::Settings;
 use crate::timeline::TimelineWorker;
@@ -30,6 +31,7 @@ pub struct Profiles<'a> {
     pub profiles: &'a mut HashMap<u64, BrowserCookies>,
     pub cookies: &'a mut BrowserCookies,
     pub protections: &'a mut HashMap<u64, Settings>,
+    pub downloads: &'a Downloads,
     pub little: bool,
 }
 
@@ -103,6 +105,15 @@ impl Profiles<'_> {
             }
             Err(error) => warnings.push(format!("Protection settings unavailable · {error}")),
         }
+        if let Some(Err(error)) = dir.as_deref().map(|dir| self.cookies.zooms().open(dir)) {
+            warnings.push(format!("Zoom levels unavailable · {error}"));
+        }
+        let prefs = &self.workspace.downloads;
+        if let Some(Err(error)) =
+            (dir.as_deref()).map(|dir| self.downloads.open(dir, self.cookies, prefs))
+        {
+            warnings.push(format!("Download list unavailable · {error}"));
+        }
         Activation {
             bind_unused: true,
             warnings,
@@ -144,6 +155,7 @@ mod tests {
             profiles: &mut HashMap::new(),
             cookies: &mut BrowserCookies::new(),
             protections: &mut HashMap::new(),
+            downloads: &Downloads::default(),
             little: false,
         };
         let url = "https://example.org/";
@@ -178,6 +190,7 @@ mod tests {
             profiles: &mut HashMap::from([(id, source)]),
             cookies: &mut BrowserCookies::new(),
             protections: &mut HashMap::new(),
+            downloads: &Downloads::default(),
             little: true,
         };
         assert!(!state.activate(id).bind_unused);

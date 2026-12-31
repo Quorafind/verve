@@ -16,7 +16,10 @@ pub(crate) use server::Server;
 use verve_net::RequestClass;
 
 const MAX_REQUESTS: usize = 512;
-const MAX_BODY: usize = 32 * 1024 * 1024;
+/// 页面能读到的单个文件最大 256 MB，另留出表单字段的余量。
+const MAX_BODY: usize = 272 * 1024 * 1024;
+/// 更长的内容按块先行发送，单条报文不超过管道的上限。
+const BODY_PIECE: usize = 4 * 1024 * 1024;
 const MAX_HEAD: usize = 256 * 1024;
 const MAX_HEADERS: usize = 1024;
 
@@ -104,10 +107,15 @@ fn read_headers<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Headers, D::E
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Request {
+    /// 随后 `Start` 的请求内容的一块。
+    Body(u64, #[serde(with = "serde_bytes")] Vec<u8>),
     Start(Hop),
     Pull(u64),
     Cancel(u64),
-    Connect { origin: String, credentials: bool },
+    Connect {
+        origin: String,
+        credentials: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -177,7 +185,7 @@ impl Transport for Client {
     }
 
     fn start(&self, request: TransportRequest, reply: TransportReply) {
-        let hop = Hop {
+        let mut hop = Hop {
             class: super::request_class(reply.resource_type()),
             id: request.id,
             method: request.method,
@@ -197,6 +205,11 @@ impl Transport for Client {
         }
         pending.insert(hop.id, reply);
         drop(pending);
+        if let Some(body) = hop.body.take_if(|body| body.len() > BODY_PIECE) {
+            for piece in body.chunks(BODY_PIECE) {
+                (self.send)(Request::Body(hop.id, piece.to_vec()));
+            }
+        }
         (self.send)(Request::Start(hop));
     }
 

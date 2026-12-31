@@ -9,6 +9,7 @@ use gpui::{Context, Window};
 use super::{BrowserTab, BrowserWindow, little};
 use crate::cookies::BrowserCookies;
 use crate::locations::{Location, Locations};
+use crate::page_guest::Opening;
 use crate::shell::desk::{self, ArchiveCheck, DeskTab, Entry};
 use crate::shell::tabs::{TabInfo, TabMeta};
 use crate::timeline::TimelineWorker;
@@ -43,10 +44,11 @@ impl Launch {
             load_workspace(self.data_dir.as_deref(), little, wake.clone())
         };
         if let Some(source) = &self.source {
-            source.bind(&mut state.workspace, state.loaded);
+            source.origin.bind(&mut state.workspace, state.loaded);
         } else if little {
             state.workspace = state.workspace.for_little();
         }
+        state.workspace.web_language.apply();
         let locations = self
             .data_dir
             .as_deref()
@@ -196,6 +198,7 @@ impl BrowserWindow {
             profiles: &mut self.profiles,
             cookies: &mut self.cookies,
             protections: &mut self.protections,
+            downloads: &self.downloads.list,
             little: self.little.is_some(),
         }
         .activate(id);
@@ -237,7 +240,7 @@ impl BrowserWindow {
     ) {
         if self.little.is_none() {
             for tab in tabs {
-                self.push_tab(tab, false, false, true, window, cx);
+                self.push_tab(tab, false, Opening::default(), true, window, cx);
             }
             self.next_tab_id = self.next_tab_id.max(
                 self.workspace
@@ -252,7 +255,8 @@ impl BrowserWindow {
             self.show_space(window, cx);
         } else {
             for (index, url) in initial_urls.into_iter().enumerate() {
-                self.open_tab_with_activation(url, index == 0, index == 0, window, cx);
+                let first = index == 0;
+                self.open_tab_from(url, first, Opening::direct(first), window, cx);
             }
         }
         self.check_archive(window, cx);
@@ -349,7 +353,7 @@ impl BrowserWindow {
     }
 
     pub(super) fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.switcher.activated(self.tabs[index].id);
+        self.switcher.state.activated(self.tabs[index].id);
         self.reveal_tab = true;
         self.active = index;
         let tab = &mut self.tabs[index];
@@ -450,7 +454,7 @@ impl BrowserWindow {
             self.select_tab(index, window, cx);
         } else if let Some(f) = self.workspace.favorites.iter().find(|f| f.id == id) {
             let tab = self.fresh_tab(f.url.clone(), Tier::Favorite(id));
-            let index = self.push_tab(tab, false, false, true, window, cx);
+            let index = self.push_tab(tab, false, Opening::default(), true, window, cx);
             self.select_tab(index, window, cx);
         }
     }
@@ -517,7 +521,7 @@ impl BrowserWindow {
             return;
         };
         tab.id = self.next_tab_id;
-        let index = self.push_tab(tab, false, false, true, window, cx);
+        let index = self.push_tab(tab, false, Opening::default(), true, window, cx);
         self.select_tab(index, window, cx);
     }
 }

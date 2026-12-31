@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 use verve_browser::discard::{ExistingTab, InitialLoad, Policy};
-use verve_browser::page_guest::TabInit;
+use verve_browser::page_guest::{Opening, TabInit};
 use verve_browser::shell::components::{Component, Resolved, TOP_ROW_HEIGHT};
 use verve_browser::shell::layout::WindowLayout;
 use verve_browser::shell::tabs::TabInfo;
@@ -61,10 +61,15 @@ impl Browser {
     }
 
     pub(super) fn push_saved(&mut self, tab: SavedTab) -> u64 {
-        self.insert_tab(tab, InitialLoad::Deferred, false)
+        self.insert_tab(tab, InitialLoad::Deferred, Opening::default())
     }
 
-    fn insert_tab(&mut self, tab: SavedTab, load: InitialLoad, user_activated: bool) -> u64 {
+    fn insert_tab(&mut self, tab: SavedTab, load: InitialLoad, opening: Opening) -> u64 {
+        let load = if self.measured {
+            load
+        } else {
+            InitialLoad::Deferred
+        };
         let visible = load == InitialLoad::Foreground;
         let lazy = load == InitialLoad::Deferred;
         self.next_tab_id = self.next_tab_id.max(tab.id.saturating_add(1));
@@ -76,7 +81,7 @@ impl Browser {
             id: meta.id,
             url: tab.url,
             viewport,
-            dark: self.dark,
+            dark: self.dark.get(),
             visible,
             measurer: self.fonts.clone(),
             cookies: self
@@ -93,11 +98,11 @@ impl Browser {
             meta.tier,
             tab.title,
             lazy,
-            user_activated,
+            opening,
             self.console.log_for(meta.profile),
         );
         #[cfg(not(feature = "devtools"))]
-        let session = init.open(&self.workspace, meta.tier, tab.title, lazy, user_activated);
+        let session = init.open(&self.workspace, meta.tier, tab.title, lazy, opening);
         let mut surface = verve_browser::shell::surface::SoftwareSurface::default();
         let origin = layout.content_origin().into();
         surface.set_window_origin(origin);
@@ -141,9 +146,9 @@ impl Browser {
     }
 
     /// 未经用户手势的前台页也立即加载，避免先休眠再唤醒时获得新的用户激活。
-    pub(super) fn push_tab(&mut self, url: String, tier: Tier, user_activated: bool) -> u64 {
+    pub(super) fn push_tab(&mut self, url: String, tier: Tier, opening: Opening) -> u64 {
         let tab = self.fresh_tab(url, tier);
-        self.insert_tab(tab, InitialLoad::Foreground, user_activated)
+        self.insert_tab(tab, InitialLoad::Foreground, opening)
     }
 
     /// 分屏、收藏先保留位置，由 refresh_visibility 提交最终视口后再加载。
@@ -152,7 +157,7 @@ impl Browser {
         self.push_saved(tab)
     }
 
-    pub(super) fn push_background(&mut self, url: String, user_activated: bool) -> u64 {
+    pub(super) fn push_background(&mut self, url: String, opening: Opening) -> u64 {
         let tab = self.fresh_tab(url, Tier::Today);
         let existing = self.tabs.iter().map(|other| {
             ExistingTab::compare(
@@ -164,10 +169,15 @@ impl Browser {
             )
         });
         let load = Policy::default().initial_load(false, existing);
-        self.insert_tab(tab, load, user_activated)
+        self.insert_tab(tab, load, opening)
     }
 
     pub(super) fn open(&mut self, url: String, user_activated: bool) {
+        self.open_from(url, Opening::direct(user_activated));
+    }
+
+    /// 打开新标签页，`opening` 说明由哪个网页发起、提交了什么。
+    pub(super) fn open_from(&mut self, url: String, opening: Opening) {
         if self.is_little() {
             if !self.tabs.is_empty() {
                 self.navigate(verve_browser::shell::navigation::Navigation::Address(&url));
@@ -180,7 +190,7 @@ impl Browser {
         if self.model().peek_parent().is_some() {
             self.dismiss_peek();
         }
-        self.push_tab(url, Tier::Today, user_activated);
+        self.push_tab(url, Tier::Today, opening);
         self.activate(self.tabs.len() - 1);
     }
 
@@ -252,7 +262,7 @@ impl Browser {
         let now = Instant::now();
         let color = self.workspace.current().color;
         for i in 0..self.tabs.len() {
-            let visible = self.model().tab_visible(i);
+            let visible = self.measured && self.model().tab_visible(i);
             let tab = &mut self.tabs[i];
             // 唤醒已丢弃的起始页之前确定工作区颜色，避免用旧颜色加载后再排版。
             if visible {

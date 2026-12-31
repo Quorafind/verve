@@ -22,6 +22,8 @@ pub mod alloc_trace;
 #[cfg(feature = "gpui")]
 pub mod app;
 #[cfg(feature = "shell")]
+pub mod appearance;
+#[cfg(feature = "shell")]
 pub mod boosts;
 #[cfg(feature = "png-output")]
 #[path = "../../verve-wasm/src/fonts.rs"]
@@ -41,6 +43,10 @@ pub mod diag;
 #[cfg(feature = "shell")]
 pub mod discard;
 #[cfg(feature = "shell")]
+pub mod downloads;
+#[cfg(feature = "shell")]
+pub mod error_page;
+#[cfg(feature = "shell")]
 pub mod geometry;
 #[cfg(feature = "render-core")]
 pub mod headless;
@@ -48,6 +54,8 @@ pub mod headless;
 pub mod history;
 #[cfg(any(feature = "shell", feature = "net-service"))]
 pub mod locations;
+#[cfg(all(feature = "rune", target_vendor = "apple"))]
+pub mod mac_text;
 #[cfg(any(feature = "shell", feature = "net-service"))]
 pub mod net;
 #[cfg(feature = "shell")]
@@ -72,4 +80,7 @@ pub mod timeline;
 pub mod ui;
 pub mod url_bar;
 #[cfg(feature = "shell")]
+pub mod web_language;
+#[cfg(feature = "shell")]
 pub mod workspace;
+pub mod zoom;

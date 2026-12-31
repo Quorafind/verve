@@ -8,10 +8,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::appearance::Appearance;
 use crate::boosts::BoostStore;
 use crate::shell::components::Config;
 use crate::shell::layout::DEFAULT_SIDEBAR_WIDTH;
 use crate::url_bar::{InternalPage, START_URL, SearchEngine};
+use crate::web_language::WebLanguage;
 
 pub(crate) use folders::FolderNode;
 pub use store::{State, WorkspaceFile, default_data_dir};
@@ -41,9 +43,15 @@ pub struct Workspace {
     #[serde(default)]
     pub search_engine: SearchEngine,
     #[serde(default)]
+    pub web_language: WebLanguage,
+    #[serde(default)]
+    pub appearance: Appearance,
+    #[serde(default)]
     pub previews: LinkPreviews,
     #[serde(default)]
     pub experiments: Experiments,
+    #[serde(default)]
+    pub downloads: crate::downloads::Preferences,
 }
 
 // 左栏宽度与开关沿用原工作区字段。旧版本、未知组件或损坏的布局不能阻止恢复页面。
@@ -359,8 +367,11 @@ impl Default for Workspace {
             record_history: true,
             reduce_motion: false,
             search_engine: SearchEngine::default(),
+            web_language: WebLanguage::default(),
+            appearance: Appearance::default(),
             previews: LinkPreviews::default(),
             experiments: Experiments::default(),
+            downloads: Default::default(),
         };
         workspace.active = workspace.create_space("Personal".into(), None);
         workspace
@@ -368,6 +379,15 @@ impl Default for Workspace {
 }
 
 impl Workspace {
+    /// 在设置中选择下载文件夹。返回显示给用户的结果。
+    pub fn choose_download_folder(
+        &mut self,
+        folder: &std::path::Path,
+    ) -> Result<&'static str, &'static str> {
+        self.downloads.set_folder(Some(folder))?;
+        Ok("New downloads will be saved in this folder.")
+    }
+
     pub fn component_config(&self) -> Config {
         Config {
             left_open: self.sidebar_open,
@@ -414,8 +434,11 @@ impl Workspace {
             record_history: self.record_history,
             reduce_motion: self.reduce_motion,
             search_engine: self.search_engine,
+            web_language: self.web_language,
+            appearance: self.appearance,
             previews: self.previews,
             experiments: self.experiments,
+            downloads: self.downloads.clone(),
         }
     }
 
@@ -774,15 +797,25 @@ mod tests {
     -> serde_json::Result<()> {
         let mut saved = serde_json::to_value(Workspace::default())?;
         let fields = saved.as_object_mut().expect("workspace");
-        for field in ["previews", "experiments", "search_engine"] {
+        for field in [
+            "previews",
+            "experiments",
+            "search_engine",
+            "web_language",
+            "appearance",
+        ] {
             fields.remove(field);
         }
         let mut workspace: Workspace = serde_json::from_value(saved)?;
         assert!(workspace.previews.pinned_links && workspace.previews.shift_click);
         assert_eq!(workspace.search_engine, SearchEngine::DuckDuckGo);
+        assert_eq!(workspace.web_language, WebLanguage::System);
+        assert_eq!(workspace.appearance, Appearance::System);
         assert_eq!(workspace.experiments, Experiments::default());
         workspace.previews.pinned_links = false;
         workspace.search_engine = SearchEngine::Bing;
+        workspace.web_language = WebLanguage::English;
+        workspace.appearance = Appearance::Dark;
         let mut saved = serde_json::to_value(workspace)?;
         saved["experiments"] = serde_json::json!({"tab_switcher":true,"removed":true});
         let restored: Workspace = serde_json::from_value(saved)?;
@@ -790,6 +823,8 @@ mod tests {
         let little = restored.for_little();
         assert!(!little.previews.pinned_links && little.previews.shift_click);
         assert_eq!(little.search_engine, SearchEngine::Bing);
+        assert_eq!(little.web_language, WebLanguage::English);
+        assert_eq!(little.appearance, Appearance::Dark);
         Ok(())
     }
 

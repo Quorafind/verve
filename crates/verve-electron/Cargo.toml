@@ -18,8 +18,9 @@ verve-dom = { path = "../verve-dom" }
 verve-layout = { path = "../verve-layout" }
 # Shared Electron-free page engine glue: layout bridge, async images, input protocol, purge hook.
 verve-page = { path = "../verve-page" }
-# 主进程和无头窗口只需要浏览器的布局模型，不链接 GPUI 或浏览器工作区。
-verve-browser-components = { path = "../verve-browser-components", optional = true }
+# 文件命名和类型表始终与浏览器共用。窗口组件 API 由 browser-components 开启，
+# 两者都不链接 GPUI 或浏览器工作区。
+verve-browser-components = { path = "../verve-browser-components" }
 # 隔离渲染复用浏览器的可见区域投影，无需在 Electron 中初始化浏览器应用。
 verve-browser = { path = "../verve-browser", default-features = false, features = ["renderer-process"], optional = true }
 serde = { version = "1", features = ["derive", "rc"], optional = true }
@@ -46,6 +47,13 @@ cookie = { version = "0.18", default-features = false }
 # Points standard error at a file on Unix (`log::redirect_stderr`); the kernel crate has it already.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# What macOS answers the main process: colours, accessibility settings, the user's languages, the
+# trash, defaults and notifications. The versions are the ones GPUI and `verve-gpui` resolve.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSAppearance", "NSColor", "NSColorSpace", "NSEvent", "NSGraphics", "NSResponder", "NSRunningApplication", "NSWorkspace", "libc", "objc2-core-foundation"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSArray", "NSBundle", "NSCoder", "NSData", "NSDictionary", "NSDistributedNotificationCenter", "NSEnumerator", "NSError", "NSFileManager", "NSKeyedArchiver", "NSLocale", "NSNotification", "NSProcessInfo", "NSString", "NSURL", "NSUserDefaults", "NSValue", "objc2-core-foundation", "std"] }
 
 # The Windows API the app object answers from: known folders, the registry, the single-instance
 # mutex and pipe, memory and CPU figures, the user's languages.
@@ -85,7 +93,7 @@ serde_json = "1"
 
 [features]
 default = ["diagnostics"]
-browser-components = ["dep:verve-browser-components"]
+browser-components = []
 renderer-process = ["dep:verve-browser", "dep:serde", "dep:serde_bytes", "dep:postcard"]
 # Runtime diagnostics (`VERVE_TRACE_STARTUP`, `VERVE_TRACE_MEMORY`, `VERVE_JS_PROFILE`).
 # Disabled by default in the shipping `electron` binary (`verve-gpui`) to reduce binary size.

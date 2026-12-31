@@ -3,6 +3,7 @@
 //! ([`CookieJar`]), which attaches it only when the request includes credentials
 //! (`docs/cookies.md`).
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -23,9 +24,8 @@ pub(crate) mod renderer;
 /// The most bytes of a cookie's name and value together (RFC 6265bis 5.6).
 const MAX_PAIR: usize = 4096;
 
-#[derive(Clone, Debug)]
-#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(windows, serde(deny_unknown_fields))]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredCookie {
     name: String,
     value: String,
@@ -46,6 +46,24 @@ struct Entries {
     next: u64,
 }
 
+impl Entries {
+    /// 加入上次保存的 Cookie。同名的以当前值为准，恢复的排在前面。
+    fn restore(&mut self, saved: Entries) {
+        for cookie in &mut self.cookies {
+            cookie.created += saved.next;
+        }
+        self.next += saved.next;
+        let same = |a: &StoredCookie, b: &StoredCookie| {
+            a.name == b.name && a.domain == b.domain && a.path == b.path
+        };
+        let older = saved.cookies.into_iter();
+        let older: Vec<_> = older
+            .filter(|old| !self.cookies.iter().any(|new| same(old, new)))
+            .collect();
+        self.cookies.splice(..0, older);
+    }
+}
+
 type Area = Arc<Mutex<WebStorageArea>>;
 type Areas = Arc<Mutex<HashMap<OriginValue, Area>>>;
 
@@ -56,22 +74,29 @@ pub struct BrowserCookies {
     cache: CacheProfile,
     pub(crate) styles: verve_dom::css::LinkSheetCache,
     local: Areas,
-    #[cfg(windows)]
-    persistence: Option<Arc<persistence::Writer>>,
+    saver: Arc<persistence::Saver>,
     session: Option<Areas>,
     pub(crate) protection: crate::protection::Protection,
+    zooms: crate::zoom::Zooms,
+}
+
+/// 辨认两个句柄是否属于同一账号，不延长账号数据的生命周期。
+pub(crate) struct ProfileKey(std::sync::Weak<Mutex<Entries>>);
+
+impl ProfileKey {
+    pub(crate) fn matches(&self, cookies: &BrowserCookies) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&cookies.entries))
+    }
 }
 
 struct DocumentStorage {
     local: Areas,
     session: Areas,
-    #[cfg(windows)]
-    persistence: Option<Arc<persistence::Writer>>,
+    saver: Arc<persistence::Saver>,
     /// 沙箱、data: 等不透明源的状态随文档释放，不能落入共享的 "null" 分区。
     opaque: Mutex<HashMap<(u64, bool), Area>>,
 }
 
-#[cfg(windows)]
 fn persistable_origin(origin: &OriginValue) -> bool {
     matches!(origin, OriginValue::Tuple { scheme, .. } if matches!(scheme.as_str(), "http" | "https"))
 }
@@ -91,19 +116,16 @@ impl StorageBackend for DocumentStorage {
         }
         let storage = if session { &self.session } else { &self.local };
         let mut areas = storage.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(windows)]
-        if !session
-            && let Some(writer) = &self.persistence
-            && persistable_origin(&origin)
-        {
-            return Some(
-                areas
-                    .entry(origin)
-                    .or_insert_with(|| writer.area(WebStorageArea::default()))
-                    .clone(),
-            );
+        if session {
+            return Some(areas.entry(origin).or_default().clone());
         }
-        Some(areas.entry(origin).or_default().clone())
+        Some(match areas.entry(origin) {
+            Entry::Occupied(area) => area.get().clone(),
+            Entry::Vacant(slot) => {
+                let area = self.saver.area(slot.key());
+                slot.insert(area).clone()
+            }
+        })
     }
 }
 
@@ -169,6 +191,15 @@ impl BrowserCookies {
         &self.protection
     }
 
+    /// 此 Profile 各网站的缩放比例。
+    pub fn zooms(&self) -> &crate::zoom::Zooms {
+        &self.zooms
+    }
+
+    pub(crate) fn key(&self) -> ProfileKey {
+        ProfileKey(Arc::downgrade(&self.entries))
+    }
+
     /// Starts an isolated profile. Clone it for tabs that should share sign-in state.
     pub fn new() -> Self {
         Self::default()
@@ -192,8 +223,7 @@ impl BrowserCookies {
         DocumentStorage {
             local: Arc::clone(&self.local),
             session: self.session.clone().unwrap_or_default(),
-            #[cfg(windows)]
-            persistence: self.persistence.clone(),
+            saver: Arc::clone(&self.saver),
             opaque: Mutex::default(),
         }
     }
@@ -288,7 +318,6 @@ impl BrowserCookies {
         if script && old.is_some_and(|at| entries.cookies[at].http_only) {
             return;
         }
-        #[cfg(windows)]
         let persist =
             expires.is_some() || old.is_some_and(|at| entries.cookies[at].expires.is_some());
         let created = match old {
@@ -311,9 +340,8 @@ impl BrowserCookies {
                 created,
             });
         }
-        #[cfg(windows)]
-        if persist && let Some(writer) = &self.persistence {
-            writer.changed();
+        if persist {
+            self.saver.changed();
         }
     }
 }

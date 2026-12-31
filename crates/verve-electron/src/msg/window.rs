@@ -44,6 +44,8 @@ pub struct WindowOptions {
     pub frame: bool,
     /// How the title bar is drawn.
     pub title_bar_style: TitleBarStyle,
+    /// `trafficLightPosition` (macOS): where the window's buttons are, from its top left corner.
+    pub traffic_light_position: Option<(f32, f32)>,
     /// Whether the window itself is transparent.
     pub transparent: bool,
     /// The colour the window is cleared to before the page's first frame; `None` is white, as
@@ -66,6 +68,14 @@ pub struct WindowOptions {
     pub browser_components: Option<Config>,
 }
 
+impl WindowOptions {
+    /// Whether a system frame takes some of the window's size. On macOS a hidden title bar is
+    /// drawn over the page, which then has the whole window.
+    pub(crate) fn takes_frame(&self) -> bool {
+        self.frame && (!cfg!(target_os = "macos") || self.title_bar_style == TitleBarStyle::Default)
+    }
+}
+
 impl Default for WindowOptions {
     fn default() -> Self {
         Self {
@@ -86,6 +96,7 @@ impl Default for WindowOptions {
             show: true,
             frame: true,
             title_bar_style: TitleBarStyle::Default,
+            traffic_light_position: None,
             transparent: false,
             background_color: None,
             title: "Electron".into(),
@@ -166,6 +177,26 @@ pub enum WindowOp {
     SetParent(Option<WindowId>),
     /// `moveTop`: above every other window, without the focus.
     MoveTop,
+    /// `setFullScreenable`: whether the person may make the window full screen.
+    SetFullScreenable(bool),
+    /// `setHasShadow`.
+    SetHasShadow(bool),
+    /// `setVisibleOnAllWorkspaces`: the window follows the person from desktop to desktop.
+    SetVisibleOnAllWorkspaces(bool),
+    /// `setContentProtection`: whether pictures of the screen leave the window out.
+    SetContentProtection(bool),
+    /// `setAspectRatio`: the sides a person's resizing keeps to; 0 is any.
+    SetAspectRatio(f64),
+    /// `setDocumentEdited` (macOS): the dot in the close button.
+    SetDocumentEdited(bool),
+    /// `setRepresentedFilename` (macOS): the file whose icon is beside the title.
+    SetRepresentedFilename(String),
+    /// `setHiddenInMissionControl` (macOS).
+    SetHiddenInMissionControl(bool),
+    /// `setWindowButtonVisibility` (macOS): the close, minimize and zoom buttons.
+    SetWindowButtonVisibility(bool),
+    /// `setWindowButtonPosition` (macOS); `None` puts them back.
+    SetWindowButtonPosition(Option<(f32, f32)>),
     #[cfg(feature = "browser-components")]
     SetBrowserComponents(Option<Config>),
     #[cfg(feature = "browser-components")]

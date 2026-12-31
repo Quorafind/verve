@@ -680,7 +680,9 @@ fn a_detached_child_leads_a_session_of_its_own() {
     let stdout = output(
         r#"
         const { spawn, execSync } = require('child_process');
-        const sid = (pid) => execSync(`ps -o sid= -p ${pid}`).toString().trim();
+        // macOS's `ps` does not print sessions. A leader of one leads a process group too.
+        const field = process.platform === 'darwin' ? 'pgid' : 'sid';
+        const sid = (pid) => execSync(`ps -o ${field}= -p ${pid}`).toString().trim();
         const normal = spawn('sleep', ['5']);
         const detached = spawn('sleep', ['5'], { detached: true });
         console.log(sid(normal.pid) === sid(process.pid), sid(detached.pid) === String(detached.pid));

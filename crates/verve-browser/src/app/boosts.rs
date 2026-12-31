@@ -1,9 +1,9 @@
 //! Boosts 的编辑会话绑定文档代次，设计预览可撤销，用户脚本仅在保存并确认后执行。
 
-mod code;
+pub(super) mod code;
 mod fields;
 #[cfg(test)]
-mod interaction;
+pub(super) mod interaction;
 mod panel;
 mod picker;
 
@@ -12,7 +12,7 @@ use verve_webview::DomView;
 
 use super::BrowserWindow;
 pub(super) use crate::boosts::AppliedBoost;
-use crate::boosts::{Action, BoostEditor, Effect, Field, Palette, Section, Submission, Typeface};
+use crate::boosts::{Action, BoostEditor, Effect, Section, Submission, Typeface};
 use crate::page_guest::TabSession;
 use code::CodeEditor;
 
@@ -24,6 +24,15 @@ pub(super) struct BoostPanel {
 impl BoostPanel {
     pub(super) fn new(focus: FocusHandle) -> Self {
         Self { focus, edit: None }
+    }
+
+    pub(super) fn set_dark(&self, dark: bool, cx: &mut Context<BrowserWindow>) {
+        if let Some(code) = self.edit.as_ref().and_then(|edit| edit.code.as_ref()) {
+            code.update(cx, |code, cx| {
+                code.dark = dark;
+                cx.notify();
+            });
+        }
     }
 }
 
@@ -123,7 +132,12 @@ impl BrowserWindow {
         }
     }
 
-    fn boost_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app) fn boost_action(
+        &mut self,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(edit), Some(tab)) = (self.boost_panel.edit.as_mut(), self.tabs.get(self.active))
         else {
             self.dismiss_boosts(window, cx);
@@ -195,7 +209,7 @@ impl BrowserWindow {
         let Some(edit) = self.boost_panel.edit.take() else {
             return;
         };
-        if edit.model.section() == Section::Picker {
+        if edit.model.picking() {
             edit.view.update(cx, |view, cx| {
                 view.set_picker_overlay(None);
                 cx.notify();
@@ -216,7 +230,8 @@ impl BrowserWindow {
     }
 }
 
-fn observe(session: &TabSession, rx: Submission, cx: &mut Context<BrowserWindow>) {
+fn observe(session: &TabSession, submission: Submission, cx: &mut Context<BrowserWindow>) {
+    let rx = submission.result;
     let key = (session.id(), session.generation());
     // GPUI 的测试调度器只接受当前线程唤醒。让同一标签队列中的提交先完成，
     // 再注册接收任务，避免测试受线程时序影响。发布版保持异步。

@@ -148,7 +148,7 @@ Verve 发行目录自己的 `resources`，P40 保证它存在，里面可以没�
 | `getLocale()` | `--lang` > 系统 UI 语言，Chromium 形式如 `'zh-CN'`、`'en-US'` |
 | `getSystemLocale()` / `getPreferredSystemLanguages()` / `getLocaleCountryCode()` | 系统区域；列表；两字母国家码 |
 | `addRecentDocument(path)` / `clearRecentDocuments()` | Windows/macOS 可 no-op（记录在状态里） |
-| `setAsDefaultProtocolClient(protocol, path?, args?)` / `removeAsDefaultProtocolClient` / `isDefaultProtocolClient` / `getApplicationNameForProtocol` / `getApplicationInfoForProtocol` | Windows：写/读 `HKCU\Software\Classes\<protocol>`（`windows-sys` 注册表 API）；其他平台先返回 `false` |
+| `setAsDefaultProtocolClient(protocol, path?, args?)` / `removeAsDefaultProtocolClient` / `isDefaultProtocolClient` / `getApplicationNameForProtocol` / `getApplicationInfoForProtocol` | Windows：写/读 `HKCU\Software\Classes\<protocol>`（`windows-sys` 注册表 API）。macOS：查询与切换都走 Launch Services；程序不在 `.app` 包里时不能成为处理程序，切换返回 `false`，查询仍可用。Linux 返回 `false` |
 | `setUserTasks(tasks)` / `getJumpListSettings()` / `setJumpList(categories)` | 返回 `true` / `{ minItems: 10, removedItems: [] }` / `'ok'`，不真正写跳转列表 |
 | `requestSingleInstanceLock(additionalData?)` / `hasSingleInstanceLock()` / `releaseSingleInstanceLock()` | 见"单实例" |
 | `setAppUserModelId(id)` | Windows：`SetCurrentProcessExplicitAppUserModelID` |
@@ -359,7 +359,8 @@ Verve 发行目录自己的 `resources`，P40 保证它存在，里面可以没�
 - **§5.D**（`WM_QUERYENDSESSION`）、**fuses**（P40）、`ELECTRON_NO_ASAR`（只对非 browser/renderer 进程有效，主进程用不上）、
   `ElectronAsarIntegrity` 与 `header_hash` 的比对（P40/fuse）、`--force-device-scale-factor`、`--proxy-server`（P16）、`--remote-debugging-port`（P43）只记不生效。
 - 事件：`browser-window-focus/blur`、`render-process-gone`、`child-process-gone`、`session-created`（Electron 里先于 `web-contents-created`）未发（P13/P16/P17）。
-- `app.getFileIcon/setProxy/resolveProxy` 等拒绝；`showAboutPanel`、跳转列表、`setUserTasks` 是空操作；`applicationMenu`、`dock` 未定义（P15；`dock` 在 Windows 上本来就是 undefined）。
+- `app.getFileIcon/setProxy/resolveProxy` 等拒绝；跳转列表、`setUserTasks` 是空操作。`showAboutPanel` 在 macOS 上打开系统的关于面板，其他平台是空操作。`dock` 只在 macOS 上有，菜单、角标、图标、弹跳和进度都由窗口层执行（`verve-gpui` 的 `platform/macos_app.rs`）。
+- `ready` 时页面的默认语言定为 `app.getLocale()`，后接系统的其他首选语言，页面进程随启动参数收到同一份列表。
 - 窗口 `close` 事件现在带 Event 对象，是为了让退出可测；P13 接手时保持 `emit_cancelable`。
 - `getHeapStatistics` 为估算；`getPreferredSystemLanguages` 返回系统首选语言原样（`zh-CN`），Chromium 给 `zh-Hans-CN`。
 - Windows 的单实例等待第一个实例的管道最多 5 秒。`ELECTRON_RUN_AS_NODE` 的 fuse 未接。

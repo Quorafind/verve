@@ -14,6 +14,7 @@ use boa_engine::{Context, JsError, JsNativeError, JsObject, JsResult, JsValue};
 use verve::native::js_text;
 use verve_dom::FrameEvent;
 
+use super::page_events::error_name;
 use super::{contents_ipc, define, ipc_main};
 use crate::ids::ContentsId;
 use crate::ipc::{self, MAIN_FRAME};
@@ -189,7 +190,8 @@ pub(crate) fn frame_event(context: &mut Context, contents: ContentsId, event: Fr
             }) else {
                 return;
             };
-            let said = [code.into(), js_text(&description), js_text(&url)];
+            let name = error_name(&description);
+            let said = [code.into(), js_text(name), js_text(&url)];
             for name in ["did-fail-provisional-load", "did-fail-load"] {
                 heard.say(context, name, &said, routing);
             }

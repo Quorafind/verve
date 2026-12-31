@@ -357,10 +357,18 @@ const BADGE_WIDTH: f32 = 34.;
 
 fn actions(s: &Browser, t: Theme, room: f32) -> (Vec<El>, f32) {
     use verve_browser::shell::commands::{Action, Mode, Section};
-    let mut tools = Vec::with_capacity(4);
+    let mut tools = Vec::with_capacity(5);
+    let mut slots = (room / STEP) as usize;
+    // 只在本次运行有下载时出现，用户正需要它，优先占位。
+    if slots > 0
+        && let Some(downloads) = s.downloads_button(t)
+    {
+        tools.push(downloads);
+        slots -= 1;
+    }
     let [save, boost, split, shield] = tool_buttons(
         s.component_config(),
-        (room / STEP) as usize,
+        slots,
         s.current().session.internal_page().is_none(),
     );
     if save {

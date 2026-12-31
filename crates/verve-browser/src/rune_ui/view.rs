@@ -8,8 +8,8 @@ use verve_browser::shell::navigation::StatusPill;
 use verve_browser::shell::theme::BrowserTheme as Theme;
 
 use super::{
-    boosts, browser::Browser, customize, icons::icon, journal, little, menu, panes, prompt, select,
-    settings, sidebar, sidebar_layout, switcher, titlebar,
+    boosts, browser::Browser, customize, dialogs, find, icons::icon, journal, little, menu, panes,
+    prompt, select, settings, sidebar, sidebar_layout, switcher, titlebar,
 };
 
 pub(super) fn status_pill(s: &Browser, t: Theme, container: (f32, f32)) -> Option<El> {
@@ -89,6 +89,7 @@ pub(super) fn button(
 }
 
 pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>) -> El {
+    s.follow_appearance(cx.system_dark());
     // CPU 快速启动、设备切换都会使 Rune 重新求值。下一次 poll 重建可见页面。
     let gpu = !s.cpu_only && cx.renderer_kind().is_gpu();
     if s.gpu.replace(gpu) != gpu {
@@ -96,9 +97,9 @@ pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>) -> El {
     }
     let t = match &s.sidebar_menu {
         Some(menu) if menu.kind == verve_browser::shell::sidebar::MenuKind::Theme => {
-            Theme::for_glass(menu.color, menu.glass, s.dark)
+            Theme::for_glass(menu.color, menu.glass, s.dark.get())
         }
-        _ => Theme::for_space(s.workspace.current(), s.dark),
+        _ => Theme::for_space(s.workspace.current(), s.dark.get()),
     };
     let size = cx.window_size();
     let mut root = if s.fullscreen {
@@ -125,6 +126,7 @@ pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>) -> El {
         select::overlay(s, t),
         menu::overlay(s, t, size),
         customize::overlay(s, t, cx),
+        dialogs::overlay(s, t, size),
     ]
     .into_iter()
     .flatten()
@@ -324,9 +326,12 @@ pub(super) fn page(s: &Browser, index: usize, t: Theme, radius: f32) -> El {
     if let Some(picker) = boosts::picker(s, t) {
         frame = frame.child(picker);
     }
+    if let Some(bar) = find::bar(s, t, tab.viewport.0) {
+        frame = frame.child(bar);
+    }
     if !s.editing
         && s.window_active
-        && !s.console_focused()
+        && !s.text_focused()
         && !s.basic_interaction_blocked()
         && !s.switcher_open()
         && let Some(rect) = tab.surface.ime_rect

@@ -43,6 +43,7 @@ pub mod range;
 pub mod range_rects;
 pub mod reveal;
 pub mod slot;
+pub(crate) mod submission;
 pub mod svg;
 pub mod template;
 pub mod traversal;

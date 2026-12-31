@@ -26,9 +26,9 @@ use crate::accelerator::Accelerator;
 use crate::hub::{CaptureRect, Hub, ShellPort};
 use crate::ids::{ContentsId, WindowId};
 use crate::msg::{
-    AppEvent, DialogReply, DialogResult, DialogSpec, Display, DragInput, FromShell, InspectorEvent,
-    MenuId, MenuSpec, Rect, ToRendererInput, ToShell, TrayEvent, TrayId, WindowEvent, WindowOp,
-    WindowOptions,
+    AppEvent, AppOp, DialogReply, DialogResult, DialogSpec, Display, DragInput, FromShell,
+    InspectorEvent, MenuId, MenuSpec, Rect, ToRendererInput, ToShell, TrayEvent, TrayId,
+    WindowEvent, WindowOp, WindowOptions,
 };
 use crate::pixels::{NativeImage, Representation};
 use window::Window;
@@ -242,6 +242,7 @@ impl State {
             ToShell::ErrorBox { .. }
             | ToShell::Dialog { .. }
             | ToShell::SetThemeSource(_)
+            | ToShell::App(_)
             | ToShell::InspectorReply { .. } => {}
             ToShell::WriteClipboard { text, html, custom } => {
                 let image = custom.iter().find(|(kind, _)| kind == "image/png");
@@ -957,6 +958,12 @@ fn describe(msg: &ToShell) -> String {
         ToShell::ErrorBox { title, content } => format!("[app] error box {title:?} {content:?}"),
         ToShell::Dialog { call, spec, .. } => format!("[dialog {call}] {spec:?}"),
         ToShell::SetThemeSource(source) => format!("[app] theme source {source:?}"),
+        // An icon's pixels are no line of text.
+        ToShell::App(AppOp::DockIcon(icon)) => {
+            let size = icon.as_ref().map(|icon| icon.size());
+            format!("[app] DockIcon {size:?}")
+        }
+        ToShell::App(op) => format!("[app] {op:?}"),
         ToShell::Inspector { contents, open } => format!("[inspector {contents}] open {open}"),
         ToShell::WriteClipboard { text, html, custom } => format!(
             "[clipboard] write {text:?} {html:?} {} other formats",

@@ -6,6 +6,10 @@
 //! [`system`]. This file is the object itself: the state it keeps, the table of its methods, and
 //! the events the main process emits on it.
 
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+mod mac_protocol;
 mod paths;
 pub(crate) mod platform;
 pub(crate) mod quit;
@@ -25,7 +29,7 @@ use super::command_line;
 use super::define::{self, Args};
 use super::shared;
 use crate::launcher::{Start, Switch, Target};
-use crate::msg::AppEvent;
+use crate::msg::{AppEvent, AppOp, ToShell};
 use crate::single_instance::SingleInstance;
 use paths::Paths;
 use quit::Ending;
@@ -173,6 +177,8 @@ pub(crate) fn make(context: &mut Context) -> JsResult<JsObject> {
     native::methods(context, &app, system::METHODS)?;
     native::accessors(context, &app, ACCESSORS)?;
     native::accessors(context, &app, system::ACCESSORS)?;
+    #[cfg(target_os = "macos")]
+    mac::install(context, &app)?;
     native::hidden(
         &app,
         js_string!("commandLine"),
@@ -258,6 +264,7 @@ pub(crate) fn ready(context: &mut Context) {
             platform::make_dir(&dir);
         }
     }
+    system::set_page_languages(context);
     crate::trace::mark(crate::trace::Point::AppReady);
     // Electron gives `launchInfo` on macOS only; elsewhere the listener gets an empty object.
     let launch_info = native::object(context);
@@ -375,9 +382,15 @@ fn when_ready(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsV
     Ok(promise.into())
 }
 
-/// `app.focus()`: the most recent window takes focus.
-fn focus(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+/// `app.focus([{ steal }])`: the most recent window takes focus; on macOS the app comes to the
+/// front, over the one in use if it is to `steal`.
+fn focus(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let hub = Arc::clone(&shared(context).hub);
+    if cfg!(target_os = "macos") {
+        let options = Args::new(args).object_opt(0, "options", context)?;
+        let steal = define::Fields::new(options.as_ref()).bool("steal", false, context)?;
+        hub.to_shell(ToShell::App(AppOp::Activate { steal }));
+    }
     if let Some(window) = hub.windows().last() {
         hub.to_window(*window, crate::msg::WindowOp::Focus);
     }

@@ -1,7 +1,7 @@
 //! 在标签的页面线程提交 Boost，主窗口从不等待脚本执行。
 
 use super::{Job, Reply, TabSession, WebPageGuest};
-use crate::boosts::origin;
+use crate::boosts::{Submission, origin};
 
 const SHEET: &str = "verve-boost";
 
@@ -12,16 +12,17 @@ impl TabSession {
         site: String,
         css: String,
         script: Option<String>,
-    ) -> async_channel::Receiver<Result<(), String>> {
-        let (tx, rx) = async_channel::bounded(1);
+    ) -> Submission {
+        let (tx, result) = async_channel::bounded(1);
+        let mut job = 0;
         if let Some(renderer) = self.renderer.as_ref().filter(|_| self.committed) {
-            renderer.request(Job::Boost { site, css, script }, move |reply| {
+            job = renderer.request(Job::Boost { site, css, script }, move |reply| {
                 if let Reply::Boost(result) = reply {
                     let _ = tx.try_send(result);
                 }
             });
         }
-        rx
+        Submission { job, result }
     }
 }
 

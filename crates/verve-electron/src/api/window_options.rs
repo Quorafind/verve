@@ -55,6 +55,10 @@ pub(crate) fn read(fields: &Fields, title: &str, context: &mut Context) -> JsRes
             Some("hiddenInset" | "customButtonsOnHover") => TitleBarStyle::HiddenInset,
             _ => TitleBarStyle::Default,
         },
+        traffic_light_position: match fields.object("trafficLightPosition", context)? {
+            Some(at) => Some(read_point(&at, context)?),
+            None => None,
+        },
         ..WindowOptions::default()
     };
     read_geometry(fields, &mut options, context)?;
@@ -74,6 +78,12 @@ pub(crate) fn read(fields: &Fields, title: &str, context: &mut Context) -> JsRes
         parent,
         options,
     })
+}
+
+/// `{ x, y }`, a side that is not a number being 0.
+pub(crate) fn read_point(at: &JsObject, context: &mut Context) -> JsResult<(f32, f32)> {
+    let fields = Fields::new(Some(at));
+    Ok((fields.f32("x", 0., context)?, fields.f32("y", 0., context)?))
 }
 
 /// The on-or-off options a window is given after it is made.
@@ -112,9 +122,9 @@ fn read_geometry(
     let mut width = fields.int("width", options.width, context)?;
     let mut height = fields.int("height", options.height, context)?;
     if fields.bool("useContentSize", false, context)? {
-        (width, height) = WindowState::outside_of(width, height, options.frame);
+        (width, height) = WindowState::outside_of(width, height, options.takes_frame());
     }
-    (options.width, options.height) = WindowState::smallest((width, height));
+    (options.width, options.height) = WindowState::smallest((width, height), options.takes_frame());
     if let (Some(x), Some(y)) = (fields.int_opt("x", context)?, fields.int_opt("y", context)?) {
         options.x = Some(x);
         options.y = Some(y);

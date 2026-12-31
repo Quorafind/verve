@@ -56,7 +56,7 @@ pub(crate) struct Window {
     handle: PageHandle,
     pub contents: ContentsId,
     /// The window this one is a child of: it goes when its parent does.
-    pub parent: Option<WindowId>,
+    pub parent: Cell<Option<WindowId>>,
     /// Whether the system draws a frame: Electron shows no menu bar in a window without one.
     #[cfg(any(windows, target_os = "macos"))]
     pub framed: bool,
@@ -118,6 +118,9 @@ pub(crate) struct Opening<'a> {
     pub owner: Option<&'a Window>,
 }
 
+/// Where a hidden, inset title bar has the window's buttons.
+pub(crate) const TRAFFIC_LIGHTS: (f32, f32) = (12., 12.);
+
 /// Whether the system draws a title bar on this window.
 pub(crate) fn framed(options: &WindowOptions) -> bool {
     options.frame && options.title_bar_style == TitleBarStyle::Default
@@ -142,25 +145,6 @@ fn is_dark(appearance: WindowAppearance) -> bool {
     )
 }
 
-/// Where the window opens: where it was asked to be, else the middle of the work area (the whole
-/// display for a full-screen window).
-pub(crate) fn opening_bounds(options: &WindowOptions, display: &Display) -> Rect {
-    let area = display.work_area;
-    if options.fullscreen {
-        return display.bounds;
-    }
-    Rect {
-        x: options
-            .x
-            .unwrap_or(area.x + (area.width - options.width) / 2.),
-        y: options
-            .y
-            .unwrap_or(area.y + (area.height - options.height) / 2.),
-        width: options.width,
-        height: options.height,
-    }
-}
-
 /// GPUI's options for a window: the part of Electron's it has a field for, always hidden (the
 /// platform layer shows it) and always a normal window (a modal one is the platform layer's).
 pub(crate) fn gpui_options(options: &WindowOptions, bounds: Rect) -> GpuiOptions {
@@ -173,8 +157,10 @@ pub(crate) fn gpui_options(options: &WindowOptions, bounds: Rect) -> GpuiOptions
         titlebar: Some(TitlebarOptions {
             title: Some(options.title.clone().into()),
             appears_transparent: !framed(options),
-            traffic_light_position: (options.title_bar_style == TitleBarStyle::HiddenInset)
-                .then(|| point(px(12.), px(12.))),
+            traffic_light_position: (options.traffic_light_position)
+                .or((options.title_bar_style == TitleBarStyle::HiddenInset)
+                    .then_some(TRAFFIC_LIGHTS))
+                .map(|(x, y)| point(px(x), px(y))),
         }),
         show: false,
         focus: false,
@@ -214,7 +200,7 @@ pub(crate) async fn open(
         options,
         owner,
     } = opening;
-    let bounds = opening_bounds(options, display);
+    let bounds = verve_electron::opening_bounds(options, display);
     let color = background(options);
     #[cfg(feature = "browser-components")]
     let (layout, events) = (options.browser_components.clone(), Arc::clone(hub));
@@ -269,7 +255,7 @@ pub(crate) async fn open(
     let window = Window {
         handle,
         contents,
-        parent: options.parent,
+        parent: Cell::new(options.parent),
         #[cfg(any(windows, target_os = "macos"))]
         framed: framed(options),
         native,
@@ -431,7 +417,12 @@ impl Window {
             } => native.place(merged(native.observe().bounds, x, y, width, height)),
             WindowOp::SetMinSize(width, height) => native.limit(Some((width, height)), None),
             WindowOp::SetMaxSize(width, height) => native.limit(None, Some((width, height))),
-            WindowOp::Center => native.place(centred(native.observe().bounds, native.work_area())),
+            WindowOp::Center => {
+                // `[NSWindow center]` brings a window back to the primary display.
+                let home = cfg!(target_os = "macos").then(|| primary(cx)).flatten();
+                let area = home.map_or_else(|| native.work_area(), |home| home.work_area);
+                native.place(verve_electron::centred(native.observe().bounds, area));
+            }
             WindowOp::SetTitle(title) => native.set_title(&title),
             WindowOp::SetResizable(resizable) => native.set_resizable(resizable),
             WindowOp::SetAlwaysOnTop(on) => native.set_always_on_top(on),
@@ -444,14 +435,25 @@ impl Window {
             WindowOp::SetIgnoreMouseEvents(ignore) => native.set_ignore_mouse(ignore),
             WindowOp::SetClosable(closable) => native.set_closable(closable),
             WindowOp::SetEnabled(enabled) => native.set_enabled(enabled),
-            // P34: the platform layer acts on these; the main process remembers them and answers
-            // for them meanwhile.
             WindowOp::SetMovable(_)
             | WindowOp::SetMinimizable(_)
             | WindowOp::SetMaximizable(_)
-            | WindowOp::SetFocusable(_)
-            | WindowOp::SetParent(_)
-            | WindowOp::MoveTop => {}
+            | WindowOp::MoveTop
+            | WindowOp::SetFullScreenable(_)
+            | WindowOp::SetHasShadow(_)
+            | WindowOp::SetVisibleOnAllWorkspaces(_)
+            | WindowOp::SetContentProtection(_)
+            | WindowOp::SetAspectRatio(_)
+            | WindowOp::SetDocumentEdited(_)
+            | WindowOp::SetRepresentedFilename(_)
+            | WindowOp::SetHiddenInMissionControl(_)
+            | WindowOp::SetWindowButtonVisibility(_)
+            | WindowOp::SetWindowButtonPosition(_) => native.set_property(op),
+            // The main process remembers it and answers for it: GPUI's windows always take the
+            // focus.
+            WindowOp::SetFocusable(_) => {}
+            // The shell knows the other window ([`Window::set_parent`]).
+            WindowOp::SetParent(_) => {}
             // Closing is the shell's.
             WindowOp::Close | WindowOp::CloseAnswer { .. } | WindowOp::Destroy => return,
             // `Unmaximize` of a window that is not maximized does nothing.
@@ -462,6 +464,13 @@ impl Window {
             _ => {}
         }
         self.reporter.sync(native.observe());
+    }
+
+    /// Makes the window a child of `parent`, or of none.
+    pub fn set_parent(&self, parent: Option<(WindowId, &Window)>) {
+        self.parent.set(parent.map(|(id, _)| id));
+        self.native
+            .set_owner(parent.map(|(_, window)| &*window.native));
     }
 
     /// The system's handle of the window: the `HWND`, or the `NSView` on macOS.
@@ -728,18 +737,9 @@ fn merged(
     }
 }
 
-/// `bounds` moved to the middle of `area`.
-fn centred(bounds: Rect, area: Rect) -> Rect {
-    Rect {
-        x: area.x + (area.width - bounds.width) / 2.,
-        y: area.y + (area.height - bounds.height) / 2.,
-        ..bounds
-    }
-}
-
 /// The display a new window opens on: the primary one.
 pub(crate) fn primary(cx: &AsyncApp) -> Option<Display> {
-    let displays = platform::displays(cx);
+    let displays = cx.update(|cx| platform::displays(cx));
     let index = displays
         .iter()
         .position(|display| display.primary)

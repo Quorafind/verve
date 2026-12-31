@@ -24,6 +24,9 @@ pub(super) struct Evaluation {
 )]
 pub(super) enum Job {
     Input(PageInput),
+    /// 页面缩放比例。只有独立渲染进程支持，在进程入口换算成页面的视口。
+    #[cfg(feature = "renderer-process")]
+    Zoom(f32),
     LinkPreviews {
         pinned: bool,
         shift: bool,
@@ -37,7 +40,12 @@ pub(super) enum Job {
     Stop,
     ExitFullscreen,
     Edit(Box<ContextMenuParams>, MenuEdit),
+    /// 存储页面自己生成的 `blob:` 内容，只有页面能读到它。
+    SaveBlob(String),
     Evaluate(Evaluation),
+    Find(verve_page::FindRequest),
+    /// 结束查找。为真时选中当前匹配。
+    FinishFind(bool),
     Flush,
     #[cfg(feature = "renderer-process")]
     PickBoost {
@@ -68,7 +76,7 @@ pub(super) enum Reply {
     Value(Result<String, String>),
     Boost(Result<(), String>),
     #[cfg(feature = "renderer-process")]
-    PickBoost(Option<crate::boosts::PickPath>),
+    PickBoost(Option<crate::boosts::Picked>),
     #[cfg(all(feature = "devtools", feature = "gpui"))]
     Click(bool),
     Done,
@@ -80,6 +88,8 @@ impl Job {
     pub(super) fn apply(self, guest: &mut WebPageGuest) -> Reply {
         match self {
             Self::Input(input) => guest.apply_input(input),
+            #[cfg(feature = "renderer-process")]
+            Self::Zoom(_) => {}
             Self::LinkPreviews { pinned, shift } => {
                 input::configure_link_previews(&guest.document, pinned, shift)
             }
@@ -93,6 +103,7 @@ impl Job {
                 }
             }
             Self::Edit(params, edit) => guest.edit_from_menu(&params, edit),
+            Self::SaveBlob(url) => guest.save_blob(url),
             Self::Evaluate(eval) => {
                 // 已过期的排队命令不能再产生副作用。已经进入 JS 的任务仍按原有语义执行。
                 return Reply::Value(if Instant::now() >= eval.deadline {
@@ -101,6 +112,8 @@ impl Job {
                     guest.eval_string(&eval.script)
                 });
             }
+            Self::Find(request) => guest.find(&request),
+            Self::FinishFind(select) => guest.finish_find(select),
             Self::Flush => guest.flush_and_trace(),
             #[cfg(feature = "renderer-process")]
             Self::PickBoost { site, node, point } => {
@@ -167,8 +180,8 @@ impl Renderer {
         self.submit(job, None)
     }
 
-    pub(super) fn request(&self, job: Job, complete: impl FnOnce(Reply) + Send + 'static) {
-        self.submit(job, Some(Box::new(complete)));
+    pub(super) fn request(&self, job: Job, complete: impl FnOnce(Reply) + Send + 'static) -> u64 {
+        self.submit(job, Some(Box::new(complete)))
     }
 
     fn submit(&self, job: Job, complete: Option<Complete>) -> u64 {

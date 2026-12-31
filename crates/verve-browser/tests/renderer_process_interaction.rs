@@ -35,6 +35,7 @@ struct LiveTab {
     list: Option<Arc<DisplayList>>,
     snapshot: Option<Snapshot>,
     applied: u64,
+    dialogs: Vec<verve_browser::page_guest::DialogCall>,
 }
 
 impl LiveTab {
@@ -63,6 +64,7 @@ impl LiveTab {
             list: None,
             snapshot: None,
             applied: 0,
+            dialogs: Vec::new(),
         }
     }
 
@@ -72,6 +74,11 @@ impl LiveTab {
             !actions.contains(&TabAction::RendererExited),
             "renderer exited unexpectedly"
         );
+        for action in &actions {
+            if let TabAction::Dialog(call) = action {
+                self.dialogs.push(call.clone());
+            }
+        }
         if actions
             .iter()
             .any(|action| matches!(action, TabAction::DocumentChanged(_)))
@@ -553,5 +560,138 @@ fn loading_status_milestones_and_hover_overlay_transition_cleanly() {
                     .expect("idle hover pill");
             assert_eq!(hovered_idle.text, target_url);
         },
+    );
+}
+
+/// 表单内容远大于单批事件的上限，要分块送出，再随新文档送进另一个进程。
+#[test]
+fn a_large_form_reaches_the_server_through_both_renderer_processes() {
+    const SIZE: usize = 20 << 20;
+    let end = deadline();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+    let base = format!("http://{}", listener.local_addr().expect("local addr"));
+    let (tx, received) = mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let tx = tx.clone();
+            thread::spawn(move || upload(stream, &tx));
+        }
+    });
+    let mut tab = LiveTab::open(941, format!("{base}/form"), (640., 480.), end);
+    tab.wait_loaded("Form");
+    tab.eval(&format!(
+        "const form = document.forms[0];
+         form.addEventListener('formdata', e => e.formData.set('file', new File([new Uint8Array({SIZE}).fill(97)], 'a.bin')));
+         form.requestSubmit()"
+    ));
+    tab.wait_loaded("Received");
+    let (line, length) = received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("upload");
+    assert_eq!(line, "POST /upload HTTP/1.1");
+    assert!(length > SIZE, "{length}");
+    assert_eq!(tab.eval("document.referrer"), format!("{base}/form"));
+}
+
+fn upload(stream: TcpStream, received: &mpsc::Sender<(String, usize)>) -> Option<()> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut first = String::new();
+    reader.read_line(&mut first).ok()?;
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).ok()?;
+        let Some((name, value)) = line.trim_end().split_once(": ") else {
+            break;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.parse().ok()?;
+        }
+    }
+    let got = io::copy(&mut reader.take(length), &mut io::sink()).ok()?;
+    let page = if length > 0 {
+        let _ = received.send((first.trim_end().to_owned(), got as usize));
+        "<!doctype html><title>Received</title>done"
+    } else {
+        "<!doctype html><title>Form</title><form action=/upload method=post enctype=multipart/form-data><input name=a></form>"
+    };
+    write_response(stream, "text/html", page.as_bytes()).ok()
+}
+
+/// 独立渲染进程里的 `alert`/`confirm`/`prompt` 经管道双向往返，切页或勾选拦截后都能恢复。
+#[test]
+fn page_dialogs_roundtrip_across_the_renderer_process() {
+    use verve_dom::{DialogAnswer, DialogKind};
+
+    let end = deadline();
+    let html = r#"<!doctype html><title>DialogProc</title>
+        <button id="ask" style="position:absolute;left:10px;top:10px;width:120px;height:40px">Ask</button>
+        <script>
+          var out = [];
+          ask.onclick = () => {
+            alert('hi');
+            const ok = confirm('proceed?');
+            const name = prompt('name?', 'verve');
+            const blocked = confirm('again?');
+            out.push([ok, name, blocked]);
+            document.title = 'DialogDone';
+          };
+        </script>"#;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+    let base = format!("http://{}", listener.local_addr().expect("local addr"));
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let _ = write_response(stream, "text/html", html.as_bytes());
+        }
+    });
+    let mut tab = LiveTab::open(942, format!("{base}/"), (640., 480.), end);
+    tab.wait_loaded("DialogProc");
+    let (x, y) = tab.center_of("ask");
+    for (kind, buttons) in [(PointerKind::Down, 1), (PointerKind::Up, 0)] {
+        tab.tab.send_input(PageInput::Pointer {
+            kind,
+            pointer: Pointer {
+                x,
+                y,
+                button: 0,
+                buttons,
+                count: 1,
+                ..Default::default()
+            },
+            target: None,
+        });
+    }
+    let next_dialog = |tab: &mut LiveTab, name: &str| {
+        tab.wait(name, |this| !this.dialogs.is_empty());
+        tab.dialogs.remove(0)
+    };
+    let d1 = next_dialog(&mut tab, "alert");
+    assert_eq!(d1.kind, DialogKind::Alert);
+    assert_eq!(d1.message, "hi");
+    assert!(!d1.repeated);
+    tab.tab.answer_dialog(&d1, DialogAnswer::Ok(None), false);
+
+    let d2 = next_dialog(&mut tab, "confirm");
+    assert_eq!(d2.kind, DialogKind::Confirm);
+    assert!(d2.repeated);
+    tab.tab.answer_dialog(&d2, DialogAnswer::Ok(None), false);
+
+    let d3 = next_dialog(&mut tab, "prompt");
+    assert_eq!(
+        d3.kind,
+        DialogKind::Prompt {
+            default: "verve".into()
+        }
+    );
+    tab.tab
+        .answer_dialog(&d3, DialogAnswer::Ok(Some("browser".into())), true);
+
+    tab.wait("dialog done", |this| this.tab.title() == "DialogDone");
+    assert_eq!(
+        tab.eval("JSON.stringify(out)"),
+        r#"[[true,"browser",false]]"#
     );
 }

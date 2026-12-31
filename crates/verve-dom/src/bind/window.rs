@@ -30,35 +30,49 @@ use crate::storage::{StorageChange, StorageOperation, StorageRead, StorageReply}
 
 // ─── Location and history ───────────────────────────────────────────────────────────────────
 
-/// Goes to `href`: within the page (only the fragment differs) the address changes and
-/// `hashchange` is heard; anywhere else, the embedder is asked.
-pub(crate) fn http_url(context: &mut Context, href: &str) -> JsResult<url::Url> {
-    let resolved = shared(context).borrow().parse_url(href).ok();
-    match resolved {
-        Some(url) if matches!(url.scheme(), "http" | "https") => Ok(url),
-        _ => Err(dom_error(
-            context,
-            "Only HTTP(S) addresses are allowed here",
-            "SecurityError",
-        )),
+/// Where a link or a form goes.
+pub(crate) enum Place {
+    /// The page's own window.
+    Window,
+    Frame(NodeId),
+    /// A window of its own, by its name; empty for a new one.
+    Elsewhere(String),
+}
+
+/// Where `target` sends what `from` (a link, a form) names, its document's `<base target>` when
+/// it has none: its own frame, one around it, one of that name, or a window of its own.
+pub(crate) fn place_of(state: &crate::state::State, from: NodeId, target: Option<&str>) -> Place {
+    let doc = state.dom.node_document(from);
+    let base = match target {
+        Some(_) => None,
+        None => state.base_target(doc),
+    };
+    let target = target.or(base.as_deref()).unwrap_or_default().trim_ascii();
+    let own = state.dom.iframe_host(doc);
+    let frame = |iframe: Option<NodeId>| iframe.map_or(Place::Window, Place::Frame);
+    match target.to_ascii_lowercase().as_str() {
+        "" | "_self" => frame(own),
+        "_parent" => {
+            frame(own.and_then(|host| state.dom.iframe_host(state.dom.node_document(host))))
+        }
+        "_top" => Place::Window,
+        "_blank" => Place::Elsewhere(String::new()),
+        _ => match state.frame_named(target) {
+            Some(iframe) => Place::Frame(iframe),
+            None => Place::Elsewhere(target.to_owned()),
+        },
     }
 }
 
-/// Whether a link with this `target` opens a window of its own: any name but the page's own.
-pub(crate) fn opens_elsewhere(target: &str) -> bool {
-    !matches!(
-        target.trim().to_ascii_lowercase().as_str(),
-        "" | "_self" | "_parent" | "_top"
-    )
-}
-
 /// 在派发导航事件前记录发起文档，避免回调或宿主取队列时读到新的来源或激活状态。
-pub(super) fn navigation_source(context: &Context, doc: NodeId, trusted: bool) -> RequestSource {
+/// `from` 是发起的元素，或没有具体元素时的文档。
+pub(super) fn navigation_source(context: &Context, from: NodeId, trusted: bool) -> RequestSource {
     let state = shared(context);
     let state = state.borrow();
     RequestSource {
-        origin: Some(state.document_origin(doc)),
+        origin: Some(state.document_origin(state.dom.node_document(from))),
         user_activated: trusted || state.has_activation(),
+        referrer: state.page_referrer(from),
     }
 }
 
@@ -66,14 +80,37 @@ pub(super) fn script_source(context: &Context) -> RequestSource {
     navigation_source(context, super::frames::window_document(context), false)
 }
 
-/// Asks the embedder to open `url` in the window `target` names (`_blank` is none): a link with a
-/// `target` is a `window.open` and must reach the embedder's say, not load into this window.
-pub(super) fn open_window(context: &Context, url: &str, target: &str, source: RequestSource) {
-    let name = if target.eq_ignore_ascii_case("_blank") {
-        String::new()
+/// Whether the document of `from` (a link, a form) may send the page's window away: the page's
+/// own may, and a frame's of its origin, or with a person's gesture; a sandboxed frame's only as
+/// its `sandbox` lets it. The console hears of a refusal.
+pub(super) fn may_leave(context: &Context, from: NodeId, url: &url::Url, activated: bool) -> bool {
+    let state = shared(context);
+    let state = state.borrow();
+    let doc = state.dom.node_document(from);
+    if doc == state.dom.document {
+        return true;
+    }
+    let gesture = "allow-top-navigation-by-user-activation";
+    let allowed = if state.sandboxed(doc, "allow-top-navigation") {
+        activated && !state.sandboxed(doc, gesture)
     } else {
-        target.to_owned()
+        activated || state.document_origin(doc) == state.document_origin(state.dom.document)
     };
+    if !allowed {
+        let origin = state.document_origin(doc);
+        drop(state);
+        let said = format!(
+            "Unsafe attempt to navigate the page's window to '{url}' from a frame of origin \
+             '{origin}': the frame may not send the page elsewhere."
+        );
+        verve::console_line(context, verve::Level::Error, said);
+    }
+    allowed
+}
+
+/// Asks the embedder to open `url` in the window `name`: a link with a `target` is a
+/// `window.open` and must reach the embedder's say, not load into this window.
+pub(super) fn open_window(context: &Context, url: &str, name: String, source: RequestSource) {
     let open = crate::Request::Open {
         url: url.to_owned(),
         name,
@@ -100,12 +137,14 @@ fn refuse(context: &mut Context, url: &url::Url) -> bool {
     false
 }
 
+/// Goes to `href`: within the page (only the fragment differs) the address changes and
+/// `hashchange` is heard; anywhere else, the embedder is asked.
 pub fn navigate(context: &mut Context, href: &str, replace: bool) -> JsResult<()> {
     let source = script_source(context);
     navigate_from(context, href, replace, source)
 }
 
-pub(super) fn navigate_from(
+fn navigate_from(
     context: &mut Context,
     href: &str,
     replace: bool,
@@ -129,6 +168,16 @@ pub(super) fn navigate_from(
         }
         return Ok(());
     }
+    navigate_window(context, &new, replace, source)
+}
+
+/// Sends the page's own window to `new`: within the page when only the fragment differs.
+pub(super) fn navigate_window(
+    context: &mut Context,
+    new: &url::Url,
+    replace: bool,
+    source: RequestSource,
+) -> JsResult<()> {
     let old = shared(context).borrow().url.clone();
     let same_page = {
         let mut a = old.clone();
@@ -138,7 +187,7 @@ pub(super) fn navigate_from(
         a == b && new.fragment().is_some()
     };
     let nav_type = if replace { "replace" } else { "push" };
-    let hash_change = same_page && old != new;
+    let hash_change = same_page && old != *new;
     if !super::navigation::fire_navigate(
         context,
         new.as_str(),
@@ -150,7 +199,7 @@ pub(super) fn navigate_from(
         return Ok(());
     }
     if !same_page {
-        if !crate::load::navigable(context, &new) && !refuse(context, &new) {
+        if !crate::load::navigable(context, new) && !refuse(context, new) {
             return Ok(());
         }
         let state = shared(context);
@@ -167,8 +216,8 @@ pub(super) fn navigate_from(
         let state = shared(context);
         let mut state = state.borrow_mut();
         state.move_to(new.clone());
-        if old != new {
-            state.load.in_page_url(&new);
+        if old != *new {
+            state.load.in_page_url(new);
         }
         if replace {
             let at = state.history_at;
@@ -181,7 +230,7 @@ pub(super) fn navigate_from(
         }
         state.touch();
     }
-    if old != new {
+    if old != *new {
         let global: JsValue = context.global_object().into();
         super::events::fire(
             context,
@@ -1025,31 +1074,9 @@ const WINDOW_FUNCTIONS: &[Method] = &[
     }),
     ("getSelection", 0, |_, _, cx| super::range::selection(cx)),
     ("postMessage", 2, super::messages::post_message),
-    ("alert", 1, |_, args, cx| {
-        let message = opt_string(args, 0, cx)?.unwrap_or_default();
-        shared(cx)
-            .borrow_mut()
-            .requests
-            .push(crate::Request::Alert(message));
-        Ok(JsValue::undefined())
-    }),
-    // A page nothing can answer for: what a browser that blocked the dialog answers.
-    ("confirm", 1, |_, args, cx| {
-        let message = opt_string(args, 0, cx)?.unwrap_or_default();
-        shared(cx)
-            .borrow_mut()
-            .requests
-            .push(crate::Request::Alert(message));
-        Ok(false.into())
-    }),
-    ("prompt", 2, |_, args, cx| {
-        let message = opt_string(args, 0, cx)?.unwrap_or_default();
-        shared(cx)
-            .borrow_mut()
-            .requests
-            .push(crate::Request::Alert(message));
-        Ok(JsValue::null())
-    }),
+    ("alert", 1, crate::request::js_alert),
+    ("confirm", 1, crate::request::js_confirm),
+    ("prompt", 2, crate::request::js_prompt),
     ("open", 3, |_, args, cx| {
         let url = opt_string(args, 0, cx)?.unwrap_or_default();
         let name = opt_string(args, 1, cx)?.unwrap_or_default();
@@ -1091,26 +1118,27 @@ const WINDOW_FUNCTIONS: &[Method] = &[
     ("releaseEvents", 0, |_, _, _| Ok(JsValue::undefined())),
 ];
 
-/// The window's sizes and scroll, read from the environment each time.
+/// The window's sizes and scroll, read from the environment each time. The sizes are whole
+/// numbers, as in a browser, also when the page is zoomed or the window ends between two pixels.
 const WINDOW_ACCESSORS: &[Accessor] = &[
     (
         "innerWidth",
-        Some(|_, _, cx| Ok(f64::from(super::frames::frame_viewport_size(cx).0).into())),
+        Some(|_, _, cx| Ok(f64::from(super::frames::frame_viewport_size(cx).0.round()).into())),
         None,
     ),
     (
         "innerHeight",
-        Some(|_, _, cx| Ok(f64::from(super::frames::frame_viewport_size(cx).1).into())),
+        Some(|_, _, cx| Ok(f64::from(super::frames::frame_viewport_size(cx).1.round()).into())),
         None,
     ),
     (
         "outerWidth",
-        Some(|_, _, cx| Ok(f64::from(shared(cx).borrow().env.width).into())),
+        Some(|_, _, cx| Ok(f64::from(shared(cx).borrow().env.width.round()).into())),
         None,
     ),
     (
         "outerHeight",
-        Some(|_, _, cx| Ok(f64::from(shared(cx).borrow().env.height).into())),
+        Some(|_, _, cx| Ok(f64::from(shared(cx).borrow().env.height.round()).into())),
         None,
     ),
     (
@@ -1211,12 +1239,12 @@ fn install_screen(context: &mut Context) -> JsResult<()> {
     let accessors: &[Accessor] = &[
         (
             "width",
-            Some(|_, _, cx| Ok(f64::from(shared(cx).borrow().env.width).into())),
+            Some(|_, _, cx| Ok(f64::from(shared(cx).borrow().env.width.round()).into())),
             None,
         ),
         (
             "height",
-            Some(|_, _, cx| Ok(f64::from(shared(cx).borrow().env.height).into())),
+            Some(|_, _, cx| Ok(f64::from(shared(cx).borrow().env.height.round()).into())),
             None,
         ),
         ("offsetLeft", Some(|_, _, _| Ok(0.into())), None),

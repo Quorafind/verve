@@ -16,6 +16,7 @@ use verve_browser::shell::keys::LittleShortcut;
 use verve_browser::shell::layout::{
     CONTENT_RADIUS, FRAME_PAD, FRAME_RADIUS, TOP_FRAME_HEIGHT, WindowLayout,
 };
+use verve_browser::shell::little::{KEPT_WITH_EDITS, NOT_KEPT, Origin};
 use verve_browser::shell::navigation::Navigation;
 use verve_browser::shell::theme::BrowserTheme as Theme;
 use verve_browser::url_bar::START_URL;
@@ -34,53 +35,9 @@ struct Opener {
     closed: Rc<Cell<bool>>,
 }
 
-#[derive(Clone, Copy)]
-struct Origin {
-    identity: [u8; 16],
-    space: u64,
-}
-
-impl Origin {
-    fn from_workspace(workspace: &Workspace) -> Self {
-        let space = workspace.current();
-        let profile = workspace
-            .profiles
-            .iter()
-            .find(|p| p.id == space.profile)
-            .expect("active space has a profile");
-        Self {
-            identity: profile.identity,
-            space: space.id,
-        }
-    }
-
-    // 空间删除后可回到同账号的其他空间。不同工作区的数字编号可能重复。
-    fn destination(self, workspace: &Workspace) -> Option<u64> {
-        let profile = workspace
-            .profiles
-            .iter()
-            .find(|p| p.identity == self.identity)?;
-        workspace
-            .spaces
-            .iter()
-            .filter(|s| s.profile == profile.id)
-            .max_by_key(|s| s.id == self.space)
-            .map(|s| s.id)
-    }
-
-    fn restore(self, workspace: &mut Workspace) -> bool {
-        // 冷启动时磁盘工作区可能已经被另一个进程替换，不能回退到其活动账号。
-        if self.destination(workspace) != Some(self.space) {
-            return false;
-        }
-        workspace.active = self.space;
-        true
-    }
-}
-
 struct Launch {
     url: String,
-    workspace: Workspace,
+    origin: Origin,
     cookies: BrowserCookies,
     root: Option<PathBuf>,
 }
@@ -94,7 +51,7 @@ impl Launch {
     ) -> Self {
         Self {
             url,
-            workspace: workspace.for_little(),
+            origin: Origin::of(workspace),
             cookies: cookies.clone(),
             root: locations.map(|paths| paths.path(Location::Workspace)),
         }
@@ -184,8 +141,9 @@ impl Browser {
 
     pub(super) fn init_little(&mut self) {
         self.startup.get_or_insert_with(|| START_URL.into());
-        self.workspace = self.workspace.for_little();
-        self.little.origin = Some(Origin::from_workspace(&self.workspace));
+        let origin = Origin::of(&self.workspace);
+        self.workspace = origin.workspace();
+        self.little.origin = Some(origin);
     }
 
     pub(super) fn little_closed(&mut self, _: &mut Tx) {
@@ -234,32 +192,31 @@ impl Browser {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let Launch {
             url,
-            workspace,
+            origin,
             cookies,
             root,
         } = request;
-        let mut child = match Browser::new(Some(url.clone()), self.dark, None) {
+        let mut child = match Browser::new(Some(url.clone()), self.system_dark.get(), None) {
             Ok(browser) => browser,
             Err(err) => return self.toast(err),
         };
         child.cpu_only = self.cpu_only;
+        child.follows_system = self.follows_system;
         if !little && let Some(root) = &root {
-            child.load_workspace(root);
+            let loaded = child.load_workspace(root);
             if child.workspace_file.is_none() {
                 return self.toast("The original workspace is locked or unavailable. Close the other browser and try again.");
             }
-            if !Origin::from_workspace(&workspace).restore(&mut child.workspace) {
-                return self.toast("The original profile or space is no longer available. This window will stay open.");
-            }
+            origin.bind(&mut child.workspace, loaded);
         } else {
-            child.workspace = workspace;
+            child.workspace = origin.workspace();
         }
         child.cookies = cookies;
         child
             .profiles
             .insert(child.workspace.current().profile, child.cookies.clone());
         if little {
-            child.little.origin = Some(Origin::from_workspace(&child.workspace));
+            child.little.origin = Some(origin);
             child.little.opener = self.little.parent();
             if let Some(root) = &root {
                 child.attach_little_storage(root);
@@ -310,14 +267,14 @@ impl Browser {
     }
 
     fn keep_little(&mut self) {
-        let Some(origin) = self.little.origin else {
+        let Some(origin) = self.little.origin.clone() else {
             return;
         };
         if self.little.pending.is_some() {
             return;
         }
-        if Origin::from_workspace(&self.workspace).identity != origin.identity {
-            self.toast("This window is no longer in its original profile.");
+        if !origin.is_current(&self.workspace) {
+            self.toast(NOT_KEPT);
             return;
         }
         let url = self.transfer_url();
@@ -327,13 +284,11 @@ impl Browser {
         let (send, result) = mpsc::channel();
         let transfer = self.transfer(parent.clone(), url.clone());
         parent.app.update(move |main, _| {
-            let opened = origin.destination(&main.workspace).is_some_and(|space| {
+            let opened = origin.space_in(&main.workspace).is_some_and(|space| {
                 if main.workspace.active != space {
                     main.switch_space(space);
                 }
-                if main.workspace.active != space
-                    || Origin::from_workspace(&main.workspace).identity != origin.identity
-                {
+                if !origin.is_current(&main.workspace) {
                     return false;
                 }
                 let previous = main.tabs.get(main.active).map(|tab| tab.meta.id);
@@ -363,7 +318,7 @@ impl Browser {
                 return false;
             };
             if !opened {
-                self.toast("Couldn't open this link in its original profile.");
+                self.toast(NOT_KEPT);
             } else if let Some(transfer) = pending.transfer {
                 self.finish_transfer(transfer, tx);
             }
@@ -387,7 +342,7 @@ impl Browser {
         {
             tx.close_window();
         } else {
-            self.toast("Opened in Verve. Your changes are still in this window.");
+            self.toast(KEPT_WITH_EDITS);
         }
     }
 }
@@ -490,7 +445,6 @@ pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use verve_browser::workspace::WorkspaceFile;
     use verve_dom::CookieBackend;
 
     #[test]
@@ -533,49 +487,14 @@ mod tests {
         for i in 0..MAX_LINKS {
             let item = little.next_launch().unwrap();
             assert_eq!(item.url, i.to_string());
-            assert_eq!(item.workspace.active, [first, second][i % 2]);
-            assert_eq!(item.workspace.profiles.len(), 1);
+            let workspace = item.origin.workspace();
+            assert_eq!(workspace.active, [first, second][i % 2]);
+            assert_eq!(workspace.profiles.len(), 1);
             assert_eq!(
                 item.cookies.get(site),
                 ["account=first", "account=second"][i % 2]
             );
         }
         assert!(little.ready_for_batch());
-    }
-
-    #[test]
-    fn first_little_launch_restores_its_persisted_identity_and_space() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = WorkspaceFile::for_little(dir.path()).unwrap().workspace;
-        let origin = Origin::from_workspace(&source);
-        let mut restored = WorkspaceFile::read(dir.path()).unwrap().workspace;
-        let other = restored.create_space("Other".into(), None);
-        restored.active = other;
-        assert!(origin.restore(&mut restored));
-        assert_eq!(restored.active, source.active);
-        restored.active = other;
-        restored.profiles[0].identity[0] ^= 1;
-        assert!(!origin.restore(&mut restored));
-        assert_eq!(restored.active, other);
-    }
-
-    #[test]
-    fn transfer_follows_identity_and_prefers_the_original_space() {
-        let mut workspace = Workspace::default();
-        let origin = Origin::from_workspace(&workspace);
-        let profile = workspace.current().profile;
-        let fallback = workspace.create_space("Second".into(), Some(profile));
-        workspace.active = workspace.create_space("Other account".into(), None);
-        assert_eq!(origin.destination(&workspace), Some(origin.space));
-        workspace.spaces.retain(|s| s.id != origin.space);
-        assert_eq!(origin.destination(&workspace), Some(fallback));
-        assert!(!origin.restore(&mut workspace));
-        workspace
-            .profiles
-            .iter_mut()
-            .find(|p| p.id == profile)
-            .unwrap()
-            .identity[0] ^= 1;
-        assert_eq!(origin.destination(&workspace), None);
     }
 }

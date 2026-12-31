@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{EntityInputHandler, Modifiers, TestAppContext, point};
+use gpui::{InputHandler, Modifiers, MouseButton, TestAppContext, point};
 
 use super::*;
 
@@ -77,7 +77,7 @@ fn editing_replaces_initial_and_submits_a_name_without_rows(cx: &mut TestAppCont
 fn clipboard_shortcuts_emit_one_change_per_edit(cx: &mut TestAppContext) {
     let (palette, cx) = cx.add_window_view(open);
     let events = observe(&palette, cx);
-    cx.simulate_keystrokes("ctrl-c ctrl-x ctrl-v enter");
+    cx.simulate_keystrokes("secondary-c secondary-x secondary-v enter");
     assert_eq!(
         *events.borrow(),
         [
@@ -92,18 +92,20 @@ fn clipboard_shortcuts_emit_one_change_per_edit(cx: &mut TestAppContext) {
 fn ime_replaces_preedit_once_and_reports_utf16_ranges(cx: &mut TestAppContext) {
     let (palette, cx) = cx.add_window_view(open);
     let events = observe(&palette, cx);
-    palette.update_in(cx, |p, window, cx| {
-        p.replace_text_in_range(None, "🌱\t", window, cx);
-        p.replace_and_mark_text_in_range(None, "g", None, window, cx);
-        p.replace_and_mark_text_in_range(None, "gong", Some(4..4), window, cx);
-        assert_eq!(p.marked_text_range(window, cx), Some(3..7));
-        assert_eq!(p.model.draft().text(), "🌱 gong");
+    let focus = palette.read_with(cx, |p, _| p.focus.clone());
+    let mut input = line_input::handler(&palette, Query, &focus);
+    cx.update(|window, cx| {
+        input.replace_text_in_range(None, "🌱\t", window, cx);
+        input.replace_and_mark_text_in_range(None, "g", None, window, cx);
+        input.replace_and_mark_text_in_range(None, "gong", Some(4..4), window, cx);
+        assert_eq!(input.marked_text_range(window, cx), Some(3..7));
+        assert_eq!(palette.read(cx).query(), "🌱 gong");
     });
     cx.simulate_keystrokes("enter");
-    palette.update_in(cx, |p, window, cx| {
-        p.replace_text_in_range(None, "工作", window, cx);
-        assert_eq!(p.marked_text_range(window, cx), None);
-        assert_eq!(p.text_length_utf16(window, cx), Some(5));
+    cx.update(|window, cx| {
+        input.replace_text_in_range(None, "工作", window, cx);
+        assert_eq!(input.marked_text_range(window, cx), None);
+        assert_eq!(input.text_length_utf16(window, cx), Some(5));
     });
     cx.simulate_keystrokes("enter");
     assert_eq!(

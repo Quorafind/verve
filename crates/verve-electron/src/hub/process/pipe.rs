@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use postcard::ser_flavors::Flavor;
 use serde::{Serialize, de::DeserializeOwned};
 
-const MAGIC: [u8; 4] = *b"VEP\x02";
+const MAGIC: [u8; 4] = *b"VEP\x03";
 const HEADER: usize = 8;
 const MAX_BODY: usize = 80 * 1024 * 1024;
 const SMALL: usize = 256;

@@ -10,11 +10,11 @@ use verve_browser::{
     shell::{
         console::{ConsoleState, PANEL_HEIGHT},
         keys::{ConsoleShortcut, KeyInput},
+        line::{LineEditor, LineUpdate},
     },
 };
-use verve_page::CompositionEvent;
 
-use super::{browser::Browser, events::Clipboard, input};
+use super::{browser::Browser, events::Clipboard, line};
 
 mod view;
 pub(super) fn panel(s: &Browser) -> Option<El> {
@@ -36,7 +36,6 @@ pub(super) struct Console {
     pending: Vec<PendingEval>,
     state: ConsoleState,
     focused: bool,
-    preedit: String,
     revision: u64,
     entries: Vec<DiagEntry>,
     browser_count: usize,
@@ -166,7 +165,7 @@ impl Browser {
 
     pub(super) fn blur_console(&mut self) {
         self.console.focused = false;
-        self.console.preedit.clear();
+        let _ = self.console.state.input.edit().cancel_composition();
         self.console.revision = self.console.revision.wrapping_add(1);
     }
 
@@ -178,7 +177,6 @@ impl Browser {
         self.close_boosts();
         if self.editing {
             self.editing = false;
-            self.preedit.clear();
             self.address.reset_to(self.tabs[self.active].session.url());
         }
         self.console.focused = true;
@@ -228,7 +226,7 @@ impl Browser {
             || !self.window_active
             || self.basic_interaction_blocked()
             || self.switcher_open()
-            || !self.console.preedit.is_empty()
+            || self.console.state.input.line().is_composing()
         {
             return None;
         }
@@ -257,9 +255,9 @@ impl Browser {
             return false;
         }
         let c = &mut self.console;
-        if !c.preedit.is_empty() {
+        if c.state.input.line().is_composing() {
             if key.key == "escape" {
-                c.preedit.clear();
+                let _ = c.state.input.edit().cancel_composition();
             }
             return true;
         }
@@ -287,7 +285,7 @@ impl Browser {
             }
             return true;
         }
-        match c.state.input.handle_key(key, &mut Clipboard(tx)) {
+        match c.state.input.handle_typed_key(key, &mut Clipboard(tx)) {
             AddressKeyOutcome::Handled => c.edited(),
             AddressKeyOutcome::Submit(text) => {
                 c.state.input.clear();
@@ -315,20 +313,23 @@ impl Browser {
             return false;
         }
         let c = &mut self.console;
-        match input::ime(e) {
-            Some(CompositionEvent::Update { text, .. }) => {
-                c.preedit = text;
-                c.revision = c.revision.wrapping_add(1);
-            }
-            Some(CompositionEvent::Commit(text)) => {
-                c.preedit.clear();
-                c.state.input.insert(&text);
-                c.edited();
-            }
-            Some(CompositionEvent::Cancel) => c.preedit.clear(),
-            None => {}
+        if line::compose(c.state.input.edit(), e) == LineUpdate::Changed {
+            c.edited();
+        } else {
+            c.revision = c.revision.wrapping_add(1);
         }
         true
+    }
+
+    pub(super) fn console_line(&self) -> Option<&LineEditor> {
+        self.console_focused()
+            .then(|| self.console.state.input.line())
+    }
+
+    pub(super) fn select_console(&mut self, index: usize, extend: bool, clicks: usize) {
+        let c = &mut self.console;
+        c.state.input.edit().select_at(index, extend, clicks);
+        c.revision = c.revision.wrapping_add(1);
     }
 
     fn submit_console(&mut self, raw: &str) {
@@ -433,15 +434,14 @@ mod tests {
         console.state.open = true;
         console.state.input.set_raw("draft");
         console.state.push_history("previous");
-        console.preedit = "预编辑".into();
+        let _ = console.state.input.edit().mark_utf16(None, "预编辑", None);
         console.focused = true;
         let ticket = console.revision;
         console.switch_profile(3);
-        assert_eq!(console.state.input.text(), "draft");
+        assert_eq!(console.state.input.text(), "draft预编辑");
         console.switch_profile(8);
         assert!(console.state.open);
         assert!(!console.focused);
-        assert!(console.preedit.is_empty());
         assert!(console.state.input.text().is_empty());
         assert!(!console.state.history_prev());
         console.switch_profile(3);

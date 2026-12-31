@@ -126,7 +126,8 @@ pub(crate) use layer::LayerOrder;
 pub(crate) use logical::computed_with as logical_computed;
 pub use media::{Environment, MediaQuery};
 pub use memory::StyleMemory;
-pub(crate) use post::{Surroundings, takes_dark};
+pub(crate) use post::Surroundings;
+pub use post::takes_dark;
 pub use pseudo::{ContentItem, PseudoBox, PseudoElement, ScrollbarPart};
 pub use selector::{MatchContext, Selector, SelectorError, SelectorList};
 pub(crate) use serialize::{

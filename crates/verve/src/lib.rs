@@ -107,6 +107,9 @@ pub mod npm;
 pub mod origin;
 #[cfg(feature = "node")]
 mod os;
+/// What macOS says of the machine and of this process, for a host that reports it too.
+#[cfg(all(feature = "node", target_os = "macos"))]
+pub use os::mac as machine;
 mod package_json;
 #[cfg(feature = "node")]
 mod path;
@@ -187,7 +190,10 @@ pub use embed::{
 };
 pub use esm::{ImportBase, ModuleRules, is_parse_failure};
 pub use import_map::{ImportMap, is_relative, url_like};
-pub use navigator::{CHROME_VERSION, ELECTRON_VERSION, electron_user_agent};
+pub use navigator::{
+    CHROME_VERSION, ELECTRON_VERSION, browser_identity_headers, default_languages,
+    electron_user_agent, set_default_languages,
+};
 pub use network::dns::{map_host, mapped_host};
 pub use network::focus::Focus;
 pub use network::{ListenPermission, NetworkDiagnostics, NetworkRule, ProxyEnv};

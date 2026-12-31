@@ -1,20 +1,21 @@
 //! Rune 命令栏。动作、筛选、编辑与字素边界都由 shell 模型决定。
 
-use rune::{Color, El, Ime, KeyEvent, Phase, Tx, col, el, row};
-use std::ops::Range;
+use rune::{Color, El, Ime, KeyEvent, Tx, col, el, row};
 use verve_browser::shell::{
     commands::{Action, CommandBar, CommandEvent, CommandTab, Mode, Name, TabDetails},
+    components::chord,
     icons::ChromeIcon,
+    line::{LineEditor, LineUpdate},
     palette::{PaletteEvent, PaletteModel, PaletteUpdate, Row},
     theme::BrowserTheme as Theme,
 };
-use verve_page::CompositionEvent;
 
 use super::{
     browser::{Browser, Tab},
     events::Clipboard,
     icons::icon,
     input,
+    line::{self, Line, Look},
     view::label,
 };
 
@@ -46,13 +47,6 @@ pub(super) struct Prompt {
     // 结果更新和输入更新各自使旧点击与旧粘贴失效。
     results_epoch: u64,
     input_epoch: u64,
-    composition: Option<Replacement>,
-}
-
-struct Replacement {
-    range: Range<usize>,
-    reversed: bool,
-    text: String,
 }
 
 fn capacity(height: f32) -> usize {
@@ -66,7 +60,6 @@ impl Prompt {
         self.peak = 0;
         self.first = 0;
         self.wheel = 0.;
-        self.composition = None;
         self.input_epoch = self.input_epoch.wrapping_add(1);
         self.results_epoch = self.results_epoch.wrapping_add(1);
     }
@@ -91,40 +84,6 @@ impl Prompt {
             .first
             .saturating_add_signed(steps)
             .min(self.model.rows().len().saturating_sub(self.capacity.max(1)));
-    }
-
-    fn compose(&mut self, event: CompositionEvent) -> PaletteUpdate {
-        match event {
-            CompositionEvent::Update { text, selection } => {
-                // 首次拼写前只保存将被覆盖的选区，取消时还原，避免误删选中的名称。
-                if self.composition.is_none() {
-                    let draft = self.model.draft();
-                    self.composition = Some(Replacement {
-                        range: draft.range_to_utf16(draft.selection()),
-                        reversed: draft.is_reversed(),
-                        text: draft.selected_text().to_owned(),
-                    });
-                }
-                self.model.mark_utf16(None, &text, selection)
-            }
-            CompositionEvent::Commit(text) => {
-                let result = self.model.replace_utf16(None, &text);
-                if self.model.draft().marked().is_none() {
-                    self.composition = None;
-                }
-                result
-            }
-            CompositionEvent::Cancel => {
-                if let Some(old) = self.composition.take() {
-                    let _ = self.model.replace_utf16(None, &old.text);
-                    self.model.select_utf16(old.range, old.reversed);
-                    // 预编辑尚未触发查询，恢复后沿用原来的结果和滚动位置。
-                    PaletteUpdate::SelectionChanged
-                } else {
-                    PaletteUpdate::Handled
-                }
-            }
-        }
     }
 }
 
@@ -169,10 +128,30 @@ impl Browser {
             self.prompt.rows(Vec::new());
             self.search_history(query, snapshots);
         } else {
-            let (rows, actions) = self.model().results(mode, query);
+            let (rows, actions) = if mode.is_downloads() {
+                self.download_results(mode, query)
+            } else {
+                self.model().results(mode, query)
+            };
             self.prompt.commands.set_choices(actions);
             self.prompt.rows(rows);
         }
+    }
+
+    /// 下载进度变化时原位更新，不改变选中项和滚动位置。
+    pub(super) fn refresh_downloads(&mut self) {
+        let Some(mode) = self
+            .prompt
+            .commands
+            .mode()
+            .filter(|mode| mode.is_downloads())
+        else {
+            return;
+        };
+        let (rows, actions) = self.download_results(mode, self.prompt.model.draft().text());
+        self.prompt.commands.set_choices(actions);
+        self.prompt.peak = self.prompt.peak.max(rows.len());
+        self.prompt.model.update_rows(rows);
     }
     fn prompt_event(&mut self, event: PaletteEvent) {
         match self.prompt.commands.on_event(&event) {
@@ -197,7 +176,7 @@ impl Browser {
         }
     }
     fn prompt_target(&self) -> Option<(u64, u64, u64, u64, u64)> {
-        if !self.window_active || !self.prompt_open() || self.prompt.composition.is_some() {
+        if !self.window_active || !self.prompt_open() || self.prompt.model.line().is_composing() {
             return None;
         }
         let session = &self.tabs.get(self.active)?.session;
@@ -215,10 +194,9 @@ impl Browser {
         }
         let shell = input::shell_key(e, tx);
         let key = shell.as_input();
-        if self.prompt.composition.is_some() {
+        if self.prompt.model.line().is_composing() {
             if key.key == "escape" {
-                let update = self.prompt.compose(CompositionEvent::Cancel);
-                self.prompt_update(update);
+                self.edit_prompt(LineEditor::cancel_composition);
             }
             return true;
         }
@@ -226,8 +204,7 @@ impl Browser {
             if let Some(target) = self.prompt_target() {
                 tx.read_clipboard(move |s: &mut Browser, content, _| {
                     if s.prompt_target() == Some(target) && !content.text().is_empty() {
-                        let update = s.prompt.model.replace_utf16(None, content.text());
-                        s.prompt_update(update);
+                        s.edit_prompt(|line| line.insert(content.text()));
                     }
                 });
             }
@@ -238,9 +215,10 @@ impl Browser {
                 .model
                 .on_key(key, self.prompt.capacity.max(1), &mut Clipboard(tx));
         if update == PaletteUpdate::Propagate
-            && let Some(text) = key.text
+            && let Some(text) = key.typed_text()
         {
-            update = self.prompt.model.replace_utf16(None, text);
+            let typed = self.prompt.model.edit().insert(text);
+            update = self.prompt.model.updated(typed);
         }
         self.prompt_update(update);
         true
@@ -249,16 +227,24 @@ impl Browser {
         if !self.prompt_open() {
             return false;
         }
-        if let Ime::Select(range) = e {
-            let _ = self.prompt.compose(CompositionEvent::Cancel);
-            let range = self.prompt.model.draft().range_to_utf16(range.clone());
-            self.prompt.model.select_utf16(range, false);
-            self.prompt_update(PaletteUpdate::SelectionChanged);
-        } else if let Some(event) = input::ime(e) {
-            let update = self.prompt.compose(event);
-            self.prompt_update(update);
-        }
+        self.edit_prompt(|line| line::compose(line, e));
         true
+    }
+
+    fn edit_prompt(&mut self, edit: impl FnOnce(&mut LineEditor) -> LineUpdate) {
+        let update = edit(self.prompt.model.edit());
+        self.prompt_update(self.prompt.model.updated(update));
+    }
+
+    pub(super) fn prompt_line(&self) -> Option<&LineEditor> {
+        self.prompt_open().then(|| self.prompt.model.line())
+    }
+
+    pub(super) fn select_prompt(&mut self, index: usize, extend: bool, clicks: usize) {
+        self.edit_prompt(|line| {
+            line.select_at(index, extend, clicks);
+            LineUpdate::Moved
+        });
     }
 }
 
@@ -270,128 +256,30 @@ fn keycap(value: &str, t: Theme) -> El {
         .radius(5.)
         .fill(Color::srgb(t.toolbar))
         .border(1., Color::srgb(t.border))
-        .child(label(value, 11., 400., t.muted))
+        .child(label(chord(value), 11., 400., t.muted))
 }
 
 fn preview(text: &str) -> &str {
     &text[..text.floor_char_boundary(512)]
 }
 
-fn drag_editor(s: &mut Browser, d: &mut rune::Drag, tx: &mut Tx) {
-    if d.phase == Phase::Up || s.prompt.composition.is_some() {
-        return;
-    }
-    let [x, y] = d.window_point();
-    let extend = d.phase == Phase::Move || d.press_mods().shift;
-    let clicks = if d.phase == Phase::Down {
-        d.clicks as usize
-    } else {
-        1
-    };
-    let Some(target) = s.prompt_target() else {
-        return;
-    };
-    // 用 Rune 实际排版后的 UTF-8 命中位置，避免用平均字宽估算中文或 emoji。
-    tx.text_at_in(
-        "palette-input",
-        x,
-        y,
-        true,
-        move |s: &mut Browser, hit, tx| {
-            if s.prompt_target() != Some(target) {
-                return;
-            }
-            let Some(hit) = hit else {
-                return;
-            };
-            let Some(start) = hit
-                .key()
-                .and_then(|key| key.strip_prefix("palette-run-"))
-                .and_then(|n| n.parse::<usize>().ok())
-            else {
-                return;
-            };
-            s.prompt
-                .model
-                .select_at(start + hit.offset(), extend, clicks);
-            s.prompt_update(PaletteUpdate::SelectionChanged);
-            tx.instant();
-        },
-    );
-}
-
 fn editor(p: &Prompt, t: Theme) -> El {
-    let draft = p.model.draft();
-    let value = draft.text();
-    let selected = draft.selection();
-    let caret = draft.caret();
-    let marked = draft.marked().unwrap_or(caret..caret);
-    let mut field = row()
-        .key("palette-input")
+    let look = Look {
+        size: 16.,
+        height: 20.,
+        text: t.text,
+        muted: t.muted,
+        accent: t.accent,
+        focused: true,
+    };
+    let line = p.model.line();
+    line::field(line, Line::Prompt, &look, p.model.placeholder())
         .role("textbox")
         .label(p.model.placeholder().to_owned())
-        .a11y_value(preview(value).to_owned())
+        .a11y_value(preview(line.text()).to_owned())
         .focusable(true)
         .autofocus()
-        .grow(1.)
-        .min_w(0.)
         .h(38.)
-        .center_y()
-        .clip_x()
-        .on_drag(drag_editor);
-    // 分段绘制选区和拼写；两侧分别保留最靠近插入点的文字。
-    let start = value.ceil_char_boundary(caret.saturating_sub(512));
-    let end = value.floor_char_boundary(caret.saturating_add(512));
-    let mut edges = [
-        start,
-        selected.start,
-        selected.end,
-        marked.start,
-        marked.end,
-        caret,
-        end,
-    ];
-    edges.sort_unstable();
-    let mut previous = start;
-    for at in edges.into_iter().chain([end + 1]) {
-        if at <= previous {
-            continue;
-        }
-        if previous == caret {
-            let mut cursor = el().size(1.5, 20.).ime_cursor();
-            if selected.is_empty() {
-                cursor = cursor.fill(Color::srgb(t.accent));
-            }
-            field = field.child(cursor);
-        }
-        if previous == end {
-            break;
-        }
-        let at = at.min(end);
-        let mut run = label(
-            &value[previous..at],
-            16.,
-            400.,
-            if marked.contains(&previous) {
-                t.accent
-            } else {
-                t.text
-            },
-        )
-        .key(format!("palette-run-{previous}"));
-        if at <= caret {
-            run = run.truncate_head();
-        }
-        if selected.contains(&previous) {
-            run = run.fill(Color::srgb(t.accent).alpha(0.25));
-        }
-        field = field.child(run);
-        previous = at;
-    }
-    if value.is_empty() {
-        field = field.child(label(p.model.placeholder(), 16., 400., t.muted));
-    }
-    field
 }
 
 fn option(p: &Prompt, index: usize, t: Theme) -> El {
@@ -413,7 +301,7 @@ fn option(p: &Prompt, index: usize, t: Theme) -> El {
         .preserve_focus_on_press(true)
         .on_press(move |s: &mut Browser| {
             if s.prompt.results_epoch == epoch
-                && s.prompt.composition.is_none()
+                && !s.prompt.model.line().is_composing()
                 && let Some(event) = s.prompt.model.activate(index)
             {
                 s.prompt_event(event);
@@ -552,30 +440,6 @@ pub(super) fn overlay(s: &Browser, t: Theme, size: (f32, f32)) -> Option<El> {
 mod tests {
     use super::*;
     use verve_browser::shell::keys::KeyInput;
-
-    #[test]
-    fn ime_cancel_restores_selected_name_and_commit_replaces_once() {
-        let mut p = Prompt::default();
-        p.open(Mode::Name(Name::Space), "旧名称");
-        let preedit = || CompositionEvent::Update {
-            text: "字🌱".into(),
-            selection: Some(1..3),
-        };
-        assert_eq!(p.compose(preedit()), PaletteUpdate::Preedit);
-        assert_eq!(p.model.draft().selected_text(), "🌱");
-        assert_eq!(
-            p.compose(CompositionEvent::Cancel),
-            PaletteUpdate::SelectionChanged
-        );
-        assert_eq!(p.model.draft().selected_text(), "旧名称");
-        let _ = p.compose(preedit());
-        assert_eq!(
-            p.compose(CompositionEvent::Commit("新".into())),
-            PaletteUpdate::Event(PaletteEvent::Changed("新".into()))
-        );
-        let _ = p.compose(CompositionEvent::Cancel);
-        assert_eq!(p.model.draft().text(), "新");
-    }
 
     #[test]
     fn page_keys_reveal_the_same_visit_as_mouse_activation() {

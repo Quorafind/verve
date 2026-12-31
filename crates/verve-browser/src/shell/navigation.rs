@@ -2,7 +2,7 @@
 //! 宿主据此处理焦点、全屏和旧帧交接。
 
 use crate::address_bar::UrlEditor;
-use crate::page_guest::{LoadStage, TabSession};
+use crate::page_guest::{LoadStage, Opening, TabSession};
 use crate::url_bar::{InternalPage, START_URL, SearchEngine};
 
 /// 窗口标题与 exe 版本资源（`resources/windows/browser.rc`）共用的应用名。
@@ -13,7 +13,7 @@ pub const APP_NAME: &str = "Verve Browser";
 pub enum Navigation<'a> {
     Address(&'a str),
     /// 在已有标签中跟随链接，保留发起页的安全源。
-    Link(&'a str),
+    Link(&'a str, &'a Opening),
     Back,
     Forward,
     ReloadOrStop,
@@ -38,10 +38,10 @@ impl Navigation<'_> {
             Self::Address(raw) => {
                 session.navigate_with_activation(search.normalize(raw), false, true)
             }
-            Self::Link(url) if crate::url_bar::is_allowed_navigation(url) => {
-                session.navigate_link(url.to_owned())
+            Self::Link(url, opening) if crate::url_bar::is_allowed_navigation(url) => {
+                session.navigate_from(url.to_owned(), false, opening.clone())
             }
-            Self::Link(_) => return NavigationOutcome::Unchanged,
+            Self::Link(..) => return NavigationOutcome::Unchanged,
             Self::Back if !session.back() => return NavigationOutcome::Unchanged,
             Self::Forward if !session.forward() => return NavigationOutcome::Unchanged,
             Self::Back | Self::Forward => {}
@@ -56,7 +56,7 @@ impl Navigation<'_> {
         }
         NavigationOutcome::Document {
             generation: session.generation(),
-            focus_page: matches!(self, Self::Address(_) | Self::Link(_)),
+            focus_page: matches!(self, Self::Address(_) | Self::Link(..)),
         }
     }
 }
@@ -68,6 +68,8 @@ pub struct ActiveTabSnapshot {
     pub loading: bool,
     pub active_url: String,
     pub active_title: String,
+    /// 页面缩放比例，单位为百分比。
+    pub zoom: u16,
 }
 
 impl From<&TabSession> for ActiveTabSnapshot {
@@ -78,6 +80,7 @@ impl From<&TabSession> for ActiveTabSnapshot {
             loading: session.is_loading(),
             active_url: session.url().to_owned(),
             active_title: session.title().to_owned(),
+            zoom: session.zoom(),
         }
     }
 }
@@ -90,6 +93,7 @@ impl Default for ActiveTabSnapshot {
             loading: false,
             active_url: START_URL.to_owned(),
             active_title: APP_NAME.to_owned(),
+            zoom: 100,
         }
     }
 }

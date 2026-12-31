@@ -39,6 +39,12 @@ pub(crate) fn start(
         return invalid(context, record, wait).map(Some);
     }
     let page = &record.page_state;
+    let mut options = options;
+    match &options.user_agent {
+        // As Chromium does, the agent of a `loadURL` stays the page's.
+        Some(agent) => *page.user_agent.borrow_mut() = Some(agent.clone()),
+        None => options.user_agent = page.user_agent.borrow().clone(),
+    }
     abort_pending(context, record, &url);
     page.intent.set(intent);
     page.target.replace(url.clone());
@@ -168,7 +174,7 @@ pub(crate) fn go_to_index(
 pub(crate) fn page_navigates(
     context: &mut Context,
     contents: ContentsId,
-    url: String,
+    (url, options): (String, LoadOptions),
     replace: bool,
 ) {
     let state = shared(context);
@@ -191,13 +197,7 @@ pub(crate) fn page_navigates(
     } else {
         Intent::Push
     };
-    let started = start(
-        context,
-        &record,
-        (url, LoadOptions::default()),
-        intent,
-        false,
-    );
+    let started = start(context, &record, (url, options), intent, false);
     define::report(context, started);
 }
 

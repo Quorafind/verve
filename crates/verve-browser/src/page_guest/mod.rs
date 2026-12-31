@@ -5,9 +5,13 @@
 //! a new document retires the previous isolate and spawns a fresh one so memory from the previous
 //! page is reclaimed immediately.
 
+mod clipboard;
+pub use clipboard::ClipboardCall;
 mod input;
 mod job;
 mod lifecycle;
+mod opening;
+pub use opening::Opening;
 #[cfg(feature = "renderer-process")]
 pub mod process;
 #[cfg(feature = "renderer-process")]
@@ -43,11 +47,12 @@ use self::lifecycle::HIBERNATE_DELAY;
 #[cfg(feature = "gpui")]
 pub(crate) use self::lifecycle::mem_dump_enabled;
 use crate::cookies::BrowserCookies;
-use crate::url_bar::{START_URL, error_page_html, is_allowed_navigation, start_page_html};
+use crate::error_page::{self, DISALLOWED_SCHEME};
+use crate::url_bar::{START_URL, is_allowed_navigation, start_page_html};
 
 #[cfg(feature = "devtools")]
 pub use self::tab_session::ConsoleEval;
-pub use self::tab_session::{LoadStage, MenuEdit, TabInit, TabSession};
+pub use self::tab_session::{DialogCall, FileChoice, LoadStage, MenuEdit, TabInit, TabSession};
 
 // 两个窗口各自是独立的可执行程序。在第一个页面线程启动前选择输出，
 // 无头运行、CPU 窗口和未注册直通唤醒器的页面仍使用软件帧。
@@ -107,21 +112,31 @@ pub enum TabEvent {
     NavigateRequest {
         url: String,
         replace: bool,
-        source: RequestSource,
+        opening: Opening,
     },
     ReloadRequest {
         source: RequestSource,
     },
     OpenTab {
         url: String,
-        user_activated: bool,
+        opening: Opening,
     },
+    /// 保存文件。`navigation` 为真时，这次导航没有文档可显示，之后不会再有加载事件。
+    Download(Box<PageDownload>),
     Peek {
         url: String,
+        opening: Opening,
     },
-    WriteClipboard {
-        text: String,
+    /// 表单没有提交的原因，例如哪一项没有填好。
+    FormProblem(String),
+    /// 页面复制的内容，带上它给出的全部格式。
+    WriteClipboard(Box<verve_dom::ClipboardData>),
+    /// 页面要读剪贴板，用 `call` 认领回答。
+    ReadClipboard {
+        call: u64,
     },
+    /// 用户按了页面里的文件输入框。
+    ChooseFiles(verve_dom::FileRequest),
     ZoomDelta {
         zoom_in: bool,
     },
@@ -141,6 +156,23 @@ pub enum TabEvent {
     FormDraft {
         epoch: u64,
     },
+    /// 页内查找的结果，页面内容变化后可能再次报告。
+    Found(verve_page::FindReport),
+}
+
+/// 渲染进程报告的下载。地址和名称都来自网页，由宿主重新校验。
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct PageDownload {
+    pub url: String,
+    pub filename: Option<String>,
+    /// `blob:` 地址的内容。超过上限或已被撤销时为空，由下载列表说明原因。
+    pub file: Option<crate::downloads::PageFile>,
+    pub source: RequestSource,
+    pub navigation: bool,
 }
 
 /// High-level actions emitted by [`TabSession::poll`] for the browser UI.
@@ -165,14 +197,30 @@ pub enum TabAction {
     /// Page called `window.open(url)` — open a new tab (carrying user activation if triggered by input).
     OpenTab {
         url: String,
-        user_activated: bool,
+        opening: Opening,
     },
     /// 用户激活了预览链接，原标签的历史和文档保持不变。
     Peek {
         url: String,
+        opening: Opening,
     },
-    /// Page wrote text to the clipboard.
-    WriteClipboard(String),
+    /// 页面要保存的文件。`abandoned` 表示标签只为这次下载打开，已没有页面可显示。
+    Download {
+        request: Box<crate::downloads::Request>,
+        abandoned: bool,
+    },
+    /// 用户按住 Ctrl 滚动滚轮，要求缩放页面。
+    Zoom(crate::zoom::Step),
+    /// 页面复制了内容，写入系统剪贴板。
+    WriteClipboard(Box<verve_dom::ClipboardData>),
+    /// 用户在页面里按了粘贴。读出剪贴板后交给 [`TabSession::answer_clipboard`]。
+    ReadClipboard(ClipboardCall),
+    /// 用户按了文件输入框。选好后交给 [`TabSession::answer_files`]，取消时交空列表。
+    ChooseFiles(FileChoice),
+    /// 页面调用了 `alert`、`confirm` 或 `prompt`。回答后交给 [`TabSession::answer_dialog`]。
+    Dialog(DialogCall),
+    /// 要告诉用户的一句话，例如哪一项没有填好、表单太大。
+    Notice(String),
     /// Active page entered (`true`) or exited (`false`) DOM fullscreen mode.
     FullscreenChanged(bool),
 }
@@ -323,6 +371,7 @@ pub struct WebPageGuest {
     document: Document,
     layout: PageLayout,
     images: PageImages,
+    find: verve_page::Find,
     media: MediaState,
     lifecycle: LifecycleState,
     publish: PublishState,
@@ -333,6 +382,8 @@ pub struct WebPageGuest {
     diag: Option<Arc<crate::diag::TabWatch>>,
     diag_tab_id: u64,
     pending_events: Vec<TabEvent>,
+    /// 按住 Ctrl 滚动时，还不够缩放一档的位移。
+    zoom_scroll: f32,
     stopped: bool,
 }
 
@@ -398,6 +449,7 @@ impl WebPageGuest {
         .expect("web document installs");
         document.set_link_sheet_cache(styles);
         input::configure_link_previews(&document, false, true);
+        document.save_what_is_not_shown();
         document.track_in_page_urls();
         if !config.visible {
             document.set_visibility(&mut runtime, true);
@@ -432,6 +484,7 @@ impl WebPageGuest {
             document,
             layout,
             images,
+            find: Default::default(),
             media: MediaState::new(media, direct_video),
             lifecycle: LifecycleState::new(config.visible),
             publish: PublishState::new(config.visible),
@@ -440,6 +493,7 @@ impl WebPageGuest {
             diag: None,
             diag_tab_id: 0,
             pending_events: Vec::new(),
+            zoom_scroll: 0.,
             stopped: false,
         }
     }
@@ -491,7 +545,7 @@ impl WebPageGuest {
         self.load_url_from(url, Default::default());
     }
 
-    fn load_url_from(&mut self, url: &str, source: RequestSource) {
+    fn load_url_from(&mut self, url: &str, opening: Opening) {
         self.note_activity();
         self.lifecycle.loading_sweep = LoadingSweep::Initial;
         self.lifecycle.load_finished_at = None;
@@ -516,7 +570,7 @@ impl WebPageGuest {
             return;
         }
         if !is_allowed_navigation(url) {
-            self.show_error_page(url, -301, "ERR_DISALLOWED_URL_SCHEME");
+            self.show_error_page(url, DISALLOWED_SCHEME, "ERR_DISALLOWED_URL_SCHEME");
             return;
         }
         if let Some(diag) = &self.diag {
@@ -524,8 +578,13 @@ impl WebPageGuest {
         }
         self.partition.set(url);
         let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::JsLoad);
-        self.document
-            .navigate_initial_from(&mut self.runtime, url, source);
+        let Opening { source, body } = opening;
+        let navigation = verve_dom::Navigation {
+            source,
+            body,
+            headers: Vec::new(),
+        };
+        (self.document).navigate_initial_as(&mut self.runtime, url, navigation, |_| {});
         self.collect_load_events();
     }
 
@@ -673,7 +732,7 @@ impl WebPageGuest {
             code,
             description: description.to_owned(),
         });
-        let html = error_page_html(url, code, description);
+        let html = error_page::render(url, code, description);
         self.document.load_html(&mut self.runtime, url, &html);
         self.collect_load_events();
     }
@@ -723,6 +782,32 @@ fn browser_code_cache_dir() -> Option<PathBuf> {
         cfg!(windows),
         cfg!(test),
     )
+}
+
+/// 删除编译过的脚本。运行中的页面不受影响，之后访问时重新编译。
+pub(crate) fn clear_code_cache() -> std::io::Result<()> {
+    browser_code_cache_dir().map_or(Ok(()), |dir| remove_compiled(&dir))
+}
+
+fn remove_compiled(dir: &std::path::Path) -> std::io::Result<()> {
+    let listing = match std::fs::read_dir(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        listing => listing?,
+    };
+    let mut result = Ok(());
+    for path in listing.flatten().map(|item| item.path()) {
+        // 目录可由用户指定，只删除引擎自己写入的文件。
+        if !matches!(path.extension(), Some(ext) if ext == "pack" || ext == "seen") {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound && result.is_ok() => {
+                result = Err(error);
+            }
+            _ => {}
+        }
+    }
+    result
 }
 
 fn browser_code_cache_dir_from(

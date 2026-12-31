@@ -6,8 +6,9 @@ use verve::native::js_text;
 
 use crate::controls::field_undo;
 use crate::dom::{Dom, NodeId};
+use crate::field::past_the_edge;
 use crate::person::Act;
-use crate::{Document, Key, bind};
+use crate::{Document, Draft, Key, LineStep, Motion, TextKey, bind};
 
 impl Dom {
     /// 和 HTMLInputElement.type 使用同一个类型归一化规则。
@@ -181,6 +182,15 @@ impl Document {
         key: &Key,
         field: bool,
     ) {
+        if field && self.step_number(runtime, target, key) {
+            self.acted(true);
+            return;
+        }
+        if field && let Some(action) = TextKey::of(&key.key, key.modifiers) {
+            self.text_key(runtime, target, action);
+            self.acted(true);
+            return;
+        }
         let chord = key.modifiers.ctrl || key.modifiers.meta;
         let textarea =
             self.state.borrow().dom.get(target).and_then(|n| n.tag()) == Some("textarea");
@@ -199,12 +209,6 @@ impl Document {
                         .is_some_and(|n| n.tag() == Some("a") && n.attr("href").is_some()) =>
             {
                 self.press_enter(runtime, target, key.modifiers);
-            }
-            "Backspace" | "Delete" if field => {
-                let word = chord || key.modifiers.alt;
-                let backward = key.key == "Backspace";
-                self.delete_in(runtime, target, backward, word);
-                self.acted(true);
             }
             "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home" | "End" | "PageUp"
             | "PageDown"
@@ -226,19 +230,10 @@ impl Document {
                 let moved = self.select_key(runtime, target, key);
                 self.acted(moved);
             }
-            "ArrowUp" | "ArrowDown" if field => self.acted(true),
-            "ArrowLeft" | "ArrowRight" | "Home" | "End" if field => {
-                self.acted(true);
-                move_caret(runtime, target, key, chord || key.modifiers.alt);
-            }
             "z" | "Z" | "y" | "Y" if field && chord && !key.modifiers.alt => {
                 let redo = key.key.eq_ignore_ascii_case("y") || key.modifiers.shift;
                 let did = self.undo_field(runtime, target, redo);
                 self.acted(did);
-            }
-            "a" | "A" if field && chord => {
-                select_field(runtime.context(), target);
-                self.acted(true);
             }
             "Escape" => {
                 if bind::element::light_dismiss_escape(runtime.context()) {
@@ -276,6 +271,10 @@ impl Document {
     /// Enter in a form's line of text: the form's first submit button pressed, or the form
     /// submitted when it has none.
     fn implicit_submit(&self, runtime: &mut verve::Runtime, field: NodeId) {
+        let committed = crate::controls::field_input::commit_field(runtime.context(), field);
+        if let Err(error) = committed {
+            verve::report(runtime.context(), &error);
+        }
         let (form, button) = {
             let state = self.state.borrow();
             let dom = &state.dom;
@@ -313,7 +312,7 @@ impl Document {
                 bind::events::click(context, button, &[], Some(crate::Modifiers::default()))
                     .map(|_| ())
             }
-            (Some(form), None) => bind::events::submit(context, form, None),
+            (Some(form), None) => bind::submission::submit(context, form, None),
             _ => Ok(()),
         };
         if let Err(error) = result {
@@ -450,44 +449,122 @@ impl Document {
         }
     }
 
+    /// 上下方向键让数字输入框增减一步，依次触发 `input` 和 `change`。返回这个键是否用于步进。
+    fn step_number(&self, runtime: &mut verve::Runtime, field: NodeId, key: &Key) -> bool {
+        let up = key.key == "ArrowUp";
+        let held = key.modifiers;
+        if !(up || key.key == "ArrowDown") || held.ctrl || held.meta || held.alt {
+            return false;
+        }
+        let stepped = {
+            let state = self.state.borrow();
+            if bind::element::input_type(&state.dom, field) != "number" {
+                return false;
+            }
+            let now = state.dom.input_value(field);
+            let stepped = state.dom.stepped_value(field, 1., up);
+            // 已到上下限时值不变，也就不触发事件。
+            stepped.map(|text| text.filter(|text| *text != now))
+        };
+        if let Ok(Some(text)) = stepped {
+            let before = self.draft_before(field);
+            bind::node::with_dom(runtime.context(), |dom| dom.set_value(field, &text));
+            self.edited(field, before, field_undo::Edit::Other);
+            self.fire_input_and_change(runtime, field);
+        }
+        true
+    }
+
+    /// 执行输入框里的一次编辑键。
+    fn text_key(&self, runtime: &mut verve::Runtime, field: NodeId, action: TextKey) {
+        match action {
+            TextKey::SelectAll => select_field(runtime.context(), field),
+            TextKey::Delete { motion, forward } => {
+                self.delete_in(runtime, field, motion, forward);
+            }
+            TextKey::Move {
+                motion,
+                forward,
+                extend,
+            } => {
+                bind::node::with_dom(runtime.context(), |dom| {
+                    bind::element::ensure_draft(dom, field);
+                });
+                let Some(draft) = self.draft_before(field) else {
+                    return;
+                };
+                let from = draft.motion_start(forward, extend);
+                if motion != Motion::Row {
+                    self.state.borrow_mut().editing.column = None;
+                }
+                let to = self.line_target(field, from, motion, forward);
+                bind::node::with_dom(runtime.context(), |dom| {
+                    if let Some(draft) = dom.get_mut(field).and_then(|n| n.draft_mut()) {
+                        draft.apply_at(action, to);
+                    }
+                });
+            }
+        }
+    }
+
+    /// 多行文本框会自动换行，行的位置只有排版知道。其余情况由文字本身决定。
+    fn line_target(
+        &self,
+        field: NodeId,
+        from: usize,
+        motion: Motion,
+        forward: bool,
+    ) -> Option<usize> {
+        let step = match (motion, forward) {
+            (Motion::Line, false) => LineStep::Start,
+            (Motion::Line, true) => LineStep::End,
+            (Motion::Row, false) => LineStep::Up,
+            (Motion::Row, true) => LineStep::Down,
+            _ => return None,
+        };
+        let textarea = self.state.borrow().dom.get(field).and_then(|n| n.tag()) == Some("textarea");
+        if !textarea {
+            return None;
+        }
+        let to = self.line_step(field, (field, from), step)?;
+        Some(match to {
+            Some((_, at)) => at,
+            None if forward => past_the_edge(from, usize::MAX),
+            None => past_the_edge(from, 0),
+        })
+    }
+
     pub(crate) fn delete_in(
         &self,
         runtime: &mut verve::Runtime,
         field: NodeId,
-        backward: bool,
-        word: bool,
+        motion: Motion,
+        forward: bool,
     ) -> bool {
-        let input_type = match (backward, word) {
-            (true, false) => "deleteContentBackward",
-            (true, true) => "deleteWordBackward",
-            (false, false) => "deleteContentForward",
-            (false, true) => "deleteWordForward",
-        };
         let init = [
-            ("inputType", js_text(input_type)),
+            ("inputType", js_text(deletion_type(motion, forward))),
             ("data", JsValue::null()),
         ];
         if !self.fire(runtime, field, "InputEvent", "beforeinput", &init) {
             return false;
         }
-        let before = self.draft_before(field);
-        let changed = bind::node::with_dom(runtime.context(), |dom| {
+        bind::node::with_dom(runtime.context(), |dom| {
             bind::element::ensure_draft(dom, field);
-            let Some(draft) = dom.get_mut(field).and_then(|n| n.draft_mut()) else {
-                return false;
-            };
-            match (backward, word) {
-                (true, false) => draft.backspace(),
-                (true, true) => draft.backspace_word(),
-                (false, _) => draft.delete(),
-            }
+        });
+        let before = self.draft_before(field);
+        let caret = before.as_ref().map_or(0, Draft::caret);
+        let to = self.line_target(field, caret, motion, forward);
+        let changed = bind::node::with_dom(runtime.context(), |dom| {
+            dom.get_mut(field)
+                .and_then(|n| n.draft_mut())
+                .is_some_and(|draft| draft.apply_at(TextKey::Delete { motion, forward }, to))
         });
         if changed {
             // Backspace and Delete join each other; a word deletion is a step of its own.
-            let kind = if word {
-                field_undo::Edit::Other
-            } else {
+            let kind = if motion == Motion::Character {
                 field_undo::Edit::Delete
+            } else {
+                field_undo::Edit::Other
             };
             self.edited(field, before, kind);
             self.fire(runtime, field, "InputEvent", "input", &init);
@@ -496,36 +573,25 @@ impl Document {
     }
 }
 
+/// 删除操作的 `InputEvent.inputType`。
+pub(crate) fn deletion_type(motion: Motion, forward: bool) -> &'static str {
+    match (motion, forward) {
+        (Motion::Word, false) => "deleteWordBackward",
+        (Motion::Word, true) => "deleteWordForward",
+        (Motion::Line, false) => "deleteSoftLineBackward",
+        (Motion::Line, true) => "deleteSoftLineForward",
+        (Motion::Paragraph, false) => "deleteHardLineBackward",
+        (Motion::Paragraph, true) => "deleteHardLineForward",
+        (_, false) => "deleteContentBackward",
+        (_, true) => "deleteContentForward",
+    }
+}
+
 pub(crate) fn select_field(cx: &mut boa_engine::Context, target: NodeId) {
     bind::node::with_dom(cx, |dom| {
         bind::element::ensure_draft(dom, target);
         if let Some(draft) = dom.get_mut(target).and_then(|n| n.draft_mut()) {
             draft.select_all();
-        }
-    });
-}
-
-/// The caret of the text field `target` moved by an arrow, Home or End, a word at a time when
-/// `word`, the selection extended with Shift.
-fn move_caret(runtime: &mut verve::Runtime, target: NodeId, key: &Key, word: bool) {
-    let shift = key.modifiers.shift;
-    bind::node::with_dom(runtime.context(), |dom| {
-        bind::element::ensure_draft(dom, target);
-        if let Some(draft) = dom.get_mut(target).and_then(|n| n.draft_mut()) {
-            match (key.key.as_str(), shift, word) {
-                ("ArrowLeft", false, false) => draft.left(),
-                ("ArrowLeft", false, true) => draft.word_left(),
-                ("ArrowLeft", true, false) => draft.extend_left(),
-                ("ArrowLeft", true, true) => draft.extend_word_left(),
-                ("ArrowRight", false, false) => draft.right(),
-                ("ArrowRight", false, true) => draft.word_right(),
-                ("ArrowRight", true, false) => draft.extend_right(),
-                ("ArrowRight", true, true) => draft.extend_word_right(),
-                ("Home", false, _) => draft.home(),
-                ("Home", true, _) => draft.extend_home(),
-                ("End", false, _) => draft.end(),
-                _ => draft.extend_end(),
-            };
         }
     });
 }

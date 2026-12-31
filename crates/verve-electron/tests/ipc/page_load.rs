@@ -105,7 +105,7 @@ fn app_with(body: &str, files: &[(&str, &str)]) -> App {
 #[test]
 fn a_file_that_is_not_there_fails_the_load_with_minus_six() {
     let app = app_with("win.loadFile('nowhere.html');", &[]);
-    let window = app.window("t").expect("a window");
+    let window = app.first_window().expect("a window");
     assert!(app.run_until(
         |app| heard(app, window.contents).contains(&"did-fail-load -6".to_owned()),
         TIMEOUT
@@ -125,7 +125,7 @@ fn a_page_that_sets_location_gets_a_document_and_an_isolate_of_its_own() {
         "win.loadFile('page1.html');",
         &[("page1.html", one), ("page2.html", two)],
     );
-    let window = app.window("t").expect("a window");
+    let window = app.first_window().expect("a window");
     let second = |app: &App| {
         let events = heard(app, window.contents);
         events.iter().filter(|e| *e == "did-finish-load").count() == 2
@@ -162,7 +162,7 @@ fn a_reload_is_a_navigation_to_the_same_page_with_an_isolate_of_its_own() {
     let one =
         "<title>one</title><script>setTimeout(function () { location.reload(); }, 300);</script>";
     let app = app_with("win.loadFile('page1.html');", &[("page1.html", one)]);
-    let window = app.window("t").expect("a window");
+    let window = app.first_window().expect("a window");
     let twice = |app: &App| {
         let events = heard(app, window.contents);
         events.iter().filter(|e| *e == "did-finish-load").count() >= 2
@@ -192,7 +192,7 @@ fn a_page_without_node_integration_resolves_modules_the_way_a_browser_does() {
         }
         window.__done = true;</script>";
     let app = app_with("win.loadFile('m.html');", &[("m.html", page)]);
-    let window = app.window("t").expect("a window");
+    let window = app.first_window().expect("a window");
     let done = |app: &App| app.eval_renderer(window.contents, "window.__done === true") == "true";
     assert!(app.run_until(done, TIMEOUT), "console: {:?}", app.console());
     assert_eq!(
@@ -217,7 +217,7 @@ fn a_pages_require_resolves_against_the_folder_of_the_page() {
             ("sub/helper.js", "exports.value = 'from-sub';"),
         ],
     );
-    let window = app.window("t").expect("a window");
+    let window = app.first_window().expect("a window");
     let done = |app: &App| app.eval_renderer(window.contents, "window.__done === true") == "true";
     assert!(app.run_until(done, TIMEOUT), "console: {:?}", app.console());
     assert_eq!(
@@ -232,7 +232,7 @@ fn load_files_query_is_written_as_querystring_writes_it() {
         "win.loadFile('q.html', { query: { a: [1, 2], b: 'x y' } });",
         &[("q.html", "<title>t</title><p>q</p>")],
     );
-    let window = app.window("t").expect("a window");
+    let window = app.first_window().expect("a window");
     let done = |app: &App| app.eval_renderer(window.contents, "location.search") != "\"\"";
     assert!(app.run_until(done, TIMEOUT), "console: {:?}", app.console());
     assert_eq!(

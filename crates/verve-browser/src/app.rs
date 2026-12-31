@@ -8,8 +8,14 @@ mod context_menu;
 mod control;
 mod desk;
 mod devtools;
+mod dialogs;
+mod downloads;
+mod find;
+mod idle;
 mod journal;
 pub mod little;
+#[cfg(target_os = "macos")]
+mod menu;
 mod panes;
 mod pins;
 mod render;
@@ -29,25 +35,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent, Window};
+use gpui::{Context, Entity, FocusHandle, KeyDownEvent, Window};
 use verve_layout::TextMeasurer;
 use verve_page::{HoverNotice, PageInput};
 use verve_webview::{DomView, GpuiMeasurer, white};
 
 use crate::address_bar::{AddressKeyOutcome, UrlEditor};
 use crate::cookies::BrowserCookies;
-use crate::discard::{self, Background, MAX_LIVE_HIDDEN_TABS, Policy, SURFACE_RELEASE_DELAY};
+use crate::discard::{self, Policy, SURFACE_RELEASE_DELAY};
 use crate::locations::Locations;
-use crate::page_guest::{TabAction, TabInit, TabSession};
+use crate::page_guest::{Opening, TabAction, TabInit, TabSession};
 use crate::shell::components::{Dock, Edit, Editor};
+use crate::shell::default_browser::DefaultBrowser;
 use crate::shell::keys::KeyInput;
 use crate::shell::layout::{self, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, WindowLayout};
 #[cfg(test)]
 use crate::shell::layout::{DEFAULT_SIDEBAR_WIDTH, FRAME_PAD};
+use crate::shell::line::{LineEditor, LineUpdate};
 use crate::shell::navigation::{Navigation, NavigationOutcome, window_title};
 use crate::shell::tabs::{self, TabInfo, TabMeta, Tabs};
 use crate::timeline::TimelineWorker;
+use crate::ui::address_bar::Address;
 use crate::ui::keys::handle_key;
+use crate::ui::line_input::LineHost;
 use crate::ui::palette::{Palette, PaletteEvent};
 use crate::url_bar::START_URL;
 use crate::workspace::{Pin, SavedTab, Tier, Workspace, WorkspaceFile, now_ms};
@@ -55,14 +65,6 @@ use crate::workspace::{Pin, SavedTab, Tier, Workspace, WorkspaceFile, now_ms};
 /// Deferred allocator purge delay after retiring a tab isolate so abandoned mimalloc segments from
 /// the exiting thread are reclaimed back to the OS once teardown completes.
 const DEFERRED_PURGE_DELAY: Duration = Duration::from_millis(350);
-
-/// Foreground idle delay before returning undrawn/retired sprite-atlas textures and UI allocator
-/// pages back to the OS.
-const UI_IDLE_TRIM_DELAY: Duration = Duration::from_secs(2);
-
-/// Periodic UI-thread allocator purge cadence during continuous foreground activity (such as live
-/// video playback where frames keep arriving faster than [`UI_IDLE_TRIM_DELAY`]).
-const UI_ACTIVE_PURGE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Maximum time to hold back intermediate viewport resizes while the OS window settles into or
 /// out of fullscreen (avoids reflowing once for hidden chrome and a second time for monitor size).
@@ -116,8 +118,11 @@ pub struct BrowserWindow {
     journal: journal::Journal,
     little: Option<little::Little>,
     boost_panel: boosts::BoostPanel,
+    dialogs: dialogs::Dialogs,
+    find: find::Find,
     palette: Entity<Palette>,
     commands: commands::CommandBar,
+    downloads: downloads::DownloadState,
     page_menu: Option<context_menu::PageMenu>,
     component_editor: Editor,
     component_focus: FocusHandle,
@@ -177,6 +182,20 @@ pub struct BrowserWindow {
     /// Embedded bottom-docked `Ctrl+Shift+I` / `F12` DevTools console panel.
     #[cfg(feature = "devtools")]
     devtools: crate::devtools::DevToolsPanel,
+}
+
+impl LineHost<Address> for BrowserWindow {
+    fn line(&self, _: Address) -> &LineEditor {
+        self.url_editor.line()
+    }
+
+    fn edit_line(&mut self, _: Address) -> &mut LineEditor {
+        self.url_editor.edit()
+    }
+
+    fn line_updated(&mut self, _: Address, _: LineUpdate, _: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
+    }
 }
 
 impl BrowserWindow {
@@ -310,10 +329,14 @@ impl BrowserWindow {
             this.sync_active_viewport(window, cx);
         })
         .detach();
-        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe_window_appearance(window, |this, window, cx| {
+            this.follow_appearance(window, cx);
+        })
+        .detach();
         cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
+            if window.is_window_active() {
+                DefaultBrowser::refresh();
+            } else {
                 this.menu_key = None;
                 this.dismiss_component_menu(window, cx);
                 this.dismiss_sidebar_menu(cx);
@@ -347,10 +370,9 @@ impl BrowserWindow {
             .workspace
             .sidebar_width
             .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
-        let dark = matches!(
-            window.appearance(),
-            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-        );
+        let appearance = opened.workspace.appearance;
+        render::apply_appearance(appearance, cx);
+        let dark = appearance.is_dark(render::prefers_dark(window));
         let scale = window.scale_factor();
         let address_focus = cx.focus_handle();
         #[cfg(feature = "devtools")]
@@ -378,6 +400,7 @@ impl BrowserWindow {
             little,
             palette,
             commands: Default::default(),
+            downloads: downloads::DownloadState::new(wake_tx.clone()),
             page_menu: None,
             component_editor: Editor::default(),
             component_focus: cx.focus_handle(),
@@ -388,6 +411,8 @@ impl BrowserWindow {
             menu_key: None,
             journal: Default::default(),
             boost_panel: boosts::BoostPanel::new(cx.focus_handle()),
+            dialogs: dialogs::Dialogs::new(cx),
+            find: find::Find::new(cx),
             resizing_pane: None,
             pane_drop: None,
             swipe: Default::default(),
@@ -438,6 +463,7 @@ impl BrowserWindow {
         let mut pending = Vec::new();
         #[cfg(feature = "renderer-process")]
         let mut exited = Vec::new();
+        let mut closing = Vec::new();
         let mut save = false;
         for idx in 0..self.tabs.len() {
             let visible = self.tab_visible(idx);
@@ -470,10 +496,16 @@ impl BrowserWindow {
             }
             for action in actions {
                 match action {
-                    TabAction::OpenTab { .. } | TabAction::Peek { .. } | TabAction::CommandBar => {
+                    TabAction::OpenTab { .. }
+                    | TabAction::Peek { .. }
+                    | TabAction::CommandBar
+                    | TabAction::Zoom(_) => {
                         if visible {
                             pending.push((self.tabs[idx].id, action));
                         }
+                    }
+                    TabAction::Download { request, abandoned } => {
+                        closing.extend(self.page_download(idx, *request, abandoned));
                     }
                     other => {
                         save |= matches!(other, TabAction::Visit { .. } | TabAction::MetaChanged);
@@ -494,7 +526,16 @@ impl BrowserWindow {
             self.open_from_page(source, action, window, cx);
             changed = true;
         }
+        for id in closing {
+            if let Some(index) = self.tab_index(id) {
+                self.close_tab(index, window, cx);
+                changed = true;
+            }
+        }
+        changed |= self.pump_downloads(window, cx);
         changed |= self.pump_boosts(window, cx);
+        changed |= self.pump_dialog(window, cx);
+        changed |= self.pump_find(window, cx);
         changed |= self.pump_journal(cx);
         changed |= self.check_archive(window, cx);
         changed |= self.drain_control_requests(window, cx);
@@ -578,6 +619,7 @@ impl BrowserWindow {
             TabAction::RendererExited => unreachable!("renderer exits are handled after polling"),
             TabAction::ContextMenu(params) => is_active && self.open_page_menu(params, window, cx),
             TabAction::MetaChanged => true,
+            TabAction::Download { .. } => unreachable!("downloads start while polling"),
             TabAction::DocumentChanged(generation) => {
                 if is_active {
                     self.page_menu = None;
@@ -603,11 +645,35 @@ impl BrowserWindow {
                 self.record_visit(idx, kind, &url, &title, cx);
                 false
             }
-            TabAction::OpenTab { .. } | TabAction::Peek { .. } | TabAction::CommandBar => {
+            TabAction::OpenTab { .. }
+            | TabAction::Peek { .. }
+            | TabAction::CommandBar
+            | TabAction::Zoom(_) => {
                 unreachable!("page openings are handled after polling all tabs")
             }
-            TabAction::WriteClipboard(text) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            TabAction::WriteClipboard(data) => {
+                verve_webview::clipboard::write(&data, cx);
+                false
+            }
+            TabAction::ReadClipboard(asked) => {
+                // 按键之后切走的标签不再接收粘贴。
+                if is_active {
+                    let data = verve_webview::clipboard::read(cx);
+                    let session = self.tabs[idx].session.borrow();
+                    session.answer_clipboard(asked, data);
+                }
+                false
+            }
+            TabAction::ChooseFiles(choice) => {
+                self.choose_files(idx, choice, is_active, cx);
+                false
+            }
+            TabAction::Dialog(call) => {
+                self.open_dialog(idx, call, is_active, window, cx);
+                is_active
+            }
+            TabAction::Notice(message) => {
+                self.toast(message, cx);
                 false
             }
             TabAction::FullscreenChanged(on) => {
@@ -663,121 +729,6 @@ impl BrowserWindow {
             tab.session.borrow().exit_fullscreen();
         }
         self.sync_fullscreen(false, window, cx);
-    }
-
-    fn collect_discard_candidates(&self, now: Instant) -> Vec<(Background, bool)> {
-        let sessions: Vec<_> = self.tabs.iter().map(|tab| tab.session.borrow()).collect();
-        let tabs = self
-            .tabs
-            .iter()
-            .zip(&sessions)
-            .map(|(tab, session)| discard::Candidate::new(session, tab.hidden_since));
-        discard::candidates(now, self.active, tabs)
-    }
-
-    /// Discards the background tabs the [`Policy`] picks, and sets a wake-up for when the next
-    /// one is due. Answers whether it discarded any.
-    fn discard_background_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let now = Instant::now();
-        let background = self.collect_discard_candidates(now);
-        let to_discard = self
-            .discard
-            .pick_duplicates_capped(&background, MAX_LIVE_HIDDEN_TABS);
-        let mut discarded = false;
-        for index in to_discard {
-            let tab = &mut self.tabs[index];
-            if discard::freeze_or_discard(&mut tab.session.borrow_mut()) {
-                tab.surface_released = true;
-                tab.view.update(cx, |v, _| v.release_surface(window));
-                discarded = true;
-            }
-        }
-        if discarded {
-            verve_page::allocator::purge();
-            self.schedule_deferred_purge(cx);
-        }
-        let rest: Vec<_> = background
-            .into_iter()
-            .filter(|(tab, _)| !self.tabs[tab.index].session.borrow().is_discarded())
-            .collect();
-        if let Some(due) = self
-            .discard
-            .next_duplicates_due(&rest, MAX_LIVE_HIDDEN_TABS)
-        {
-            self.wake_discard_after(due, cx);
-        }
-        discarded
-    }
-
-    /// Records foreground UI activity and schedules a debounced idle cache trim.
-    fn note_ui_activity(&mut self, cx: &mut Context<Self>) {
-        let now = Instant::now();
-        self.last_ui_activity = now;
-        self.ui_idle_trimmed = false;
-        let delay = UI_IDLE_TRIM_DELAY + Duration::from_millis(50);
-        let target = now + delay;
-        if self
-            .idle_trim_wake_at
-            .is_some_and(|armed| armed > now && armed <= target)
-        {
-            return;
-        }
-        self.idle_trim_wake_at = Some(target);
-        let wake = self.wake_tx.clone();
-        let timer = cx.background_executor().timer(delay);
-        cx.background_executor()
-            .spawn(async move {
-                timer.await;
-                let _ = wake.try_send(());
-            })
-            .detach();
-    }
-
-    /// Reclaims undrawn/retired sprite textures and UI-thread allocator pages once foreground
-    /// activity has been quiet for [`UI_IDLE_TRIM_DELAY`], and still purges UI-thread allocator
-    /// pages periodically during continuous media/animation playback.
-    fn trim_ui_if_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ui_idle_trimmed {
-            return;
-        }
-        if self.last_ui_activity.elapsed() < UI_IDLE_TRIM_DELAY {
-            if self.last_ui_purge.elapsed() >= UI_ACTIVE_PURGE_INTERVAL {
-                verve_page::allocator::purge();
-                self.dump_ui_memory_if_enabled(cx);
-                self.last_ui_purge = Instant::now();
-            }
-            return;
-        }
-        if let Some(tab) = self.tabs.get(self.active) {
-            tab.view.update(cx, |v, _| v.trim_idle_caches(window));
-        }
-        verve_page::allocator::purge();
-        self.dump_ui_memory_if_enabled(cx);
-        self.last_ui_purge = Instant::now();
-        self.ui_idle_trimmed = true;
-    }
-
-    /// Wakes the window `due` from now to look at the background tabs again, unless an earlier
-    /// wake-up is already set.
-    fn wake_discard_after(&mut self, due: Duration, cx: &mut Context<Self>) {
-        let delay = due + Duration::from_millis(50);
-        let now = Instant::now();
-        let at = now + delay;
-        if self
-            .discard_wake_at
-            .is_some_and(|armed| armed > now && armed <= at)
-        {
-            return;
-        }
-        self.discard_wake_at = Some(at);
-        let wake = self.wake_tx.clone();
-        let timer = cx.background_executor().timer(delay);
-        cx.background_executor()
-            .spawn(async move {
-                timer.await;
-                let _ = wake.try_send(());
-            })
-            .detach();
     }
 
     /// Shows the tab at `index`: its viewport, visibility and address. A discarded tab loads its
@@ -872,14 +823,14 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_tab_with_activation(url, activate, false, window, cx);
+        self.open_tab_from(url, activate, Opening::default(), window, cx);
     }
 
-    fn open_tab_with_activation(
+    fn open_tab_from(
         &mut self,
         url: String,
         activate: bool,
-        user_activated: bool,
+        opening: Opening,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -908,7 +859,7 @@ impl BrowserWindow {
         });
         let lazy = self.discard.initial_load(activate, existing) == discard::InitialLoad::Deferred;
         let tab = self.fresh_tab(url, Tier::Today);
-        let index = self.push_tab(tab, activate, user_activated, lazy, window, cx);
+        let index = self.push_tab(tab, activate, opening, lazy, window, cx);
         if activate {
             self.activate(index, window, cx);
         } else {
@@ -921,7 +872,7 @@ impl BrowserWindow {
         &mut self,
         tab: SavedTab,
         active: bool,
-        user_activated: bool,
+        opening: Opening,
         lazy: bool,
         window: &Window,
         cx: &mut Context<Self>,
@@ -942,7 +893,7 @@ impl BrowserWindow {
                 let _ = wake_tx.try_send(());
             }),
         };
-        let session = init.open(&self.workspace, tab.tier, tab.title, lazy, user_activated);
+        let session = init.open(&self.workspace, tab.tier, tab.title, lazy, opening);
         let settings = session
             .internal_page()
             .map(|section| Box::new(settings::Page::new(section, cx.focus_handle())));
@@ -986,6 +937,7 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) -> Entity<DomView> {
         let measurer = Arc::clone(&self.measurer);
+        let dark = self.dark;
         let wake = self.wake_tx.clone();
         let session_in = Rc::clone(&session);
         let session_keys = Rc::clone(&session);
@@ -993,6 +945,8 @@ impl BrowserWindow {
         let jobs_keys = Rc::clone(&jobs);
         cx.new(move |cx| {
             let mut view = DomView::new(Some(white()));
+            view.bare_until_shown();
+            view.set_prefers_dark(dark);
             view.attach(cx);
             view.set_echo(measurer, jobs);
             view.on_input(Rc::new(move |input| {
@@ -1260,7 +1214,7 @@ impl BrowserWindow {
             self.sync_fullscreen(false, window, cx);
         }
         let closing = self.tabs.remove(index);
-        self.switcher.closed(closing.id);
+        self.switcher.state.closed(closing.id);
         self.workspace.forget_tab(closing.id);
         self.active = if self.active == index {
             self.tabs.len()

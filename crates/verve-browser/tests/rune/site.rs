@@ -24,6 +24,16 @@ const CLICK: &str = r##"<!doctype html><title>Waiting</title>
       });
     </script>"##;
 
+/// 标题报告网页看到的像素比。小方块只有在点击坐标按缩放换算后才点得中。
+const ZOOM: &str = r##"<!doctype html><title>Zoom</title><style>body{margin:0}
+    div{position:absolute;left:100px;top:90px;width:40px;height:40px;background:#287848}</style><div></div>
+    <script>
+      const ratio = () => Math.round(devicePixelRatio * 100) / 100;
+      document.title = "Loaded " + ratio();
+      addEventListener("resize", () => document.title = "Resized " + ratio());
+      addEventListener("click", e => document.title = e.target.tagName === "DIV" ? "Hit" : "Missed");
+    </script>"##;
+
 fn respond(mut stream: TcpStream) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -32,6 +42,8 @@ fn respond(mut stream: TcpStream) -> std::io::Result<()> {
     BufReader::new(&stream).read_line(&mut request)?;
     let body = if request.starts_with("GET /click ") {
         CLICK
+    } else if request.starts_with("GET /zoom ") {
+        ZOOM
     } else if request.starts_with("GET /preview ") {
         PREVIEW
     } else {
@@ -106,6 +118,50 @@ fn page_ready_waits_for_pixels_of_the_latest_click() {
 }
 
 #[test]
+fn the_context_menu_opens_the_style_editor_for_the_element_under_it() {
+    let window = run("rune-menu-style.json");
+    assert!(window.element("page-title:Source").is_some());
+    assert!(window.element("page-context-menu").is_none());
+    assert!(window.element("boosts-target-0").is_some());
+    assert_background(&window, (420, 110), [0x30, 0x25, 0x3e]);
+}
+
+#[test]
+fn a_picked_element_is_the_one_under_the_pointer_on_a_zoomed_page() {
+    let window = run("rune-zoom-pick.json");
+    assert!(window.element("page-title:Source").is_some());
+    assert!(window.element("boosts-target-0").is_some());
+    assert_background(&window, (253 + 270, 37 + 100), [0x30, 0x25, 0x3e]);
+}
+
+#[test]
+fn page_zoom_moves_clicks_with_the_page_and_is_kept_for_the_site() {
+    let root = tempfile::tempdir().expect("isolated zoom test");
+    let open = |url: &str, script| {
+        let page = format!("{url}zoom");
+        capture_session(
+            Some(page.as_str()),
+            Some(script),
+            (1200, 800),
+            Some(root.path()),
+        )
+    };
+    with_site(|url| {
+        let window = open(url, "rune-zoom.json");
+        assert!(window.element("page-title:Hit").is_some());
+        let badge = window.element("page-zoom").expect("zoom level");
+        assert_eq!(badge["label"], "Reset page zoom");
+        // 方块在页面 100–140、90–130 处，放大 1.5 倍后覆盖这一点，原始大小时不会。
+        assert_background(&window, (253 + 200, 37 + 185), [0x28, 0x78, 0x48]);
+
+        // 重新启动后，首段脚本就看到保存的比例，点地址栏的比例恢复原始大小。
+        let window = open(url, "rune-zoom-reset.json");
+        assert!(window.element("page-title:Resized 1").is_some());
+        assert!(window.element("page-zoom").is_none());
+    });
+}
+
+#[test]
 fn an_expired_background_tab_can_be_restored_as_a_new_session() {
     use verve_browser::url_bar::START_URL;
     use verve_browser::workspace::{SavedTab, Tier, WorkspaceFile};
@@ -176,6 +232,20 @@ fn preview_link_and_shift_click_share_peek_and_can_open_a_split() {
 fn applying_a_css_boost_changes_webpage_pixels() {
     let window = run("rune-boost.json");
     assert_background(&window, (450, 320), [56, 68, 170]);
+}
+
+#[test]
+fn styling_a_picked_element_previews_on_the_page_without_following_its_link() {
+    let window = run("rune-element-style.json");
+    assert!(window.element("page-title:Source").is_some());
+    assert!(window.element("boosts-target-0").is_some());
+    assert_background(&window, (420, 110), [0x30, 0x25, 0x3e]);
+    // 一行放不下所有属性，换行后每一项都要完整地留在面板里。
+    let [left, _, width, _] = window.rect("boosts-panel");
+    for part in 0..10 {
+        let [x, _, w, _] = window.rect(&format!("boosts-part-{part}"));
+        assert!(w > 0. && x >= left && x + w <= left + width, "part {part}");
+    }
 }
 
 #[test]

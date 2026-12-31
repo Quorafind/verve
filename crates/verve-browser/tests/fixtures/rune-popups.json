@@ -5,7 +5,7 @@
   { "t": 0.45, "type": "key", "name": "ArrowDown" },
   { "t": 0.55, "type": "key", "name": "Enter" },
   { "t": 0.65, "type": "move", "key": "page-title:Three", "wait_s": 5 },
-  { "t": 0.75, "type": "secondary-click", "key": "page-ready" },
+  { "t": 0.75, "type": "secondary-click", "x": 700, "y": 500 },
   { "t": 0.95, "type": "move", "key": "page-context-menu", "wait_s": 5 },
   { "t": 1.10, "type": "key", "name": "Escape" }
 ]

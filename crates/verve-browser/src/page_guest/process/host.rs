@@ -27,10 +27,12 @@ type CaptureSender = mpsc::SyncSender<Vec<u8>>;
 struct Incoming {
     frame: Option<PageView>,
     observed: Option<Observation>,
+    dialog: Option<(u64, verve_dom::DialogRequest)>,
     visible: bool,
     visible_since: u64,
     events: Vec<TabEvent>,
     event_bytes: usize,
+    file_bytes: usize,
 }
 
 struct Pipes {
@@ -48,6 +50,12 @@ struct Connection {
     wake: verve::Waker,
     #[cfg(feature = "devtools")]
     console: Mutex<std::sync::Weak<crate::diag::LocalConsole>>,
+}
+
+pub(in crate::page_guest) struct Polled {
+    pub frame: Option<PageView>,
+    pub events: Vec<TabEvent>,
+    pub dialog: Option<(u64, verve_dom::DialogRequest)>,
 }
 
 pub(in crate::page_guest) struct RendererProcess {
@@ -128,7 +136,7 @@ impl RendererProcess {
         }
     }
 
-    pub(in crate::page_guest) fn poll(&mut self) -> Option<(Option<PageView>, Vec<TabEvent>)> {
+    pub(in crate::page_guest) fn poll(&mut self) -> Option<Polled> {
         if self.link.stopped.load(Ordering::Acquire) {
             return None;
         }
@@ -139,16 +147,30 @@ impl RendererProcess {
             .unwrap_or_else(PoisonError::into_inner);
         let received = state.frame.take();
         self.observation = state.observed.take();
+        let dialog = state.dialog.take();
         let consumed = received.is_some() || self.observation.is_some();
         // 切回前可能还在管道中的旧帧也要还额度，但不能再挂到这次显示上。
         let frame = received.filter(|view| state.visible && view.applied >= state.visible_since);
         let events = std::mem::take(&mut state.events);
         state.event_bytes = 0;
+        state.file_bytes = 0;
         drop(state);
         if consumed {
             self.link.send(ToPage::FrameConsumed);
         }
-        (!self.link.stopped.load(Ordering::Acquire)).then_some((frame, events))
+        (!self.link.stopped.load(Ordering::Acquire)).then_some(Polled {
+            frame,
+            events,
+            dialog,
+        })
+    }
+
+    pub(in crate::page_guest) fn answer_dialog(
+        &self,
+        ticket: u64,
+        answer: verve_dom::DialogAnswer,
+    ) {
+        self.link.send(ToPage::Dialog(ticket, answer));
     }
 
     pub(in crate::page_guest) fn pid(&self) -> Option<u32> {
@@ -316,6 +338,7 @@ impl Connection {
             return Ok(());
         };
         let url = load.url.clone();
+        let zoom = load.zoom;
         let partition = config.cookies.partition();
         partition.set(&url);
         let tx = Arc::clone(self);
@@ -334,9 +357,11 @@ impl Connection {
             generation,
             viewport: config.viewport,
             scale: config.scale,
+            zoom,
             dark: config.dark,
             visible: config.visible,
             remote_fonts: config.remote_fonts,
+            languages: verve::default_languages(),
             network: net.available(),
             // 与同一窗口中的本地标签使用相同的代理探测与有效期。直连时
             // 不让每个子进程再次初始化 WinHTTP，不通过管道发送代理凭据。

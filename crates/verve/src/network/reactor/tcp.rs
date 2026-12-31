@@ -117,6 +117,10 @@ impl Connection {
     }
 }
 
+/// How many connections of one server are taken before its script has seen them. The system's own
+/// queue is short, 128 on macOS, and a client that finds it full is reset.
+const ACCEPT_AHEAD: usize = 128;
+
 pub(super) struct Listener {
     pub(super) socket: TcpListener,
     pub(super) registered: bool,
@@ -382,21 +386,33 @@ impl ReactorLoop {
         let Some(l) = self.listeners.get_mut(&id) else {
             return;
         };
-        match l.socket.accept() {
-            Ok((socket, peer)) => {
-                if let Ok(local) = socket.local_addr() {
+        let unseen = |(listener, _): &&(Id, TcpStream)| *listener == id;
+        let mut ahead = self.accepted.values().filter(unseen).count();
+        while ahead < ACCEPT_AHEAD {
+            match l.socket.accept() {
+                Ok((socket, peer)) => {
+                    let Ok(local) = socket.local_addr() else {
+                        continue;
+                    };
                     self.accept_id += 1;
                     self.accepted.insert(self.accept_id, (id, socket));
                     let _ = self
                         .out
                         .send((id, Event::Accepted(self.accept_id, local, peer)));
-                    let _ = self.poll.registry().deregister(&mut l.socket);
-                    l.registered = false;
+                    ahead += 1;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                // The client gave up while it was in the queue.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    send_error(&self.out, id, e);
+                    return;
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) => send_error(&self.out, id, e),
         }
+        let _ = self.poll.registry().deregister(&mut l.socket);
+        l.registered = false;
     }
 
     pub(super) fn handle_socket_ready(&mut self, id: Id, ready: &mio::event::Event) {

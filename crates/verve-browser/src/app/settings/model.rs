@@ -1,6 +1,7 @@
 //! 从当前标签收集只读数据，页面布局和焦点仍由 GPUI 管理。
 
 use super::{BrowserWindow, Section};
+use crate::shell::default_browser::DefaultBrowser;
 use crate::shell::preferences::Preferences;
 
 pub(super) use crate::shell::preferences::{Control, ControlKind, Row};
@@ -16,6 +17,8 @@ impl BrowserWindow {
             counts: self.cookies.protection().counts(),
             site: page.site.as_deref(),
             exceptions_page: page.exceptions_page,
+            confirm: page.confirm,
+            default_browser: DefaultBrowser::known(),
         }
     }
 

@@ -341,3 +341,26 @@ fn an_aborted_request_finishes_then_aborts_then_closes() {
     // Probe2 `request-abort`.
     assert_eq!(out["events"], json!(["finish", "abort", "close"]));
 }
+
+#[test]
+fn a_page_that_cannot_be_reached_fails_with_chromiums_error() {
+    // Electron 39.8.10: `did-fail-load` says (-102, 'ERR_CONNECTION_REFUSED', url, true), and the
+    // promise is rejected with that name as its code.
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port")
+        .port();
+    let out = main_says(
+        &format!(
+            "const url = 'http://127.0.0.1:{port}/';
+             const win = new (require('electron').BrowserWindow)({{ show: false }});
+             win.webContents.on('did-fail-load', (_, ...said) => note('event', said.slice(0, 4)));
+             await win.loadURL(url).catch((e) => note('error', [e.code, e.errno, e.url === url]));"
+        ),
+        &[],
+    );
+    assert_eq!(out["event"][0], json!(-102));
+    assert_eq!(out["event"][1], json!("ERR_CONNECTION_REFUSED"));
+    assert_eq!(out["event"][3], json!(true));
+    assert_eq!(out["error"], json!(["ERR_CONNECTION_REFUSED", -102, true]));
+}

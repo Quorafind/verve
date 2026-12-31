@@ -202,6 +202,25 @@ pub type FieldPositionProvider = Box<dyn Fn(NodeId, f32, f32) -> Option<(usize, 
 
 pub(crate) type FieldHook = Rc<dyn Fn(NodeId, f32, f32) -> Option<(usize, usize)>>;
 
+/// 光标在视觉行之间移动，自动换行也算一行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineStep {
+    Start,
+    End,
+    Up,
+    Down,
+}
+
+/// 一次行移动的结果：目标位置，以及使用的横坐标。连续上下移动时把横坐标传回来，
+/// 经过短行也不会丢失原来的列。朝该方向没有更多行时位置为 `None`。
+pub type LineTarget = (Option<Boundary>, f32);
+
+/// 在输入框或可编辑区域内，从某个位置移动一步。输入框的位置是它自己和值中的字节。
+pub type LineProvider = Box<dyn Fn(NodeId, Boundary, LineStep, Option<f32>) -> Option<LineTarget>>;
+
+pub(crate) type LineHook =
+    Rc<dyn Fn(NodeId, Boundary, LineStep, Option<f32>) -> Option<LineTarget>>;
+
 /// Where the rows of a list box are, in viewport coordinates and as the layout laid them: the
 /// top of its first row while it is not scrolled, the distance between two rows, and the height
 /// of the room the rows show in (the content box, which a border and a padding make smaller than
@@ -305,6 +324,20 @@ impl Document {
     pub fn set_field_position_provider(&self, provider: Option<FieldPositionProvider>) {
         self.state.borrow_mut().field_hook =
             provider.map(|provider| Rc::from(provider) as FieldHook);
+    }
+
+    /// 由 `provider` 回答光标在视觉行之间的移动。未设置时以换行符或段落为界。
+    pub fn set_line_provider(&self, provider: Option<LineProvider>) {
+        self.state.borrow_mut().line_hook = provider.map(|provider| Rc::from(provider) as LineHook);
+    }
+
+    pub(crate) fn line_step(
+        &self,
+        within: NodeId,
+        from: Boundary,
+        step: LineStep,
+    ) -> Option<Option<Boundary>> {
+        line_step(&self.state, within, from, step)
     }
 
     /// Makes `provider` the one [`Document::list_rows`] asks. `None` takes it away.
@@ -529,4 +562,26 @@ pub(crate) fn fresh_unscrolled(context: &Context) -> Shared {
     let state = shared(context);
     refresh(&state);
     state
+}
+
+/// 光标移动一行，见 [`LineProvider`]。外层为 `None` 表示没有排版可问，内层为 `None` 表示
+/// 朝该方向没有更多行。上下移动时沿用上次停下时的列，光标已经移到别处则重新计算。
+pub(crate) fn line_step(
+    state: &Shared,
+    within: NodeId,
+    from: Boundary,
+    step: LineStep,
+) -> Option<Option<Boundary>> {
+    refresh(state);
+    let hook = state.borrow().line_hook.clone()?;
+    let across = matches!(step, LineStep::Up | LineStep::Down);
+    let column = state.borrow_mut().editing.column.take();
+    let x = column
+        .filter(|(at, _)| across && *at == from)
+        .map(|(_, x)| x);
+    let (to, x) = hook(within, from, step, x)?;
+    if across && let Some(to) = to {
+        state.borrow_mut().editing.column = Some((to, x));
+    }
+    Some(to)
 }

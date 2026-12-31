@@ -228,6 +228,16 @@ impl Document {
         bind::range::selection_bounds(runtime.context())
     }
 
+    /// 选中两个位置之间的内容，页面会收到与拖选相同的 `selectionchange`。
+    pub fn select_between(
+        &self,
+        runtime: &mut verve::Runtime,
+        anchor: crate::Boundary,
+        focus: crate::Boundary,
+    ) {
+        bind::node::with_dom(runtime.context(), |dom| dom.select_between(anchor, focus));
+    }
+
     /// How many ranges the document holds: the selection's, and one for each `Range` object not
     /// yet collected.
     pub fn live_ranges(&self) -> usize {

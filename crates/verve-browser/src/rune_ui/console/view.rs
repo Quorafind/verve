@@ -1,10 +1,10 @@
 use rune::{Color, El, col, el, row};
 use verve_browser::{
-    address_bar::AddressContent,
     diag::DiagEntry,
     shell::console::{ConsoleFilter, LogStyle},
 };
 
+use super::super::line::{self, Line, Look};
 use super::super::view::label;
 use super::{Browser, Console};
 
@@ -171,7 +171,8 @@ fn logs(c: &Console, height: f32, width: f32) -> El {
 }
 
 fn prompt(c: &Console, focused: bool) -> El {
-    let mut input = row()
+    const HINT: &str = "JavaScript or :help";
+    let input = row()
         .key("devtools-input")
         .role("textbox")
         .label("Evaluate JavaScript")
@@ -181,42 +182,26 @@ fn prompt(c: &Console, focused: bool) -> El {
         .center_y()
         .clip_x()
         .fill(Color::srgb(BAR_COLOR))
-        .on_press(Browser::focus_console)
         .child(label("›  ", 15., 600., BLUE));
-    let cursor = el().size(1.5, 15.).fill(Color::srgb(BLUE)).ime_cursor();
-    match c.state.input.content(true, &c.preedit) {
-        AddressContent::Placeholder => {
-            if focused {
-                input = input.child(cursor);
-            }
-            input.child(label(" JavaScript or :help", 12., 400., MUTED))
-        }
-        AddressContent::Selected(text) if focused => input
-            .child(label(text, 12., 400., FG).fill(Color::srgb(0x335078)))
-            .child(cursor),
-        AddressContent::Selected(text) | AddressContent::Text(text) => {
-            input.child(label(text, 12., 400., FG))
-        }
-        AddressContent::Editing {
-            before,
-            preedit,
-            after,
-        } => {
-            if !before.is_empty() {
-                input = input.child(label(before, 12., 400., FG).truncate_head());
-            }
-            if !preedit.is_empty() {
-                input = input.child(label(preedit, 12., 400., BLUE).truncate_head());
-            }
-            if focused {
-                input = input.child(cursor);
-            }
-            if !after.is_empty() {
-                input = input.child(label(after, 12., 400., FG));
-            }
-            input
-        }
+    let line = c.state.input.line();
+    if focused {
+        let look = Look {
+            size: 12.,
+            height: 15.,
+            text: FG,
+            muted: MUTED,
+            accent: BLUE,
+            focused: true,
+        };
+        return input.child(line::field(line, Line::Console, &look, HINT));
     }
+    let (text, color) = match c.state.input.preview() {
+        Some(text) => (text, FG),
+        None => (HINT, MUTED),
+    };
+    input
+        .on_press(Browser::focus_console)
+        .child(label(text, 12., 400., color))
 }
 
 pub(super) fn panel(s: &Browser, height: f32) -> El {

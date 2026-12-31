@@ -13,8 +13,9 @@ use verve::isolate::{Health, Isolate};
 use verve_page::PageInput;
 use verve_webview::screenshot::GlyphRaster;
 
-use super::super::{PageConfig, WebPageGuest, job::Job, sandbox_runtime};
+use super::super::{PageConfig, TabEvent, WebPageGuest, job::Job, sandbox_runtime};
 use super::wire::{self, Start, ToHost, ToPage};
+use super::zoom::Zoom;
 use super::{
     Mode,
     frame::{Encoder, FramePacket},
@@ -77,6 +78,27 @@ fn emit(message: ToHost) -> io::Result<()> {
     })
 }
 
+/// 文件和表单内容按块发送，不占用事件的字节预算，也不会超过单条报文的上限。
+fn emit_events(events: Vec<TabEvent>) -> io::Result<()> {
+    const PIECE: usize = 4 * 1024 * 1024;
+    let mut batch = Vec::with_capacity(events.len());
+    for mut event in events {
+        if let Some(content) = event.content() {
+            if !batch.is_empty() {
+                emit(ToHost::Events(std::mem::take(&mut batch)))?;
+            }
+            for piece in std::mem::take(content).chunks(PIECE) {
+                emit(ToHost::File(piece.to_vec()))?;
+            }
+        }
+        batch.push(event);
+    }
+    if !batch.is_empty() {
+        emit(ToHost::Events(batch))?;
+    }
+    Ok(())
+}
+
 pub(super) fn send(message: ToHost) {
     if let Err(error) = emit(message) {
         eprintln!("renderer output: {error}");
@@ -115,12 +137,54 @@ impl Calls {
     }
 }
 
+/// 网页的 `alert`/`confirm`/`prompt`：文档线程阻塞等待宿主回答，输入线程接收回执唤醒。
+#[derive(Default)]
+struct Dialogs {
+    next: AtomicU64,
+    pending: Mutex<HashMap<u64, mpsc::SyncSender<verve_dom::DialogAnswer>>>,
+}
+
+impl Dialogs {
+    fn ask(&self, mut request: verve_dom::DialogRequest) -> verve_dom::DialogAnswer {
+        const MAX_TEXT: usize = 16 * 1024;
+        clip_bytes(&mut request.origin, 2048);
+        clip_bytes(&mut request.message, MAX_TEXT);
+        if let verve_dom::DialogKind::Prompt { default } = &mut request.kind {
+            clip_bytes(default, MAX_TEXT);
+        }
+        let ticket = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(ticket, tx);
+        send(ToHost::Dialog(ticket, request));
+        rx.recv().unwrap_or(verve_dom::DialogAnswer::Cancel)
+    }
+
+    fn answer(&self, ticket: u64, answer: verve_dom::DialogAnswer) -> io::Result<()> {
+        let tx = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&ticket)
+            .ok_or_else(|| invalid("unknown dialog response"))?;
+        tx.send(answer).map_err(|_| invalid("dialog receiver gone"))
+    }
+}
+
+fn clip_bytes(text: &mut String, max_bytes: usize) {
+    if text.len() > max_bytes {
+        text.truncate(text.floor_char_boundary(max_bytes));
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Presentation {
     visible: bool,
     generation_start: u64,
     dark: bool,
-    scale: f32,
+    zoom: Zoom,
 }
 
 /// 只有绘制线程取帧，只有输入线程归还额度。两者共用一个状态，
@@ -172,6 +236,7 @@ struct Control {
     page: Mutex<Isolate<WebPageGuest>>,
     wake: verve::Waker,
     calls: Arc<Calls>,
+    dialogs: Arc<Dialogs>,
     profile: Arc<profile::Client>,
     net: Arc<network::Client>,
     diagnostics: Arc<AtomicBool>,
@@ -189,6 +254,7 @@ impl Control {
                 ToPage::Start(_) => return Err(invalid("duplicate renderer start")),
                 ToPage::Profile(0, rules) => self.profile.receive(rules)?,
                 ToPage::Profile(ticket, value) => self.calls.answer(ticket, value)?,
+                ToPage::Dialog(ticket, answer) => self.dialogs.answer(ticket, answer)?,
                 ToPage::Network(response) => self.net.receive(response),
                 ToPage::Diagnostics => self.diagnostics.store(true, Ordering::Release),
                 ToPage::Capture(token) => {
@@ -231,15 +297,33 @@ impl Control {
                     if page.last_sent() != serial {
                         return Err(invalid("out-of-order renderer job"));
                     }
+                    if matches!(job, Job::Zoom(factor) if !Zoom::valid(factor)) {
+                        return Err(invalid("invalid page zoom"));
+                    }
                     let display = Arc::clone(&self.display);
                     let wake = Arc::clone(&self.wake);
                     page.send(move |guest, _| {
                         let started = timing.map(|_| std::time::Instant::now());
                         // 只在文档线程应用对应命令时更新绘制参数，不能抢跑到旧帧前面。
                         match &mut job {
-                            Job::Input(PageInput::Viewport { scale, .. }) => {
-                                display.lock().unwrap_or_else(PoisonError::into_inner).scale =
-                                    *scale;
+                            Job::Input(PageInput::Viewport {
+                                width,
+                                height,
+                                scale,
+                            }) => {
+                                let mut state =
+                                    display.lock().unwrap_or_else(PoisonError::into_inner);
+                                state.zoom.window = (*width, *height);
+                                state.zoom.density = *scale;
+                                job = Job::Input(state.zoom.input());
+                            }
+                            Job::Zoom(factor) => {
+                                let mut state =
+                                    display.lock().unwrap_or_else(PoisonError::into_inner);
+                                state.zoom.factor = *factor;
+                                // 按旧比例排好的画面不能用新比例换算，等页面重新布局。
+                                state.generation_start = serial + 1;
+                                job = Job::Input(state.zoom.input());
                             }
                             Job::Input(PageInput::ColorScheme { dark }) => {
                                 display.lock().unwrap_or_else(PoisonError::into_inner).dark = *dark;
@@ -264,6 +348,8 @@ impl Control {
                             }
                             _ => {}
                         }
+                        let zoom = display.lock().unwrap_or_else(PoisonError::into_inner).zoom;
+                        zoom.enter(&mut job);
                         let flush = matches!(job, Job::Flush);
                         let result = job.apply(guest);
                         if flush {
@@ -309,7 +395,7 @@ impl Control {
                     .ok_or_else(|| invalid("capture outside check mode"))?;
                 emit(ToHost::Screenshot(inspector.capture(token, glyphs)?))?;
             }
-            let (events, view, display) = {
+            let (mut events, view, display) = {
                 let page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Health::Dead(reason) = page.health() {
                     return Err(io::Error::other(reason));
@@ -324,9 +410,8 @@ impl Control {
             };
             // 同一轮提交与标题要一起交给宿主，不能在两者之间唤醒窗口。
             // 事件独立于帧额度，隐藏页的冻结回执也不能等待绘制。
-            if !events.is_empty() {
-                emit(ToHost::Events(events))?;
-            }
+            display.zoom.leave(&mut events);
+            emit_events(events)?;
             if !display.visible && !hidden {
                 encoder.reset();
                 encoder.trim_paint_caches(glyphs);
@@ -338,7 +423,7 @@ impl Control {
                     let timings = verve::timing::enabled() || verve_layout::trace::enabled();
                     emit(ToHost::Observed(inspector.observe(view, timings)?))?;
                 } else {
-                    encoder.set_scale(display.scale);
+                    encoder.set_zoom(display.zoom);
                     let frame = encoder.encode(view, glyphs, display.dark)?;
                     emit(ToHost::Frame(frame.into_packet()))?;
                 }
@@ -352,6 +437,7 @@ fn make_guest(
     config: PageConfig,
     profile: Arc<profile::Client>,
     network: Option<Arc<network::Client>>,
+    dialogs: Arc<Dialogs>,
     lookup_proxy: bool,
     #[cfg(feature = "devtools")] diagnostics: Arc<AtomicBool>,
 ) -> WebPageGuest {
@@ -405,6 +491,9 @@ fn make_guest(
         Box::new((*profile).clone()),
         cookies,
     );
+    guest
+        .document
+        .set_dialog_handler(move |request| dialogs.ask(request));
     guest.lifecycle.release_hidden_early = true;
     guest
 }
@@ -432,6 +521,9 @@ pub(super) fn run(
     }
     if start.trace {
         super::trace::forward();
+    }
+    if !verve::set_default_languages(&start.languages) {
+        return Err(invalid("page languages"));
     }
     let Start {
         mode,
@@ -499,6 +591,7 @@ impl Control {
             load,
             viewport,
             scale,
+            zoom,
             dark,
             visible,
             remote_fonts,
@@ -510,6 +603,7 @@ impl Control {
             ..
         } = start;
         let calls = Arc::<Calls>::default();
+        let dialogs = Arc::<Dialogs>::default();
         let caller = Arc::clone(&calls);
         let profile = profile::Client::new(
             Arc::new(move |request| caller.request(request)),
@@ -518,9 +612,17 @@ impl Control {
         profile.receive(rules)?;
         let net = network::Client::new(Arc::new(|request| send(ToHost::Network(request))));
         let diagnostics = Arc::new(AtomicBool::new(diagnostics));
+        if !Zoom::valid(zoom) {
+            return Err(invalid("invalid page zoom"));
+        }
+        let zoom = Zoom {
+            factor: zoom,
+            window: viewport,
+            density: scale,
+        };
         let config = PageConfig {
-            viewport,
-            scale,
+            viewport: zoom.viewport(),
+            scale: zoom.scale(),
             dark,
             visible,
             measurer,
@@ -534,6 +636,7 @@ impl Control {
             let _ = tx.try_send(());
         });
         let client = Arc::clone(&profile);
+        let dialog_client = Arc::clone(&dialogs);
         let transport = network.then(|| Arc::clone(&net));
         #[cfg(feature = "devtools")]
         let diag = Arc::clone(&diagnostics);
@@ -545,6 +648,7 @@ impl Control {
                     config,
                     client,
                     transport,
+                    dialog_client,
                     lookup_proxy,
                     #[cfg(feature = "devtools")]
                     diag,
@@ -562,6 +666,7 @@ impl Control {
             page: Mutex::new(page),
             wake,
             calls,
+            dialogs,
             profile,
             net,
             diagnostics,
@@ -569,7 +674,7 @@ impl Control {
                 visible,
                 generation_start: 1,
                 dark,
-                scale,
+                zoom,
             })),
             credit: FrameCredit::new(),
             capture: AtomicU64::new(0),

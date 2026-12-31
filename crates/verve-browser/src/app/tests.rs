@@ -8,10 +8,28 @@ use super::*;
 #[cfg(debug_assertions)]
 mod components;
 mod paint;
+mod pictures;
 #[cfg(feature = "renderer-process")]
 mod renderer_exit;
 mod split_motion;
 mod workspaces;
+
+/// 后退、前进和定位地址栏。macOS 的 Option 组合键用于按词移动和输入符号。
+pub(super) const BACK: &str = if cfg!(target_os = "macos") {
+    "cmd-["
+} else {
+    "alt-left"
+};
+pub(super) const FORWARD: &str = if cfg!(target_os = "macos") {
+    "cmd-]"
+} else {
+    "alt-right"
+};
+pub(super) const LOCATION: &str = if cfg!(target_os = "macos") {
+    "cmd-l"
+} else {
+    "alt-d"
+};
 
 pub(super) fn open_test_browser(
     urls: Vec<String>,
@@ -175,17 +193,17 @@ fn mouse_move_click_wheel_keys_and_tabs_do_not_panic(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
 
     // 4. Open a second tab, switch between tabs, and close the extra tab.
-    cx.simulate_keystrokes("ctrl-t");
+    cx.simulate_keystrokes("secondary-t");
     assert_eq!(window.read_with(cx, |view, _| view.tabs.len()), 1);
     cx.simulate_keystrokes("enter");
     let count = window.read_with(cx, |view, _| view.tabs.len());
     assert_eq!(count, 2);
-    cx.simulate_keystrokes("ctrl-1");
+    cx.simulate_keystrokes("secondary-1");
     assert_eq!(window.read_with(cx, |view, _| view.active), 0);
-    cx.simulate_keystrokes("ctrl-2");
+    cx.simulate_keystrokes("secondary-2");
     assert_eq!(window.read_with(cx, |view, _| view.active), 1);
     cx.simulate_keystrokes("ctrl-tab");
-    cx.simulate_keystrokes("ctrl-w");
+    cx.simulate_keystrokes("secondary-w");
     let count = window.read_with(cx, |view, _| view.tabs.len());
     assert_eq!(count, 1);
 }
@@ -195,7 +213,7 @@ fn a_discarded_background_tab_loads_again_when_selected(cx: &mut TestAppContext)
     let (window, cx) = open_test_browser(vec![START_URL.to_owned()], cx);
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("ctrl-t enter");
+    cx.simulate_keystrokes("secondary-t enter");
     let (session, generation) = window.update_in(cx, |view, window, cx| {
         view.discard = Policy {
             live: 0,
@@ -244,14 +262,14 @@ fn a_discarded_background_tab_loads_again_when_selected(cx: &mut TestAppContext)
 fn closing_a_tab_lets_its_page_and_view_go(cx: &mut TestAppContext) {
     let (window, cx) = open_test_browser(vec![START_URL.to_owned()], cx);
     cx.run_until_parked();
-    cx.simulate_keystrokes("ctrl-t enter");
+    cx.simulate_keystrokes("secondary-t enter");
     cx.run_until_parked();
     let (session, view) = window.read_with(cx, |browser, _| {
         let tab = &browser.tabs[1];
         (Rc::downgrade(&tab.session), tab.view.downgrade())
     });
 
-    cx.simulate_keystrokes("ctrl-w");
+    cx.simulate_keystrokes("secondary-w");
     cx.run_until_parked();
     assert_eq!(window.read_with(cx, |browser, _| browser.tabs.len()), 1);
     assert!(
@@ -562,7 +580,7 @@ fn sidebar_toggle_and_resize_update_expected_viewport(cx: &mut TestAppContext) {
     });
 
     // Ctrl+S collapses the sidebar and widens the framed canvas viewport by sidebar_width.
-    cx.simulate_keystrokes("ctrl-s");
+    cx.simulate_keystrokes("secondary-s");
     cx.run_until_parked();
     let collapsed_w = window.update_in(cx, |browser, window, _cx| {
         assert!(!browser.sidebar_open);
@@ -574,7 +592,7 @@ fn sidebar_toggle_and_resize_update_expected_viewport(cx: &mut TestAppContext) {
     );
 
     // Ctrl+S expands the sidebar back; width clamping updates the viewport accordingly.
-    cx.simulate_keystrokes("ctrl-s");
+    cx.simulate_keystrokes("secondary-s");
     cx.run_until_parked();
     window.update_in(cx, |browser, window, cx| {
         assert!(browser.sidebar_open);
@@ -592,4 +610,47 @@ fn sidebar_toggle_and_resize_update_expected_viewport(cx: &mut TestAppContext) {
             "resizing sidebar from min to max must shrink viewport by {expected_delta}: min_vp_w={min_vp_w} max_vp_w={max_vp_w}"
         );
     });
+}
+
+#[gpui::test]
+fn the_address_bar_selects_with_the_mouse_and_accepts_an_input_method(cx: &mut TestAppContext) {
+    use crate::ui::address_bar::Address;
+    use crate::ui::line_input;
+    use gpui::{InputHandler, Modifiers, MouseMoveEvent};
+
+    let (window, cx) = open_test_browser(vec![START_URL.to_owned()], cx);
+    cx.simulate_resize(gpui::size(px(1250.), px(820.)));
+    cx.simulate_keystrokes("secondary-l");
+    cx.simulate_input("wide.example");
+    cx.run_until_parked();
+    let bar = cx.debug_bounds("component-address").expect("address bar");
+    let left = point(bar.left() + px(4.), bar.center().y);
+    let right = point(bar.right() - px(40.), bar.center().y);
+    let line = |window: &gpui::Entity<BrowserWindow>, cx: &VisualTestContext| {
+        window.read_with(cx, |b, _| {
+            let draft = b.url_editor.line().draft();
+            (draft.caret(), draft.selected_text().to_owned())
+        })
+    };
+    cx.simulate_click(right, Modifiers::default());
+    assert_eq!(line(&window, cx), (12, String::new()));
+    // 从末尾拖到输入框左侧之外。
+    cx.simulate_mouse_down(right, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_event(MouseMoveEvent {
+        position: left,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    });
+    cx.simulate_mouse_up(left, MouseButton::Left, Modifiers::default());
+    assert_eq!(line(&window, cx), (0, "wide.example".into()));
+
+    let focus = window.read_with(cx, |b, _| b.address_focus.clone());
+    let mut input = line_input::handler(&window, Address, &focus);
+    cx.update(|w, cx| {
+        input.replace_and_mark_text_in_range(None, "ni hao", None, w, cx);
+        assert_eq!(input.marked_text_range(w, cx), Some(0..6));
+        input.replace_text_in_range(None, "你好", w, cx);
+    });
+    assert_eq!(line(&window, cx), ("你好".len(), String::new()));
 }

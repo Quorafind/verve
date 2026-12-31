@@ -80,7 +80,7 @@ GPUI 这一侧的"应用外壳"：启动 GPUI `Application`，接 Hub 的消息�
 | `Center` | 计算后 `SetBounds` |
 | `SetTitle` | `window.set_window_title()` |
 | `SetBackgroundColor` | 更新 DomElement 底色并 `refresh` |
-| `SetProgressBar` | Windows `ITaskbarList3::SetProgressValue/SetProgressState`；macOS Dock tile 进度 v1 不做 |
+| `SetProgressBar` | Windows `ITaskbarList3::SetProgressValue/SetProgressState`；macOS 画在 Dock 图标上（`verve_browser_components::dock`） |
 | `FlashFrame` | Windows `FlashWindowEx`；macOS `requestUserAttention` |
 | `SetIcon` | 同 `icon` |
 

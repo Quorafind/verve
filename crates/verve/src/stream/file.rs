@@ -14,7 +14,7 @@ use crate::fs::sys::Held;
 use crate::native::{arg, closure, function, get, hidden, invoke, js_text, object, text_of};
 use crate::vfs::View;
 
-use super::{emit, error_value, flag, module_class, next_tick, put, sget, wstate};
+use super::{emit, flag, module_class, next_tick, put, sget, wstate};
 
 // ─── fs.createReadStream, fs.createWriteStream ───────────────────────────────────────────────
 
@@ -36,20 +36,12 @@ fn fs_path(value: &JsValue, context: &mut Context) -> JsResult<String> {
     })
 }
 
+/// As Node's: only a failed `open` names the file.
 fn fs_error(context: &mut Context, error: &std::io::Error, path: &str, call: &str) -> JsValue {
-    let code = match error.kind() {
-        std::io::ErrorKind::NotFound => "ENOENT",
-        std::io::ErrorKind::PermissionDenied => "EACCES",
-        std::io::ErrorKind::AlreadyExists => "EEXIST",
-        std::io::ErrorKind::IsADirectory => "EISDIR",
-        _ => "EIO",
-    };
-    let value = error_value(context, &format!("{code}: {error}, {call} '{path}'"), code);
-    if let Some(object) = value.as_object() {
-        let _ = object.set(js_string!("path"), js_text(path), false, context);
-        let _ = object.set(js_string!("syscall"), js_text(call), false, context);
-    }
-    value
+    let path = (call == "open").then_some(path);
+    crate::fs::fs_error(context, crate::fs::code_of(error), call, path, None)
+        .into_opaque(context)
+        .unwrap_or_default()
 }
 
 /// The options of `createReadStream`/`createWriteStream`: an object, or an encoding's name.

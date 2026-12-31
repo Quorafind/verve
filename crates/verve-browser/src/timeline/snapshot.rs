@@ -45,17 +45,6 @@ impl SnapshotFrame {
         screenshot::encode_png(pixmap).map_err(io::Error::other)
     }
 
-    /// Renders the frozen viewport into PNG bytes plus raw RGBA dimensions and pixels
-    /// (for platforms whose clipboard benefits from both PNG and DIB/bitmap formats).
-    pub fn render_png_and_rgba(&self) -> io::Result<(Vec<u8>, u32, u32, Vec<u8>)> {
-        let pixmap = self.render_pixmap()?;
-        let width = pixmap.width();
-        let height = pixmap.height();
-        let rgba = pixmap.data().to_vec();
-        let png = screenshot::encode_png(pixmap).map_err(io::Error::other)?;
-        Ok((png, width, height, rgba))
-    }
-
     fn render_pixmap(&self) -> io::Result<tiny_skia::Pixmap> {
         let [w, h] = self.frame.page.viewport.map(|v| v.round() as u32);
         if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 64 * 1024 * 1024 {

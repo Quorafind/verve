@@ -65,6 +65,7 @@ pub mod selection;
 mod snapshot;
 mod state;
 mod storage;
+pub mod text_keys;
 mod update;
 mod window_state;
 pub mod woff;
@@ -75,8 +76,9 @@ mod xml;
 
 pub use layout_provider::{
     Boundary, BoxAnswer, BoxQuery, BoxQueryProvider, FieldPositionProvider, Geometry,
-    GeometryProvider, GridTracks, HitProvider, Layout, LayoutProvider, ListRowProvider, ListRows,
-    OffsetBox, PositionProvider, RangeProvider, ResolvedLayout, SvgBox, SvgProvider,
+    GeometryProvider, GridTracks, HitProvider, Layout, LayoutProvider, LineProvider, LineStep,
+    LineTarget, ListRowProvider, ListRows, OffsetBox, PositionProvider, RangeProvider,
+    ResolvedLayout, SvgBox, SvgProvider,
 };
 pub use update::{Changes, Update};
 pub use window_state::{
@@ -93,7 +95,7 @@ use crate::fxhash::FxHashSet;
 use boa_engine::{Context, JsValue};
 use verve::browser_net::RequestSource;
 
-pub use clipboard::ClipboardData;
+pub use clipboard::{ClipboardData, is_paste_key};
 pub use controls::file_input::FileRequest;
 pub use controls::media_controls::{
     MEDIA_THUMB_RADIUS, MediaBarHit, MediaBarLayout, VIDEO_BAR_HEIGHT,
@@ -114,7 +116,8 @@ pub use input::{Key, Modifiers, Pointer};
 pub use install::install;
 pub(crate) use install::install_classes;
 pub use load::{
-    CorsMode, Destination, FrameEvent, LoadError, LoadEvent, LoadRequest, LoadResult, Loader, Ready,
+    CorsMode, Destination, FrameEvent, LoadError, LoadEvent, LoadRequest, LoadResult, Loader,
+    Navigation, Ready,
 };
 pub use media::{
     AppendMode, EndOfStreamError, MediaCommand, MediaCommandKind, MediaError, MediaSettings,
@@ -126,13 +129,14 @@ pub use options::Options;
 pub use permissions::PermissionBackend;
 pub(crate) use pointer_input::hit_test;
 pub use rect::Rect;
-pub use request::Request;
+pub use request::{DialogAnswer, DialogKind, DialogRequest, FormBody, Request};
 pub use snapshot::{Snapshot, SnapshotData};
 pub use state::FrameClock;
 pub use storage::{
     FileStorage, StorageBackend, StorageChange, StorageOperation, StorageRead, StorageReply,
     WebStorageArea,
 };
+pub use text_keys::{Motion, TextKey};
 pub use world::{create_world, insert_stylesheet, remove_stylesheet};
 
 use state::{Shared, SheetOwner, shared};
@@ -246,19 +250,6 @@ impl Document {
         state
             .requests
             .extract_if(|request| !loading || !load::is_load_request(request))
-            .filter(|(request, _)| {
-                let Request::Submit(form) = request else {
-                    return true;
-                };
-                if !state.dom.exists(*form) {
-                    return false;
-                }
-                let action = state.dom.get_attr(*form, "action").unwrap_or_default();
-                state
-                    .url
-                    .join(&action)
-                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
-            })
             .map(project)
             .collect()
     }

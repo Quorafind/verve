@@ -18,7 +18,6 @@ pub use verve_page::allocator;
 pub mod api;
 mod beat;
 mod files;
-mod find_in_page;
 pub mod fuses;
 pub mod headless;
 pub mod hub;
@@ -61,6 +60,7 @@ pub use main_guest::MainGuest;
 pub use pixels::{NativeImage, Representation};
 pub use renderer_guest::RendererGuest;
 pub use verve::{ELECTRON_VERSION, MODULES_VERSION};
+pub use window_state::{Extents, centred, opening_bounds, use_macos_windows};
 
 /// Whether a mouse wheel eases in, as Chromium's does: not on macOS, and not when the system turns
 /// animations off (what `systemPreferences.getAnimationSettings()` says as

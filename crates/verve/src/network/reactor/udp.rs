@@ -77,7 +77,7 @@ impl ReactorLoop {
         if !self.permissions.allows_outbound(&host, port) {
             let _ = self
                 .out
-                .send((id, Event::DatagramSent(request, Err("EACCES".into()))));
+                .send((id, Event::DatagramSent(request, Err(("EACCES", None)))));
             return;
         }
         if let Ok(ip) = host.parse::<IpAddr>() {
@@ -104,7 +104,7 @@ impl ReactorLoop {
             self.udp_jobs.remove(&request);
             let _ = self
                 .out
-                .send((id, Event::DatagramSent(request, Err("EAI_AGAIN".into()))));
+                .send((id, Event::DatagramSent(request, Err(("EAI_AGAIN", None)))));
         }
     }
 
@@ -157,9 +157,10 @@ impl ReactorLoop {
             _ => None,
         };
         let Some(address) = address else {
-            let _ = self
-                .out
-                .send((job.socket, Event::DatagramSent(id, Err("ENOTFOUND".into()))));
+            let _ = self.out.send((
+                job.socket,
+                Event::DatagramSent(id, Err(("ENOTFOUND", None))),
+            ));
             return;
         };
         let Some(d) = self.datagrams.get_mut(&job.socket) else {
@@ -185,17 +186,24 @@ impl ReactorLoop {
     pub(super) fn pump_datagrams(&mut self) {
         for (&id, d) in &mut self.datagrams {
             if let Some((request, address, bytes)) = d.writes.front() {
-                match d.socket.send_to(bytes, *address) {
+                // macOS refuses an address on a connected socket, even its own peer's.
+                let connected = d.socket.peer_addr().ok() == Some(*address);
+                let sent = if connected {
+                    d.socket.send(bytes)
+                } else {
+                    d.socket.send_to(bytes, *address)
+                };
+                match sent {
                     Ok(n) => {
                         let _ = self.out.send((id, Event::DatagramSent(*request, Ok(n))));
                         d.writes.pop_front();
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(e) => {
-                        let _ = self.out.send((
-                            id,
-                            Event::DatagramSent(*request, Err(error_code(&e).into())),
-                        ));
+                        let failed = (error_code(&e), (!connected).then_some(*address));
+                        let _ = self
+                            .out
+                            .send((id, Event::DatagramSent(*request, Err(failed))));
                         d.writes.pop_front();
                     }
                 }
@@ -307,15 +315,24 @@ fn udp_option(socket: &UdpSocket, name: &str, value: &str, extra: &str) -> io::R
         "addMembership" | "dropMembership" => {
             udp_membership(socket, name == "addMembership", value, extra)
         }
-        "disconnect" => sock.connect(&socket2::SockAddr::from(if v6 {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-        } else {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-        })),
+        "disconnect" => udp_disconnect(&sock, v6),
         _ => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "unsupported datagram option",
         )),
+    }
+}
+
+fn udp_disconnect(socket: &socket2::Socket, v6: bool) -> io::Result<()> {
+    let nowhere = if v6 {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    };
+    match socket.connect(&socket2::SockAddr::from(nowhere)) {
+        // macOS lets go of the peer and then complains about the address.
+        Err(_) if cfg!(target_vendor = "apple") && socket.peer_addr().is_err() => Ok(()),
+        result => result,
     }
 }
 

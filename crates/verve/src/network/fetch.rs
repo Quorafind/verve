@@ -63,10 +63,10 @@ mod metadata;
 #[cfg(any(feature = "node", feature = "native-http"))]
 mod native;
 mod policy;
-mod referrer;
+pub(crate) mod referrer;
 mod source;
 
-use crate::browser_net::HostOptions;
+use crate::browser_net::{FailureStyle, HostOptions, PageReferrer};
 use crate::fetch::RequestSender;
 use coding::{Decoder, content_encodings};
 use policy::{blocked, cors_redirect, preflight_of, preflighted};
@@ -108,8 +108,8 @@ pub struct PageClient {
     /// A cross-origin request is preflighted even when simple (the standard's
     /// use-CORS-preflight flag): an `XMLHttpRequest` whose `upload` has a listener.
     pub preflight: bool,
-    /// The page's address, which its requests are referred from (`Referer`); empty for none.
-    pub referrer: String,
+    /// The page its requests are referred from (`Referer`), and its policy; `None` for none.
+    pub referrer: Option<PageReferrer>,
 }
 
 impl InternalFetch {
@@ -294,13 +294,25 @@ fn begin(
     }
     let credentials = auth::of_url(&mut url);
     let metadata = crate::browser_net::web_page(cx)
-        .then(|| metadata::Metadata::new(&how, &outgoing.mode, host));
-    let referrer = how.client.as_ref().and_then(|client| {
-        referrer::Referrer::of(
-            &outgoing.referrer,
-            &outgoing.referrer_policy,
-            &client.referrer,
-        )
+        .then(|| metadata::Metadata::new(&how, &outgoing.mode, host.as_ref()));
+    let referrer = match &host {
+        // A page's own load: what the DOM says of the element that asks for it.
+        Some(host) => (host.referrer.as_ref())
+            .and_then(|page| referrer::Referrer::of("client", &page.policy, &page.url)),
+        None => (how.client.as_ref())
+            .and_then(|client| client.referrer.as_ref())
+            .and_then(|page| {
+                let policy = match outgoing.referrer_policy.as_str() {
+                    "" => &page.policy,
+                    own => own,
+                };
+                referrer::Referrer::of(&outgoing.referrer, policy, &page.url)
+            }),
+    };
+    // Nothing but the host sees its own request fail, so it is told why.
+    let style = how.net.as_ref().map(|net| match host {
+        Some(_) => FailureStyle::Undici,
+        None => net.failure_style(),
     });
     // A local filter borrows the parsed URL. Only a full BrowserNet observer needs owned
     // copies of the request, its headers and its referrer.
@@ -335,18 +347,20 @@ fn begin(
             };
             let body = outgoing.body;
             let answer = (signal, resolvers.clone(), opaque);
-            return crate::browser_net::begin_custom(Rc::clone(net), head, body, answer, cx);
+            let net = (Rc::clone(net), style.unwrap_or_default());
+            return crate::browser_net::begin_custom(net, head, body, answer, cx);
         }
         Some(Gate {
             net: Rc::clone(net),
             head,
             response: None,
+            style: style.unwrap_or_default(),
         })
     } else {
         None
     };
     let asked = (outgoing.method.as_str(), outgoing.headers.as_slice());
-    if local::answered_without_network(asked, &url, how.net.as_ref(), resolvers, cx)? {
+    if local::answered_without_network(asked, &url, style, resolvers, cx)? {
         return Ok(());
     }
     let redirect = match outgoing.redirect.as_str() {
@@ -627,7 +641,7 @@ fn redirect_to(fetch: &JsObject, to: &str, cx: &mut Context) {
             return Err("URL scheme must be a HTTP(S) scheme".to_owned());
         }
         if hop.redirects >= MAX_REDIRECTS {
-            return Err("redirect count exceeded".to_owned());
+            return Err(gate::TOO_MANY_REDIRECTS.to_owned());
         }
         hop.redirects += 1;
         hop.sends += 1;
@@ -874,7 +888,7 @@ fn follow(fetch: &JsObject, status: u16, location: &str) -> Result<(), String> {
             return Err("URL scheme must be a HTTP(S) scheme".into());
         }
         if hop.redirects >= MAX_REDIRECTS {
-            return Err("redirect count exceeded".into());
+            return Err(gate::TOO_MANY_REDIRECTS.into());
         }
         hop.redirects += 1;
         hop.sends += 1;
@@ -1173,7 +1187,7 @@ fn fail(fetch: &JsObject, cause: JsValue, cx: &mut Context) {
     if with(fetch, |f| f.hop.done) {
         return;
     }
-    let style = with(fetch, |f| f.gate.as_ref().map(|g| g.net.failure_style()));
+    let style = with(fetch, |f| f.gate.as_ref().map(|gate| gate.style));
     let error = style.map(|_| gate::net_error_of(&cause, cx));
     if let Some(error) = error.clone() {
         watch(fetch, cx, |gate| gate.failed(error));

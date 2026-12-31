@@ -3,6 +3,46 @@
 //! and fragment, then cut by the policy (by default `strict-origin-when-cross-origin`, as
 //! Chromium's) for the address each hop goes to.
 
+/// The page a request is referred from, and the policy that says how much of its address goes
+/// along: empty for the default one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PageReferrer {
+    pub url: String,
+    pub policy: String,
+}
+
+impl PageReferrer {
+    /// What a document fetched from `asked` that came from `came` was referred by
+    /// (`document.referrer`): empty when nothing was said.
+    pub fn said_to(&self, asked: &url::Url, came: &url::Url) -> String {
+        let mut referrer = Referrer::of("client", &self.policy, &self.url);
+        let mut said = Referrer::hop(&mut referrer, asked);
+        if asked != came {
+            said = Referrer::hop(&mut referrer, came);
+        }
+        said.unwrap_or_default()
+    }
+}
+
+/// The policy `Referrer-Policy` headers name: the last token of theirs that is one.
+pub fn policy_of_headers(headers: &[(String, String)]) -> Option<String> {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("referrer-policy"))
+        .flat_map(|(_, value)| value.split(','))
+        .filter_map(policy_named)
+        .last()
+        .map(str::to_owned)
+}
+
+/// The policy `token` names, if it is one.
+pub fn policy_named(token: &str) -> Option<&'static str> {
+    let token = token.trim_ascii();
+    POLICIES
+        .into_iter()
+        .find(|policy| policy.eq_ignore_ascii_case(token))
+}
+
 /// What a request remembers to decide its `Referer` by at each hop.
 #[derive(Clone)]
 pub(super) struct Referrer {
@@ -37,13 +77,7 @@ impl Referrer {
     /// Takes the policy a redirect's `Referrer-Policy` names, if it names one: its last token
     /// that is a policy.
     pub(super) fn adopt(&mut self, headers: &[(String, String)]) {
-        let named = headers
-            .iter()
-            .filter(|(name, _)| name == "referrer-policy")
-            .flat_map(|(_, value)| value.split(','))
-            .map(|token| token.trim_matches([' ', '\t']).to_ascii_lowercase())
-            .rfind(|token| POLICIES.contains(&token.as_str()));
-        if let Some(policy) = named {
+        if let Some(policy) = policy_of_headers(headers) {
             self.policy = policy;
         }
     }

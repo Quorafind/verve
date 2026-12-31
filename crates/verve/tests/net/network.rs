@@ -501,6 +501,51 @@ fn udp_send_receive_slice_and_connected_peer() {
     );
 }
 #[test]
+fn a_connected_udp_socket_sends_and_lets_go_of_its_peer() {
+    assert_eq!(
+        run(
+            r#"
+        const dgram=require('dgram'),server=dgram.createSocket('udp4'),seen=[];
+        server.on('message',b=>{
+            seen.push(String(b));
+            if(seen.length===1){client.disconnect();client.send('two',server.address().port,'127.0.0.1')}
+            else{client.close();server.close();globalThis.result=seen}
+        });
+        const client=dgram.createSocket('udp4');
+        client.on('error',e=>{globalThis.result=[e.code,e.message]});
+        server.bind(0,'127.0.0.1',()=>client.bind(0,'127.0.0.1',()=>
+            client.connect(server.address().port,'127.0.0.1',()=>client.send('one'))));
+    "#,
+            granted()
+        ),
+        r#"["one","two"]"#
+    );
+}
+#[test]
+fn a_failed_socket_call_says_which_call_failed_and_where() {
+    assert_eq!(
+        run(
+            r#"
+        const net=require('net'),dgram=require('dgram');
+        const failed=start=>new Promise(done=>start(done));
+        const busy=net.createServer().listen(0,'127.0.0.1',async()=>{
+            const {port}=busy.address();
+            const inUse=await failed(done=>net.createServer().on('error',done).listen(port,'127.0.0.1'));
+            await new Promise(done=>busy.close(done));
+            const refused=await failed(done=>net.connect(port,'127.0.0.1').on('error',done));
+            const socket=dgram.createSocket('udp4');
+            const big=await failed(done=>socket.send(Buffer.alloc(70000),9,'127.0.0.1',done));
+            socket.close();
+            globalThis.result=[inUse,refused,big].map(e=>
+                [e.code,e.syscall,e.address,e.port===port?'PORT':e.port,e.message.replaceAll(port,'PORT')].join('|'));
+        });
+    "#,
+            granted()
+        ),
+        r#"["EADDRINUSE|listen|127.0.0.1|PORT|listen EADDRINUSE: address already in use 127.0.0.1:PORT","ECONNREFUSED|connect|127.0.0.1|PORT|connect ECONNREFUSED 127.0.0.1:PORT","EMSGSIZE|send|127.0.0.1|9|send EMSGSIZE 127.0.0.1:9"]"#
+    );
+}
+#[test]
 fn forged_udp_peer_metadata_cannot_bypass_outbound_rules() {
     let permissions = Permissions {
         outbound: vec![NetworkRule {

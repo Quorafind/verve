@@ -3,6 +3,7 @@
 
 use std::sync::mpsc::{SyncSender, TrySendError};
 
+use verve::browser_net::{PageReferrer, RequestSource};
 pub use verve_page::ContextMenuParams;
 
 #[cfg(feature = "renderer-process")]
@@ -226,7 +227,7 @@ impl SyncReply {
     }
 }
 
-/// What a page's `loadURL` carries besides its address. P20 sends them with the request.
+/// What a page's load carries besides its address.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "renderer-process",
@@ -235,10 +236,35 @@ impl SyncReply {
 pub struct LoadOptions {
     /// `httpReferrer`.
     pub http_referrer: Option<String>,
-    /// `userAgent`.
+    /// The page's own `userAgent`: this load's, or what `setUserAgent` said before.
     pub user_agent: Option<String>,
     /// `extraHeaders`, as given: lines of `Name: value`.
     pub extra_headers: Option<String>,
+    /// The page that asked, for a load no script of the app started.
+    pub source: Option<RequestSource>,
+    /// What a form sends along, with `POST`.
+    pub body: Option<verve_dom::FormBody>,
+}
+
+impl From<LoadOptions> for verve_dom::Navigation {
+    fn from(options: LoadOptions) -> Self {
+        let mut source = options.source.unwrap_or_default();
+        if let Some(url) = options.http_referrer {
+            let policy = String::new();
+            source.referrer = Some(PageReferrer { url, policy });
+        }
+        let lines = options.extra_headers.unwrap_or_default();
+        let headers = lines.lines().filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            let (name, value) = (name.trim(), value.trim());
+            (!name.is_empty()).then(|| (name.to_owned(), value.to_owned()))
+        });
+        Self {
+            source,
+            body: options.body,
+            headers: headers.collect(),
+        }
+    }
 }
 
 /// What a page tells the main process.
@@ -274,6 +300,9 @@ pub enum FromRenderer {
     Lifecycle(PageEvent),
     /// What the page asked of the window that only the embedder can do — `verve-dom`'s requests.
     Dom(verve_dom::Request),
+    /// [`FromRenderer::Dom`] for one that goes to an address (a link, a form, `window.open`),
+    /// with the page it is from.
+    Goes(verve_dom::Request, RequestSource),
     Console {
         #[cfg_attr(feature = "renderer-process", serde(with = "messages::WireLevel"))]
         level: verve::Level,

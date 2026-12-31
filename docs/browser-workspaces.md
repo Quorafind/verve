@@ -3,6 +3,9 @@
 [简体中文使用指南](browser-workspaces.zh-CN.md)
 
 On macOS, use **Cmd** for most shortcuts. Use **Ctrl+Tab** to switch tabs.
+**⌘H** hides the browser as in other Mac apps, so press **⌘Y** for history.
+Use **⌘[** and **⌘]** to go back and forward, and **⌘⌥←/→** to switch spaces.
+The menu bar lists the main commands with their shortcuts.
 
 ## Command bar
 
@@ -18,6 +21,19 @@ profiles at the next page load. Reload a tab when ready. The command leaves
 current forms untouched. Sites choose how to respond to the standard
 `prefers-reduced-motion` media query. The initial setting is no preference.
 
+## Find in page
+
+Press **Ctrl+F** to search the current page. Matches are highlighted and counted
+as you type. **Enter** goes to the next match, **Shift+Enter** to the previous one,
+and **Esc** closes the bar. Text typed into form fields is not searched.
+
+## Page zoom
+
+Press **Ctrl+=** or **Ctrl+-** to change the size of the page and **Ctrl+0** to
+return to 100%. On Windows and Linux, holding **Ctrl** and turning the mouse wheel
+does the same. The level applies to the whole site in this profile and is
+remembered. It appears next to the address when it is not 100%.
+
 ## Settings and experiments
 
 Press **Ctrl+,** or choose **Library → Settings** at the bottom left of the sidebar.
@@ -27,7 +43,7 @@ profile. **Ctrl+T** also opens the following addresses. Enter them with
 
 | Address | Controls |
 | --- | --- |
-| `verve://settings` | Search engine (DuckDuckGo, Google or Bing), auto-archive, two Peek gestures and website motion |
+| `verve://settings` | Search engine (DuckDuckGo, Google or Bing), appearance, website language, downloads, auto-archive, two Peek gestures and website motion |
 | `verve://settings/protection` | Site protection. Open from a website's shield to pause or resume protection for its host |
 | `verve://settings/extensions` | Local rule packs for the current profile |
 | `verve://settings/storage` | Folders, history and site data |
@@ -38,6 +54,17 @@ a page and use **←/→** to change sections, **↑/↓** or **Tab/Shift+Tab** 
 move between controls and **Enter** or **Space** to apply. **Ctrl+W** or **Ctrl+F4**
 closes an unpinned settings tab and returns to its opener if still in scope. Internal
 pages stay out of browsing history.
+
+On macOS, **Default browser** shows which browser opens links from other apps. **Use Verve…** asks
+the system to change it, and the system asks you to confirm. It appears only when Verve runs as an
+app, not as a bare executable.
+
+**Appearance** sets the browser, and websites that support it, to light or dark. **System**
+follows the system, and open pages change with it.
+
+**Website language** decides which language sites answer in. **System** follows the
+order of the languages in your system settings, **English** always asks for English.
+Reload pages that are already open to update them.
 
 Experiments start off. Changes take effect immediately in this workspace.
 **Reset all** turns off only the experiments. Changes made in an in-memory
@@ -144,13 +171,44 @@ existing preview to the right of the source page and preserves its state.
 **Ctrl+Shift+N** opens **Little Verve**. **Open in Verve** reloads the URL
 in the main window under the original profile. To open external links here,
 configure the sending app to run `verve-browser --external "https://example.org/"`
-with one HTTP(S) URL. System defaults stay unchanged.
+with one HTTP(S) URL. System defaults stay unchanged. On macOS you can also
+choose **Verve Browser** as the default web browser in System Settings.
+
+## Downloads
+
+Links marked for download, attachments and files the browser cannot show are
+saved to your downloads folder while the page stays open. Press **Ctrl+J** or
+click the download button, which appears next to the page tools once there is
+something to list. Select a file to pause, resume, open or find it on disk.
+
+Go to **Settings** to change **Downloads folder** or turn on **Ask where to
+save each file**. A file never replaces an existing one of the same name.
+
+A page can start one download without a click. Any further ones wait for your
+approval in the list. So does a file that a secure page would fetch over an
+insecure connection.
+
+Each profile keeps its list for the next time you open the browser. A download
+that was still running is then paused, ready to resume, if the server can
+continue it safely. Otherwise its unfinished file is removed when you quit and
+you can start it again from the list.
 
 ## Boosts
 
 Press **Ctrl+Shift+B** on a loaded HTTP(S) page to adjust colors, fonts,
-size or CSS. Choose **Eraser**, click a body element and select **Save Boost**.
-Site changes can invalidate saved selectors.
+size or CSS. Changes preview on the page right away. Choose **Save Boost**
+to keep them.
+
+- **Style** lets you click one element and change its text and background
+  colors, font size, spacing, corners and more. Pick **Only this one** or
+  **All … like it**, or edit the selector yourself. Leave a value empty to
+  keep the site's own. You can also right-click an element and choose
+  **Edit Element Style**.
+- **Eraser** hides the element you click. **Undo hide** brings the last one back.
+- **Elements** lists every styled and hidden element so you can edit, show
+  or remove each one.
+
+Press **Esc** to stop picking. Site changes can invalidate saved selectors.
 
 Boosts apply per profile and origin (scheme, host and port). JavaScript
 requires **Run on page load** and **Trust & run**. Approve only trusted code.
@@ -166,10 +224,26 @@ Use **Ctrl+Shift+H** to view snapshots offline. See
 [Browser automation](browser-automation.md) for element export and clicks.
 
 Press **Ctrl+,** and select **Storage**. Pausing history affects all profiles
-and preserves earlier visits and manual snapshots. On Windows, enable
-**Keep site data** per profile and restart to save persistent cookies and
-HTTP(S) local storage under Windows account protection. Session data remains
-temporary. Workspace files, scripts, history and snapshots lack this protection.
+and preserves earlier visits and manual snapshots.
+
+On Windows and macOS, turn on **Keep site data** for a profile to stay signed in
+between launches. Verve encrypts its persistent cookies and HTTP(S) local storage
+with your Windows account, or with a key kept in your macOS Keychain. The switch
+applies at once, and turning it off deletes the saved copy. Session cookies stay
+temporary. Workspace files, scripts, history and snapshots are not encrypted.
+
+After an update, macOS may ask whether Verve can use its Keychain key. If you
+deny access, the profile uses memory only until the next launch. If the key is
+lost, choose **Clear site data** to start again.
+
+Press **Ctrl+Shift+Delete**, or **⇧⌘⌫** on macOS, to open the same page and clear
+data. Each row asks for confirmation:
+
+| Row | What it deletes |
+| --- | --- |
+| Clear site data | Cookies and local storage of this profile, in memory and on disk |
+| Clear browsing history | Recorded visits of this profile. Manual snapshots stay |
+| Clear web cache | Downloaded page files and compiled scripts of all profiles |
 
 The default folder is `Verve/Browser` under Windows `%LOCALAPPDATA%`, macOS
 `~/Library/Application Support` or Linux `$XDG_DATA_HOME` (usually

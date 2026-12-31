@@ -7,9 +7,11 @@ use super::{
     Connection, Decoder, Incoming, Mode, Observation, PageView, TabEvent, ToHost, ToPage, invalid,
     network, profile, wire,
 };
+use crate::downloads::MAX_PAGE_FILE;
 use crate::net::Partition;
 
 const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DIALOG_BYTES: usize = 64 * 1024;
 
 impl Connection {
     fn publish(&self, push: impl FnOnce(&mut Incoming) -> io::Result<bool>) -> io::Result<()> {
@@ -28,7 +30,28 @@ impl Incoming {
     // poll 在同一把锁下取走三类消息。只在整个收件箱从空变为非空时唤醒，
     // 即便两条消息之间发生了 poll，后一条也能重新触发唤醒。
     fn is_empty(&self) -> bool {
-        self.events.is_empty() && self.frame.is_none() && self.observed.is_none()
+        self.events.is_empty()
+            && self.frame.is_none()
+            && self.observed.is_none()
+            && self.dialog.is_none()
+    }
+
+    fn push_dialog(&mut self, ticket: u64, request: verve_dom::DialogRequest) -> io::Result<bool> {
+        let default_len = match &request.kind {
+            verve_dom::DialogKind::Prompt { default } => default.len(),
+            _ => 0,
+        };
+        if ticket == 0
+            || self.dialog.is_some()
+            || request.origin.len() > 2048
+            || request.message.len() > MAX_DIALOG_BYTES
+            || default_len > MAX_DIALOG_BYTES
+        {
+            return Err(invalid("invalid renderer dialog"));
+        }
+        let wake = self.is_empty();
+        self.dialog = Some((ticket, request));
+        Ok(wake)
     }
 
     fn push_frame(&mut self, view: PageView) -> io::Result<bool> {
@@ -53,13 +76,28 @@ impl Incoming {
         Ok(wake)
     }
 
-    fn push_events(&mut self, events: Vec<TabEvent>, bytes: usize) -> io::Result<bool> {
+    fn push_events(&mut self, mut events: Vec<TabEvent>, bytes: usize) -> io::Result<bool> {
         if events.is_empty()
             || events.len() > wire::MAX_EVENTS - self.events.len()
             || bytes > MAX_EVENT_BYTES - self.event_bytes
         {
             return Err(invalid("invalid pending renderer event batch"));
         }
+        // 窗口取走之前，积压的文件内容同样有上限。超出的只丢弃内容，不中断页面。
+        events.retain_mut(|event| {
+            let Some(size) = event.content().map(|content| content.len()) else {
+                return true;
+            };
+            let fits = size <= MAX_PAGE_FILE - self.file_bytes;
+            if fits {
+                self.file_bytes += size;
+            } else if let TabEvent::Download(download) = event {
+                download.file = None;
+                return true;
+            }
+            // 去掉内容的表单会变成另一个请求，只能整条放弃。
+            fits
+        });
         let wake = self.is_empty();
         if self.events.is_empty() {
             self.events = events;
@@ -81,6 +119,8 @@ pub(super) struct Inbox {
     net: network::Server,
     profile: profile::Server,
     decoder: Decoder,
+    /// 尚未与下载事件配对的文件内容。
+    file: Vec<u8>,
 }
 
 impl Inbox {
@@ -107,6 +147,7 @@ impl Inbox {
             net,
             profile,
             decoder,
+            file: Vec::new(),
         }
     }
 
@@ -126,8 +167,17 @@ impl Inbox {
                         link.send(ToPage::Profile(ticket, response));
                     }
                 }
+                ToHost::Dialog(ticket, request) => {
+                    link.publish(|incoming| incoming.push_dialog(ticket, request))?;
+                }
                 ToHost::Reply(serial, reply) => link.outgoing.complete(serial, reply)?,
                 ToHost::Events(events) => self.events(link, events)?,
+                ToHost::File(piece) => {
+                    if piece.len() > MAX_PAGE_FILE - self.file.len() {
+                        return Err(invalid("renderer file too large"));
+                    }
+                    self.file.extend(piece);
+                }
                 ToHost::Observed(observation) => {
                     link.publish(|incoming| incoming.push_observation(self.mode, observation))?;
                 }
@@ -161,7 +211,7 @@ impl Inbox {
         Ok(())
     }
 
-    fn events(&mut self, link: &Connection, events: Vec<TabEvent>) -> io::Result<()> {
+    fn events(&mut self, link: &Connection, mut events: Vec<TabEvent>) -> io::Result<()> {
         // 保持逐事件的字节预算。分区和诊断按原顺序更新，避免持收件箱锁调用外部服务。
         let mut bytes = 0;
         for event in &events {
@@ -171,13 +221,23 @@ impl Inbox {
                 return Err(invalid("renderer event batch too large"));
             }
         }
-        for event in &events {
+        // 每批最多一个带内容的事件，内容已在它之前送达。
+        let mut file = Some(std::mem::take(&mut self.file));
+        for event in &mut events {
+            if let Some(content) = event.content() {
+                *content = file
+                    .take()
+                    .ok_or_else(|| invalid("renderer file without content"))?;
+            }
             self.note_event(link, event);
+        }
+        if file.is_some_and(|file| !file.is_empty()) {
+            return Err(invalid("unclaimed renderer file"));
         }
         link.publish(|incoming| incoming.push_events(events, bytes))
     }
 
-    fn note_event(&mut self, _link: &Connection, event: &TabEvent) {
+    fn note_event(&mut self, link: &Connection, event: &TabEvent) {
         if let TabEvent::Committed { url: next } = event {
             self.partition.set(next);
             self.url.clone_from(next);
@@ -192,7 +252,7 @@ impl Inbox {
         } = event
         {
             crate::diag::emit_load_failed_to(
-                _link.console().as_deref(),
+                link.console().as_deref(),
                 self.id,
                 url,
                 *code,
@@ -285,15 +345,15 @@ mod tests {
             }
             assert!(frame().is_err());
             assert_eq!(wakes.load(Ordering::Relaxed), round);
-            let (view, events) = process.poll().unwrap();
-            assert!(view.is_some());
-            assert!(matches!(events.as_slice(), [TabEvent::LoadStarted]));
+            let polled = process.poll().unwrap();
+            assert!(polled.frame.is_some());
+            assert!(matches!(polled.events.as_slice(), [TabEvent::LoadStarted]));
         }
         event().unwrap();
-        assert!(process.poll().unwrap().0.is_none());
+        assert!(process.poll().unwrap().frame.is_none());
         frame().unwrap();
         assert_eq!(wakes.load(Ordering::Relaxed), 4);
-        assert!(process.poll().unwrap().0.is_some());
+        assert!(process.poll().unwrap().frame.is_some());
     }
 
     #[test]

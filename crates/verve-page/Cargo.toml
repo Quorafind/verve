@@ -27,6 +27,7 @@ verve = { path = "../verve", default-features = false }
 verve-dom = { path = "../verve-dom", default-features = false }
 verve-layout = { path = "../verve-layout", default-features = false }
 image = { workspace = true }
+sys-locale = "0.3.2"
 web-time = "1.1"
 serde = { version = "1", features = ["derive", "rc"], optional = true }
 

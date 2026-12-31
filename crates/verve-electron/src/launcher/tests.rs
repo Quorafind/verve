@@ -25,6 +25,16 @@ fn exe_in(dir: &Path) -> PathBuf {
     dir.join("bin").join("electron.exe")
 }
 
+/// Where the program of [`exe_in`] looks for its packaged app: `Contents/Resources` beside
+/// `Contents/MacOS` in a bundle.
+fn resources_in(dir: &Path) -> PathBuf {
+    dir.join(if cfg!(target_os = "macos") {
+        "Resources"
+    } else {
+        "bin/resources"
+    })
+}
+
 /// Electron 39.8.10: `IsEnvSet` reads any value but the empty one as set, so
 /// `ELECTRON_RUN_AS_NODE=0` runs as Node.
 #[test]
@@ -749,12 +759,12 @@ fn a_require_flag_without_a_module_is_ignored() {
 fn an_app_beside_the_executable_takes_every_argument() {
     let dir = scratch("packaged");
     let exe = exe_in(&dir);
-    std::fs::create_dir_all(dir.join("bin/resources/app")).unwrap();
+    std::fs::create_dir_all(resources_in(&dir).join("app")).unwrap();
     let start = start(&["--version", "file.txt", "--lang=fr"], &exe);
     assert_eq!(
         start.target,
         Target::Packaged {
-            app_path: dir.join("bin/resources/app")
+            app_path: resources_in(&dir).join("app")
         }
     );
     assert_eq!(start.argv, ["--version", "file.txt", "--lang=fr"]);
@@ -765,19 +775,19 @@ fn an_app_beside_the_executable_takes_every_argument() {
             ("lang".to_owned(), "fr".to_owned())
         ]
     );
-    assert_eq!(start.resources_path, dir.join("bin/resources"));
+    assert_eq!(start.resources_path, resources_in(&dir));
 }
 
 #[test]
 fn app_asar_is_found_before_an_app_folder() {
     let dir = scratch("asar");
     let exe = exe_in(&dir);
-    std::fs::create_dir_all(dir.join("bin/resources/app")).unwrap();
-    std::fs::write(dir.join("bin/resources/app.asar"), "").unwrap();
+    std::fs::create_dir_all(resources_in(&dir).join("app")).unwrap();
+    std::fs::write(resources_in(&dir).join("app.asar"), "").unwrap();
     let Target::Packaged { app_path } = start(&[], &exe).target else {
         panic!("packaged");
     };
-    assert_eq!(app_path, dir.join("bin/resources/app.asar"));
+    assert_eq!(app_path, resources_in(&dir).join("app.asar"));
 }
 
 #[test]

@@ -212,7 +212,7 @@ Verve 的 HTTP 客户端流式写文件（`<path>.crdownload` 临时名，完成
   行为差异要照 Electron：默认**跟随**重定向（`redirect: 'follow'`），`redirect: 'manual'` 时发 `redirect` 事件由用户调用
   `followRedirect()`；`useSessionCookies` 默认 `false`。基于 `src/network/http.rs` 的客户端实现，复用其 TLS/代理/权限。
 - `net.fetch`：主进程 realm 的 `fetch_internal` + 会话的 `BrowserNet`（见第 1 节）。
-- `net.isOnline()`：存在至少一个非回环、已启用、有地址的网络接口（复用 `src/os.rs` 的接口枚举）。
+- `net.isOnline()`：系统有通往公网的路由（`verve::browser_net::online`，只查询路由，不发送数据），或存在至少一个已启用的非回环接口，其地址不是链路本地地址。
 - `net.resolveHost(host, {queryType, source, cacheUsage, secureDnsPolicy})`：基于 Verve 的 DNS（`dns.lookup` 的实现），
   返回 `{ endpoints: [{ address, family: 'ipv4' | 'ipv6' }] }`。
 

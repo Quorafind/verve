@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use verve_browser::page_guest::process::frame::{Encoder, FramePacket};
+use verve_browser::page_guest::process::zoom::Zoom;
 use verve_browser::paint::screenshot::GlyphRaster;
 use verve_layout::TextMeasurer;
 
@@ -68,7 +69,16 @@ impl Output {
 struct Display {
     applied: u64,
     dark: bool,
-    scale: f32,
+    zoom: Zoom,
+}
+
+impl Display {
+    /// 超出 Chromium 范围的比例按最近的边界绘制。
+    fn set_factor(&mut self, factor: f64) {
+        if factor > 0. {
+            self.zoom.factor = factor.clamp(0.25, 5.) as f32;
+        }
+    }
 }
 
 struct Pending {
@@ -114,7 +124,12 @@ impl Worker {
 
     pub(in crate::hub) fn events(&self, events: Vec<FromRenderer>) {
         let mut batch = Vec::new();
+        let zoom = lock(&self.display).zoom;
         for mut value in events {
+            if let FromRenderer::ContextMenu(params) = &mut value {
+                params.x *= zoom.factor;
+                params.y *= zoom.factor;
+            }
             match value {
                 FromRenderer::Gone { .. } => std::process::exit(1),
                 FromRenderer::SendSync {
@@ -182,6 +197,21 @@ impl Worker {
                     {
                         trace_resume(contents, format_args!("stage=script_received call={call}"));
                     }
+                    if let ToRenderer::SetZoomFactor(factor) = value {
+                        let app = Arc::clone(hub);
+                        hub.on_renderer(contents, move |guest| {
+                            let worker = app.worker().expect("worker role");
+                            let zoom = {
+                                let mut display = lock(&worker.display);
+                                display.set_factor(factor);
+                                display.zoom
+                            };
+                            // 窗口还没报告尺寸时，随后的第一个视口会带上这个比例。
+                            if zoom.is_valid() {
+                                guest.input(zoom.input());
+                            }
+                        });
+                    }
                     // 保留同步 XHR 的 Lane 分流。子进程永不负责导航换代。
                     if hub.to_renderer(contents, value) {
                         return Err(invalid("multiple documents on one renderer connection"));
@@ -210,8 +240,16 @@ impl Worker {
                         match &mut input {
                             ToRendererInput::Pointer { target, .. }
                             | ToRendererInput::Wheel { target, .. } => *target = None,
-                            ToRendererInput::Viewport { scale, .. } => {
-                                lock(&worker.display).scale = *scale
+                            ToRendererInput::Viewport {
+                                width,
+                                height,
+                                scale,
+                            } => {
+                                let mut display = lock(&worker.display);
+                                // 窗口可以小到只剩标题栏，页面仍至少有一个像素可画。
+                                display.zoom.window = (width.max(1.), height.max(1.));
+                                display.zoom.density = *scale;
+                                input = display.zoom.input();
                             }
                             ToRendererInput::ColorScheme { dark } => {
                                 lock(&worker.display).dark = *dark
@@ -226,6 +264,8 @@ impl Worker {
                             }
                             _ => {}
                         }
+                        let zoom = lock(&worker.display).zoom;
+                        zoom.enter_input(&mut input);
                         guest.input(input);
                         lock(&worker.display).applied = serial;
                         if person {
@@ -265,11 +305,16 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
     let relay = output.clone();
     let (wake, signal) = mpsc::sync_channel(1);
     let (retired, done) = mpsc::channel();
-    let display = Display {
+    let mut display = Display {
         applied: 0,
         dark: hub.dark(),
-        scale: 1.,
+        zoom: Zoom {
+            factor: 1.,
+            window: (0., 0.),
+            density: 1.,
+        },
     };
+    display.set_factor(prefs.zoom_factor);
     let worker = Worker {
         generation,
         ports: Ports::new(move |packet| relay.send(Event::Port(packet))),
@@ -343,7 +388,7 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
                 output.send(Event::Hidden(view.applied));
             } else {
                 let started = published.map(|_| Instant::now());
-                encoder.set_scale(display.scale);
+                encoder.set_zoom(display.zoom);
                 let frame = encoder.encode(view, glyphs.as_deref(), display.dark)?;
                 let event = Event::Frame(frame.into_packet());
                 let repeat = matches!(&event, Event::Frame(FramePacket::Repeat { .. }));

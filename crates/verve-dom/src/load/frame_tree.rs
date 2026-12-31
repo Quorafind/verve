@@ -102,6 +102,15 @@ impl State {
             .find_map(|(iframe, (number, _))| (*number == frame).then_some(*iframe))
     }
 
+    /// The frame a link's `target` or `window.open` names: the first made of the page's.
+    pub(crate) fn frame_named(&self, name: &str) -> Option<NodeId> {
+        let numbers = self.load.numbers.of.iter();
+        numbers
+            .filter(|(iframe, _)| self.dom.get_attr(**iframe, "name").as_deref() == Some(name))
+            .min_by_key(|(_, (number, _))| *number)
+            .map(|(iframe, _)| *iframe)
+    }
+
     /// `iframe` shows `doc`, which came from `url` with `status`: the frames of the document it
     /// showed are gone. Said before the frames `doc` has already made, as Chromium commits a
     /// document before its frames are made.

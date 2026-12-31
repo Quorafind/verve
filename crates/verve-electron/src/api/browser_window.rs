@@ -154,6 +154,7 @@ fn init(this: &JsObject, args: &[JsValue], context: &mut Context) -> JsResult<()
         hub.to_window(window, op);
     }
     if let Some(record) = state.windows.get(window) {
+        super::window_methods::send_given(context, &record, &read.flags);
         state.follow_modal(&record);
     }
     // The page's `webContents` is heard of first, then the window that shows it.

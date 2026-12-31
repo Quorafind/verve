@@ -59,7 +59,7 @@ pub(crate) fn page_event(context: &mut Context, contents: ContentsId, event: Pag
             description,
             url,
         } => {
-            page.failed(context, code, description, url);
+            page.failed(context, code, error_name(&description), url);
         }
         PageEvent::TitleUpdated(title) => {
             record.page_state.title.replace(title.clone());
@@ -87,6 +87,12 @@ pub(crate) fn page_event(context: &mut Context, contents: ContentsId, event: Pag
         super::browser_components::publish_page(context, &record);
     }
     window_events::ready_to_show_if_due(context, &record);
+}
+
+/// Chromium's name of a failed load: what an app reads as `errorDescription` and `error.code`.
+/// The page may add what Verve knows of a failure without a name (`ERR_FAILED: ...`).
+pub(crate) fn error_name(description: &str) -> &str {
+    description.split(':').next().unwrap_or(description)
 }
 
 /// The page of one window and the object that stands for it.
@@ -184,7 +190,7 @@ impl Page<'_> {
         settle_load(context, self.record, Ok(()));
     }
 
-    fn failed(&self, context: &mut Context, code: i32, description: String, url: String) {
+    fn failed(&self, context: &mut Context, code: i32, description: &str, url: String) {
         let page = &self.record.page_state;
         page.url.replace(url.clone());
         page.title.take();
@@ -194,7 +200,7 @@ impl Page<'_> {
         let [main, process, routing] = self.frame_tail();
         let args = [
             code.into(),
-            js_text(&description),
+            js_text(description),
             js_text(&url),
             main,
             process,
@@ -203,7 +209,11 @@ impl Page<'_> {
         for name in ["did-fail-provisional-load", "did-fail-load"] {
             self.say(context, name, &args);
         }
-        settle_load(context, self.record, Err((code, description, url)));
+        settle_load(
+            context,
+            self.record,
+            Err((code, description.to_owned(), url)),
+        );
         self.finished(context, true);
     }
 }

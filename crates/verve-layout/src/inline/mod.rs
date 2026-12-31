@@ -18,6 +18,7 @@ pub(crate) mod vertical;
 
 pub(crate) mod axes;
 pub(crate) mod breaks;
+pub(crate) mod line_step;
 pub(crate) mod query;
 pub(crate) mod space;
 pub(crate) mod style;

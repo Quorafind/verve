@@ -418,10 +418,13 @@ fn the_user_data_directory_is_the_one_the_command_line_gave_and_follows_set_path
     // The command line's own `--user-data-dir` is the last one: the harness's comes first.
     assert_eq!(out["userData"], given_text);
     assert_eq!(out["session"], given_text);
-    assert_eq!(
-        out["logs"],
-        format!("{given_text}{}logs", std::path::MAIN_SEPARATOR)
-    );
+    if cfg!(target_os = "macos") {
+        let logs = out["logs"].as_str().unwrap();
+        assert!(logs.ends_with("/Library/Logs/script-app"), "{logs}");
+    } else {
+        let logs = format!("{given_text}{}logs", std::path::MAIN_SEPARATOR);
+        assert_eq!(out["logs"], logs);
+    }
     assert_eq!(out["moved"][0], out["moved"][1]);
     assert_eq!(out["bad-userData"], "Path must be absolute");
     assert_eq!(out["bad-nope"], "Failed to set path");
@@ -592,7 +595,11 @@ fn the_figures_and_stubs_electron_answers_are_there() {
     );
     assert_eq!(out["tasks"], true);
     assert_eq!(out["login"][0], "launchItems");
-    assert_eq!(out["dock"], "undefined");
+    let dock = match cfg!(target_os = "macos") {
+        true => "object",
+        false => "undefined",
+    };
+    assert_eq!(out["dock"], dock);
     assert_eq!(out["single"], false);
     assert_eq!(out["file"], "ERR_NOT_SUPPORTED");
 }
@@ -719,6 +726,35 @@ fn a_protocol_client_is_registered_found_and_removed() {
         (&out["removed"], &out["gone"]),
         (&true.into(), &false.into())
     );
+}
+
+/// Launch Services is only read here: a test is in no bundle and has no desktop, so it can become
+/// nobody's client.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_program_without_a_bundle_finds_protocol_clients_but_becomes_none() {
+    let out = report(
+        "const p = 'verve-no-such-scheme';
+         out.changes = [app.setAsDefaultProtocolClient(p), app.isDefaultProtocolClient(p),
+           app.removeAsDefaultProtocolClient(p), app.isDefaultProtocolClient('')];
+         out.none = app.getApplicationNameForProtocol(p + '://x');
+         out.name = app.getApplicationNameForProtocol('https://');
+         app.getApplicationInfoForProtocol(p + '://x').catch((e) => { out.error = e.message; })
+           .then(() => app.getApplicationInfoForProtocol('https://').catch(() => null))
+           .then((info) => { out.info = info; done(); });",
+        &[],
+    );
+    assert_eq!(
+        out["changes"],
+        serde_json::json!([false, false, false, false])
+    );
+    assert_eq!(out["none"], "");
+    assert_eq!(out["error"], "Unable to retrieve installation path to app");
+    // A machine without a login session may know no browser.
+    if let Some(info) = out["info"].as_object() {
+        assert_eq!(info["name"], out["name"]);
+        assert!(info["path"].as_str().unwrap().ends_with(".app"));
+    }
 }
 
 /// `relaunch` starts the given program as the app ends; the test's program makes a folder and

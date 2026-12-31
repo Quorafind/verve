@@ -21,6 +21,14 @@ impl CommandTab for BrowserTab {
 
 impl BrowserWindow {
     pub(in crate::app) fn results(&self, mode: Mode, input: &str) -> (Vec<Row>, Vec<Action>) {
+        if mode.is_downloads() {
+            return crate::shell::downloads::results(
+                &self.downloads.list,
+                &self.workspace.downloads,
+                mode,
+                input,
+            );
+        }
         self.tab_scope().results(mode, input)
     }
 }

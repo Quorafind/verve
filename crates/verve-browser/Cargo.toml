@@ -101,6 +101,14 @@ getrandom = { version = "0.3", optional = true }
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 mimalloc-safe = { version = "=0.1.71", features = ["skip_collect_on_exit"], optional = true }
 
+# 给下载的文件写入系统的来源标记。
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+# Rune 前端的网页文字直接使用 CoreText，版本与上面的 Rune 一致。
+rune-objc = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", optional = true, features = ["core-graphics", "core-text"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography"] }
 
@@ -149,11 +157,11 @@ shell = [
     "paint", "svg-filters", "verve-webview/png", "web-platform", "image-codecs", "code-cache",
     "dep:verve-browser-components", "dep:roxmltree", "dep:tiny-skia",
     "dep:async-channel", "dep:cookie", "dep:arc-swap", "dep:serde_json",
-    "dep:getrandom", "dep:windows-sys",
+    "dep:getrandom", "dep:windows-sys", "dep:libc",
 ]
 gpui = ["shell", "dep:gpui", "dep:gpui_platform", "dep:mimalloc-safe", "dep:embed-resource", "verve-webview/gpui"]
 gpu-video = ["gpui", "media", "verve-webview/gpu-video"]
-rune = ["shell", "dep:rune", "dep:tempfile", "dep:rustybuzz", "dep:skrifa", "dep:embed-resource"]
+rune = ["shell", "dep:rune", "dep:tempfile", "dep:rustybuzz", "dep:skrifa", "dep:embed-resource", "dep:rune-objc"]
 devtools = ["verve?/diagnostics", "dep:embed-resource"]
 # 浏览器入口默认启用。单独选择 shell 或无窗口内核时仍可使用进程内文档线程。
 renderer-process = [

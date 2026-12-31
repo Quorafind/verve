@@ -24,6 +24,8 @@ pub(super) struct Start {
     packaged: bool,
     resources: PathBuf,
     dark: bool,
+    /// What the pages ask for: [`verve::default_languages`].
+    languages: String,
     user_data: Option<PathBuf>,
     code_cache: Option<PathBuf>,
     generation: Option<String>,
@@ -43,6 +45,7 @@ impl Start {
             packaged: matches!(launch.target, Target::Packaged { .. }),
             resources: launch.resources_path.clone(),
             dark: hub.dark(),
+            languages: verve::default_languages(),
             user_data: hub.user_data(),
             code_cache: hub.code_cache.get().cloned().flatten(),
             generation: lock(&hub.cache_generation).clone(),
@@ -54,6 +57,9 @@ impl Start {
     }
 
     pub(super) fn open(self) -> io::Result<Arc<Hub>> {
+        if !verve::set_default_languages(&self.languages) {
+            return Err(io::Error::other("invalid page languages"));
+        }
         let target = if self.packaged {
             Target::Packaged { app_path: self.app }
         } else {

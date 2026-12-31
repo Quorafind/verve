@@ -16,10 +16,12 @@ mod blocks;
 mod partial;
 
 use self::partial::PatchArea;
-use super::{damage::Region, invalid};
+use super::{Zoom, damage::Region, invalid};
 use crate::shell::frame::{MAX_PIXELS, MAX_SIDE};
 
 pub(super) const SIDE: u32 = 256;
+/// 页面视口单边的上限，单位为页面像素。
+pub(crate) const MAX_VIEWPORT: f32 = 16_384.;
 pub(super) const MAX_TILES: usize = (MAX_SIDE.div_ceil(SIDE) * MAX_SIDE.div_ceil(SIDE)) as usize;
 const BAND_HEIGHT: u32 = 64;
 const BANDS: usize = (SIDE / BAND_HEIGHT) as usize;
@@ -40,7 +42,7 @@ pub(super) struct Grid {
 impl Grid {
     pub fn new((w, h): (f32, f32), scale: f32) -> io::Result<Self> {
         if ![w, h, scale].into_iter().all(|v| v.is_finite() && v > 0.)
-            || w.max(h) > 16_384.
+            || w.max(h) > MAX_VIEWPORT
             || scale > 32.
         {
             return Err(invalid("invalid renderer viewport"));
@@ -765,21 +767,29 @@ impl Tiles {
         });
     }
 
-    pub fn append(&self, items: &mut Vec<PaintItem>) {
+    pub fn append(&self, items: &mut Vec<PaintItem>, zoom: Option<Zoom>) {
         let Some(grid) = self.grid else { return };
+        // 图块按物理像素切分，除以窗口的像素比就是窗口坐标。画面超出像素预算时采样率更低。
+        let density = zoom.map_or(grid.scale, |zoom| {
+            if grid.scale == zoom.scale() {
+                zoom.density
+            } else {
+                grid.scale / zoom.factor
+            }
+        });
         items.reserve(self.cells.len());
         for (slot, cell) in self.cells.iter().enumerate() {
             let tile = grid.tile(slot);
             let solid = |rgba: [u8; 4]| {
                 PaintItem::Box(Box::new(BoxItem::solid(
                     0,
-                    tile.bounds(grid.scale),
+                    tile.bounds(density),
                     [0.; 4],
                     rgba.map(|c| f32::from(c) / 255.),
                 )))
             };
             let image = |area: Tile, key| {
-                let bounds = area.bounds(grid.scale);
+                let bounds = area.bounds(density);
                 PaintItem::Image {
                     node: 0,
                     bounds,
@@ -944,7 +954,7 @@ mod tests {
                 .unwrap()
         );
         let mut items = Vec::new();
-        tiles.append(&mut items);
+        tiles.append(&mut items, None);
         let list = DisplayList {
             items: items.into(),
             ..Default::default()
@@ -966,7 +976,7 @@ mod tests {
                 .unwrap()
         );
         let mut items = Vec::new();
-        tiles.append(&mut items);
+        tiles.append(&mut items, None);
         let Some(PaintItem::Image { bounds, .. }) = items.last() else {
             panic!("missing cropped image")
         };

@@ -59,19 +59,30 @@ fn acknowledgement_keeps_only_the_latest_unread_dom_update() {
     assert!(later.update.is_none(), "already consumed DOM is not resent");
 }
 
+/// 按下鼠标打开下拉框，松开时页面往往又有更新。窗口一帧稍慢就会错过前一次发布，请求仍须送达。
 #[test]
-fn unread_select_survives_an_ack_but_not_a_replacement_snapshot() {
+fn an_unread_select_survives_later_updates_until_its_node_is_removed() {
     let mut tab = open();
     edit(&tab, "select");
     let mut original = acknowledge(&mut tab);
-    original.open_select = Some(7);
-    let mut newer = acknowledge(&mut tab);
-    WebPageGuest::merge_pending_view(&mut newer, &mut original);
-    assert_eq!(newer.open_select, Some(7));
+    let update = original.update.as_ref().expect("first snapshot");
+    let body = update.snapshot.dom.body;
+    original.open_select = Some(body);
+    let mut acknowledged = acknowledge(&mut tab);
+    WebPageGuest::merge_pending_view(&mut acknowledged, &mut original);
+    assert_eq!(acknowledged.open_select, Some(body));
     edit(&tab, "other");
     let mut changed = acknowledge(&mut tab);
-    WebPageGuest::merge_pending_view(&mut changed, &mut newer);
-    assert!(changed.open_select.is_none());
+    assert!(changed.update.is_some());
+    WebPageGuest::merge_pending_view(&mut changed, &mut acknowledged);
+    assert_eq!(changed.open_select, Some(body));
+
+    tab.eval_blocking("document.body.remove()".into(), TIMEOUT)
+        .expect("remove the control");
+    let mut removed = acknowledge(&mut tab);
+    assert!(removed.update.is_some());
+    WebPageGuest::merge_pending_view(&mut removed, &mut changed);
+    assert_eq!(removed.open_select, None);
 }
 
 #[test]

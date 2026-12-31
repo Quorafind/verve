@@ -159,5 +159,6 @@ pub(super) fn describe(op: &MenuOp) -> String {
         } => format!("register shortcut {id} {accelerator}"),
         MenuOp::ShortcutUnregister { id } => format!("unregister shortcut {id}"),
         MenuOp::ShortcutUnregisterAll => "unregister all shortcuts".into(),
+        MenuOp::SetDockMenu(menu) => format!("Dock menu {menu:?}"),
     }
 }

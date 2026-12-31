@@ -1,6 +1,5 @@
 //! 命令栏的 GPUI 适配，负责绘制、焦点、滚动和平台输入通知。
 
-mod input;
 #[cfg(test)]
 mod tests;
 
@@ -8,13 +7,16 @@ use std::ops::Range;
 
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Context, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ScrollStrategy, UniformListScrollHandle, Window, div, px, rgb,
-    rgba, uniform_list,
+    ClickEvent, Context, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseMoveEvent,
+    MouseUpEvent, ScrollStrategy, UniformListScrollHandle, Window, div, px, rgb, rgba,
+    uniform_list,
 };
 
 use super::icons::{ChromeIcon, render_icon};
+use super::line_input::{self, LineHost, LineStyle};
 use super::theme::BrowserTheme;
+use crate::shell::components::chord;
+use crate::shell::line::{LineEditor, LineUpdate};
 pub use crate::shell::palette::{PaletteEvent, Row, fuzzy_score};
 use crate::shell::palette::{PaletteModel, PaletteUpdate};
 
@@ -25,13 +27,35 @@ pub struct Palette {
     focus: FocusHandle,
     theme: BrowserTheme,
     model: PaletteModel,
-    field: Option<input::FieldLayout>,
-    selecting: bool,
     peak_rows: usize,
     scroll: UniformListScrollHandle,
 }
 
 impl EventEmitter<PaletteEvent> for Palette {}
+
+/// 命令栏的输入框。
+#[derive(Clone, Copy)]
+struct Query;
+
+impl LineHost<Query> for Palette {
+    fn line(&self, _: Query) -> &LineEditor {
+        self.model.line()
+    }
+
+    fn edit_line(&mut self, _: Query) -> &mut LineEditor {
+        self.model.edit()
+    }
+
+    fn line_updated(
+        &mut self,
+        _: Query,
+        update: LineUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_update(self.model.updated(update), window, cx);
+    }
+}
 
 impl Palette {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -39,8 +63,6 @@ impl Palette {
             focus: cx.focus_handle(),
             theme: BrowserTheme::from_appearance(gpui::WindowAppearance::Light),
             model: PaletteModel::default(),
-            field: None,
-            selecting: false,
             peak_rows: 0,
             scroll: UniformListScrollHandle::new(),
         }
@@ -56,8 +78,6 @@ impl Palette {
     ) {
         self.theme = theme;
         self.model.open(placeholder, initial);
-        self.field = None;
-        self.selecting = false;
         self.peak_rows = 0;
         self.reset_scroll(cx);
         self.focus.focus(window, cx);
@@ -68,6 +88,17 @@ impl Palette {
         self.peak_rows = self.peak_rows.max(rows.len());
         self.model.set_rows(rows);
         self.reset_scroll(cx);
+    }
+
+    pub fn query(&self) -> &str {
+        self.model.draft().text()
+    }
+
+    /// 原位更新行内容，保留选中项和滚动位置。
+    pub fn update_rows(&mut self, rows: Vec<Row>, cx: &mut Context<Self>) {
+        self.peak_rows = self.peak_rows.max(rows.len());
+        self.model.update_rows(rows);
+        cx.notify();
     }
 
     fn reset_scroll(&self, cx: &mut Context<Self>) {
@@ -179,6 +210,15 @@ impl Palette {
 
     fn header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = self.theme;
+        let style = LineStyle {
+            size: 16.,
+            height: 22.,
+            text: theme.text,
+            muted: theme.muted,
+            accent: theme.accent,
+            placeholder: self.model.placeholder().to_owned().into(),
+        };
+        let input = line_input::render("palette-input", Query, &self.focus, style, cx);
         div()
             .w_full()
             .h(px(58.))
@@ -187,7 +227,7 @@ impl Palette {
             .items_center()
             .gap(px(12.))
             .child(render_icon(ChromeIcon::Search, 19., theme.accent))
-            .child(self.input(cx))
+            .child(input)
             .child(
                 keycap("Esc", theme)
                     .id("palette-cancel")
@@ -270,7 +310,7 @@ fn tint(theme: BrowserTheme, alpha: u8) -> gpui::Rgba {
     rgba((theme.accent << 8) | u32::from(alpha))
 }
 
-fn keycap(text: &'static str, theme: BrowserTheme) -> gpui::Div {
+fn keycap(keys: &'static str, theme: BrowserTheme) -> gpui::Div {
     div()
         .h(px(19.))
         .px(px(5.))
@@ -282,7 +322,7 @@ fn keycap(text: &'static str, theme: BrowserTheme) -> gpui::Div {
         .text_size(px(11.))
         .border_1()
         .border_color(rgb(theme.border))
-        .child(text)
+        .child(chord(keys))
 }
 
 impl Render for Palette {
@@ -307,23 +347,6 @@ impl Render for Palette {
             .occlude()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
-                if this.selecting && e.pressed_button == Some(MouseButton::Left) {
-                    this.select_at(e.position, true, 1, window, cx);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| {
-                    this.selecting = false;
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| {
-                    this.selecting = false;
-                }),
-            )
             .w(px(636.))
             .max_w(gpui::relative(0.92))
             .flex()

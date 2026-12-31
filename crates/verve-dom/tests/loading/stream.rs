@@ -277,3 +277,21 @@ fn a_page_that_is_not_markup_is_read_whole() {
         assert_eq!(page.eval("document.body.textContent"), "<b>not bold</b>");
     });
 }
+
+#[test]
+fn a_document_that_cannot_be_reached_says_chromiums_error() {
+    // Bound and let go: nothing listens there.
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port")
+        .port();
+    let events = load(&mut new_page(), port);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            LoadEvent::Failed { code: -102, description, .. }
+                if description == "ERR_CONNECTION_REFUSED"
+        )),
+        "{events:?}"
+    );
+}

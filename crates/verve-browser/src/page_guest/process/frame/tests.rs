@@ -447,7 +447,7 @@ fn unchanged_visible_hits_skip_replacement_but_keep_cursor_order_and_removals() 
     found[0].cursor = Cursor::Text;
     let changed = Hit::capture(&found, &[], None, window, Some(&first)).unwrap();
     assert!(matches!(
-        changed[0].item(),
+        changed[0].item(1.),
         PaintItem::Hitbox {
             cursor: Cursor::Text,
             ..
@@ -678,8 +678,9 @@ fn complex_frames_refresh_hits_and_pixels_independently_and_only_keep_small_unit
     next.images = loaded;
     let restored = encoder.encode(ack(&next), Some(&Glyphs), false).unwrap();
     assert!(!restored.tiles.is_empty());
+    // 网页没有声明支持深色时，系统偏好深色也不改变白色底，无需重发图块。
     let dark = encoder.encode(ack(&next), Some(&Glyphs), true).unwrap();
-    assert!(!dark.tiles.is_empty());
+    assert!(dark.tiles.is_empty());
     encoder.set_scale(1.5);
     let scaled = encoder.encode(ack(&next), Some(&Glyphs), true).unwrap();
     assert!(scaled.full && !scaled.tiles.is_empty());
@@ -777,4 +778,59 @@ fn projected_view_preserves_inline_link_hitboxes_cursor_and_href() {
             .any(|hit| snapshot.dom.get_attr(hit.node, "id").as_deref() == Some("ghost")),
         "pointer-events: none text should not project a hitbox"
     );
+}
+
+#[test]
+fn a_zoomed_page_reaches_the_window_in_window_coordinates() {
+    // 页面按 520 × 270 排版，在 1.5 倍像素比的窗口里放大到 125%。
+    let zoom = |factor: f32| Zoom {
+        factor,
+        window: (520. * 1.25, 270. * 1.25),
+        density: 1.5,
+    };
+    let bounds = |view: &PageView| -> Vec<Rect> {
+        let list = view.display_list.as_deref().unwrap();
+        (list.items.iter())
+            .filter_map(|item| match item {
+                PaintItem::Hitbox { bounds, .. } => Some(*bounds),
+                PaintItem::Control(control) => Some(control.bounds),
+                _ => None,
+            })
+            .collect()
+    };
+    let view = page();
+    let mut encoder = Encoder::default();
+    encoder.set_scale(1.5);
+    let plain = encoder.encode(page(), Some(&Glyphs), false).unwrap();
+    let plain = Decoder::default().decode(wire(&plain)).unwrap();
+
+    let mut encoder = Encoder::default();
+    encoder.set_zoom(zoom(1.25));
+    let frame = encoder.encode(view, Some(&Glyphs), false).unwrap();
+    let mut decoder = Decoder::default();
+    let shown = decoder.decode(wire(&frame)).unwrap();
+    let snapshot = &shown.update.as_ref().unwrap().snapshot;
+    assert_eq!(snapshot.viewport, zoom(1.25).window);
+    assert_eq!(snapshot.device_pixel_ratio, 1.5);
+    assert_eq!(shown.ime_rect, Some(Rect::new(12.5, 25., 1.25, 25.)));
+    let grown: Vec<_> = bounds(&plain).iter().map(|r| grown(*r, 1.25)).collect();
+    assert!(!grown.is_empty());
+    assert_eq!(bounds(&shown), grown);
+    // 图块铺满整个窗口，不多也不少。
+    let list = shown.display_list.as_deref().unwrap();
+    let edge = (list.items.iter())
+        .filter_map(|item| match item {
+            PaintItem::Image { bounds, .. } => Some(*bounds),
+            PaintItem::Box(tile) => Some(tile.bounds),
+            _ => None,
+        })
+        .fold((0f32, 0f32), |(x, y), r| {
+            (x.max(r.x + r.width), y.max(r.y + r.height))
+        });
+    let window = zoom(1.25).window;
+    assert!((edge.0 - window.0).abs() < 1. && (edge.1 - window.1).abs() < 1.);
+
+    let mut broken = wire(&frame);
+    broken.zoom = Some(zoom(0.));
+    assert!(decoder.decode(broken).is_err());
 }

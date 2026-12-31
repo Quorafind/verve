@@ -1,0 +1,9 @@
+[
+  { "t": 0.05, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "move", "key": "page-title:Files", "wait_s": 5 },
+  { "t": 0.20, "type": "click", "x": 420, "y": 110 },
+  { "t": 0.40, "type": "move", "key": "downloads", "wait_s": 10 },
+  { "t": 0.60, "type": "click", "key": "downloads", "hold": 0.035 },
+  { "t": 0.80, "type": "move", "key": "command-palette", "wait_s": 5 },
+  { "t": 1.20, "type": "move", "key": "page-ready", "wait_s": 10 }
+]

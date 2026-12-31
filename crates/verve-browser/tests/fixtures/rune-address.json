@@ -1,0 +1,10 @@
+[
+  { "t": 0.05, "type": "move", "key": "page-ready", "wait_s": 10 },
+  { "t": 0.10, "type": "key", "name": "l", "cmd": true },
+  { "t": 0.20, "type": "move", "key": "address-input", "wait_s": 5 },
+  { "t": 0.30, "type": "type", "text": "wide.example", "every": 0.02 },
+  { "t": 0.70, "type": "key", "name": "ArrowLeft", "shift": true },
+  { "t": 0.75, "type": "key", "name": "ArrowLeft", "shift": true },
+  { "t": 0.80, "type": "key", "name": "ArrowLeft", "shift": true },
+  { "t": 0.95, "type": "move", "key": "address-input-9", "wait_s": 5 }
+]

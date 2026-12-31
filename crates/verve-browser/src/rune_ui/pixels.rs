@@ -20,7 +20,8 @@ pub(super) struct Frame<'a> {
     pub sink: Option<&'a LiveVideoFrames>,
     pub glyphs: &'a dyn GlyphRaster,
     pub viewport: (f32, f32, f32),
-    pub dark: bool,
+    /// 网页下方的底色，见 [`verve_layout::canvas_color`]。
+    pub background: [f32; 4],
     pub gpu: bool,
 }
 
@@ -42,7 +43,7 @@ pub(super) struct PagePixels {
     viewport: Option<(f32, f32, f32)>,
     scene: Option<Scene>,
     #[cfg(feature = "renderer-process")]
-    projection: Option<(std::sync::Weak<[verve_layout::PaintItem]>, bool)>,
+    projection: Option<(std::sync::Weak<[verve_layout::PaintItem]>, [f32; 4])>,
     scene_on_cpu: bool,
     gpu_requested: bool,
 }
@@ -108,10 +109,10 @@ impl PagePixels {
     // 投影清单首段是绘制几何，第二段是命中框。Weak 保证旧地址不会被新文档重用。
     #[cfg(feature = "renderer-process")]
     fn refresh_projection(&mut self, frame: &Frame<'_>) -> bool {
-        let Some((visuals, dark)) = &self.projection else {
+        let Some((visuals, background)) = &self.projection else {
             return false;
         };
-        *dark == frame.dark
+        *background == frame.background
             && frame
                 .list
                 .items
@@ -140,11 +141,6 @@ impl PagePixels {
         if reusable && self.refresh_projection(&frame) {
             return true;
         }
-        let background = if frame.dark {
-            [0.1, 0.1, 0.1, 1.]
-        } else {
-            [1.; 4]
-        };
         let window = Rect::new(0., 0., width as f32 / scale, height as f32 / scale);
         let commands = paint_plan_within(frame.list, &|_| None, window, false).commands;
         frame.report_video_bounds(&commands);
@@ -171,7 +167,7 @@ impl PagePixels {
                 &raster,
                 window,
                 // CPU 场景的非空投影已带整页底色。再铺一层会在圆角边缘重复混合。
-                (frame.gpu || commands.is_empty()).then_some(background),
+                (frame.gpu || commands.is_empty()).then_some(frame.background),
                 frame.direct.is_some(),
                 self.scene.as_ref(),
             )
@@ -188,7 +184,7 @@ impl PagePixels {
                     .segments()
                     .first()
                     .filter(|_| reusable)
-                    .map(|items| (std::sync::Arc::downgrade(items), frame.dark));
+                    .map(|items| (std::sync::Arc::downgrade(items), frame.background));
             }
             self.scene_on_cpu = !frame.gpu;
             self.viewport = Some(frame.viewport);
@@ -200,7 +196,8 @@ impl PagePixels {
             videos: snapshot.as_deref().unwrap_or(frame.videos),
             ..raster
         };
-        let Some(picture) = raster.render(&commands, (0, 0), (width, height), Some(background))
+        let Some(picture) =
+            raster.render(&commands, (0, 0), (width, height), Some(frame.background))
         else {
             return false;
         };
@@ -231,7 +228,9 @@ mod tests {
         }
     }
 
-    fn paint(page: &mut PagePixels, viewport: (f32, f32, f32), dark: bool) -> bool {
+    const WHITE: [f32; 4] = [1.; 4];
+
+    fn paint(page: &mut PagePixels, viewport: (f32, f32, f32), background: [f32; 4]) -> bool {
         page.paint(Frame {
             list: &DisplayList::default(),
             images: &ImageTable::default(),
@@ -240,7 +239,7 @@ mod tests {
             direct: None,
             sink: None,
             viewport,
-            dark,
+            background,
             gpu: false,
         })
     }
@@ -250,10 +249,10 @@ mod tests {
         let mut page = PagePixels::default();
         assert!(!page.ready());
         let handle = page.image.clone();
-        assert!(paint(&mut page, (2., 1., 1.), false));
+        assert!(paint(&mut page, (2., 1., 1.), WHITE));
         assert!(page.ready());
         assert_eq!(handle.to_rgba(), Some((2, 1, vec![255; 8])));
-        assert!(paint(&mut page, (2., 1., 1.), true));
+        assert!(paint(&mut page, (2., 1., 1.), [0.1, 0.1, 0.1, 1.]));
         let (_, _, rgba) = handle.to_rgba().unwrap();
         assert!(
             rgba.chunks_exact(4)
@@ -281,11 +280,11 @@ mod tests {
             direct: None,
             sink: None,
             viewport: (4., 4., 1.),
-            dark: false,
+            background: WHITE,
             gpu: false,
         }));
         assert!(page.composited() && page.scene_on_cpu && !page.gpu_requested());
-        assert!(paint(&mut page, (4., 4., 1.), false));
+        assert!(paint(&mut page, (4., 4., 1.), WHITE));
         assert!(!page.composited());
     }
 
@@ -293,7 +292,7 @@ mod tests {
     #[test]
     fn retired_document_releases_pixels_still_held_by_the_window() {
         let mut page = PagePixels::default();
-        assert!(paint(&mut page, (4., 4., 1.), false));
+        assert!(paint(&mut page, (4., 4., 1.), WHITE));
         let previous = page.image.clone();
         assert_eq!(previous.size(), (4, 4));
         page.retire_cpu_images();
@@ -304,8 +303,8 @@ mod tests {
     #[test]
     fn empty_viewport_uses_background_without_a_full_image() {
         let mut page = PagePixels::default();
-        for dark in [false, true] {
-            assert!(paint(&mut page, (938., 754., 1.), dark));
+        for background in [[1.; 4], [0.1, 0.1, 0.1, 1.]] {
+            assert!(paint(&mut page, (938., 754., 1.), background));
             assert!(page.composited() && page.scene_on_cpu);
             assert!(page.image.to_rgba().is_none());
             assert!(page.matches((938., 754., 1.)));
@@ -315,7 +314,7 @@ mod tests {
     #[test]
     fn invalid_sizes_keep_the_last_frame() {
         let mut page = PagePixels::default();
-        assert!(paint(&mut page, (1., 1., 1.), false));
+        assert!(paint(&mut page, (1., 1., 1.), WHITE));
         for size in [
             (0., 1., 1.),
             (1., 0., 1.),
@@ -323,7 +322,7 @@ mod tests {
             (f32::MAX, f32::MAX, 2.),
             (1., 1., f32::NAN),
         ] {
-            assert!(!paint(&mut page, size, true));
+            assert!(!paint(&mut page, size, WHITE));
         }
         assert!(page.matches((1., 1., 1.)));
         assert_eq!(page.image.to_rgba(), Some((1, 1, vec![255; 4])));
@@ -333,7 +332,7 @@ mod tests {
     fn scale_changes_repaint_the_full_fractional_viewport() {
         let mut page = PagePixels::default();
         let viewport = (10.5, 4.5, 2.);
-        assert!(paint(&mut page, viewport, false));
+        assert!(paint(&mut page, viewport, WHITE));
         assert_eq!(page.image.size(), (21, 9));
         assert!(page.matches(viewport));
         assert!(!page.matches((10.5, 4.5, 1.)));
@@ -372,7 +371,7 @@ mod tests {
                 sink: Some(&sink),
                 glyphs: &NoText,
                 viewport: (20., 16., 2.),
-                dark: false,
+                background: WHITE,
                 gpu,
             })
         };

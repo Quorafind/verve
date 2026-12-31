@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use url::Url;
@@ -10,9 +9,9 @@ use verve::browser_net::CookieJar;
 use verve::transport::preconnect_route;
 use verve_net::{NetService, Sink};
 
-use super::{Headers, Hop, MAX_HEAD, MAX_REQUESTS, Request, Response};
+use super::{Headers, Hop, MAX_BODY, MAX_HEAD, MAX_REQUESTS, Request, Response};
 use crate::cookies::BrowserCookies;
-use crate::net::{Partition, cache_of, route_of, shared_service};
+use crate::net::{Partition, cache_of, next_host_request, route_of, shared_service};
 
 #[cfg(test)]
 mod tests;
@@ -20,9 +19,7 @@ mod tests;
 type SendResponse = Arc<dyn Fn(Response) + Send + Sync>;
 type Jobs = Arc<Mutex<Pending>>;
 
-// 内部的本地请求编号由 1 递增。所有渲染器共用高端编号，绝不直接使用子进程传来的值。
-static NEXT_REMOTE: AtomicU64 = AtomicU64::new(u64::MAX);
-const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PENDING_BYTES: usize = 512 * 1024 * 1024;
 const MAX_PULLS: u16 = 64;
 
 struct Job {
@@ -48,7 +45,8 @@ impl Pending {
         if self.jobs.len() >= MAX_REQUESTS || self.bytes + size > MAX_PENDING_BYTES {
             return Ok(None);
         }
-        let remote = NEXT_REMOTE.fetch_sub(1, Ordering::Relaxed);
+        // 绝不直接使用子进程传来的编号。
+        let remote = next_host_request();
         self.jobs.insert(
             id,
             Job {
@@ -79,6 +77,44 @@ impl Pending {
     }
 }
 
+/// 已送达、还没有对应 `Start` 的请求内容。
+#[derive(Default)]
+struct Uploads {
+    bodies: HashMap<u64, Vec<u8>>,
+    bytes: usize,
+}
+
+impl Uploads {
+    /// 超出总量时只放弃这一个请求。留下空内容占位，它的 `Start` 会因此被拒绝。
+    fn push(&mut self, id: u64, piece: &[u8]) -> io::Result<()> {
+        if piece.is_empty() || !self.bodies.contains_key(&id) && self.bodies.len() >= MAX_REQUESTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid renderer request body",
+            ));
+        }
+        let fits = self.bytes + piece.len() <= MAX_PENDING_BYTES;
+        let started = self.bodies.contains_key(&id);
+        let body = self.bodies.entry(id).or_default();
+        if started && body.is_empty() {
+            return Ok(());
+        }
+        if fits && body.len() + piece.len() <= MAX_BODY {
+            body.extend_from_slice(piece);
+            self.bytes += piece.len();
+        } else {
+            self.bytes -= std::mem::take(body).len();
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, id: u64) -> Option<Vec<u8>> {
+        let body = self.bodies.remove(&id)?;
+        self.bytes -= body.len();
+        Some(body)
+    }
+}
+
 pub(crate) struct Server {
     service: Option<Arc<NetService>>,
     proxy: Option<verve::ProxyEnv>,
@@ -86,6 +122,7 @@ pub(crate) struct Server {
     cookies: BrowserCookies,
     send: SendResponse,
     pending: Jobs,
+    uploads: Uploads,
     hints: u8,
 }
 
@@ -98,6 +135,7 @@ impl Server {
             cookies,
             send,
             pending: Jobs::default(),
+            uploads: Uploads::default(),
             hints: 64,
         }
     }
@@ -119,13 +157,27 @@ impl Server {
         })?;
         // 不跨服务调用持锁。cancel 可能就地释放 Sink，再次访问 pending。
         match request {
-            Request::Start(Hop { id: 0, .. }) | Request::Pull(0) | Request::Cancel(0) => {
+            Request::Start(Hop { id: 0, .. })
+            | Request::Body(0, _)
+            | Request::Pull(0)
+            | Request::Cancel(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "zero renderer request id",
                 ));
             }
-            Request::Start(hop) => self.start(service, hop)?,
+            Request::Body(id, piece) => self.uploads.push(id, &piece)?,
+            Request::Start(mut hop) => {
+                match self.uploads.take(hop.id) {
+                    Some(body) if body.is_empty() => {
+                        (self.send)(rejected(hop.id, "ENOBUFS"));
+                        return Ok(());
+                    }
+                    Some(body) => hop.body = Some(body),
+                    None => {}
+                }
+                self.start(service, hop)?;
+            }
             Request::Pull(id) => {
                 let remote = self
                     .pending
@@ -137,6 +189,7 @@ impl Server {
                 }
             }
             Request::Cancel(id) => {
+                self.uploads.take(id);
                 let remote = self
                     .pending
                     .lock()
@@ -165,11 +218,7 @@ impl Server {
     fn start(&self, service: &NetService, mut hop: Hop) -> io::Result<()> {
         let id = hop.id;
         let reject = |code: &str| {
-            (self.send)(Response::Fail(
-                id,
-                code.into(),
-                "renderer HTTP request rejected".into(),
-            ));
+            (self.send)(rejected(id, code));
             Ok(())
         };
         let Some(url) = http_url(&hop.url) else {
@@ -236,6 +285,10 @@ impl Drop for Server {
             }
         }
     }
+}
+
+fn rejected(id: u64, code: &str) -> Response {
+    Response::Fail(id, code.into(), "renderer HTTP request rejected".into())
 }
 
 fn http_url(raw: &str) -> Option<Url> {

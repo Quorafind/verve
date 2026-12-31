@@ -15,22 +15,25 @@ const INBOX_WAKE: WakeKey = WakeKey::new(u64::from_be_bytes(*b"link-box"));
 const SAVE_WAKE: WakeKey = WakeKey::new(u64::from_be_bytes(*b"metadata"));
 
 impl Browser {
-    pub(super) fn load_workspace(&mut self, root: &Path) {
+    /// 返回磁盘上是否已有工作区。
+    pub(super) fn load_workspace(&mut self, root: &Path) -> bool {
         let (file, state) = match WorkspaceFile::open(root, self.wake_tx.clone()) {
             Ok(pair) => pair,
             Err(err) => {
                 self.toast(format!("Workspace unavailable · Using memory only · {err}"));
-                return;
+                return false;
             }
         };
         self.workspace_file = Some(file);
         self.workspace = state.workspace;
+        self.workspace.web_language.apply();
         self.restored = state.tabs;
         self.attach_little_storage(root);
         match inbox::Inbox::open(root) {
             Ok(inbox) => self.inbox = Some(inbox),
             Err(e) => self.toast(format!("External links unavailable · {e}")),
         }
+        state.loaded
     }
 
     /// 小窗复用账号的历史记录和快照路径，只有主窗可以写工作区和接收外链。
@@ -54,6 +57,7 @@ impl Browser {
         match WorkspaceFile::for_little(root) {
             Ok(state) => {
                 self.workspace = state.workspace;
+                self.workspace.web_language.apply();
                 self.attach_little_storage(root);
             }
             Err(e) => self.toast(format!("Workspace unavailable · Using memory only · {e}")),
@@ -74,6 +78,7 @@ impl Browser {
             profiles: &mut self.profiles,
             cookies: &mut self.cookies,
             protections: &mut self.protections,
+            downloads: &self.downloads.list,
             little,
         }
         .activate(id);
@@ -161,6 +166,7 @@ impl Browser {
         self.cancel_pane_drag();
         self.cancel_sidebar_drag();
         drop(self.inbox.take());
+        self.close_downloads();
         self.persist_workspace();
         for tab in &mut self.tabs {
             tab.session.close();

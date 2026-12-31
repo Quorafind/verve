@@ -152,6 +152,12 @@ impl NetService {
         }
     }
 
+    /// Forgets every stored response, of all partitions, in memory and on disk. It waits for the
+    /// disk, so call it off the threads that must not. A response on its way is still stored.
+    pub fn clear_cache(&self) -> io::Result<()> {
+        self.cache.clear()
+    }
+
     /// Sends `request` and answers `sink`. The first 512 KB of the body reach the sink as they are
     /// read, the rest a chunk for each [`NetService::pull`].
     pub fn start(&self, request: Request, sink: Box<dyn Sink>) {

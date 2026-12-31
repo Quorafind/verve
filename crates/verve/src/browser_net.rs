@@ -24,15 +24,17 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use boa_engine::Context;
+use boa_engine::{Context, JsValue};
 
 use crate::WakeSlot;
+use crate::native::get;
 use crate::network::fetch::flight::{self, Flight};
 use crate::transport::Transport;
 
 mod custom;
 pub(crate) mod gate;
 
+pub use crate::network::fetch::referrer::{PageReferrer, policy_named, policy_of_headers};
 pub use crate::network::fetch::{InternalFetch, PageClient, fetch_internal};
 pub(crate) use custom::begin as begin_custom;
 pub(crate) use gate::Gate;
@@ -43,13 +45,16 @@ pub(crate) use gate::Gate;
 pub struct RequestSource {
     pub origin: Option<String>,
     pub user_activated: bool,
+    /// 发起文档的地址与来源策略，决定 `Referer`。没有时不发送。
+    pub referrer: Option<PageReferrer>,
 }
 
 /// 宿主创建的单次请求。资源的请求模式与是否执行同源检查相互独立。
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct HostOptions {
     pub user_activated: bool,
     pub cors: bool,
+    pub referrer: Option<PageReferrer>,
 }
 
 /// What a request is for, by the names of Electron's `webRequest` `resourceType`.
@@ -157,16 +162,25 @@ const ERRORS: &[(i32, &str)] = &[
     (-100, "ERR_CONNECTION_CLOSED"),
     (-101, "ERR_CONNECTION_RESET"),
     (-102, "ERR_CONNECTION_REFUSED"),
+    (-103, "ERR_CONNECTION_ABORTED"),
     (-105, "ERR_NAME_NOT_RESOLVED"),
     (-106, "ERR_INTERNET_DISCONNECTED"),
+    (-107, "ERR_SSL_PROTOCOL_ERROR"),
     (-109, "ERR_ADDRESS_UNREACHABLE"),
+    (-111, "ERR_TUNNEL_CONNECTION_FAILED"),
     (-118, "ERR_CONNECTION_TIMED_OUT"),
     (-130, "ERR_PROXY_CONNECTION_FAILED"),
+    (-200, "ERR_CERT_COMMON_NAME_INVALID"),
+    (-201, "ERR_CERT_DATE_INVALID"),
+    (-202, "ERR_CERT_AUTHORITY_INVALID"),
+    (-206, "ERR_CERT_REVOKED"),
+    (-207, "ERR_CERT_INVALID"),
     (-300, "ERR_INVALID_URL"),
     (-301, "ERR_DISALLOWED_URL_SCHEME"),
     (-302, "ERR_UNKNOWN_URL_SCHEME"),
     (-310, "ERR_TOO_MANY_REDIRECTS"),
     (-324, "ERR_EMPTY_RESPONSE"),
+    (-370, "ERR_INVALID_HTTP_RESPONSE"),
 ];
 
 impl NetError {
@@ -183,23 +197,64 @@ impl NetError {
     }
 
     /// The error a failure Node reports as `code` stands for: a refused connection, a name that
-    /// does not resolve; any other is `net::ERR_FAILED`.
-    pub(crate) fn from_node_code(code: &str) -> Self {
+    /// does not resolve, a certificate. A name of Chromium's own is that error, and any other
+    /// code is `net::ERR_FAILED`.
+    pub fn from_node_code(code: &str) -> Self {
         Self::from_code(match code {
-            "ECONNREFUSED" => -102,
-            "ENOTFOUND" | "EAI_AGAIN" => -105,
             "ECONNRESET" => -101,
+            "ECONNREFUSED" => -102,
+            "ECONNABORTED" => -103,
+            "ENOTFOUND" | "EAI_AGAIN" => -105,
+            "EHOSTUNREACH" | "ENETUNREACH" => -109,
+            "ERR_PROXY_TUNNEL" => -111,
             "ETIMEDOUT" => -118,
-            "ERR_ACCESS_DENIED" => -10,
-            "ERR_BLOCKED_BY_CLIENT" => -20,
-            _ => -2,
+            "ERR_TLS_CERT_ALTNAME_INVALID" => -200,
+            "CERT_HAS_EXPIRED" | "CERT_NOT_YET_VALID" => -201,
+            "UNABLE_TO_VERIFY_LEAF_SIGNATURE"
+            | "UNABLE_TO_GET_ISSUER_CERT"
+            | "UNABLE_TO_GET_ISSUER_CERT_LOCALLY"
+            | "DEPTH_ZERO_SELF_SIGNED_CERT"
+            | "SELF_SIGNED_CERT_IN_CHAIN" => -202,
+            "CERT_REVOKED" => -206,
+            "ERR_TLS_CERT_INVALID" => -207,
+            _ if code.starts_with("HPE_") => -370,
+            _ => ERRORS
+                .iter()
+                .find(|(_, name)| *name == code)
+                .map_or(-2, |(number, _)| *number),
         })
+    }
+
+    /// The error that rejected a request the host made itself, by the `cause` of the rejection.
+    pub fn of_rejection(rejection: &JsValue, cx: &mut Context) -> Self {
+        let cause = get(rejection, "cause", cx).unwrap_or_default();
+        gate::net_error_of(&cause, cx).or_offline()
+    }
+
+    /// Without a way to the internet, a server that cannot be found or reached is
+    /// `net::ERR_INTERNET_DISCONNECTED`, as Chromium reports it.
+    pub fn or_offline(self) -> Self {
+        if matches!(self.code, -105 | -109) && !online() {
+            return Self::from_code(-106);
+        }
+        self
     }
 
     /// The name without its `net::`: the `code` of the `Error` `fetch` fails with.
     pub fn short_name(&self) -> &str {
         self.name.strip_prefix("net::").unwrap_or(&self.name)
     }
+}
+
+/// Whether this computer has a way to the internet: a route to a public address. Connecting a UDP
+/// socket only asks the system for the route and sends nothing. The addresses are ones reserved
+/// for documentation.
+pub fn online() -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket};
+    let v4 = || UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?.connect("192.0.2.1:9");
+    let v6 = || UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))?.connect("[2001:db8::1]:9");
+    // A target without sockets cannot tell.
+    cfg!(target_arch = "wasm32") || v4().is_ok() || v6().is_ok()
 }
 
 /// What the host decides about a request about to be sent.
@@ -600,7 +655,7 @@ pub fn as_page<R>(
         origin: origin.to_owned(),
         what,
         preflight: false,
-        referrer: String::new(),
+        referrer: None,
     };
     as_page_with(cx, client, f)
 }
@@ -676,6 +731,7 @@ pub(crate) fn realm_fetch(cx: &Context) -> (InternalFetch, Option<HostOptions>) 
             Some(HostOptions {
                 user_activated: source.user_activated,
                 cors,
+                referrer: source.referrer,
             }),
         ),
         None => (ResourceType::Xhr, None, None),

@@ -253,7 +253,7 @@ fn menu_item(
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(theme.muted))
-                            .child(entry.hint),
+                            .child(crate::shell::components::chord(entry.hint)),
                     )
                 })
                 .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {

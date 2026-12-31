@@ -1,6 +1,8 @@
 # Verve 浏览器使用指南
 
 下文采用 Windows 快捷键。macOS 上多数操作可用 Cmd，切换标签时请使用 Ctrl+Tab。
+macOS 的 **⌘H** 按系统习惯隐藏浏览器，查看历史请用 **⌘Y**。
+后退和前进用 **⌘[** 和 **⌘]**，切换空间用 **⌘⌥←/→**。常用命令及快捷键都列在菜单栏里。
 英文名称与界面一致。
 原来使用 Arc 的用户可先看[操作对照和差异](browser-arc-alignment.zh-CN.md)。
 
@@ -27,7 +29,7 @@
 
 | 内置地址 | 常用操作 |
 | --- | --- |
-| `verve://settings` | 选择 DuckDuckGo、Google 或 Bing，调整自动归档、两种 Peek 手势和网页动效 |
+| `verve://settings` | 选择 DuckDuckGo、Google 或 Bing，选择浅色或深色外观和网站语言，设置下载位置，调整自动归档、两种 Peek 手势和网页动效 |
 | `verve://settings/protection` | 调整网站防护。从网页的盾牌进入时，可单独暂停或恢复该主机的防护 |
 | `verve://settings/extensions` | 导入、管理当前 Profile 的本地拦截规则包 |
 | `verve://settings/storage` | 设置保存位置、历史和站点数据 |
@@ -48,6 +50,26 @@
   预选标签，松开 **Ctrl** 确认，**Esc** 取消。关闭时仍按侧栏顺序切换。
 - **Reveal sidebar on hover** 收起侧栏后，把指针停在窗口左边缘即可临时展开。
   移开自动收起，网页宽度保持不变。
+
+## 查找与缩放网页
+
+按 **Ctrl+F** 查找当前网页，匹配的文字会高亮并显示数量。**Enter** 跳到下一处，
+**Shift+Enter** 返回上一处，**Esc** 关闭。表单里输入的内容不在查找范围内。
+
+按 **Ctrl+=** 或 **Ctrl+-** 放大、缩小网页，**Ctrl+0** 恢复 100%。
+Windows 和 Linux 也可以按住 **Ctrl** 滚动滚轮。比例对当前 Profile 里的整个网站生效，
+下次打开时仍然保留。不是 100% 时，地址旁会显示比例，点一下即可恢复。
+
+## 选择网站的语言
+
+macOS 上，设置中的 **Default browser** 显示其他应用的链接由哪个浏览器打开。点击 **Use Verve…**
+会请系统更换，并由系统向你确认。只有以应用形式运行时才显示这一项，直接运行可执行文件时没有。
+
+设置中的 **Appearance** 决定浏览器和支持深色的网站显示为浅色还是深色。**System**
+跟随系统，系统切换时已打开的网页也会一起变化。
+
+设置中的 **Website language** 决定网站用什么语言回应。**System** 按系统设置中的语言
+顺序请求，**English** 始终请求英文。已经打开的网页重新加载后更新。
 
 ## 打开 GitHub 时更快看到正文
 
@@ -141,7 +163,24 @@ GitHub 公开首页会减少入场动画，其他网站的响应取决于各自�
 点 **Open in split** 可保留预览进度，放到来源网页的右侧。
 **Ctrl+Shift+N** 打开 Little Verve，点 **Open in Verve** 在主窗口重新打开。
 外部应用可调用 `verve-browser --external "https://example.org/"`。
-浏览器不会自动修改系统默认应用。
+浏览器不会自动修改系统默认应用。macOS 用户可在系统设置里把默认网页浏览器改为 **Verve Browser**。
+
+## 下载文件
+
+点击下载链接、附件或浏览器无法显示的文件时，文件会存入下载文件夹，当前网页保持不变。
+按 **Ctrl+J** 查看下载列表。有下载记录后，网页工具旁也会出现下载按钮。
+选中一个文件，可以暂停、继续、打开或在文件夹中显示。
+
+在 **Settings** 中用 **Downloads folder** 更换文件夹，或打开 **Ask where to save each file**，
+每次下载前选择位置。遇到同名文件会自动改名，不会覆盖原文件。
+
+以下两种下载会先停在列表里，等你确认后才开始。
+
+- 网页在没有点击时自行发起的下载。每个网页的第一次会直接开始，之后的需要确认。
+- 从安全网页发起，但要经过不安全连接传输的文件。
+
+每个 Profile 的下载列表会保留到下次启动。退出时还没下完的文件，如果服务器支持安全续传，
+下次启动后显示为暂停，可以接着下载。不能续传的会在退出时删除，可从列表里重新下载。
 
 ## 保存位置、历史和快照
 
@@ -159,10 +198,22 @@ GitHub 公开首页会减少入场动画，其他网站的响应取决于各自�
 
 **目录变更重启后生效，原文件留在原处。** 更换 Workspace 后，先重启进入所选
 工作区，再调整其余目录。Windows 默认数据根目录为 `%LOCALAPPDATA%\Verve\Browser`。
-默认会话中的站点数据只保存在内存。若要跨重启保留持久 Cookie 和 localStorage，
-在 Windows 为对应 Profile 开启 **Keep site data**，然后重启。
-该设置使用当前 Windows 账号保护这些站点数据。工作区文件、历史、脚本和快照
+默认会话中的站点数据只保存在内存。若要在重启后保持登录，在 Windows 或 macOS 上
+为对应 Profile 开启 **Keep site data**。持久 Cookie 和 localStorage 会加密保存，
+Windows 使用当前账号的保护，macOS 使用保存在钥匙串中的密钥。开关立即生效，
+关闭时删除已保存的数据。会话 Cookie 始终不保存。工作区文件、历史、脚本和快照
 不在加密范围内，请放在只有你能访问的位置。
+
+更新 Verve 后，macOS 可能会询问是否允许它使用钥匙串中的密钥。拒绝后，该 Profile
+在下次启动前只使用内存。密钥丢失时，选择 **Clear site data** 即可重新开始。
+
+按 **Ctrl+Shift+Delete**（macOS 为 **⇧⌘⌫**）打开同一页清除数据，删除前都会先确认：
+
+| 设置项 | 删除的内容 |
+| --- | --- |
+| Clear site data | 当前 Profile 的 Cookie 和 localStorage，包括内存和磁盘 |
+| Clear browsing history | 当前 Profile 的访问记录，保留手动快照 |
+| Clear web cache | 所有 Profile 的网页缓存和编译过的脚本 |
 
 - **Ctrl+H** 查当前 Profile 的 HTTP(S) 访问，重复访问、刷新和同页地址变更会分开记录。
   关闭 **Record browsing history** 会暂停所有 Profile 的记录，保留已有历史和手动快照。
@@ -171,9 +222,19 @@ GitHub 公开首页会减少入场动画，其他网站的响应取决于各自�
 
 ## 网页外观、插件与本地 AI
 
-**Ctrl+Shift+B** 打开 Boosts，修改颜色、字体、字号和 CSS。
-选 **Eraser** 后点选网页元素，再选 **Save Boost**。自定义 JavaScript
-需要显式确认 **Trust & run**。脚本可读取网页内容，只运行你信任的代码。
+**Ctrl+Shift+B** 打开 Boosts，修改颜色、字体、字号和 CSS。改动会立即在网页上预览，
+选择 **Save Boost** 保存。
+
+- **Style** 点选网页上的一个元素，单独调整它的文字颜色、背景、字号、间距和圆角等。
+  可以选择 **Only this one** 只改这一个，或用 **All … like it** 同时修改同类元素，
+  也可以直接编辑选择器。留空的项目沿用网站原来的样式。
+  在网页元素上点右键，选择 **Edit Element Style** 也能直接打开。
+- **Eraser** 隐藏点选的元素，**Undo hide** 恢复最近隐藏的一个。
+- **Elements** 列出改过样式和隐藏的全部元素，可逐个编辑、恢复或删除。
+
+点选时按 **Esc** 退出。网站改版后，保存的选择器可能失效。
+
+自定义 JavaScript 需要显式确认 **Trust & run**。脚本可读取网页内容，只运行你信任的代码。
 
 在设置的 **Protection** 分别管理防广告和防追踪，可按站点暂停。
 使用 **Extensions → Import…** 导入[本地声明式规则包](browser-protection.md)，

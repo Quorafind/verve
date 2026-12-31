@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use rune::{Tx, Waker};
 use verve_browser::address_bar::UrlEditor;
+use verve_browser::appearance::Appearance;
 use verve_browser::boosts::AppliedBoost;
 use verve_browser::cookies::BrowserCookies;
 use verve_browser::locations::Locations;
@@ -19,6 +20,7 @@ use verve_browser::shell::frame::FrameScheduler;
 use verve_browser::shell::inbox::Inbox;
 use verve_browser::shell::navigation::{Navigation, NavigationOutcome};
 use verve_browser::shell::surface::SoftwareSurface;
+use verve_browser::shell::switcher::Switcher;
 use verve_browser::shell::tabs::{TabInfo, TabMeta, Tabs};
 use verve_browser::timeline::{TimelineWorker, Visit};
 use verve_browser::workspace::{Pin, SavedTab, Workspace, WorkspaceFile};
@@ -36,7 +38,6 @@ use super::{
     prompt::Prompt,
     settings::Settings,
     sidebar::Sidebar,
-    switcher::Switcher,
     video::Videos,
 };
 
@@ -142,7 +143,15 @@ pub(super) struct Browser {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub next_tab_id: u64,
-    pub dark: bool,
+    /// 当前是否显示为深色。视图最先得知系统外观，第一帧就按它绘制。
+    pub dark: Cell<bool>,
+    pub system_dark: Cell<bool>,
+    /// 只有交互窗口跟随系统。截图和脚本的结果不随运行它的机器变化。
+    pub follows_system: bool,
+    /// 已经通知给网页的外观。
+    pub pages_dark: bool,
+    /// 原生窗口使用的外观。
+    pub native_appearance: Appearance,
     #[cfg(feature = "devtools")]
     pub console: super::console::Console,
     pub fullscreen: bool,
@@ -151,21 +160,24 @@ pub(super) struct Browser {
     pub loader: super::icons::Loader,
     pub window_size: (f32, f32),
     pub scale: f32,
+    /// 窗口已给出真实尺寸和像素比。在此之前不加载网页，免得首段脚本读到错误的密度。
+    pub measured: bool,
     pub keys: PressedKeys,
     pub focus_epoch: u64,
     last_focus: Option<(u64, u64, Focus)>,
     pub address: UrlEditor,
     pub editing: bool,
-    pub preedit: String,
     pub page_menu: Option<PageMenu>,
     pub select: Option<verve_webview::popup::Popup>,
     pub window_title: String,
     pub capture: super::capture::Capture,
     pub closing: bool,
     pub prompt: Prompt,
+    pub page_dialog: super::dialogs::DialogState,
     pub switcher: Switcher,
     pub little: Little,
     pub boosts: BoostState,
+    pub find: super::find::Find,
     pub journal: Journal,
     pub settings: Settings,
     pub sidebar: Sidebar,
@@ -173,7 +185,8 @@ pub(super) struct Browser {
     pub layout_editor: Editor,
     pub layout_ui: super::customize::State,
     pub panes: Panes,
-    pub pending_clipboard: Option<String>,
+    pub pending_clipboard: Option<rune::ClipboardContent>,
+    pub downloads: super::downloads::DownloadState,
     pub message: Option<Toast>,
     pub archive_check: Option<Instant>,
     pub purge_deadline: [Option<Instant>; 2],
@@ -209,7 +222,11 @@ impl Browser {
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 1,
-            dark,
+            dark: Cell::new(dark),
+            system_dark: Cell::new(dark),
+            follows_system: false,
+            pages_dark: dark,
+            native_appearance: Appearance::System,
             #[cfg(feature = "devtools")]
             console: Default::default(),
             fullscreen: false,
@@ -218,20 +235,22 @@ impl Browser {
             loader: Default::default(),
             window_size: SIZE,
             scale: 1.,
+            measured: true,
             keys: PressedKeys::default(),
             focus_epoch: 0,
             last_focus: None,
             editing: false,
-            preedit: String::new(),
             page_menu: None,
             select: None,
             window_title: String::new(),
             capture: Default::default(),
             closing: false,
             prompt: Default::default(),
+            page_dialog: Default::default(),
             switcher: Default::default(),
             little: Default::default(),
             boosts: Default::default(),
+            find: Default::default(),
             journal: Default::default(),
             settings: Default::default(),
             sidebar: Default::default(),
@@ -240,6 +259,7 @@ impl Browser {
             layout_ui: Default::default(),
             panes: Default::default(),
             pending_clipboard: None,
+            downloads: Default::default(),
             message: None,
             archive_check: None,
             purge_deadline: [None; 2],
@@ -257,6 +277,11 @@ impl Browser {
 
     pub fn setup(&mut self, wake: Waker) {
         self.wake = wake.clone();
+        self.measured = false;
+        // 选定的外观从第一个网页起生效。跟随系统时要等第一次绘制才知道结果。
+        self.follow_appearance(self.system_dark.get());
+        self.pages_dark = self.dark.get();
+        self.watch_downloads();
         // 持久化和历史线程共用容量为 1 的通知通道，页面线程直接唤醒 Rune。
         if let Some(rx) = self.wake_rx.take()
             && let Err(e) = std::thread::Builder::new()
@@ -351,6 +376,7 @@ impl Browser {
 
     pub fn basic_interaction_blocked(&self) -> bool {
         self.layout_open()
+            || self.page_dialog.is_open()
             || self.sidebar_menu.is_some()
             || self.page_menu.is_some()
             || self.select.is_some()
@@ -366,6 +392,11 @@ impl Browser {
         false
     }
 
+    /// 控制台或查找栏的输入框正在接收文字。
+    pub fn text_focused(&self) -> bool {
+        self.console_focused() || self.find.is_typing()
+    }
+
     pub fn sync_focus(&mut self) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
@@ -377,7 +408,7 @@ impl Browser {
         } else if self.editing {
             Focus::Address
         } else if self.basic_interaction_blocked()
-            || self.console_focused()
+            || self.text_focused()
             || self.switcher_open()
             || tab.session.internal_page().is_some()
         {
@@ -416,8 +447,8 @@ impl Browser {
     pub fn focus_page(&mut self) {
         #[cfg(feature = "devtools")]
         self.blur_console();
+        self.find.stop_typing();
         self.editing = false;
-        self.preedit.clear();
         self.address.reset_to(self.tabs[self.active].session.url());
         self.sync_focus();
     }
@@ -425,20 +456,12 @@ impl Browser {
     pub fn focus_address(&mut self) {
         #[cfg(feature = "devtools")]
         self.blur_console();
+        self.find.stop_typing();
         self.dismiss_popups();
         self.editing = true;
-        self.preedit.clear();
         self.address
             .focus_select_all(self.tabs[self.active].session.url());
         self.sync_focus();
-    }
-
-    pub fn toggle_dark(&mut self) {
-        self.dark = !self.dark;
-        for tab in &mut self.tabs {
-            tab.session.set_dark(self.dark);
-            tab.paint_needed = tab.hidden_since.is_none();
-        }
     }
 
     pub fn toast(&mut self, message: impl Into<String>) {
@@ -452,7 +475,7 @@ impl Browser {
 
     pub fn toast_snapshot_saved(&mut self, visit: Visit, path: PathBuf) {
         self.message = Some(Toast {
-            text: format!("Snapshot saved · {}", path.display()),
+            text: verve_browser::shell::journal::saved_text(&path),
             until: Instant::now() + Duration::from_secs(6),
             snapshot: Some((visit, path)),
         });
@@ -471,6 +494,9 @@ impl Browser {
         }
         self.window_size = (w, h);
         self.scale = tx.scale();
+        if !std::mem::replace(&mut self.measured, true) {
+            self.refresh_visibility();
+        }
     }
 
     pub fn resize(&mut self, id: u64, [x, y, w, h]: [f32; 4], tx: &mut Tx) {

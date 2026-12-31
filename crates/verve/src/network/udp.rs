@@ -74,6 +74,7 @@ fn bind(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue>
         invoke(this, "once", &[js_text("listening"), cb.clone()], cx)?;
     }
     if let (Some(target), Some(ip)) = (this.as_object(), ip) {
+        super::failure::remember(this, &ip.to_string(), port as u16, cx)?;
         let id = tcp::attach(&target, cx)?;
         super::send(
             cx,
@@ -452,7 +453,14 @@ pub(crate) fn deliver(id: Id, target: &JsObject, event: Event, cx: &mut Context)
             }
             let args = match result {
                 Ok(n) => vec![JsValue::null(), (n as f64).into()],
-                Err(code) => vec![coded_error_value(cx, &format!("send {code}"), &code)],
+                Err((code @ ("ENOTFOUND" | "EAI_AGAIN"), _)) => {
+                    vec![super::failure::lookup(code, None, cx)?]
+                }
+                Err((code, peer)) => {
+                    let peer = peer.map(|peer| (peer.ip().to_string(), peer.port()));
+                    let peer = peer.as_ref().map(|(ip, port)| (ip.as_str(), *port));
+                    vec![super::failure::system("send", code, peer, cx)?]
+                }
             };
             if callback.is_callable() {
                 crate::call(cx, &callback, &JsValue::undefined(), &args)?;
@@ -471,6 +479,14 @@ pub(crate) fn deliver(id: Id, target: &JsObject, event: Event, cx: &mut Context)
             crate::shared(cx).network.borrow_mut().targets.remove(&id);
             put(&this, "__networkAddress", JsValue::undefined(), cx)?;
             emit(&this, "close", &[], cx)?;
+        }
+        Event::Failed(code) => {
+            let bound = get(&this, "__networkAddress", cx)?.is_object();
+            let peer = super::failure::target(&this, cx)?.filter(|_| !bound);
+            let peer = peer.as_ref().map(|(host, port)| (host.as_str(), *port));
+            let syscall = if bound { "recvmsg" } else { "bind" };
+            let error = super::failure::system(syscall, code, peer, cx)?;
+            emit(&this, "error", &[error], cx)?;
         }
         Event::Error(code, message) => {
             let e = coded_error_value(cx, &message, &code);

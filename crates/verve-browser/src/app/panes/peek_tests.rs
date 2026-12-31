@@ -9,6 +9,7 @@ fn preview(browser: &mut BrowserWindow, window: &mut Window, cx: &mut Context<Br
         browser.tabs[0].id,
         TabAction::Peek {
             url: "about:blank".into(),
+            opening: Default::default(),
         },
         window,
         cx,

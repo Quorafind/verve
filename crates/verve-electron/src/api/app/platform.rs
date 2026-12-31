@@ -383,7 +383,7 @@ mod windows {
 mod unix {
     use std::path::PathBuf;
 
-    use super::{Folders, ProcessMemory, SystemMemory};
+    use super::Folders;
 
     fn home() -> PathBuf {
         std::env::var_os("HOME")
@@ -426,11 +426,21 @@ mod unix {
             downloads: user_dir(&dirs, "DOWNLOAD", "Downloads"),
             music: user_dir(&dirs, "MUSIC", "Music"),
             pictures: user_dir(&dirs, "PICTURES", "Pictures"),
-            videos: user_dir(&dirs, "VIDEOS", "Videos"),
+            videos: user_dir(&dirs, "VIDEOS", if mac { "Movies" } else { "Videos" }),
             recent: None,
             home,
         }
     }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) use linux::*;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::*;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux {
+    use super::{ProcessMemory, SystemMemory};
 
     /// `LANG` read as a BCP 47 tag: `de_DE.UTF-8` is `de-DE`.
     pub(crate) fn system_locale() -> String {
@@ -499,6 +509,69 @@ mod unix {
         std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .map(|release| release.trim().to_owned())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use objc2_foundation::NSLocale;
+
+    use super::{ProcessMemory, SystemMemory};
+
+    /// The language and region of the user's formats: `zh_CN` is `zh-CN`. An app opened from the
+    /// Finder has no `LANG`, so the settings are asked.
+    pub(crate) fn system_locale() -> String {
+        let locale = NSLocale::currentLocale();
+        let language = locale.languageCode().to_string();
+        // Its new name, `regionCode`, is macOS 14's.
+        #[allow(deprecated)]
+        let country = locale.countryCode();
+        match country {
+            Some(country) if !language.is_empty() => format!("{language}-{country}"),
+            _ if language.is_empty() => "en-US".into(),
+            _ => language,
+        }
+    }
+
+    /// The languages of the settings in the user's order, as the system spells them (`zh-Hans-CN`).
+    pub(crate) fn preferred_languages() -> Vec<String> {
+        let languages = NSLocale::preferredLanguages();
+        languages.iter().map(|tag| tag.to_string()).collect()
+    }
+
+    pub(crate) fn system_memory() -> SystemMemory {
+        let kilobytes = |bytes: Option<u64>| bytes.unwrap_or(0) / 1024;
+        SystemMemory {
+            total: kilobytes(verve::machine::total_memory()),
+            free: kilobytes(verve::machine::free_memory()),
+            // The system grows its swap files as it needs them; Electron has neither figure here.
+            swap_total: 0,
+            swap_free: 0,
+        }
+    }
+
+    pub(crate) fn process_memory() -> ProcessMemory {
+        let held = verve::machine::footprint();
+        ProcessMemory {
+            resident: held.resident / 1024,
+            private: held.private / 1024,
+            peak_resident: held.peak.max(held.resident) / 1024,
+        }
+    }
+
+    pub(crate) fn cpu_seconds() -> f64 {
+        verve::machine::cpu_seconds()
+    }
+
+    /// The version of macOS, `27.3.1`, from the file the system keeps it in.
+    pub(crate) fn system_version() -> String {
+        let file = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist");
+        let version = file.as_deref().ok().and_then(|text| {
+            let (_, rest) = text.split_once("<key>ProductVersion</key>")?;
+            let (_, rest) = rest.split_once("<string>")?;
+            Some(rest.split_once("</string>")?.0.trim().to_owned())
+        });
+        version.unwrap_or_default()
     }
 }
 

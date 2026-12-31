@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -249,6 +250,35 @@ impl Disk {
         self.purge_if_large(written_len);
     }
 
+    /// Deletes every entry, those other processes stored in the folder too, before it returns.
+    /// Other files in the folder stay. The first failure is reported after the rest are deleted.
+    pub(crate) fn clear(&self) -> io::Result<()> {
+        let mut index = self.index();
+        let listing = match fs::read_dir(&self.folder) {
+            Ok(listing) => listing,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                *index = Some(Index::default());
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut result = Ok(());
+        for item in listing.flatten() {
+            if !is_name(&item.file_name().to_string_lossy()) {
+                continue;
+            }
+            match fs::remove_file(item.path()) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound && result.is_ok() => {
+                    result = Err(error);
+                }
+                _ => {}
+            }
+        }
+        // Read again on next use: what could not be deleted still counts.
+        *index = None;
+        result
+    }
+
     fn remove_now(&self, key: &Key) {
         let name = name_of(key);
         let _ = fs::remove_file(self.folder.join(&name));
@@ -270,6 +300,14 @@ fn name_of(key: &Key) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// Whether [`name_of`] could have made `name`.
+fn is_name(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn millis(time: SystemTime) -> u64 {

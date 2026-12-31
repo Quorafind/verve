@@ -8,8 +8,17 @@ mod boost_pick;
 mod console_eval;
 #[cfg(feature = "devtools")]
 pub use console_eval::ConsoleEval;
+pub use dialog::DialogCall;
+pub use files::FileChoice;
 #[cfg(all(feature = "devtools", feature = "gpui"))]
 mod control_click;
+mod dialog;
+mod files;
+mod find;
+mod freeze;
+mod previous;
+mod save;
+mod zoom;
 
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
@@ -20,47 +29,21 @@ use verve::isolate::{Isolate, Options as IsolateOptions};
 use verve_layout::TextMeasurer;
 use verve_page::{LiveVideoFrames, PageInput, PageView, VideoFrameTable};
 
+use self::freeze::BackgroundFreeze;
 use super::job::{Evaluation, Job, Renderer, Reply};
-use super::{PageConfig, TabAction, TabEvent, WebPageGuest};
+use super::{ClipboardCall, Opening, PageConfig, TabAction, TabEvent, WebPageGuest, opening};
 use crate::cookies::BrowserCookies;
 use crate::history::{History, fallback_title};
 use crate::timeline::VisitKind;
 use crate::url_bar::{InternalPage, START_URL, is_allowed_navigation};
 use crate::workspace::SpaceColor;
+use crate::zoom::Step;
 
 /// Per-tab isolate thread stack size (8 MiB; native recursion limit is 4 MiB, well above 1 MiB).
 pub(super) const TAB_STACK_SIZE: usize = 8 * 1024 * 1024;
 
-const DIRECT_NAVIGATION: RequestSource = RequestSource {
-    origin: None,
-    user_activated: true,
-};
-
-// 在替换历史前只取发起文档的源。无法解析的来源也不能被误认成地址栏直达。
-fn page_source(url: &str, user_activated: bool) -> RequestSource {
-    let origin = url::Url::parse(url)
-        .map(|url| url.origin().ascii_serialization())
-        .unwrap_or_else(|_| "null".into());
-    RequestSource {
-        origin: Some(origin),
-        user_activated,
-    }
-}
-
-// 渲染进程只可报告序列化后的源，不能将缺失或异常的来源解释为宿主手势。
-fn renderer_source(source: RequestSource) -> RequestSource {
-    if let Some(origin) = source.origin.as_deref()
-        && (origin == "null"
-            || url::Url::parse(origin)
-                .is_ok_and(|url| url.origin().ascii_serialization() == origin))
-    {
-        return source;
-    }
-    RequestSource {
-        origin: Some("null".into()),
-        user_activated: false,
-    }
-}
+/// 按下粘贴后页面多久内可以来读剪贴板。页面忙时会晚一些，但按键不能一直有效。
+const PASTE_WAIT: Duration = Duration::from_secs(10);
 
 /// 同一地址的默认端口、主机名大小写、空路径等规范化不代表发生了重定向。
 fn same_address(requested: &str, committed: &str) -> bool {
@@ -71,51 +54,24 @@ fn same_address(requested: &str, committed: &str) -> bool {
         )
 }
 
-#[derive(Default)]
-struct BackgroundFreeze {
-    epoch: u64,
-    frozen: bool,
-    early_requested: bool,
-    manual: ManualFreeze,
-}
-
-impl BackgroundFreeze {
-    /// 切换可见性后可能收到旧请求的回执，只有当前待确认的冻结可以更新状态。
-    fn complete_manual(&mut self, epoch: u64, accepted: bool) -> bool {
-        if self.epoch != epoch {
-            return false;
-        }
-        let ManualFreeze::Pending { was_held } = self.manual else {
-            return false;
-        };
-        self.manual = if accepted || was_held {
-            ManualFreeze::Held
-        } else {
-            ManualFreeze::Automatic
-        };
-        true
+/// 页面给出的一句话。只取开头，不让网页用长文本盖住窗口。
+fn notice(text: &str) -> String {
+    const MAX: usize = 160;
+    let mut words = text.split_whitespace();
+    let mut line = words.next().unwrap_or_default().to_owned();
+    for word in words.take(MAX) {
+        line.push(' ');
+        line.push_str(word);
     }
-    fn reset(&mut self) {
-        *self = Self {
-            epoch: self.epoch.wrapping_add(1),
-            ..Self::default()
-        };
+    match line.char_indices().nth(MAX) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+        None => line,
     }
-}
-
-#[derive(Clone, Copy, Default)]
-enum ManualFreeze {
-    #[default]
-    Automatic,
-    Pending {
-        was_held: bool,
-    },
-    Held,
 }
 
 type Viewport = (f32, f32, f32);
 
-/// 由宿主菜单触发的页面编辑操作，粘贴文本由宿主读取。
+/// 由宿主菜单触发的页面编辑操作，粘贴内容由宿主读取。
 #[cfg_attr(
     feature = "renderer-process",
     derive(serde::Serialize, serde::Deserialize)
@@ -126,7 +82,7 @@ pub enum MenuEdit {
     Delete,
     Copy,
     Cut,
-    Paste(String),
+    Paste(Box<verve_dom::ClipboardData>),
     SelectAll,
 }
 
@@ -189,13 +145,22 @@ pub struct TabSession {
     #[cfg(feature = "devtools")]
     console: std::sync::Weak<crate::diag::LocalConsole>,
     generation: u64,
+    /// 已发出的最大代次。回到原页面时恢复旧代次，之后的导航不能重复使用中间的编号。
+    issued: u64,
     history: History,
+    previous: Option<previous::Previous>,
+    /// 当前导航由用户直接触发。
+    load_activated: bool,
+    /// 当前文档已自行发起过一次下载。
+    auto_download: bool,
     pub(crate) committed: bool,
     dom_ready: bool,
     visit: VisitKind,
     loading: bool,
     viewport: Viewport,
     viewport_tail: Option<ViewportTail>,
+    /// 当前文档使用的缩放比例，单位为百分比。
+    zoom: u16,
     dark: bool,
     start_color: SpaceColor,
     reduce_motion: bool,
@@ -211,14 +176,26 @@ pub struct TabSession {
     /// The page was let go in the background ([`TabSession::discard`]); showing the tab loads
     /// its current history entry again.
     discarded: bool,
+    /// 页面打开的标签可以晚些加载。首次显示时仍按当初的来源和表单内容请求。
+    waiting: Option<Opening>,
     freeze: BackgroundFreeze,
     /// The person typed into this document: what they typed would be lost with it.
     typed: Cell<bool>,
+    /// 正开着文件选择框。
+    choosing: Cell<bool>,
+    /// 网页打开的同步对话框（`alert`/`confirm`/`prompt`）。
+    dialogs: dialog::DialogState,
+    /// 已转给页面、它还没有来读剪贴板的粘贴按键数，和最近一次的时间。
+    pastes: Cell<(u32, Option<Instant>)>,
     /// The page says it has work a person would miss (media playing).
     keep_alive: bool,
     pinned: bool,
     pinned_links: bool,
     shift_click: bool,
+    /// 正在页内查找，以及最近一次结果。
+    finding: bool,
+    find_job: u64,
+    found: Option<verve_page::FindReport>,
 }
 
 /// Initial parameters for creating a [`TabSession`].
@@ -243,14 +220,14 @@ impl TabInit {
         tier: crate::workspace::Tier,
         title: String,
         lazy: bool,
-        user_activated: bool,
+        opening: Opening,
     ) -> TabSession {
         self.open_inner(
             workspace,
             tier,
             title,
             lazy,
-            user_activated,
+            opening,
             #[cfg(feature = "devtools")]
             None,
         )
@@ -264,10 +241,10 @@ impl TabInit {
         tier: crate::workspace::Tier,
         title: String,
         lazy: bool,
-        user_activated: bool,
+        opening: Opening,
         console: Option<&Arc<crate::diag::LocalConsole>>,
     ) -> TabSession {
-        self.open_inner(workspace, tier, title, lazy, user_activated, console)
+        self.open_inner(workspace, tier, title, lazy, opening, console)
     }
 
     fn open_inner(
@@ -276,7 +253,7 @@ impl TabInit {
         tier: crate::workspace::Tier,
         title: String,
         lazy: bool,
-        user_activated: bool,
+        opening: Opening,
         #[cfg(feature = "devtools")] console: Option<&Arc<crate::diag::LocalConsole>>,
     ) -> TabSession {
         let visible = self.visible;
@@ -287,13 +264,12 @@ impl TabInit {
         if let Some(log) = console {
             session.console = Arc::downgrade(log);
         }
-        if !lazy {
+        if lazy {
+            session.waiting = Some(opening);
+        } else {
             session.visible = visible;
-            session.spawn_and_load(
-                session.url().to_owned(),
-                visible && user_activated,
-                RequestSource::default(),
-            );
+            let grant_media = visible && opening.source.user_activated;
+            session.spawn_and_load(session.url().to_owned(), grant_media, opening);
         }
         if !title.is_empty() {
             session.restored(title);
@@ -323,11 +299,7 @@ impl TabSession {
         let mut session = Self::new_discarded(init);
         session.visible = visible;
         session.set_motion_on_next_load(reduce_motion);
-        session.spawn_and_load(
-            session.url().to_owned(),
-            user_activated,
-            RequestSource::default(),
-        );
+        session.spawn_and_load(session.url().to_owned(), user_activated, Opening::default());
         session
     }
 
@@ -340,13 +312,18 @@ impl TabSession {
             #[cfg(feature = "devtools")]
             console: std::sync::Weak::new(),
             generation: 0,
+            issued: 0,
             history,
+            previous: None,
+            load_activated: false,
+            auto_download: false,
             committed: false,
             dom_ready: false,
             visit: VisitKind::Open,
             loading: false,
             viewport: init.viewport,
             viewport_tail: None,
+            zoom: 100,
             dark: init.dark,
             start_color: SpaceColor::Iris,
             reduce_motion: false,
@@ -359,12 +336,19 @@ impl TabSession {
             live_videos: Arc::new(Mutex::new(None)),
             last_live_video_rev: 0,
             discarded: true,
+            waiting: None,
             freeze: BackgroundFreeze::default(),
             typed: Cell::new(false),
+            choosing: Cell::new(false),
+            dialogs: dialog::DialogState::default(),
+            pastes: Cell::default(),
             keep_alive: false,
             pinned: false,
             pinned_links: true,
             shift_click: true,
+            finding: false,
+            find_job: 0,
+            found: None,
         }
     }
 
@@ -490,21 +474,14 @@ impl TabSession {
         self.navigate_with_activation(url, replace, false);
     }
 
-    /// 宿主直接导航。网页内的链接、脚本和重载保留发起文档的源。
+    /// 宿主直接导航。
     pub fn navigate_with_activation(&mut self, url: String, replace: bool, user_activated: bool) {
-        let source = RequestSource {
-            origin: None,
-            user_activated,
-        };
-        self.navigate_from(url, replace, source);
+        self.navigate_from(url, replace, Opening::direct(user_activated));
     }
 
-    /// 在当前预览页跟随用户点击的链接，保留原页的源。
-    pub(crate) fn navigate_link(&mut self, url: String) {
-        self.navigate_from(url, false, page_source(self.url(), true));
-    }
-
-    fn navigate_from(&mut self, url: String, replace: bool, source: RequestSource) {
+    /// 由页面里的链接、脚本或表单发起，保留发起文档的源。
+    pub fn navigate_from(&mut self, url: String, replace: bool, opening: Opening) {
+        self.hold_document();
         let url = InternalPage::canonical_url(url);
         if replace {
             self.history.replace(url.clone());
@@ -512,42 +489,60 @@ impl TabSession {
             self.history.push(url.clone());
         }
         self.visit = VisitKind::Navigate;
-        self.spawn_and_load(url, source.user_activated, source);
+        self.spawn_and_load(url, opening.source.user_activated, opening);
+    }
+
+    /// 重新请求当前的历史记录，见 [`Opening::revisit`]。
+    fn revisit(&mut self, user_activated: bool) {
+        let url = self.url().to_owned();
+        let entry = self.history.current();
+        let referrer = entry.and_then(|entry| entry.referrer.clone());
+        let opening = Opening::revisit(user_activated, referrer);
+        self.spawn_and_load(url, true, opening);
     }
 
     /// Navigates one step backward in history if possible.
     pub fn back(&mut self) -> bool {
-        let Some(url) = self.history.back() else {
+        if self.history.back().is_none() {
             return false;
-        };
+        }
+        self.previous = None;
         self.visit = VisitKind::Back;
-        self.spawn_and_load(url, true, DIRECT_NAVIGATION);
+        self.revisit(true);
         true
     }
 
     /// Navigates one step forward in history if possible.
     pub fn forward(&mut self) -> bool {
-        let Some(url) = self.history.forward() else {
+        if self.history.forward().is_none() {
             return false;
-        };
+        }
+        self.previous = None;
         self.visit = VisitKind::Forward;
-        self.spawn_and_load(url, true, DIRECT_NAVIGATION);
+        self.revisit(true);
         true
     }
 
     /// Reloads the current URL in a fresh isolate (user-initiated browser reload).
     pub fn reload(&mut self) {
-        self.reload_from(DIRECT_NAVIGATION);
+        self.previous = None;
+        self.visit = VisitKind::Reload;
+        self.revisit(true);
     }
 
-    fn reload_from(&mut self, source: RequestSource) {
+    /// 页面脚本要求的刷新。来源仍是打开这个页面时的来源，不是它自己。
+    fn reload_from(&mut self, mut source: RequestSource) {
+        self.previous = None;
         self.visit = VisitKind::Reload;
+        let entry = self.history.current();
+        source.referrer = entry.and_then(|entry| entry.referrer.clone());
         let url = self.url().to_owned();
-        self.spawn_and_load(url, source.user_activated, source);
+        self.spawn_and_load(url, source.user_activated, source.into());
     }
 
     /// Stops an in-flight load and interrupts any running script.
     pub fn stop(&mut self) {
+        self.previous = None;
         self.loading = false;
         self.dom_ready = false;
         if let Some(renderer) = &self.renderer {
@@ -626,11 +621,16 @@ impl TabSession {
             return;
         }
         self.visible = visible;
+        if !visible {
+            self.cancel_dialog();
+        }
         self.freeze.reset();
         if visible && self.discarded {
-            let url = self.url().to_owned();
             // 恢复标签可以继承媒体权限，但未发生新的导航手势。
-            self.spawn_and_load(url, true, RequestSource::default());
+            match self.waiting.take() {
+                Some(opening) => self.spawn_and_load(self.url().to_owned(), true, opening),
+                None => self.revisit(false),
+            }
             return;
         }
         if let Some(renderer) = &self.renderer {
@@ -639,124 +639,14 @@ impl TabSession {
                 epoch: self.freeze.epoch,
             });
         }
-    }
-
-    /// Whether the renderer confirmed a freeze for the current hidden visit.
-    pub fn is_frozen(&self) -> bool {
-        self.freeze.frozen
-    }
-
-    pub fn can_toggle_background_freeze(&self) -> bool {
-        !self.visible
-            && self.renderer.is_some()
-            && !matches!(self.freeze.manual, ManualFreeze::Pending { .. })
-            && (self.freeze.frozen || (!self.loading && !self.keep_alive))
-    }
-
-    /// Requests a manual freeze or resume. The renderer can decline; until it answers, the
-    /// automatic memory policy leaves this tab alone.
-    pub fn toggle_background_freeze(&mut self) -> bool {
-        self.request_manual_background_freeze(!self.freeze.frozen)
-    }
-
-    pub(crate) fn request_manual_background_freeze(&mut self, frozen: bool) -> bool {
-        if !frozen && !self.freeze.frozen {
-            return false;
-        }
-        let Some(renderer) = self
-            .renderer
-            .as_ref()
-            .filter(|_| self.can_toggle_background_freeze())
-        else {
-            return false;
-        };
-        self.freeze.manual = ManualFreeze::Pending {
-            was_held: matches!(self.freeze.manual, ManualFreeze::Held),
-        };
-        renderer.send(Job::ManualFreeze(frozen));
-        true
-    }
-
-    /// Whether the automatic discard policy may rank this background page.
-    pub fn can_schedule_auto_discard(&self) -> bool {
-        self.can_discard() && !self.loading && matches!(self.freeze.manual, ManualFreeze::Automatic)
-    }
-
-    /// A running page can start background work between UI turns. Only an acknowledged,
-    /// still-hidden frozen page is stable enough to retire automatically.
-    pub fn can_discard_automatically(&self) -> bool {
-        self.freeze.frozen && self.can_schedule_auto_discard()
-    }
-
-    pub fn request_early_freeze(&mut self) -> bool {
-        let Some(renderer) = self.renderer.as_ref().filter(|_| {
-            self.can_schedule_auto_discard() && !self.freeze.frozen && !self.freeze.early_requested
-        }) else {
-            return false;
-        };
-        self.freeze.early_requested = true;
-        renderer.send(Job::EarlyFreeze);
-        true
-    }
-
-    /// Whether [`TabSession::discard`] would let this tab's page go: it is hidden and live, the
-    /// person has not typed into it, and it has no media playing.
-    pub fn can_discard(&self) -> bool {
-        !self.visible
-            && !self.discarded
-            && self.renderer.is_some()
-            && !self.typed.get()
-            && !self.keep_alive
-    }
-
-    /// Whether a duplicate background tab sharing the exact URL of a newer/active tab can be
-    /// discarded (allows reclaiming duplicate auto-playing video tabs while preserving unique
-    /// background audio tabs such as music players).
-    pub fn can_discard_duplicate(&self) -> bool {
-        !self.visible && !self.discarded && self.renderer.is_some() && !self.typed.get()
-    }
-
-    /// Lets a background tab's page go: its isolate, and with it the script state, document,
-    /// layout and all the memory they hold, is retired; the tab keeps its history and title.
-    /// Showing the tab again loads its current entry afresh. Answers whether it did.
-    pub fn discard(&mut self) -> bool {
-        if !self.can_discard() {
-            return false;
-        }
-        self.discard_unchecked()
-    }
-
-    /// Discards a duplicate background tab sharing the same URL as a newer/active tab.
-    pub fn discard_duplicate(&mut self) -> bool {
-        if !self.can_discard_duplicate() {
-            return false;
-        }
-        self.discard_unchecked()
-    }
-
-    /// 固定项保留入口，已结束的渲染进程无法再响应普通冻结请求。
-    #[cfg(feature = "renderer-process")]
-    pub fn discard_exited_renderer(&mut self) {
-        self.discard_unchecked();
-    }
-
-    fn discard_unchecked(&mut self) -> bool {
-        self.viewport_tail = None;
-        self.visit = VisitKind::Restore;
-        self.committed = false;
-        self.dom_ready = false;
-        self.renderer = None;
-        self.live_videos = Arc::new(Mutex::new(None));
-        self.last_live_video_rev = 0;
-        self.discarded = true;
-        self.freeze.reset();
-        self.loading = false;
-        true
+        self.sync_zoom();
     }
 
     /// Closes the tab's page now: its isolate is retired, whoever still holds this session.
     pub fn close(&mut self) {
+        self.previous = None;
         self.viewport_tail = None;
+        self.dialogs.reset();
         self.renderer = None;
         self.live_videos = Arc::new(Mutex::new(None));
         self.last_live_video_rev = 0;
@@ -837,7 +727,25 @@ impl TabSession {
         if matches!(input, PageInput::Text(_) | PageInput::Composition(_)) {
             self.typed.set(true);
         }
+        if let PageInput::Key { down: true, key } = &input
+            && verve_dom::is_paste_key(key)
+        {
+            let waiting = self.pastes.get().0.saturating_add(1);
+            self.pastes.set((waiting, Some(Instant::now())));
+        }
         renderer.send(Job::Input(input))
+    }
+
+    /// 把剪贴板内容交给来读它的页面。期间换了文档就作废，另一个页面不该收到它。
+    pub fn answer_clipboard(&self, asked: ClipboardCall, data: verve_dom::ClipboardData) {
+        if asked.tab == self.id && asked.generation == self.generation() {
+            let data = super::clipboard::fitting(data);
+            self.typed.set(true);
+            self.send_input(PageInput::ClipboardContents {
+                call: asked.call,
+                data,
+            });
+        }
     }
 
     /// 菜单打开期间脚本仍会运行。只允许原控件或原编辑区接收剪贴板内容。
@@ -959,16 +867,24 @@ impl TabSession {
 
     /// Drains the newest view and any queued page events from the active isolate.
     pub fn poll(&mut self) -> (Option<PageView>, Vec<TabAction>) {
-        let (view, events, dead) = match &mut self.renderer {
+        let (mut view, events, incoming_dialog, dead) = match &mut self.renderer {
             None => return (None, Vec::new()),
             Some(Renderer::Local(isolate)) => (
                 isolate.take_view(),
                 isolate.take_events(),
+                self.dialogs.take_local(),
                 matches!(isolate.health(), verve::isolate::Health::Dead(_)),
             ),
             #[cfg(feature = "renderer-process")]
             Some(Renderer::Process(process)) => match process.poll() {
-                Some((view, events)) => (view, events, false),
+                Some(polled) => (
+                    polled.frame,
+                    polled.events,
+                    polled
+                        .dialog
+                        .map(|(ticket, req)| dialog::IncomingDialog::Process(ticket, req)),
+                    false,
+                ),
                 None => {
                     // 退出优先于排队的导航或重载，不能为已被结束的标签重启进程。
                     self.close();
@@ -976,6 +892,7 @@ impl TabSession {
                 }
             },
         };
+        self.drain_previous();
         let mut actions = Vec::new();
         let mut meta_dirty = false;
         if dead && self.loading {
@@ -984,12 +901,20 @@ impl TabSession {
         }
         let mut pending_nav = None;
         let mut pending_reload = None;
+        let generation = self.generation;
         for event in events {
             meta_dirty |=
                 self.apply_event(event, &mut actions, &mut pending_nav, &mut pending_reload);
         }
-        if let Some((url, replace, source)) = pending_nav {
-            self.navigate_from(url, replace, source);
+        if let Some(incoming) = incoming_dialog {
+            self.receive_dialog(incoming, &mut actions);
+        }
+        if self.generation != generation {
+            // 导航变成下载后已回到原页面，这一帧属于被放弃的文档。
+            view = None;
+        }
+        if let Some((url, replace, opening)) = pending_nav {
+            self.navigate_from(url, replace, opening);
             actions.push(TabAction::DocumentChanged(self.generation));
             meta_dirty = true;
         } else if let Some(source) = pending_reload {
@@ -1004,6 +929,7 @@ impl TabSession {
     }
 
     fn commit_document(&mut self, url: String, actions: &mut Vec<TabAction>) {
+        self.previous = None;
         self.committed = true;
         let kind = if same_address(self.url(), &url) {
             self.history.update_url(url.clone());
@@ -1013,6 +939,8 @@ impl TabSession {
             VisitKind::Redirect
         };
         actions.push(self.visit_action(kind, url));
+        // 重定向后可能换了网站。
+        self.sync_zoom();
     }
 
     fn update_in_page_url(&mut self, url: String, actions: &mut Vec<TabAction>) {
@@ -1049,7 +977,7 @@ impl TabSession {
         &mut self,
         event: TabEvent,
         actions: &mut Vec<TabAction>,
-        pending_nav: &mut Option<(String, bool, RequestSource)>,
+        pending_nav: &mut Option<(String, bool, Opening)>,
         pending_reload: &mut Option<RequestSource>,
     ) -> bool {
         match event {
@@ -1062,8 +990,11 @@ impl TabSession {
             {
                 return false;
             }
-            TabEvent::ContextMenu(params) => {
+            TabEvent::ContextMenu(mut params) => {
                 if self.visible {
+                    for source in [&mut params.link_source, &mut params.src_source] {
+                        *source = opening::reported(std::mem::take(source));
+                    }
                     actions.push(TabAction::ContextMenu(params));
                 }
                 return false;
@@ -1085,6 +1016,7 @@ impl TabSession {
                 self.dom_ready = false;
             }
             TabEvent::LoadFailed { url, .. } => {
+                self.previous = None;
                 self.committed = false;
                 self.dom_ready = false;
                 self.history.update_url(url);
@@ -1094,42 +1026,75 @@ impl TabSession {
             TabEvent::NavigateRequest {
                 url,
                 replace,
-                source,
+                opening,
             } => {
-                if is_allowed_navigation(&url) {
-                    *pending_nav = Some((url, replace, renderer_source(source)));
+                if is_allowed_navigation(&url)
+                    && let Some(opening) = opening.reported()
+                {
+                    *pending_nav = Some((url, replace, opening));
                 }
                 return false;
             }
             TabEvent::ReloadRequest { source } => {
-                *pending_reload = Some(renderer_source(source));
+                *pending_reload = Some(opening::reported(source));
                 return false;
             }
-            TabEvent::OpenTab {
-                url,
-                user_activated,
-            } => {
+            TabEvent::OpenTab { url, opening } => {
                 if self.url() == START_URL && url.trim_end_matches('/') == "verve://command" {
                     actions.push(TabAction::CommandBar);
-                } else if is_allowed_navigation(&url) {
-                    actions.push(TabAction::OpenTab {
-                        url,
-                        user_activated,
-                    });
+                } else if is_allowed_navigation(&url)
+                    && let Some(opening) = opening.reported()
+                {
+                    actions.push(TabAction::OpenTab { url, opening });
                 }
                 return false;
             }
-            TabEvent::Peek { url } => {
-                if is_allowed_navigation(&url) {
-                    actions.push(TabAction::Peek { url });
+            TabEvent::Download(download) => {
+                let navigation = download.navigation;
+                self.page_download(*download, actions);
+                return navigation;
+            }
+            TabEvent::Peek { url, opening } => {
+                if is_allowed_navigation(&url)
+                    && let Some(opening) = opening.reported()
+                {
+                    actions.push(TabAction::Peek { url, opening });
                 }
                 return false;
             }
-            TabEvent::WriteClipboard { text } => {
-                actions.push(TabAction::WriteClipboard(text));
+            TabEvent::FormProblem(message) => {
+                let message = notice(&message);
+                if self.visible && !message.is_empty() {
+                    actions.push(TabAction::Notice(message));
+                }
                 return false;
             }
-            TabEvent::ZoomDelta { .. } => return false,
+            TabEvent::WriteClipboard(data) => {
+                actions.push(TabAction::WriteClipboard(data));
+                return false;
+            }
+            TabEvent::ReadClipboard { call } => {
+                // 页面进程不可信：只有刚收到过粘贴按键，才把剪贴板交给它。
+                let (waiting, pressed) = self.pastes.get();
+                let recent = pressed.is_some_and(|at| at.elapsed() < PASTE_WAIT);
+                if waiting > 0 && recent {
+                    self.pastes.set((waiting - 1, pressed));
+                    actions.push(TabAction::ReadClipboard(ClipboardCall {
+                        call,
+                        tab: self.id,
+                        generation: self.generation(),
+                    }));
+                }
+                return false;
+            }
+            TabEvent::ChooseFiles(request) => {
+                actions.extend(self.ask_files(request).map(TabAction::ChooseFiles));
+                return false;
+            }
+            TabEvent::ZoomDelta { zoom_in } => {
+                actions.push(TabAction::Zoom(if zoom_in { Step::In } else { Step::Out }));
+                return false;
+            }
             TabEvent::KeepAlive(on) => return std::mem::replace(&mut self.keep_alive, on) != on,
             TabEvent::FormDraft { epoch } => {
                 return !self.visible && epoch == self.freeze.epoch && !self.typed.replace(true);
@@ -1142,6 +1107,7 @@ impl TabSession {
             TabEvent::ManualFreezeResult { epoch, accepted } => {
                 return !self.visible && self.freeze.complete_manual(epoch, accepted);
             }
+            TabEvent::Found(report) => return self.note_found(report),
             TabEvent::FullscreenChanged(on) => {
                 actions.push(TabAction::FullscreenChanged(on));
                 return false;
@@ -1152,26 +1118,41 @@ impl TabSession {
 
     /// 先断开上一代文档及其视频源。原生页面和两种渲染方式都经过这里。
     fn reset_document(&mut self) {
+        self.finding = false;
+        self.find_job = 0;
+        self.found = None;
         self.viewport_tail = None;
         self.committed = false;
         self.dom_ready = false;
         self.renderer = None;
         self.discarded = false;
+        self.waiting = None;
         self.freeze = BackgroundFreeze::default();
         self.typed.set(false);
+        self.choosing.set(false);
+        self.dialogs.reset();
         self.keep_alive = false;
-        self.generation += 1;
+        self.issued += 1;
+        self.generation = self.issued;
+        self.auto_download = false;
         self.live_videos = Arc::default();
         self.last_live_video_rev = 0;
     }
 
-    fn spawn_and_load(&mut self, url: String, grant_media: bool, source: RequestSource) {
+    fn spawn_and_load(&mut self, url: String, grant_media: bool, opening: Opening) {
+        self.pastes.take();
         self.reset_document();
+        // 没有发起文档的导航来自地址栏、书签或启动参数。
+        let source = &opening.source;
+        self.load_activated = source.user_activated || source.origin.is_none();
+        self.history.set_referrer(source.referrer.clone());
         if self.internal_page().is_some() {
+            self.previous = None;
             self.loading = false;
             return;
         }
         crate::net::preconnect_url(&url);
+        self.zoom = self.cookies.zooms().percent(&url);
         let is_builtin = is_builtin(&url);
         self.loading = !is_builtin;
         if let Some(entry) = self.history.current()
@@ -1194,12 +1175,14 @@ impl TabSession {
         let load = Load {
             tab_id: self.id,
             url,
-            source,
+            opening,
             grant_media: grant_media && !is_builtin,
             pinned_links: self.pinned && self.pinned_links,
             shift_click: self.shift_click,
             reduce_motion: self.reduce_motion,
             start_color: self.start_color,
+            #[cfg(feature = "renderer-process")]
+            zoom: f32::from(self.zoom) / 100.,
         };
         #[cfg(feature = "renderer-process")]
         if !is_builtin && let Some(settings) = super::process::settings() {
@@ -1224,6 +1207,7 @@ impl TabSession {
             }
             WebPageGuest::new(config)
         };
+        let local_dialog = self.dialogs.attach_local(Arc::clone(&wake));
         if let Ok(isolate) = Isolate::spawn(options, create, move || wake()) {
             let poker = isolate.poker();
             #[cfg(feature = "devtools")]
@@ -1231,6 +1215,9 @@ impl TabSession {
             let _ = isolate.send(move |guest, _| {
                 guest.attach_waker(poker);
                 guest.attach_diag(load.tab_id);
+                guest
+                    .document
+                    .set_dialog_handler(move |request| local_dialog.ask(request));
                 #[cfg(feature = "devtools")]
                 if let Some(watch) = &guest.diag {
                     watch.route_to(console);
@@ -1254,12 +1241,14 @@ pub(super) fn is_builtin(url: &str) -> bool {
 pub(super) struct Load {
     pub(super) tab_id: u64,
     pub(super) url: String,
-    source: RequestSource,
+    opening: Opening,
     grant_media: bool,
     pinned_links: bool,
     shift_click: bool,
     reduce_motion: bool,
     start_color: SpaceColor,
+    #[cfg(feature = "renderer-process")]
+    pub(super) zoom: f32,
 }
 
 impl Load {
@@ -1285,7 +1274,7 @@ impl Load {
         if self.grant_media {
             guest.grant_media_activation();
         }
-        guest.load_url_from(&self.url, self.source);
+        guest.load_url_from(&self.url, self.opening);
         if self.start_color != SpaceColor::Iris && self.url.eq_ignore_ascii_case(START_URL) {
             guest.apply_start_color(self.start_color);
         }
@@ -1338,13 +1327,7 @@ impl WebPageGuest {
             MenuEdit::Cut => {
                 doc.cut(&mut self.runtime);
             }
-            MenuEdit::Paste(text) => doc.paste(
-                &mut self.runtime,
-                &verve_dom::ClipboardData {
-                    text: Some(text),
-                    ..Default::default()
-                },
-            ),
+            MenuEdit::Paste(data) => doc.paste(&mut self.runtime, &data),
             MenuEdit::SelectAll => {
                 doc.exec_command(&mut self.runtime, "selectAll", "");
             }
@@ -1378,18 +1361,6 @@ mod internal_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn page_navigation_only_carries_the_serialized_origin_and_current_activation() {
-        let source = page_source("https://user:pass@Site.test:8443/path?q=value#hash", false);
-        assert_eq!(source.origin.as_deref(), Some("https://site.test:8443"));
-        assert!(!source.user_activated);
-        for url in ["data:text/html,hello", "about:blank", "invalid"] {
-            let source = page_source(url, true);
-            assert_eq!(source.origin.as_deref(), Some("null"));
-            assert!(source.user_activated);
-        }
-    }
 
     #[test]
     fn motion_preference_applies_to_first_document_and_after_reload_only() {
@@ -1448,9 +1419,7 @@ mod tests {
             TabEvent::Committed { url: url.into() },
             TabEvent::TitleChanged("Home".into()),
             TabEvent::InPageUrl { url: url.into() },
-            TabEvent::WriteClipboard {
-                text: "test".into(),
-            },
+            TabEvent::WriteClipboard(Box::default()),
             TabEvent::TitleChanged("Chapter".into()),
             TabEvent::Committed {
                 url: "https://another.test/".into(),
@@ -1473,5 +1442,50 @@ mod tests {
                 (VisitKind::Redirect, "another.test".to_owned()),
             ]
         );
+    }
+
+    /// 渲染进程不可信。没有按过粘贴、按键已用掉或换了文档时，都读不到剪贴板。
+    #[test]
+    fn a_page_reads_the_clipboard_once_for_each_paste_key() {
+        let mut session = TabSession::new(TabInit {
+            id: 1,
+            url: "about:blank".into(),
+            viewport: (640., 480., 1.),
+            dark: false,
+            visible: true,
+            measurer: Arc::new(verve_layout::HeadlessMeasurer),
+            cookies: BrowserCookies::new(),
+            remote_fonts: false,
+            wake: Arc::new(|| {}),
+        });
+        let asks = |session: &mut TabSession| {
+            let mut actions = Vec::new();
+            let event = TabEvent::ReadClipboard { call: 7 };
+            session.apply_event(event, &mut actions, &mut None, &mut None);
+            matches!(actions.as_slice(), [TabAction::ReadClipboard(asked)] if asked.call == 7)
+        };
+        let press = |session: &TabSession, name: &str| {
+            session.send_input(PageInput::Key {
+                down: true,
+                key: verve_dom::Key {
+                    key: name.into(),
+                    modifiers: verve_dom::Modifiers {
+                        ctrl: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            });
+        };
+        assert!(!asks(&mut session));
+        press(&session, "b");
+        assert!(!asks(&mut session));
+        press(&session, "v");
+        assert!(asks(&mut session));
+        assert!(!asks(&mut session));
+        press(&session, "v");
+        session.reload();
+        assert!(!asks(&mut session));
+        session.close();
     }
 }

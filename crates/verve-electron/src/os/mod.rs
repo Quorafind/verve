@@ -2,19 +2,44 @@
 //! functions in each. The windows that dialogs and displays belong to are the shell's.
 
 mod clipboard;
+#[cfg(target_os = "macos")]
+mod clipboard_macos;
 mod clipboard_memory;
 #[cfg(windows)]
 mod clipboard_windows;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(not(any(windows, target_os = "macos")))]
 mod other;
+#[cfg(unix)]
+mod unix;
 #[cfg(windows)]
 mod windows;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 pub(crate) use clipboard::{Clip, Clipboard};
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) use macos::*;
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) use other::*;
+#[cfg(unix)]
+pub(crate) use unix::*;
 #[cfg(windows)]
 pub(crate) use windows::*;
+
+/// Whether the app's shell is a real one that may touch the user's desktop.
+static DESKTOP: AtomicBool = AtomicBool::new(false);
+
+/// The shell is a real one: from here on the main process may use the user's own clipboard, trash
+/// and Dock. A headless shell never says so, and no test may reach any of them.
+pub(crate) fn use_desktop() {
+    DESKTOP.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn on_desktop() -> bool {
+    DESKTOP.load(Ordering::Relaxed)
+}
 
 /// What a `powerSaveBlocker` keeps the machine from doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,11 +50,48 @@ pub(crate) enum Block {
     DisplaySleep,
 }
 
-/// A system colour `systemPreferences.getColor` knows by name.
+/// A system colour `systemPreferences.getColor` knows by name; macOS has names of its own.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SystemColor(&'static str);
 
 impl SystemColor {
+    #[cfg(target_os = "macos")]
+    const NAMES: [&'static str; 32] = [
+        "control",
+        "control-background",
+        "control-text",
+        "disabled-control-text",
+        "find-highlight",
+        "grid",
+        "header-text",
+        "highlight",
+        "keyboard-focus-indicator",
+        "label",
+        "link",
+        "placeholder-text",
+        "quaternary-label",
+        "scrubber-textured-background",
+        "secondary-label",
+        "selected-content-background",
+        "selected-control",
+        "selected-control-text",
+        "selected-menu-item-text",
+        "selected-text",
+        "selected-text-background",
+        "separator",
+        "shadow",
+        "tertiary-label",
+        "text",
+        "text-background",
+        "under-page-background",
+        "unemphasized-selected-content-background",
+        "unemphasized-selected-text",
+        "unemphasized-selected-text-background",
+        "window-background",
+        "window-frame-text",
+    ];
+
+    #[cfg(not(target_os = "macos"))]
     const NAMES: [&'static str; 30] = [
         "3d-dark-shadow",
         "3d-face",

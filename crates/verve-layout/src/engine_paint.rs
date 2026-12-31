@@ -13,6 +13,7 @@ use crate::engine::{LayoutEngine, Located, Selection, State, next_revision, sett
 use crate::engine_helpers::{
     editable_caret, is_editable_focus, list_changed, list_for, placements, scroll_table,
 };
+use crate::find::Highlights;
 use crate::inline::query::{self, Placement, View};
 use crate::layout::Laid;
 use crate::paint::{self, Text};
@@ -258,7 +259,7 @@ impl LayoutEngine {
         if caret_box != state.caret_box {
             return None;
         }
-        let selection = HashMap::new();
+        let selection = Highlights::default();
         let text = Text {
             measurer: &*self.measurer,
             snapshot: &state.snapshot,
@@ -327,12 +328,11 @@ impl LayoutEngine {
             ))
         };
         let blocks = self
-            .selection
-            .is_some()
+            .highlights_text()
             .then(|| placements(&state.tree, &state.laid, |index| placed.rect[index]));
         let selection = match blocks.as_deref() {
-            Some(blocks) => self.selection_boxes(&state.snapshot, blocks, &state.ranks),
-            None => HashMap::new(),
+            Some(blocks) => self.highlights(&state.snapshot, blocks, &state.ranks),
+            None => Highlights::default(),
         };
         let caret = editable_caret(
             &state.snapshot,
@@ -780,10 +780,10 @@ impl LayoutEngine {
             return Arc::default();
         };
         let before = self.prior_list.take();
-        let selection = if self.selection.is_some() {
-            self.selection_boxes(&state.snapshot, state.blocks(), &state.ranks)
+        let selection = if self.highlights_text() {
+            self.highlights(&state.snapshot, state.blocks(), &state.ranks)
         } else {
-            HashMap::new()
+            Highlights::default()
         };
         // 滚动后脚本或选区可能已按当前偏移完成定位，绘制时直接使用同一份结果。
         let (placed, scroller_offsets) = if state.painted_stale {

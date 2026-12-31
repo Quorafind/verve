@@ -1,10 +1,12 @@
 //! 右键菜单覆盖网页区域。项目、分组与键盘选择由共享模型维护。
 
 use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use verve_browser::boosts::BoostEditor;
 use verve_browser::page_guest::MenuEdit;
 use verve_browser::shell::context_menu::{
     Action, ContextMenuParams, KeyOutcome, MenuCapabilities, MenuContext, PageMenu,
 };
+use verve_browser::shell::journal::CopyKind;
 use verve_browser::shell::keys::KeyInput;
 use verve_browser::shell::navigation::Navigation;
 use verve_browser::shell::tabs::TabInfo;
@@ -30,6 +32,8 @@ impl Browser {
             can_back: tab.session.can_back(),
             can_forward: tab.session.can_forward(),
             loading: tab.session.is_loading(),
+            boosts: BoostEditor::available(&tab.session),
+            search: self.workspace.search_engine,
             #[cfg(feature = "renderer-process")]
             renderer_pid: verve_browser::shell::context_menu::show_renderer_pid()
                 .then(|| tab.session.renderer_pid())
@@ -85,20 +89,29 @@ impl Browser {
             Reload => return self.navigate(Navigation::ReloadOrStop),
             #[cfg(feature = "renderer-process")]
             CopyRendererPid(pid) => return tx.copy(pid.to_string()),
-            CopyPageScreenshot => return self.copy_page_screenshot(),
-            CopyLink => return tx.copy(params.link_url),
-            CopyMedia => return tx.copy(params.src_url),
-            OpenLink | OpenMedia => {
-                let url = if action == OpenLink {
-                    params.link_url
-                } else {
-                    params.src_url
-                };
-                if is_allowed_navigation(&url) {
+            CopyPageScreenshot => return self.copy_page(CopyKind::Screenshot),
+            CopyLink | CopyMedia => {
+                if let Some(text) = action.address(&params) {
+                    tx.copy(text);
+                }
+                return;
+            }
+            SaveLink | SaveMedia => {
+                let source = action.opening(&params).source;
+                let request = action
+                    .address(&params)
+                    .and_then(|url| tab.session.save(url, &source));
+                if let Some(request) = request {
+                    self.page_download(request);
+                }
+                return;
+            }
+            OpenLink | OpenMedia | Search(_) => {
+                if let Some(url) = action.address(&params).filter(|u| is_allowed_navigation(u)) {
                     if self.is_little() {
                         self.open_little(url);
                     } else {
-                        self.open(url, true);
+                        self.open_from(url, action.opening(&params));
                     }
                 }
                 return;
@@ -116,10 +129,12 @@ impl Browser {
             SelectAll => MenuEdit::SelectAll,
             Peek => {
                 if is_allowed_navigation(&params.link_url) {
-                    self.open_peek(params.link_url);
+                    let opening = action.opening(&params);
+                    self.open_peek(params.link_url, opening);
                 }
                 return;
             }
+            StyleElement => return self.style_element_at([params.x, params.y], tx),
             #[cfg(feature = "devtools")]
             Console => return self.open_console(),
         };
@@ -210,7 +225,7 @@ pub(super) fn overlay(s: &Browser, t: BrowserTheme, size: (f32, f32)) -> Option<
         .absolute(x, y)
         .size(width, height)
         .radius(10.)
-        .fill(if s.dark {
+        .fill(if s.dark.get() {
             Color::srgb(t.toolbar)
         } else {
             Color::WHITE

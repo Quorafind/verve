@@ -11,7 +11,8 @@ mod identity;
 mod platform;
 
 pub(crate) use identity::Identity;
-use identity::{Agent, LANGUAGES, Languages, Product, machine};
+use identity::{Agent, Languages, Product, machine};
+pub use identity::{default_languages, set_default_languages};
 
 /// The Electron release reported by process.versions.electron.
 pub const ELECTRON_VERSION: &str = "39.2.0";
@@ -39,6 +40,19 @@ pub fn electron_user_agent(app: Option<(&str, &str)>) -> String {
     )
 }
 
+/// 浏览器进程自行发出的请求（例如下载）使用的身份头，与 [`crate::Runtime::set_browser_identity`]
+/// 设置后网页请求的默认值一致。
+pub fn browser_identity_headers(version: &'static str) -> [(&'static str, String); 2] {
+    let identity = Identity {
+        agent: Some(Agent::browser(version)),
+        language: None,
+    };
+    [
+        ("User-Agent", identity.agent().value.clone()),
+        ("Accept-Language", identity.accept_language()),
+    ]
+}
+
 impl crate::Runtime {
     /// 安装按当前执行环境判断的安全上下文检查。页面导航后仍会重新判断。
     pub fn set_secure_context_check(&mut self, check: fn(&Context) -> bool) {
@@ -63,7 +77,7 @@ impl crate::Runtime {
     fn use_languages(&mut self, languages: Option<Languages>) {
         let Some(languages) = languages else { return };
         let cx = self.context();
-        crate::shared(cx).navigator.borrow_mut().language = Some(languages);
+        crate::shared(cx).navigator.borrow_mut().language = Some(languages.into());
         if let Some(navigator) = existing(cx) {
             let _ = set_languages(&navigator, cx);
         }
@@ -138,10 +152,8 @@ fn set_agent(navigator: &JsObject, cx: &mut Context) -> JsResult<()> {
 }
 
 fn set_languages(navigator: &JsObject, cx: &mut Context) -> JsResult<()> {
-    let languages = match &crate::shared(cx).navigator.borrow().language {
-        Some(languages) => languages.values.iter().map(|v| js_text(v)).collect(),
-        None => LANGUAGES.map(js_text).to_vec(),
-    };
+    let languages = crate::shared(cx).navigator.borrow().languages();
+    let languages: Vec<_> = languages.values.iter().map(|v| js_text(v)).collect();
     navigator.set(js_string!("language"), languages[0].clone(), false, cx)?;
     let languages = array(cx, languages);
     navigator.set(js_string!("languages"), languages, false, cx)?;

@@ -1,11 +1,12 @@
 //! `powerSaveBlocker` and `powerMonitor`: keeping the machine awake, and asking how it is doing.
-//! The monitor's events (`suspend`, `resume`, `lock-screen`, …) need the shell to watch the
-//! system's power messages and are not sent yet; the queries answer from the system directly.
+//! The queries answer from the system directly. The monitor's events (`suspend`, `resume`,
+//! `lock-screen`, …) come from macOS's notifications; on the other systems they need the shell to
+//! watch its windows' power messages and are not sent yet.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use boa_engine::{Context, JsResult, JsValue};
+use boa_engine::{Context, JsObject, JsResult, JsValue};
 use verve::native::{self, arg};
 
 use super::define::{self, Args};
@@ -112,24 +113,148 @@ pub(crate) fn make_monitor(context: &mut Context) -> JsResult<JsValue> {
                 Ok((crate::os::idle_seconds() as f64).into())
             }),
             ("getCurrentThermalState", 0, |_, _, _| {
-                Ok(native::js_text("unknown"))
+                Ok(native::js_text(crate::os::thermal_state()))
             }),
             ("isOnBatteryPower", 0, on_battery),
         ],
     )?;
     native::accessors(context, &monitor, &[("onBatteryPower", on_battery, None)])?;
+    // The system is asked to tell of its power only once a listener is there to hear it.
+    let first = native::function(context, "", 0, |_, _, cx| {
+        #[cfg(target_os = "macos")]
+        watch::start(cx);
+        let _ = cx;
+        Ok(JsValue::undefined())
+    });
+    let once = [native::js_text("newListener"), first.into()];
+    native::invoke(&monitor.clone().into(), "once", &once, context)?;
+    context.insert_data(Monitor(monitor.clone()));
     Ok(monitor.into())
+}
+
+/// The realm's `powerMonitor`.
+struct Monitor(JsObject);
+
+/// Emits `event` on `powerMonitor`; `state` is what a change of the thermal state came to.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn emit(context: &mut Context, event: &str, state: Option<&str>) {
+    let monitor = context.get_data::<Monitor>().map(|kept| kept.0.clone());
+    let Some(monitor) = monitor else { return };
+    let emitted = define::event(context).and_then(|details| {
+        if let Some(state) = state {
+            let state = native::js_text(state);
+            details.set(boa_engine::js_string!("state"), state, false, context)?;
+        }
+        define::emit(context, &monitor, event, &[details.into()])
+    });
+    define::report(context, emitted);
+}
+
+#[cfg(target_os = "macos")]
+mod watch {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::os::notify::{self, Center, Subscription};
+
+    /// The notifications of macOS that `powerMonitor` has an event for.
+    const HEARD: &[(Center, &str, &str)] = &[
+        (
+            Center::Workspace,
+            "NSWorkspaceWillSleepNotification",
+            "suspend",
+        ),
+        (
+            Center::Workspace,
+            "NSWorkspaceDidWakeNotification",
+            "resume",
+        ),
+        (
+            Center::Workspace,
+            "NSWorkspaceWillPowerOffNotification",
+            "shutdown",
+        ),
+        (
+            Center::Workspace,
+            "NSWorkspaceSessionDidBecomeActiveNotification",
+            "user-did-become-active",
+        ),
+        (
+            Center::Workspace,
+            "NSWorkspaceSessionDidResignActiveNotification",
+            "user-did-resign-active",
+        ),
+        (
+            Center::Distributed,
+            "com.apple.screenIsLocked",
+            "lock-screen",
+        ),
+        (
+            Center::Distributed,
+            "com.apple.screenIsUnlocked",
+            "unlock-screen",
+        ),
+        (
+            Center::Local,
+            "NSProcessInfoThermalStateDidChangeNotification",
+            THERMAL,
+        ),
+    ];
+
+    const THERMAL: &str = "thermal-state-change";
+
+    /// The listeners, for as long as the main process runs.
+    struct Watching(#[allow(dead_code)] Vec<Subscription>);
+
+    pub(super) fn start(context: &mut Context) {
+        if context.get_data::<Watching>().is_some() {
+            return;
+        }
+        let hub = Arc::downgrade(&crate::api::shared(context).hub);
+        let mut listeners = Vec::new();
+        for (center, name, event) in HEARD {
+            let hub = hub.clone();
+            listeners.push(notify::subscribe(*center, Some(name), move |_| {
+                let state = (*event == THERMAL).then(crate::os::thermal_state);
+                if let Some(hub) = hub.upgrade() {
+                    hub.to_main(move |guest| guest.power_changed(event, state));
+                }
+            }));
+        }
+        context.insert_data(Watching(listeners));
+        // Its source is the main run loop's, which only an app on the desktop has.
+        if crate::os::on_desktop() {
+            let was = AtomicBool::new(crate::os::on_battery());
+            crate::os::watch_power_source(move || {
+                let now = crate::os::on_battery();
+                if was.swap(now, Ordering::Relaxed) == now {
+                    return;
+                }
+                let event = if now { "on-battery" } else { "on-ac" };
+                if let Some(hub) = hub.upgrade() {
+                    hub.to_main(move |guest| guest.power_changed(event, None));
+                }
+            });
+        }
+    }
 }
 
 fn on_battery(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     Ok(crate::os::on_battery().into())
 }
 
-/// `getSystemIdleState(idleThreshold)`: `'idle'` when the user has been away that many seconds.
+/// `getSystemIdleState(idleThreshold)`: `'idle'` when the user has been away that many seconds,
+/// and `'locked'` while the screen is.
 fn idle_state(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     // Electron names the value even when none was given: `conversion failure from undefined`.
     let given = [arg(args, 0)];
     let threshold = Args::new(&given).f64(0, "idleThreshold", context)?;
-    let idle = crate::os::idle_seconds() as f64 >= threshold;
-    Ok(native::js_text(if idle { "idle" } else { "active" }))
+    Ok(native::js_text(if crate::os::screen_locked() {
+        "locked"
+    } else if crate::os::idle_seconds() as f64 >= threshold {
+        "idle"
+    } else {
+        "active"
+    }))
 }

@@ -171,7 +171,7 @@ struct Held {
 }
 
 fn held_by(cx: &mut Context, target: NodeId) -> Held {
-    with_dom(cx, |dom| {
+    let mut held = with_dom(cx, |dom| {
         if is_field(dom, target) {
             crate::bind::element::ensure_draft(dom, target);
             let text = field_text(dom, target);
@@ -183,15 +183,25 @@ fn held_by(cx: &mut Context, target: NodeId) -> Held {
                 html: None,
             };
         };
-        let text = dom.range_text(range);
-        let html = (!text.is_empty()).then(|| {
+        let html = (range.start != range.end).then(|| {
             let (fragment, _) = dom.copy_contents(range, Contents::Clone);
             let markup = crate::html::inner(dom, fragment);
             dom.detach(fragment);
             markup
         });
-        Held { text, html }
-    })
+        Held {
+            text: String::new(),
+            html,
+        }
+    });
+    // What the page shows of the selection, with the plain spaces Chromium writes for `&nbsp;`.
+    if held.html.is_some()
+        && let Some(document) = Document::at(cx)
+    {
+        held.text = document.selection_text().replace('\u{a0}', " ");
+        held.html = held.html.filter(|_| !held.text.is_empty());
+    }
+    held
 }
 
 /// Tells the shell to write what a listener put in `transfer`.
@@ -363,6 +373,12 @@ fn fire_paste(cx: &mut Context, data: &ClipboardData) -> JsResult<Pasted> {
     })
 }
 
+/// Whether `key` pastes: Ctrl/Cmd+V, with Shift for the text alone.
+pub fn is_paste_key(key: &crate::Key) -> bool {
+    let modifiers = &key.modifiers;
+    (modifiers.ctrl || modifiers.meta) && !modifiers.alt && key.key.eq_ignore_ascii_case("v")
+}
+
 impl Document {
     /// 读取本次右键对应的选区，不调用可能被页面改写的 `window.getSelection`。
     pub fn context_selection(&self, target: NodeId) -> String {
@@ -380,10 +396,15 @@ impl Document {
         if is_field(&dom, target) {
             return String::new();
         }
-        dom.selection()
-            .filter(|(range, _)| range.start != range.end && dom.range_intersects(*range, target))
-            .map(|(range, _)| dom.range_text(range))
-            .unwrap_or_default()
+        let hit = (dom.selection()).is_some_and(|(range, _)| {
+            range.start != range.end && dom.range_intersects(range, target)
+        });
+        drop(dom);
+        if hit {
+            self.selection_text()
+        } else {
+            String::new()
+        }
     }
 
     /// Runs `script` as Electron runs `executeJavaScript(code, true)`: the page is given a
@@ -473,6 +494,11 @@ impl Document {
     /// comes ([`Document::request_paste`]). Either way the page has heard the `keydown` and could
     /// cancel it, as in Chromium. Answers whether the key was one of these.
     pub(crate) fn clipboard_key(&self, runtime: &mut verve::Runtime, key: &crate::Key) -> bool {
+        if is_paste_key(key) {
+            self.request_paste(runtime, key.modifiers.shift);
+            self.acted(true);
+            return true;
+        }
         let chord = key.modifiers.ctrl || key.modifiers.meta;
         if !chord || key.modifiers.alt {
             return false;
@@ -482,11 +508,6 @@ impl Document {
         if (lower == "c" || lower == "x") && !shift {
             let done = self.clipboard_command(runtime, |cx| copy_or_cut(cx, lower == "x", true));
             self.acted(done);
-            return true;
-        }
-        if lower == "v" {
-            self.request_paste(runtime, shift);
-            self.acted(true);
             return true;
         }
         false

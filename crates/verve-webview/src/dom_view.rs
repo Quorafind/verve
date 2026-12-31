@@ -386,6 +386,9 @@ pub struct DomView {
     presentation: Option<(gpui::WindowId, gpui::Subscription)>,
     /// What shows where the page has no background of its own: `None` is a transparent window.
     background: Option<Rgba>,
+    /// 首份文档到来之前不铺 `background`，露出宿主自己的底色。
+    bare_until_shown: bool,
+    prefers_dark: bool,
     regions: Vec<AppRegion>,
     /// Called as each frame is built: how the window knows its first one.
     drawn: Option<Drawn>,
@@ -420,6 +423,8 @@ impl DomView {
             state: Rc::new(RefCell::new(state)),
             presentation: None,
             background: None,
+            bare_until_shown: false,
+            prefers_dark: false,
             regions: Vec::new(),
             drawn: None,
             highlight: None,
@@ -441,7 +446,7 @@ impl DomView {
         if let Some(focus) = self.focus_handle() {
             page = page.track_focus(&focus);
         }
-        if let Some(background) = self.background {
+        if let Some(background) = self.page_background() {
             page = page.bg(background);
         }
         page.child(DomElement::preview(Rc::clone(&self.state)))
@@ -678,6 +683,33 @@ impl DomView {
     pub fn set_picker_overlay(&mut self, picker: Option<OverlayFn>) {
         self.state.borrow_mut().picking = picker.is_some();
         self.picker = picker;
+    }
+
+    /// 新标签页在内容到来之前显示宿主的底色，深色界面里不会先闪一下白。
+    pub fn bare_until_shown(&mut self) {
+        self.bare_until_shown = true;
+    }
+
+    /// 系统是否偏好深色。同时支持两种配色的网页据此决定底色。
+    pub fn set_prefers_dark(&mut self, dark: bool) {
+        self.prefers_dark = dark;
+    }
+
+    fn page_background(&self) -> Option<Rgba> {
+        let state = self.state.borrow();
+        if self.bare_until_shown && state.snapshot.is_none() {
+            return None;
+        }
+        self.background.map(|background| {
+            // 宿主指定了其他颜色时以它为准，默认的白纸才跟随网页的配色。
+            if background == white() {
+                let [r, g, b, a] =
+                    verve_layout::canvas_color(state.snapshot.as_ref(), self.prefers_dark);
+                Rgba { r, g, b, a }
+            } else {
+                background
+            }
+        })
     }
 
     /// The color under the page, `None` for none.
@@ -922,7 +954,7 @@ impl Render for DomView {
             .on_drop(cx.listener(|this, _: &gpui::ExternalPaths, window, _| {
                 drop::dropped(&mut this.state.borrow_mut(), window.mouse_position());
             }));
-        if let Some(background) = self.background {
+        if let Some(background) = self.page_background() {
             page = page.bg(background);
         }
         let mut page = page
@@ -1339,6 +1371,9 @@ mod tests {
     fn show_images_and_show_videos_detect_updates_and_dedup_identical_tables() {
         let mut view = DomView::new(Some(white()));
         assert_eq!(view.background(), Some(white()));
+        assert_eq!(view.page_background(), Some(white()));
+        view.bare_until_shown();
+        assert_eq!(view.page_background(), None);
         view.set_background(None);
         assert_eq!(view.background(), None);
 

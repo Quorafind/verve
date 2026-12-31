@@ -460,9 +460,9 @@ P13 分两段做。**第一段（本节写的）是步骤 1–5 与步骤 9 中�
 
 - **第二段的全部（已做，见「第二段」）**：`WebContents` 类（`webContents` 仍是 P12 的 `contents_ipc::contents_object`，只多了上面列的几个事件）、`loadURL` 的 Promise（仍立即 resolve）、导航历史、`PageEvent` → `webContents` 事件的完整表（`did-navigate`、`did-fail-load`、`did-navigate-in-page`、`did-start-navigation`…）、`executeJavaScript`、`insertCSS`、编辑命令、`sendInputEvent`、`will-navigate`、`window.open`/`setWindowOpenHandler`、`context-menu`、`before-input-event`、心跳（`unresponsive`/`responsive`）、`render-process-gone`、`webFrameMain` 的其余成员、`webContents` 静态与 `getURL()`/`getUserAgent()` 等。
 - 窗口事件里没发的：`will-resize`、`will-move`、`resized`、`moved`（Shell 不报用户拖动的起止）、`query-session-end`、`session-end`、`app-command`、`system-context-menu`、`enter-html-full-screen`/`leave-html-full-screen`（`Request::Fullscreen` 没接）、`unresponsive`/`responsive`、`swipe` 等 macOS 的。
-- 选项里只"收到"不记的：`titleBarOverlay`、`trafficLightPosition`、`vibrancy`、`visualEffectState`、`backgroundMaterial`、`zoomToPageWidth`、`tabbingIdentifier`、`type`、`acceptFirstMouse`、`disableAutoHideCursor`、`enableLargerThanScreen`、`darkTheme`、`roundedCorners`、`thickFrame`；`icon` 只收路径（`NativeImage` 对象是 P14 的，`api/window_options.rs` 与 `window_methods.rs::set_icon` 各一处）。
+- 选项里只"收到"不记的：`titleBarOverlay`、`vibrancy`、`visualEffectState`、`backgroundMaterial`、`zoomToPageWidth`、`tabbingIdentifier`、`type`、`acceptFirstMouse`、`disableAutoHideCursor`、`enableLargerThanScreen`、`darkTheme`、`roundedCorners`、`thickFrame`；`icon` 只收路径（`NativeImage` 对象是 P14 的，`api/window_options.rs` 与 `window_methods.rs::set_icon` 各一处）。
   `webPreferences.session` 不读（P16），`additionalArguments` 留给 P21。
-- `setAspectRatio` 等 macOS/菜单/缩略图的方法是空实现；`setMenu`/`removeMenu` 等 P15。`hookWindowMessage` 只记不触发。
+- 缩略图的方法是空实现。macOS 上 `setAspectRatio`、`setHasShadow`、`setVisibleOnAllWorkspaces`、`setContentProtection`、`setDocumentEdited`、`setRepresentedFilename`、`setHiddenInMissionControl`、`setFullScreenable`、`trafficLightPosition` 和红绿灯按钮的方法已由窗口层执行（`verve-gpui` 的 `platform/macos.rs`）；`setMenu`/`removeMenu` 等 P15。`hookWindowMessage` 只记不触发。
 - 内容区边框是固定的 (16, 39)；Electron 的窗口有应用菜单时多 26 像素（观测：`setBounds` 之后读到 `484 x 335` 而不是 `484 x 361`），菜单是 P15 的，到时 `window_state.rs` 的 `FRAME` 要随菜单条显隐变。
 - **关闭往返进行中又来一次 `close()`（Verve 自己的规矩，Electron 没有观测）**：第二次的 `'close'` 照发，但它的 `preventDefault()` 不能撤销已在进行的往返，窗口照常关；
   只有等着这个窗口的 `app.quit()` 会被它取消（`close_prevented`；按 Electron 的 `WindowCloseCancelled` 推测，没有观测）。
@@ -543,14 +543,14 @@ P13 分两段做。**第一段（本节写的）是步骤 1–5 与步骤 9 中�
 - **被替代的加载**：第一个 Promise 以 `ERR_ABORTED (-3)` 拒绝，**消息里写的是第二个地址**；第二个正常完成。
 - **历史**：条目 `{ url, title, pageState }`；`getEntryAtIndex(越界)` 是 `null`；`goBack` 等只有 `did-start-navigation`、`did-navigate`、`did-finish-load`；从中间加载新页面会丢掉前面的；`reload()` 不加条目；`removeEntryAtIndex(当前)` 不行；`clear()` 留下当前一条（长度 1，下标 0）；`canGoToOffset(n)` 看目标是否在范围内。hash 变化加一条（`location.hash`：`did-start-loading`、`did-start-navigation(url, true)`、`did-navigate-in-page(url, true, pid, rid)`、`did-stop-loading`）。
 - **`executeJavaScript`**：抛错（Error、字符串、语法错误）一律 `Script failed to execute, this normally means an error was thrown. Check the renderer console for the error.`；被拒绝的 Promise 以其原因拒绝（`Error: no`）；函数 `An object could not be cloned.`；`executeJavaScript(5)` 当脚本 `5` 求值得 `5`；DOM 元素克隆成 `{}`（Verve 这里没有冻结，见"没做"）；`executeJavaScriptInIsolatedWorld(7, …)` 的 world 看得到 `document`，页面看不到它设的 `window.mark`。`insertCSS` 的键是字符串，`getComputedStyle` 先红后黑。
-- **`window.open`**：没有 handler 也**返回 Window 代理而非 `null`**（Verve 返回 `null`，P20）；handler 的 `details` 键 `url frameName features disposition referrer`（`referrer` 是 `{ url, policy: 'strict-origin-when-cross-origin' }`，`data:` 打开者的 `url` 为空，`postBody` 没有）；带 features 是 `new-window`，`<a target=_blank>` 是 `foreground-tab`；`did-create-window` 的 `details` 键 `disposition frameName options postData referrer url`；`overrideBrowserWindowOptions` 的 `width` 盖过 features，`height` 仍取 features；新窗口 `getType()` 是 `'window'`、`opener` 有、`getParentWindow()` 是 `null`；handler 返回 `'nonsense'`：按 deny，`window.open` 得 `null`。
+- **`window.open`**：没有 handler 也**返回 Window 代理而非 `null`**（Verve 返回 `null`，P20）；handler 的 `details` 键 `url frameName features disposition referrer`（`referrer` 是 `{ url, policy: 'strict-origin-when-cross-origin' }`，`data:` 打开者的 `url` 为空；由 POST 表单打开新窗口时附带 `postBody`）；带 features 是 `new-window`，`<a target=_blank>` 是 `foreground-tab`；`did-create-window` 的 `details` 键 `disposition frameName options postData referrer url`；`overrideBrowserWindowOptions` 的 `width` 盖过 features，`height` 仍取 features；新窗口 `getType()` 是 `'window'`、`opener` 有、`getParentWindow()` 是 `null`；handler 返回 `'nonsense'`：按 deny，`window.open` 得 `null`。
 - **崩溃**：`forcefullyCrashRenderer()` 发 `render-process-gone`，`details` 是 **`{ reason: 'crashed', exitCode: 2 }`**（任务书写 `killed`，不对），`isCrashed()` 随后为真；`mainFrame.visibilityState` 对隐藏窗口也是 `'visible'`；`mainFrame.name` 是 `''`，`parent` 是 `null`，`frames` 空，`routingId` 是 1。
 - **`webContents.fromId(不存在)`** 是 `undefined`；弃用警告的原文：`(electron) 'webContents.canGoBack' is deprecated and will be removed. Please use 'webContents.navigationHistory.canGoBack' instead.`（stderr，一次）。
 
 ### 没做 / 与任务书不同
 
-- **`window.open` 返回的代理**（`ToRenderer::WindowMessage`、`FromRenderer::WindowProxyOp`）：没做。渲染器一侧的代理是 P20 的（现在 `window.open` 返回 `null`），没有它主进程一侧无从验证，契约表里已注明；因此"代理 `postMessage` 往返"的验收没有做。`createWindow` 选项没做。`Request::Open` 只有 `url`/`name`/`features`，`disposition` 由 features 是否为空推出（观测：与 Electron 一致的两种），`referrer` 的 `url` 只在打开者是 http(s) 时有，`postBody` 没有。
-- **表单提交**（`Request::Submit`）没有变成导航，所以没有 `will-navigate`：P20 的渲染器不把它转给主进程。
+- **`window.open` 返回的代理**（`ToRenderer::WindowMessage`、`FromRenderer::WindowProxyOp`）：没做。渲染器一侧的代理是 P20 的（现在 `window.open` 返回 `null`），没有它主进程一侧无从验证，契约表里已注明；因此"代理 `postMessage` 往返"的验收没有做。`createWindow` 选项没做。`Request::Open` 只有 `url`/`name`/`features`，`disposition` 由 features 是否为空推出（观测：与 Electron 一致的两种），`referrer` 的 `url` 只在打开者是 http(s) 时有；POST 表单打开新窗口时会附带 `postBody`/`postData`。
+- **表单提交**：GET 表单直接走导航请求，POST 表单（`Request::Submit`）已接通主进程导航与新窗口打开（触发 `will-navigate` 并在打开新窗口时携带 `postBody`），响应为附件时直接走下载而不重复提交；超过 64 MB 的表单会在控制台报错后放弃。
 - `stop()` 什么也不做（P02 的加载没有可停的东西，没有 `ToRenderer::Stop`）；`isLoadingMainFrame`/`isWaitingForResponse` 都等于 `isLoading`；`did-redirect-navigation`、`will-redirect`、`did-change-theme-color`、`update-target-url`、`cursor-changed`、`zoom-changed`、`input-event`、`enter-html-full-screen`/`leave-html-full-screen`、`content-bounds-updated`、`preferred-size-changed`、`media-*`、`paint` 没有发（缺来源：P16/P30/P32）；`debugger`、`frameRate`、`backgroundThrottling` 属性、`getMediaSourceId` 没做。
 - `sendInputEvent`：`mouseEnter`/`mouseLeave` 当 `mouseMove`；`contextMenu` 是右键按下加松开；不经过 `before-input-event`（没有观测）；未知 `type` 抛 `TypeError: Invalid event object`（没有观测）；`keyCode` 的名字只认单个字符和 `Enter` `Left` `Right` `Up` `Down` `Esc` `Space` `Return` 及同名的 DOM 键。目标元素由页面用上次的布局命中（P30 之前是无头 Shell 的 `FakeLayout`）。
 - 编辑命令经文档的 `execCommand`：现在只有 `copy`（有选区）起作用，其余等 P24；`centerSelection` `adjustSelection` `replace` `replaceMisspelling` 只检查窗口还在。`executeJavaScript` 的 `userGesture` 被忽略，也没有回调形式；DOM 元素的克隆结果没有对照。
@@ -569,10 +569,10 @@ P13 分两段做。**第一段（本节写的）是步骤 1–5 与步骤 9 中�
 ### 给其他包的备注
 
 - **P32 / P34（Shell）**：`Hub::intercepts_keys(contents)` 为真时，键盘事件不要直接 `Hub::input`，改发 `FromShell::KeyForContents { contents, down, key }`（主进程决定后再转渲染器）；`setIgnoreMenuShortcuts` 现在只记不处理。
-- **P20**：`Request::Open` 需要 `disposition`/`referrer`/`post_body` 才能和 Electron 完全一致；`window.open` 要返回代理（见上，`WindowMessage`/`WindowProxyOp` 到时再进契约）；`Request::Submit` 要转成 `Request::Navigate`（或在 `RendererGuest::drain` 里翻译），主进程才有 `will-navigate`；`DidFailLoad.description` 要用 Chromium 的错误名（现在 `-6` 是 `ERR_FILE_NOT_FOUND`，别的码没查）。
+- **P20**：`window.open` 要返回代理（见上，`WindowMessage`/`WindowProxyOp` 到时再进契约）；`Request::Submit`、来源 `Referer` 和新窗口 `postBody` 已接通主进程；`DidFailLoad.description` 已采用 Chromium 错误名。
 - **P24**：`webContents` 的编辑命令都经 `document.execCommand`（`page_script::edit`），你把命令做了它们就自动有；`insertText` 用 `Document::insert_text`。
 - **P15**：`msg::EditCommand` 已经在 `msg.rs`，菜单 role 可以直接用 `ToRenderer::EditCommand`。
-- **P16**：`webContents.session` 是空对象，`will-redirect`/`did-redirect-navigation`/`login`/`certificate-error` 都没发；`LoadOptions` 的 `httpReferrer`/`userAgent`/`extraHeaders` 已经从 `loadURL` 带进 `ToRenderer::Load`（`webContents.setUserAgent` 记下的 UA 没有传给加载器）。
+- **P16**：`webContents.session` 是空对象，`will-redirect`/`did-redirect-navigation`/`login`/`certificate-error` 都没发；`LoadOptions` 的 `httpReferrer`/`userAgent`/`extraHeaders` 以及 `webContents.setUserAgent` 记下的 UA 已在页面加载时生效。
 - **P43**：`openDevTools` 等只检查窗口还在，没有 `devtools-opened`/`devtools-closed`。
 - **P41**：本节"没做 / 与任务书不同"每一条；`window.open` 在 Electron 里返回代理而 Verve 返回 `null`。
 

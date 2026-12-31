@@ -7,6 +7,8 @@
 //! fires when a value is chosen is not observed: Verve fires `input` and then `change` once, if
 //! the value changed.
 
+use boa_engine::{Context, JsResult, JsValue};
+
 use crate::Document;
 use crate::bind::element::input_type;
 use crate::bind::node::{read_dom, with_dom};
@@ -156,6 +158,39 @@ pub(crate) fn ask(context: &mut boa_engine::Context, id: NodeId) {
         }
         crate::state::shared(context).borrow_mut().picker_open = Some(id);
     }
+}
+
+/// `input.showPicker()`: opens what a click on the input opens (the file dialog, a pop-up), inside
+/// a person's activation only. An input with neither does nothing.
+pub(crate) fn show_picker(
+    this: &JsValue,
+    _: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let id = crate::bind::node_of(this)?;
+    let (kind, fixed) = read_dom(context, |dom| {
+        let fixed = dom.is_disabled(id) || dom.get_attr(id, "readonly").is_some();
+        (input_type(dom, id), fixed)
+    });
+    let refused = if fixed {
+        let why = "HTMLInputElement::showPicker() cannot be used on immutable controls.";
+        Some((why, "InvalidStateError"))
+    } else if !crate::state::shared(context).borrow().has_activation() {
+        let why = "HTMLInputElement::showPicker() requires a user gesture.";
+        Some((why, "NotAllowedError"))
+    } else {
+        None
+    };
+    if let Some((why, name)) = refused {
+        let message = format!("Failed to execute 'showPicker' on 'HTMLInputElement': {why}");
+        return Err(crate::bind::dom_error(context, &message, name));
+    }
+    if kind == "file" {
+        super::file_input::ask(context, id);
+    } else {
+        ask(context, id);
+    }
+    Ok(JsValue::undefined())
 }
 
 #[cfg(test)]

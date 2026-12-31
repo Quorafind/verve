@@ -28,7 +28,7 @@ fn drag(selector: &'static str, destination: &'static str, cx: &mut VisualTestCo
 #[gpui::test]
 fn held_menu_keys_stop_after_one_layout_action(cx: &mut TestAppContext) {
     let (view, cx) = open_test_browser(vec![START_URL.into()], cx);
-    cx.simulate_keystrokes("ctrl-shift-u");
+    cx.simulate_keystrokes("secondary-shift-u");
     let press = |cx: &mut VisualTestContext, key: &'static str| {
         let keystroke = gpui::Keystroke::parse(key).expect("key");
         for is_held in [false, true] {
@@ -122,7 +122,7 @@ fn component_context_menu_and_drag_are_reversible(cx: &mut TestAppContext) {
         assert!(b.interaction_blocked());
     });
     // 编辑器不能泄漏浏览器快捷键，关掉卡片菜单后仍留在编辑态。
-    cx.simulate_keystrokes("ctrl-w");
+    cx.simulate_keystrokes("secondary-w");
     secondary("layout-card-address", cx);
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
@@ -134,7 +134,7 @@ fn component_context_menu_and_drag_are_reversible(cx: &mut TestAppContext) {
         assert_eq!(b.tabs.len(), 2);
         assert_eq!(b.component_config(), original);
     });
-    cx.simulate_keystrokes("ctrl-shift-u");
+    cx.simulate_keystrokes("secondary-shift-u");
     cx.run_until_parked();
     drag("layout-card-address", "layout-drop-right", cx);
     click("layout-done", cx);
@@ -296,7 +296,7 @@ fn layout_menu_preserves_draft_and_hidden_address_can_be_used_temporarily(cx: &m
     secondary("component-address", cx);
     click("layout-hide", cx);
     assert!(cx.debug_bounds("component-address").is_none());
-    cx.simulate_keystrokes("alt-d");
+    cx.simulate_keystrokes(LOCATION);
     cx.run_until_parked();
     view.update_in(cx, |b, w, _| {
         assert!(b.address_focus.is_focused(w));
@@ -337,7 +337,7 @@ fn focus_address_reveals_the_last_scrolled_top_row(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let top = cx.debug_bounds("top-components").unwrap();
     assert!(cx.debug_bounds("component-address").unwrap().bottom() > top.bottom());
-    cx.simulate_keystrokes("ctrl-l");
+    cx.simulate_keystrokes("secondary-l");
     cx.run_until_parked();
     let address = cx.debug_bounds("component-address").unwrap();
     assert!(address.top() >= top.top() && address.bottom() <= top.bottom());
@@ -366,7 +366,7 @@ fn focus_address_counts_grouped_rows_once_in_short_sidebars(cx: &mut TestAppCont
     cx.run_until_parked();
     let side = cx.debug_bounds("workspace-sidebar-right").unwrap();
     assert!(cx.debug_bounds("component-address").unwrap().bottom() > side.bottom());
-    cx.simulate_keystrokes("alt-d");
+    cx.simulate_keystrokes(LOCATION);
     cx.run_until_parked();
     let address = cx.debug_bounds("component-address").unwrap();
     assert!(address.top() >= side.top() && address.bottom() <= side.bottom());
@@ -487,7 +487,7 @@ fn restored_mirrored_layout_toggles_its_only_sidebar(cx: &mut TestAppContext) {
         .debug_bounds("workspace-sidebar-right")
         .expect("镜像右栏");
     assert_eq!(right.size.width, px(292.));
-    cx.simulate_keystrokes("ctrl-s");
+    cx.simulate_keystrokes("secondary-s");
     cx.run_until_parked();
     assert!(cx.debug_bounds("workspace-sidebar-right").is_none());
     assert!(cx.debug_bounds("component-address").is_some());

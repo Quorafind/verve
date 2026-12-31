@@ -4,10 +4,12 @@ use rune::Tx;
 use std::time::Instant;
 use verve_browser::page_guest::TabAction;
 use verve_browser::shell::commands::Mode;
-use verve_browser::shell::navigation::window_title;
+use verve_browser::shell::navigation::{Navigation, window_title};
 use verve_browser::shell::surface;
 
 use super::browser::{Browser, Tab};
+use super::clipboard;
+use super::dialogs::choose_files;
 use super::video::Videos;
 
 #[derive(Default)]
@@ -16,6 +18,8 @@ struct PageUpdates {
     changed: bool,
     metadata: bool,
     refresh_select: bool,
+    /// 只为下载而打开、已没有页面可显示的标签。
+    abandoned: Vec<u64>,
 }
 
 impl Browser {
@@ -26,6 +30,7 @@ impl Browser {
             return false;
         }
         let mut changed = self.poll_little(tx);
+        changed |= self.sync_appearance(tx);
         #[cfg(feature = "devtools")]
         {
             changed |= self.poll_console(tx);
@@ -36,6 +41,10 @@ impl Browser {
         }
         changed |= updates.changed;
         changed |= self.dispatch_actions(updates.pending);
+        for id in updates.abandoned {
+            self.close(id);
+            changed = true;
+        }
         if self.applied_fullscreen != self.fullscreen {
             if self.fullscreen {
                 self.layout_editor.dismiss_menu();
@@ -53,10 +62,17 @@ impl Browser {
         changed |= self.poll_settings(tx);
         changed |= self.poll_journal();
         changed |= self.pump_boosts();
+        changed |= self.poll_dialog(tx);
+        changed |= self.poll_find(tx);
+        changed |= self.poll_downloads(tx);
         changed |= self.poll_sidebar(tx);
         changed |= self.poll_loader(tx);
-        if let Some(text) = self.pending_clipboard.take() {
-            tx.copy(text);
+        if let Some(content) = self.pending_clipboard.take() {
+            tx.copy_rich_then(content, |s: &mut Self, result, _| {
+                if result.is_err() {
+                    s.toast("Could not write to the clipboard");
+                }
+            });
         }
         self.sync_focus();
         let now = Instant::now();
@@ -148,7 +164,44 @@ impl Browser {
                         updates.metadata = true;
                         self.record_visit(i, kind, &url, &title);
                     }
-                    TabAction::WriteClipboard(text) if active => tx.copy(text),
+                    TabAction::Download { request, abandoned } => {
+                        self.page_download(*request);
+                        if abandoned && self.tabs.len() > 1 {
+                            updates.abandoned.push(source.0);
+                        }
+                    }
+                    TabAction::WriteClipboard(data) if active => {
+                        if let Some(content) = clipboard::content(*data) {
+                            tx.copy_rich(content);
+                        }
+                    }
+                    TabAction::ReadClipboard(asked) if active => {
+                        // 读取期间切走的标签不再接收粘贴，由会话核对。
+                        tx.read_clipboard(move |s: &mut Self, content, _| {
+                            let data = clipboard::data(content);
+                            s.current().session.answer_clipboard(asked, data);
+                        });
+                    }
+                    TabAction::ChooseFiles(choice) if active => choose_files(choice, tx),
+                    // 看不见的标签不弹选择框，但要回答页面，之后才能再选。
+                    TabAction::ChooseFiles(choice) => {
+                        self.tabs[i].session.answer_files(&choice, Vec::new());
+                    }
+                    TabAction::Dialog(call) if active => {
+                        self.open_dialog(call);
+                        updates.changed = true;
+                    }
+                    TabAction::Dialog(call) => {
+                        self.tabs[i].session.answer_dialog(
+                            &call,
+                            verve_dom::DialogAnswer::Cancel,
+                            false,
+                        );
+                    }
+                    TabAction::Notice(message) if active => {
+                        self.toast(message);
+                        updates.changed = true;
+                    }
                     TabAction::FullscreenChanged(on) if active => {
                         self.fullscreen = on;
                         updates.changed = true;
@@ -157,6 +210,7 @@ impl Browser {
                     | TabAction::OpenTab { .. }
                     | TabAction::Peek { .. }
                     | TabAction::CommandBar
+                    | TabAction::Zoom(_)
                         if visible =>
                     {
                         updates.pending.push((source, action))
@@ -192,25 +246,28 @@ impl Browser {
             }
             let blocked = self.basic_interaction_blocked() || self.switcher_open();
             match action {
-                TabAction::OpenTab { url, .. } | TabAction::Peek { url } if self.is_little() => {
+                TabAction::Zoom(step) => self.zoom_page(i, step),
+                // 另开的紧凑窗口只接受地址，提交的内容在原窗口打开。
+                TabAction::OpenTab { url, opening }
+                    if self.is_little() && opening.body.is_some() =>
+                {
+                    self.navigate(Navigation::Link(&url, &opening))
+                }
+                TabAction::OpenTab { url, .. } | TabAction::Peek { url, .. }
+                    if self.is_little() =>
+                {
                     self.open_little(url)
                 }
-                TabAction::OpenTab {
-                    url,
-                    user_activated,
-                } if blocked => {
-                    self.push_background(url, user_activated);
+                TabAction::OpenTab { url, opening } if blocked => {
+                    self.push_background(url, opening);
                     self.persist_workspace();
                 }
-                TabAction::OpenTab {
-                    url,
-                    user_activated,
-                } => self.open(url, user_activated),
-                TabAction::Peek { url } if !blocked => {
+                TabAction::OpenTab { url, opening } => self.open_from(url, opening),
+                TabAction::Peek { url, opening } if !blocked => {
                     if i != self.active {
                         self.activate(i);
                     }
-                    self.open_peek(url)
+                    self.open_peek(url, opening)
                 }
                 TabAction::CommandBar if self.is_little() => self.focus_address(),
                 TabAction::CommandBar if !blocked => self.prompt(Mode::Search),
@@ -254,7 +311,10 @@ impl Browser {
                     sink: live.as_deref(),
                     glyphs: &*self.fonts,
                     viewport: size,
-                    dark: self.dark,
+                    background: verve_layout::canvas_color(
+                        surface.snapshot.as_ref(),
+                        self.dark.get(),
+                    ),
                     gpu,
                 });
                 changed = true;
@@ -311,7 +371,7 @@ mod tests {
             revision: u64::MAX,
             ..Default::default()
         }));
-        b.open_peek("about:blank".into());
+        b.open_peek("about:blank".into(), Default::default());
         assert!(b.tabs[index].surface.list.is_some());
         b.dismiss_peek();
         b.open("about:blank".into(), true);
@@ -343,11 +403,11 @@ mod tests {
         let mut b = Browser::new(None, false, None).unwrap();
         b.open(START_URL.into(), true);
         let parent = source(b.current());
-        b.open_peek("about:blank".into());
+        b.open_peek("about:blank".into(), Default::default());
         let peek = source(b.current());
         b.dispatch_actions(vec![(peek, TabAction::RendererExited)]);
         assert_eq!(source(b.current()), parent);
-        b.open_peek("about:blank".into());
+        b.open_peek("about:blank".into(), Default::default());
         let peek = source(b.current());
         b.dispatch_actions(vec![(parent, TabAction::RendererExited)]);
         assert_eq!(b.tabs.len(), 1);

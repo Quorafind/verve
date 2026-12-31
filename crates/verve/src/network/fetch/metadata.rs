@@ -55,7 +55,7 @@ pub(super) struct Metadata {
 }
 
 impl Metadata {
-    pub(super) fn new(how: &InternalFetch, mode: &str, host: Option<HostOptions>) -> Self {
+    pub(super) fn new(how: &InternalFetch, mode: &str, host: Option<&HostOptions>) -> Self {
         use ResourceType::*;
         let destination = match how.resource_type {
             MainFrame => Some("document"),
@@ -121,7 +121,7 @@ impl Metadata {
             _ => "*/*",
         };
         set("accept", accept);
-        set("accept-language", identity.accept_language());
+        set("accept-language", &identity.accept_language());
         if !preflight && self.destination == Some("document") {
             // 主文档可以边接收边解析。保留 RFC 9218 的默认紧急度。
             set("priority", "i");

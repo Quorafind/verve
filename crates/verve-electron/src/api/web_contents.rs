@@ -26,7 +26,7 @@ use super::{
 };
 use crate::ids::ContentsId;
 use crate::ipc;
-use crate::msg::{LoadOptions, ToRenderer, ToRendererInput};
+use crate::msg::{LoadOptions, ToRendererInput};
 
 /// The `WebContents` class a realm made, for the pages it makes after it.
 struct ClassData(JsObject);
@@ -107,6 +107,7 @@ pub(crate) fn load_url(
         http_referrer: fields.string("httpReferrer", context)?,
         user_agent: fields.string("userAgent", context)?,
         extra_headers: fields.string("extraHeaders", context)?,
+        ..Default::default()
     };
     let promise = navigation::start(context, record, (url, options), Intent::Push, true)?;
     Ok(promise.unwrap_or_default())
@@ -221,16 +222,18 @@ fn zoom_level(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<
     Ok((zoom_factor_of(context, &record).ln() / LEVEL_STEP.ln()).into())
 }
 
-fn set_zoom(record: &WindowRecord, factor: f64) {
+/// The page is laid out and drawn at `factor` from now on, as are the documents after it.
+fn set_zoom(context: &Context, record: &WindowRecord, factor: f64) {
     record.page_state.zoom_factor.set(Some(factor));
-    record.page.to_renderer(ToRenderer::SetZoomFactor(factor));
+    let hub = &shared(context).hub;
+    hub.set_zoom_factor(record.page.contents, factor);
 }
 
 fn set_zoom_factor(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let record = record_of(this, context)?;
     let factor = Args::new(args).f64(0, "factor", context)?;
     if factor > 0. {
-        set_zoom(&record, factor);
+        set_zoom(context, &record, factor);
     }
     Ok(JsValue::undefined())
 }
@@ -238,14 +241,15 @@ fn set_zoom_factor(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
 fn set_zoom_level(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let record = record_of(this, context)?;
     let level = Args::new(args).f64(0, "level", context)?;
-    set_zoom(&record, LEVEL_STEP.powf(level));
+    set_zoom(context, &record, LEVEL_STEP.powf(level));
     Ok(JsValue::undefined())
 }
 
-/// The page set its own zoom factor (`webFrame.setZoomFactor`): `getZoomFactor()` says so.
+/// The page set its own zoom factor (`webFrame.setZoomFactor`): `getZoomFactor()` says so, and
+/// it is applied as if the main process had set it.
 pub(crate) fn zoom_changed(context: &mut Context, contents: ContentsId, factor: f64) {
     if let Some(record) = shared(context).showing(contents) {
-        record.page_state.zoom_factor.set(Some(factor));
+        set_zoom(context, &record, factor);
     }
 }
 

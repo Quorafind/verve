@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use boa_engine::{Context, JsObject, JsResult, JsValue};
 use verve::native::{self, arg, get, invoke, js_text};
+use verve_browser_components::file_name;
 
 use super::define;
 use super::download_item::{emit_done, emit_updated, item_object};
@@ -79,6 +80,8 @@ pub(crate) struct Item {
     pub last_modified: String,
     pub started_at: f64,
     file: Option<File>,
+    /// What came already, until the transfer takes it.
+    answer: Option<Answer>,
     /// The request being read: its controller (to stop it) and its body's reader.
     abort: Option<JsObject>,
     reader: Option<JsObject>,
@@ -108,6 +111,16 @@ pub(crate) struct Start {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub suggested: Option<String>,
+    /// What came already: it is saved without a request.
+    pub answer: Option<Answer>,
+}
+
+/// The answer to a form a page sent with `POST`, which may not be sent again to be saved.
+#[derive(Default)]
+pub(crate) struct Answer {
+    pub mime: String,
+    pub disposition: String,
+    pub bytes: Vec<u8>,
 }
 
 /// Runs `read` on the item `id`, if it is still kept.
@@ -148,6 +161,7 @@ pub(crate) fn start(context: &mut Context, request: Start) {
         last_modified: String::new(),
         started_at: crate::hub::cookies::now(),
         file: None,
+        answer: request.answer,
         abort: None,
         reader: None,
         run: 0,
@@ -199,6 +213,11 @@ fn begin(context: &mut Context, id: u32, run: u64) -> JsResult<()> {
     }) else {
         return Ok(());
     };
+    if let Some(answer) = with_item(context, id, |item| item.answer.take()).flatten() {
+        let promise = answered(context, answer)?;
+        native::then(context, &promise, on_head, on_failed, run)?;
+        return Ok(());
+    }
     if offset > 0 {
         headers.push(("Range".to_owned(), format!("bytes={offset}-")));
         if !etag.is_empty() {
@@ -217,6 +236,23 @@ fn begin(context: &mut Context, id: u32, run: u64) -> JsResult<()> {
     let promise = super::net::fetch(context, &session, &js_text(&url), &init.into())?;
     native::then(context, &promise, on_head, on_failed, run)?;
     Ok(())
+}
+
+/// The response `answer` is of, as a promise like `fetch`'s.
+fn answered(context: &mut Context, answer: Answer) -> JsResult<JsValue> {
+    let size = answer.bytes.len().to_string();
+    let headers = define::record(
+        context,
+        &[
+            ("content-type", js_text(&answer.mime)),
+            ("content-disposition", js_text(&answer.disposition)),
+            ("content-length", js_text(&size)),
+        ],
+    )?;
+    let init = define::record(context, &[("headers", headers.into())])?;
+    let body = define::buffer_of(context, answer.bytes)?;
+    let response = native::construct_global(context, "Response", &[body, init.into()])?;
+    native::settled(Ok(response.into()), context)
 }
 
 /// The request failed before it had a head: the download is interrupted.
@@ -289,7 +325,11 @@ fn learn(context: &mut Context, id: u32, response: &JsValue) -> JsResult<()> {
     let etag = header("etag", context)?;
     let modified = header("last-modified", context)?;
     with_item(context, id, |item| {
-        let name = file_name(&disposition, item.suggested.as_deref(), &item.url, &mime);
+        let address = url::Url::parse(&item.url).ok();
+        let last = address
+            .as_ref()
+            .and_then(|url| url.path_segments()?.next_back());
+        let name = file_name::suggest(&disposition, item.suggested.as_deref(), last, &mime);
         item.filename = name;
         item.mime = if mime.is_empty() {
             "application/octet-stream".to_owned()
@@ -302,67 +342,6 @@ fn learn(context: &mut Context, id: u32, response: &JsValue) -> JsResult<()> {
         item.last_modified = modified;
     });
     Ok(())
-}
-
-/// The name a file is saved under: the response's `filename`, else the page's `download`, else
-/// the last part of the address, with the extension of its type when it has none and the type
-/// has one (`nosave` of `text/plain` is `nosave.txt`; `octet-stream` adds nothing).
-fn file_name(disposition: &str, suggested: Option<&str>, url: &str, mime: &str) -> String {
-    let from_url = || {
-        url::Url::parse(url).ok().and_then(|url| {
-            let last = url.path_segments()?.next_back()?.to_owned();
-            (!last.is_empty()).then_some(last)
-        })
-    };
-    let name = disposition_name(disposition)
-        .or_else(|| suggested.map(str::to_owned))
-        .or_else(from_url)
-        .unwrap_or_else(|| "download".to_owned());
-    let name = clean(&name);
-    if name.contains('.') {
-        return name;
-    }
-    match super::mime::extension_of(mime) {
-        Some(extension) => format!("{name}.{extension}"),
-        None => name,
-    }
-}
-
-/// The `filename` a `Content-Disposition` gives; `filename*` (RFC 5987) before `filename`.
-fn disposition_name(value: &str) -> Option<String> {
-    let find = |key: &str| {
-        value
-            .split(';')
-            .skip(1)
-            .filter_map(|part| part.split_once('='))
-            .find(|(name, _)| name.trim().eq_ignore_ascii_case(key))
-            .map(|(_, text)| text.trim().trim_matches('"').to_owned())
-    };
-    if let Some(encoded) = find("filename*") {
-        let text = encoded.rsplit('\'').next().unwrap_or("");
-        return Some(String::from_utf8_lossy(&verve::encoding::percent_decode(text)).into_owned());
-    }
-    find("filename")
-}
-
-/// A file name with no folders and no characters a file system refuses.
-fn clean(name: &str) -> String {
-    let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let cleaned: String = last
-        .chars()
-        .map(|c| {
-            if c.is_control() || "<>:\"|?*".contains(c) {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    if cleaned.trim_matches('.').is_empty() {
-        "download".to_owned()
-    } else {
-        cleaned
-    }
 }
 
 /// `will-download` is emitted: a listener may give the file a path or refuse the download; with

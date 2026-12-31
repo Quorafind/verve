@@ -127,6 +127,7 @@ const FLAGS: &[FlagSpec] = &[
     FlagSpec {
         get: Some("isFullScreenable"),
         property: Some("fullScreenable"),
+        op: Some(WindowOp::SetFullScreenable),
         ..flag(Flag::FullScreenable, "setFullScreenable")
     },
     FlagSpec {
@@ -150,6 +151,8 @@ const FLAGS: &[FlagSpec] = &[
     FlagSpec {
         get: Some("isSimpleFullScreen"),
         property: Some("simpleFullScreen"),
+        // The full screen of before Spaces is drawn as the one there is now.
+        op: Some(WindowOp::SetFullScreen),
         mac_only: true,
         ..flag(Flag::SimpleFullScreen, "setSimpleFullScreen")
     },
@@ -159,16 +162,19 @@ const FLAGS: &[FlagSpec] = &[
     },
     FlagSpec {
         get: Some("isContentProtected"),
+        op: Some(WindowOp::SetContentProtection),
         ..flag(Flag::ContentProtected, "setContentProtection")
     },
     FlagSpec {
         get: Some("isVisibleOnAllWorkspaces"),
         property: Some("visibleOnAllWorkspaces"),
+        op: Some(WindowOp::SetVisibleOnAllWorkspaces),
         ..flag(Flag::VisibleOnAllWorkspaces, "setVisibleOnAllWorkspaces")
     },
     FlagSpec {
         get: Some("hasShadow"),
         property: Some("shadow"),
+        op: Some(WindowOp::SetHasShadow),
         ..flag(Flag::HasShadow, "setHasShadow")
     },
     FlagSpec {
@@ -184,6 +190,7 @@ const FLAGS: &[FlagSpec] = &[
     FlagSpec {
         get: Some("isDocumentEdited"),
         property: Some("documentEdited"),
+        op: Some(WindowOp::SetDocumentEdited),
         mac_only: true,
         ..flag(Flag::DocumentEdited, "setDocumentEdited")
     },
@@ -193,6 +200,8 @@ const FLAGS: &[FlagSpec] = &[
         ..flag(Flag::Enabled, "setEnabled")
     },
     FlagSpec {
+        get: Some("isHiddenInMissionControl"),
+        op: Some(WindowOp::SetHiddenInMissionControl),
         mac_only: true,
         ..flag(Flag::HiddenInMissionControl, "setHiddenInMissionControl")
     },
@@ -215,6 +224,19 @@ const QUERIES: &[Query] = &[
     ("isTabletMode", |_| false),
     ("isSnapped", |_| false),
 ];
+
+/// Sends the shell the on/off members a new window was given other than it starts with, which the
+/// options of [`ToShell::CreateWindow`](crate::msg::ToShell::CreateWindow) do not have.
+pub(crate) fn send_given(context: &mut Context, record: &WindowRecord, given: &[(Flag, bool)]) {
+    for (flag, on) in given {
+        let spec = FLAGS.iter().find(|spec| spec.flag == *flag);
+        if let Some(op) = spec.and_then(|spec| spec.op)
+            && *on != flag.on_at_start()
+        {
+            send(context, record, op(*on));
+        }
+    }
+}
 
 /// Makes the members of the tables into the prototype's own.
 pub(crate) fn install(context: &mut Context, prototype: &JsObject) -> JsResult<()> {
@@ -427,9 +449,47 @@ const METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         let path = Args::new(args).string(0, "filename", cx)?;
         let record = record_of(this, cx)?;
         if cfg!(target_os = "macos") {
-            record.state.borrow_mut().represented_filename = path;
+            record
+                .state
+                .borrow_mut()
+                .represented_filename
+                .clone_from(&path);
+            send(cx, &record, WindowOp::SetRepresentedFilename(path));
         }
         Ok(JsValue::undefined())
+    }),
+    ("setAspectRatio", 1, |this, args, cx| {
+        let ratio = Args::new(args).f64(0, "aspectRatio", cx)?;
+        let record = record_of(this, cx)?;
+        send(cx, &record, WindowOp::SetAspectRatio(ratio));
+        Ok(JsValue::undefined())
+    }),
+    ("setWindowButtonVisibility", 1, |this, args, cx| {
+        let visible = arg(args, 0).to_boolean();
+        let record = record_of(this, cx)?;
+        send(cx, &record, WindowOp::SetWindowButtonVisibility(visible));
+        Ok(JsValue::undefined())
+    }),
+    ("setWindowButtonPosition", 1, |this, args, cx| {
+        let record = record_of(this, cx)?;
+        let at = match arg(args, 0).as_object() {
+            Some(at) => Some(super::window_options::read_point(&at, cx)?),
+            None => None,
+        };
+        record.state.borrow_mut().window_button_position = at;
+        send(cx, &record, WindowOp::SetWindowButtonPosition(at));
+        Ok(JsValue::undefined())
+    }),
+    #[cfg(target_os = "macos")]
+    ("getWindowButtonPosition", 0, |this, _, cx| {
+        let at = record_of(this, cx)?.state.borrow().window_button_position;
+        match at {
+            Some((x, y)) => {
+                let fields = [("x", f64::from(x).into()), ("y", f64::from(y).into())];
+                Ok(define::record(cx, &fields)?.into())
+            }
+            None => Ok(JsValue::null()),
+        }
     }),
     ("getRepresentedFilename", 0, |this, _, cx| {
         Ok(js_text(
@@ -441,7 +501,6 @@ const METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 /// Members of other systems and of the menu, which a window remembers nothing of: they do
 /// nothing, once the window has been asked for.
 const NOTHING: &[(&str, usize, NativeFunctionPointer)] = &[
-    ("setAspectRatio", 1, nothing),
     ("moveAbove", 1, nothing),
     ("focusOnWebView", 0, nothing),
     ("blurWebView", 0, nothing),
@@ -452,8 +511,6 @@ const NOTHING: &[(&str, usize, NativeFunctionPointer)] = &[
     ("setShape", 1, nothing),
     ("setOverlayIcon", 2, nothing),
     ("setAutoHideCursor", 1, nothing),
-    ("setWindowButtonVisibility", 1, nothing),
-    ("setWindowButtonPosition", 1, nothing),
     ("setSheetOffset", 1, nothing),
     ("previewFile", 1, nothing),
     ("closeFilePreview", 0, nothing),

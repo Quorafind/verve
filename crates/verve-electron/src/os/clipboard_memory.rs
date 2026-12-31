@@ -1,4 +1,4 @@
-//! A clipboard that lives in the process, for platforms without a native backend yet.
+//! A clipboard that lives in the process: for tests, and for platforms without a native backend.
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -56,11 +56,15 @@ pub(super) fn image() -> NativeImage {
         .unwrap_or_default()
 }
 
-pub(super) fn bookmark() -> String {
+pub(super) fn bookmark() -> (String, String) {
     held()
         .iter()
         .find_map(|clip| match clip {
-            Clip::Bookmark(url) => Some(url.clone()),
+            // A title comes back only where the system has a place for it.
+            Clip::Bookmark { url, title } if cfg!(target_os = "macos") => {
+                Some((url.clone(), title.clone()))
+            }
+            Clip::Bookmark { url, .. } => Some((url.clone(), String::new())),
             _ => None,
         })
         .unwrap_or_default()

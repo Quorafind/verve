@@ -7,33 +7,17 @@ use gpui::{
 
 use super::BrowserWindow;
 use crate::shell::keys::KeyInput;
-use crate::shell::switcher::{Recency, TabCycle};
+use crate::shell::switcher::Switcher as State;
 use crate::ui::icons::{ChromeIcon as Icon, render_icon};
 use crate::ui::palette::modal_shield;
 use crate::ui::theme::BrowserTheme;
 use crate::workspace::Tier;
 
+/// 共享的切换状态，以及窗口失去焦点时取消预览的订阅。
 #[derive(Default)]
 pub(super) struct Switcher {
-    recent: Recency,
-    preview: Option<TabCycle>,
+    pub(super) state: State,
     activation: Option<Subscription>,
-}
-
-impl Switcher {
-    pub(super) fn is_open(&self) -> bool {
-        self.preview.is_some()
-    }
-
-    pub(super) fn activated(&mut self, id: u64) {
-        self.preview = None;
-        self.recent.activated(id);
-    }
-
-    pub(super) fn closed(&mut self, id: u64) {
-        self.preview = None;
-        self.recent.closed(id);
-    }
 }
 
 impl BrowserWindow {
@@ -55,7 +39,7 @@ impl BrowserWindow {
     }
 
     fn cancel_switcher(&mut self, cx: &mut Context<Self>) {
-        if self.switcher.preview.take().is_some() {
+        if self.switcher.state.cancel() {
             cx.notify();
         }
     }
@@ -66,12 +50,12 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.workspace.experiments.tab_switcher && self.switcher.preview.is_none() {
+        if !self.workspace.experiments.tab_switcher && !self.switcher.state.is_open() {
             return false;
         }
         let key = KeyInput::from(event);
-        if key.key != "tab" || !key.accel() || key.alt {
-            if self.switcher.preview.is_none() {
+        if !key.cycles_tabs() {
+            if !self.switcher.state.is_open() {
                 return false;
             }
             // 高亮页还没有激活。其余按键仅取消预览，不能把 Ctrl+W 等操作传给原页。
@@ -80,20 +64,17 @@ impl BrowserWindow {
             self.cancel_switcher(cx);
             return false;
         } else {
-            if self.switcher.preview.is_none() {
-                self.switcher.preview = self.switcher.recent.begin(&self.tab_scope());
-                self.switcher.activation.get_or_insert_with(|| {
-                    cx.observe_window_activation(window, |this, window, cx| {
-                        if !window.is_window_active() {
-                            this.cancel_switcher(cx);
-                        }
-                    })
-                });
-            }
-            if let Some(cycle) = &mut self.switcher.preview {
-                cycle.step(key.shift);
-                cx.notify();
-            }
+            self.switcher.activation.get_or_insert_with(|| {
+                cx.observe_window_activation(window, |this, window, cx| {
+                    if !window.is_window_active() {
+                        this.cancel_switcher(cx);
+                    }
+                })
+            });
+            let mut state = std::mem::take(&mut self.switcher.state);
+            state.step(&self.tab_scope(), key.shift);
+            self.switcher.state = state;
+            cx.notify();
         }
         cx.stop_propagation();
         true
@@ -108,14 +89,26 @@ impl BrowserWindow {
         if event.modifiers.control || event.modifiers.platform {
             return;
         }
-        if let Some(cycle) = self.switcher.preview.take() {
-            if self.can_switch(window, cx)
-                && let Some(i) = cycle.resolve(&self.tab_scope())
-            {
-                self.select_tab(i, window, cx);
-            }
-            cx.notify();
+        if self.switcher.state.is_open() {
+            self.confirm_switcher(None, window, cx);
         }
+    }
+
+    fn confirm_switcher(
+        &mut self,
+        clicked: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut state = std::mem::take(&mut self.switcher.state);
+        let picked = state.confirm(&self.tab_scope(), clicked);
+        self.switcher.state = state;
+        if self.can_switch(window, cx)
+            && let Some(index) = picked
+        {
+            self.select_tab(index, window, cx);
+        }
+        cx.notify();
     }
 
     pub(super) fn render_switcher(
@@ -124,17 +117,13 @@ impl BrowserWindow {
         theme: BrowserTheme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let cycle = self.switcher.preview.as_ref()?;
-        if !self.can_switch(window, cx) || cycle.resolve(&self.tab_scope()).is_none() {
-            self.switcher.preview = None;
+        let cycle = self.switcher.state.preview()?;
+        if !self.can_switch(window, cx) || cycle.resolve(&self.tab_scope(), None).is_none() {
+            self.switcher.state.cancel();
             return None;
         }
         let total = cycle.ids().len();
         let selected = cycle.selected();
-        let count = (((f32::from(window.viewport_size().height) - 84.) / 42.).clamp(1., 6.)
-            as usize)
-            .min(total);
-        let start = selected.saturating_sub(count / 2).min(total - count);
         let mut panel = div()
             .id("recent-tabs")
             .debug_selector(|| "recent-tabs".into())
@@ -164,7 +153,7 @@ impl BrowserWindow {
                     .child("Recent tabs")
                     .child(format!("{} / {total}", selected + 1)),
             );
-        for at in start..start + count {
+        for at in cycle.rows(f32::from(window.viewport_size().height)) {
             panel = panel.child(self.switcher_row(cycle.ids()[at], at == selected, theme, cx)?);
         }
         Some(
@@ -243,14 +232,7 @@ impl BrowserWindow {
                     s.child(render_icon(Icon::ArrowRight, 15., theme.accent))
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    if let Some(cycle) = this.switcher.preview.take()
-                        && cycle.resolve(&this.tab_scope()).is_some()
-                        && this.can_switch(window, cx)
-                        && let Some(i) = this.tab_index(id)
-                    {
-                        this.select_tab(i, window, cx);
-                    }
-                    cx.notify();
+                    this.confirm_switcher(Some(id), window, cx);
                     cx.stop_propagation();
                 }))
                 .into_any_element(),
@@ -281,15 +263,15 @@ mod tests {
             .advance_clock(std::time::Duration::from_millis(200));
         cx.run_until_parked();
         view.read_with(cx, |b, _| {
-            assert!(b.switcher.is_open() && b.interaction_blocked());
+            assert!(b.switcher.state.is_open() && b.interaction_blocked());
             assert!(!b.can_reveal_sidebar() && !b.sidebar_hover.visible);
         });
-        cx.simulate_keystrokes("ctrl-w");
+        cx.simulate_keystrokes("secondary-w");
         cx.simulate_modifiers_change(Modifiers::default());
         view.read_with(cx, |b, _| {
             assert_eq!(b.tabs.len(), 2);
             assert_eq!(b.active, 0);
-            assert!(!b.switcher.is_open() && !b.interaction_blocked());
+            assert!(!b.switcher.state.is_open() && !b.interaction_blocked());
             assert!(b.can_reveal_sidebar());
         });
     }
@@ -305,14 +287,14 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes("ctrl-tab");
         view.update_in(cx, |b, w, cx| {
-            assert!(b.switcher.preview.is_some());
+            assert!(b.switcher.state.is_open());
             b.close_tab(1, w, cx);
         });
         cx.simulate_modifiers_change(Modifiers::default());
         view.read_with(cx, |b, _| {
             assert_eq!(b.active, 0);
             assert_eq!(b.tabs.len(), 2);
-            assert!(b.switcher.preview.is_none());
+            assert!(!b.switcher.state.is_open());
         });
     }
 
@@ -329,7 +311,11 @@ mod tests {
         view.read_with(cx, |b, _| {
             assert_eq!(b.active, 0);
             assert_eq!(
-                b.switcher.preview.as_ref().unwrap().resolve(&b.tab_scope()),
+                b.switcher
+                    .state
+                    .preview()
+                    .unwrap()
+                    .resolve(&b.tab_scope(), None),
                 Some(2)
             );
         });
@@ -341,7 +327,7 @@ mod tests {
         cx.simulate_modifiers_change(Modifiers::default());
         view.read_with(cx, |b, _| {
             assert_eq!(b.active, 2);
-            assert!(b.switcher.preview.is_none());
+            assert!(!b.switcher.state.is_open());
         });
         view.update_in(cx, |b, _, _| b.workspace.experiments.tab_switcher = false);
         cx.simulate_keystrokes("ctrl-tab");

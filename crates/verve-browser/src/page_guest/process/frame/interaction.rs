@@ -12,7 +12,7 @@ use verve_layout::{
 
 use verve_webview::plan::TextBox;
 
-use super::invalid;
+use super::{grown, invalid};
 
 const MAX_HITS: usize = 65_536;
 const MAX_OPTIONS: usize = 16_384;
@@ -144,10 +144,10 @@ impl Hit {
         Ok(())
     }
 
-    pub fn item(&self) -> PaintItem {
+    pub fn item(&self, zoom: f32) -> PaintItem {
         PaintItem::Hitbox {
             node: self.node,
-            bounds: self.bounds,
+            bounds: grown(self.bounds, zoom),
             cursor: self.cursor,
             app_region: None,
         }
@@ -199,7 +199,7 @@ impl Select {
         })
     }
 
-    pub fn into_item(self) -> io::Result<PaintItem> {
+    pub fn into_item(self, zoom: f32) -> io::Result<PaintItem> {
         if !finite(self.bounds)
             || self.choices.len() > MAX_OPTIONS
             || self
@@ -225,7 +225,7 @@ impl Select {
             .collect();
         Ok(PaintItem::Control(Box::new(ControlItem {
             node: self.node,
-            bounds: self.bounds,
+            bounds: grown(self.bounds, zoom),
             kind: ControlKind::Select {
                 options,
                 multiple: false,

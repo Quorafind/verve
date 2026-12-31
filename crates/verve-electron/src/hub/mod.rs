@@ -227,10 +227,12 @@ impl Hub {
         }
     }
 
-    /// Lets [`Hub::error_box`] show the system's own box when no window exists. The real shell
-    /// says so; a headless one never does, so a test cannot put a box on the desktop.
-    pub fn allow_system_boxes(&self) {
+    /// Lets [`Hub::error_box`] show the system's own box when no window exists, and the main
+    /// process use the user's clipboard, trash and Dock. The real shell says so; a headless one
+    /// never does, so a test cannot reach the desktop.
+    pub fn allow_desktop(&self) {
         self.system_boxes.store(true, Ordering::Relaxed);
+        crate::os::use_desktop();
     }
 
     /// Says that the shell shows the inspector in a window: opening the DevTools then writes

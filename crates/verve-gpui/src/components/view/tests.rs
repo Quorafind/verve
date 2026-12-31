@@ -96,7 +96,7 @@ fn hidden_layout_occupies_no_page_space_and_still_accepts_customize(cx: &mut Tes
     let page = cx.debug_bounds("electron-page").expect("page");
     assert_eq!(page.origin, point(px(0.), px(0.)));
     assert_eq!(page.size, size(px(1200.), px(740.)));
-    cx.simulate_keystrokes("ctrl-shift-u");
+    cx.simulate_keystrokes("secondary-shift-u");
     click(cx, "layout-reset");
     click(cx, "layout-done");
     assert!(cx.debug_bounds("layout-handle").is_some());
@@ -238,7 +238,7 @@ fn application_owns_tab_actions_and_navigation(cx: &mut TestAppContext) {
     click(cx, "tabBar-tab-today");
     click(cx, "tabs-close-docs");
     click(cx, "tabBar-new");
-    cx.simulate_keystrokes("ctrl-l a b c enter");
+    cx.simulate_keystrokes("secondary-l a b c enter");
     let events = log.borrow();
     assert!(
         matches!(events.as_slice(), [
@@ -272,7 +272,7 @@ fn focusing_address_reveals_a_clipped_panel_in_each_dock(cx: &mut TestAppContext
             root.apply(WindowOp::SetBrowserComponents(Some(config)), window, cx);
         });
         cx.run_until_parked();
-        cx.simulate_keystrokes("ctrl-l");
+        cx.simulate_keystrokes("secondary-l");
         cx.run_until_parked();
         let field = cx.debug_bounds("component-address").expect("address");
         let limit = if dock == Dock::Top { 128. } else { 208. };
@@ -291,7 +291,7 @@ fn focusing_address_reveals_a_clipped_panel_in_each_dock(cx: &mut TestAppContext
 #[gpui::test]
 fn address_draft_and_selection_survive_layout_focus(cx: &mut TestAppContext) {
     let (root, log, cx) = open(cx);
-    cx.simulate_keystrokes("ctrl-l a b c left");
+    cx.simulate_keystrokes("secondary-l a b c left");
     let at = cx
         .debug_bounds("component-address")
         .expect("address")
@@ -309,7 +309,7 @@ fn address_draft_and_selection_survive_layout_focus(cx: &mut TestAppContext) {
         assert_eq!(root.url_editor.caret(), 2);
         assert!(!root.url_editor.is_selected_all());
     });
-    cx.simulate_keystrokes("x ctrl-l ctrl-shift-u");
+    cx.simulate_keystrokes("x secondary-l secondary-shift-u");
     click(cx, "layout-done");
     root.update_in(cx, |root, window, _| {
         assert!(root.address_focus.is_focused(window));
@@ -331,7 +331,7 @@ fn address_draft_and_selection_survive_layout_focus(cx: &mut TestAppContext) {
 fn layout_does_not_refocus_hidden_replaced_or_blurred_address(cx: &mut TestAppContext) {
     let (root, _, cx) = open(cx);
     for case in ["blur", "replace", "hide", "unmount"] {
-        cx.simulate_keystrokes("ctrl-l a ctrl-shift-u");
+        cx.simulate_keystrokes("secondary-l a secondary-shift-u");
         root.update_in(cx, |root, window, cx| {
             assert!(root.resume_address, "{case}");
             match case {
@@ -371,7 +371,7 @@ fn layout_does_not_refocus_hidden_replaced_or_blurred_address(cx: &mut TestAppCo
 #[gpui::test]
 fn held_layout_keys_cannot_repeat_into_another_layer(cx: &mut TestAppContext) {
     let (root, log, cx) = open(cx);
-    cx.simulate_keystrokes("ctrl-l a ctrl-shift-u");
+    cx.simulate_keystrokes("secondary-l a secondary-shift-u");
     let press = |cx: &mut VisualTestContext, key: &'static str| {
         let keystroke = gpui::Keystroke::parse(key).expect("key");
         for is_held in [false, true] {
@@ -416,8 +416,8 @@ fn address_and_editor_keystrokes_stay_out_of_web_contents(cx: &mut TestAppContex
             page.on_keys(Rc::new(move |_, key| received.borrow_mut().push(key.key)));
         });
     });
-    cx.simulate_keystrokes("ctrl-l s e c r e t escape");
-    cx.simulate_keystrokes("ctrl-shift-u t a b escape");
+    cx.simulate_keystrokes("secondary-l s e c r e t escape");
+    cx.simulate_keystrokes("secondary-shift-u t a b escape");
     assert!(log.borrow().is_empty());
     assert!(keys.borrow().is_empty(), "{keys:?}");
     cx.simulate_keystrokes("x");
@@ -469,7 +469,7 @@ fn editor_cancel_and_context_hide_keep_the_page(cx: &mut TestAppContext) {
     let (root, log, cx) = open(cx);
     let page = root.read_with(cx, |root, _| root.page.entity_id());
     let before = cx.debug_bounds("electron-page").expect("page");
-    cx.simulate_keystrokes("ctrl-shift-u");
+    cx.simulate_keystrokes("secondary-shift-u");
     click(cx, "layout-swap");
     cx.simulate_keystrokes("escape");
     assert!(log.borrow().is_empty());
@@ -490,7 +490,7 @@ fn editor_cancel_and_context_hide_keep_the_page(cx: &mut TestAppContext) {
         root.apply(WindowOp::SetBrowserComponents(None), window, cx);
     });
     cx.run_until_parked();
-    cx.simulate_keystrokes("ctrl-shift-u");
+    cx.simulate_keystrokes("secondary-shift-u");
     assert!(cx.debug_bounds("layout-done").is_none());
     root.read_with(cx, |root, _| assert_eq!(root.page.entity_id(), page));
 }

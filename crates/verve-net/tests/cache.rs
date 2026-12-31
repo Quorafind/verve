@@ -900,3 +900,40 @@ fn range_206_partial_content_does_not_pollute_full_cache_entry() {
     );
     assert_eq!(forced.asked(), 2);
 }
+
+#[test]
+fn clearing_forgets_memory_and_disk_but_leaves_other_files() {
+    let folder = temp_cache_folder("clear");
+    let service = NetService::new(NetConfig {
+        cache: CacheConfig {
+            folder: Some(folder.clone()),
+            ..CacheConfig::default()
+        },
+        ..NetConfig::default()
+    })
+    .unwrap();
+    // Nothing stored yet, not even the folder.
+    service.clear_cache().unwrap();
+    let origin = fresh_origin();
+    fetch(&service, get(&origin.url("/a"))).unwrap();
+    fetch(&service, get(&origin.url("/b"))).unwrap();
+    assert_eq!(wait_for_disk_entries(&folder, 2).len(), 2);
+    // An entry another process stored since the index was read, and a file that is no entry.
+    std::fs::write(folder.join("0123456789abcdef".repeat(4)), b"theirs").unwrap();
+    let kept = folder.join("notes.txt");
+    std::fs::write(&kept, b"not an entry").unwrap();
+    service.clear_cache().unwrap();
+    let left: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|item| item.unwrap().path())
+        .collect();
+    assert_eq!(left, [kept]);
+    // Asked again, and stored again.
+    let again = || fetch(&service, get(&origin.url("/a"))).unwrap().text();
+    assert_eq!(
+        (again().as_str(), again().as_str()),
+        ("answer 2", "answer 2")
+    );
+    drop(service);
+    let _ = std::fs::remove_dir_all(&folder);
+}

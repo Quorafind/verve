@@ -10,8 +10,10 @@
 
 use std::rc::Rc;
 
+use boa_engine::object::builtins::JsArray;
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
 use verve::native::{self, js_text};
+use verve_dom::FormBody;
 
 use super::browser_window::window_id_of;
 use super::navigation;
@@ -73,6 +75,7 @@ pub(crate) fn requested(
     context: &mut Context,
     contents: ContentsId,
     (url, name, features): (String, String, String),
+    options: LoadOptions,
 ) {
     let Some(opener) = shared(context).showing(contents) else {
         return;
@@ -86,7 +89,9 @@ pub(crate) fn requested(
         let handler = opener.page_state.open_handler.borrow().clone();
         let allowed = match handler {
             Some(handler) => {
-                let details = details_of(context, &opener, (&url, &name, &features), disposition)?;
+                let asked = (url.as_str(), name.as_str(), features.as_str());
+                let body = options.body.as_ref();
+                let details = details_of(context, &opener, asked, disposition, body)?;
                 ask(context, &handler, details)
             }
             None => Some(Allowed {
@@ -101,6 +106,7 @@ pub(crate) fn requested(
                     &opener,
                     allowed,
                     (url, name, features, disposition),
+                    options,
                 ),
                 Some(message) => {
                     // The handler was asked, as in Chromium, and the load is refused all the same,
@@ -141,9 +147,10 @@ fn details_of(
     opener: &WindowRecord,
     (url, name, features): (&str, &str, &str),
     disposition: &str,
+    body: Option<&FormBody>,
 ) -> JsResult<JsObject> {
     let referrer = referrer_of(context, opener)?;
-    define::record(
+    let details = define::record(
         context,
         &[
             ("url", js_text(url)),
@@ -152,7 +159,34 @@ fn details_of(
             ("disposition", js_text(disposition)),
             ("referrer", referrer.into()),
         ],
-    )
+    )?;
+    if let Some(body) = body {
+        let body = post_body(context, body)?;
+        details.set(js_string!("postBody"), body, false, context)?;
+    }
+    Ok(details)
+}
+
+/// `{ contentType, boundary, data }` of a form sent to a new window; the boundary only for a
+/// `multipart/form-data` one.
+fn post_body(context: &mut Context, body: &FormBody) -> JsResult<JsObject> {
+    let (kind, boundary) = match body.content_type.split_once("; boundary=") {
+        Some((kind, boundary)) => (kind, Some(boundary)),
+        None => (body.content_type.as_str(), None),
+    };
+    let data = post_data(context, body)?;
+    let mut fields = vec![("contentType", js_text(kind)), ("data", data)];
+    if let Some(boundary) = boundary {
+        fields.insert(1, ("boundary", js_text(boundary)));
+    }
+    define::record(context, &fields)
+}
+
+/// `[{ type: 'rawData', bytes }]`.
+fn post_data(context: &mut Context, body: &FormBody) -> JsResult<JsValue> {
+    let bytes = define::buffer_of(context, body.bytes.clone())?;
+    let raw = define::record(context, &[("type", js_text("rawData")), ("bytes", bytes)])?;
+    Ok(JsArray::from_iter([JsValue::from(raw)], context).into())
 }
 
 /// `{ url, policy }`: the opener's address when it is a web page, else empty.
@@ -238,6 +272,7 @@ fn create(
     opener: &Rc<WindowRecord>,
     allowed: Allowed,
     (url, name, features, disposition): (String, String, String, &str),
+    load: LoadOptions,
 ) -> JsResult<()> {
     let state = shared(context);
     let class = state
@@ -259,6 +294,10 @@ fn create(
         .set(allowed.outlives_opener);
     let object = contents_ipc::contents_object(context, opener.page.contents)?;
     let referrer = referrer_of(context, opener)?;
+    let post = match &load.body {
+        Some(body) => post_data(context, body)?,
+        None => JsValue::undefined(),
+    };
     let details = define::record(
         context,
         &[
@@ -267,7 +306,7 @@ fn create(
             ("options", options.into()),
             ("disposition", js_text(disposition)),
             ("referrer", referrer.into()),
-            ("postData", JsValue::undefined()),
+            ("postData", post),
         ],
     )?;
     // Unlike most events, this one has no event object: `(window, details)`.
@@ -278,13 +317,7 @@ fn create(
         &[window.into(), details.into()],
     );
     define::report(context, said);
-    navigation::start(
-        context,
-        &record,
-        (url, LoadOptions::default()),
-        Intent::Push,
-        false,
-    )?;
+    navigation::start(context, &record, (url, load), Intent::Push, false)?;
     Ok(())
 }
 

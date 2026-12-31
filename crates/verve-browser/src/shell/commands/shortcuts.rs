@@ -1,6 +1,6 @@
 //! 保留键先于网页分发。地址栏和控制台已经处理的键不会再进入冒泡阶段。
 
-use super::{Action, KeyInput, Mode, Section, TabInfo, Tabs, Tier};
+use super::{Action, KeyInput, Mode, Section, Step, TabInfo, Tabs, Tier};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserShortcut {
@@ -25,31 +25,43 @@ impl<T: TabInfo> Tabs<'_, T> {
         if key.key == "escape" && preview && !self.fullscreen {
             return Some(DismissPeek);
         }
-        if key.alt && !key.accel() && !key.shift && key.key == "d" {
+        // macOS 的 Option 加字母用于输入符号。
+        if key.alt && !cfg!(target_os = "macos") && !key.accel() && !key.shift && key.key == "d" {
             return Some(if preview {
                 KeepAndFocusAddress
             } else {
                 FocusAddress
             });
         }
-        if !key.accel() || key.alt {
+        // Command+Shift 加方向键在 macOS 上用于选中文字，切换空间改用 Command+Option。
+        let space = if cfg!(target_os = "macos") {
+            key.alt && !key.shift
+        } else {
+            key.shift && !key.alt
+        };
+        if key.accel() && space && matches!(key.key, "left" | "right") {
+            let step = if key.key == "left" { -1 } else { 1 };
+            return Some(Command(Action::Space(self.workspace.adjacent(step))));
+        }
+        if key.alt || !(key.accel() || key.cycles_tabs()) {
             return None;
         }
         let action = match (key.shift, key.key) {
             (false, "t") => Action::Mode(Mode::Search),
             (shift, "h") => Action::Mode(Mode::History(shift)),
+            // macOS 把 Command+H 留给隐藏应用，历史沿用系统浏览器的 Command+Y。
+            (false, "y") if key.platform => Action::Mode(Mode::History(false)),
             (true, "t") => Action::Mode(Mode::Archive),
+            (_, "j") => Action::Mode(Mode::Downloads),
             (false, ",") => Action::Settings(Section::Settings),
+            (true, "backspace") if key.platform => Action::Settings(Section::Storage),
+            (true, "delete") if !key.platform => Action::Settings(Section::Storage),
             (true, "s") => Action::Save,
             (true, "c") => Action::CopyUrl,
             (true, "b") => Action::Boosts,
             (true, "enter") | (false, "o") if preview => Action::Keep,
             // Windows 的 GPUI 会把 Shift+= 合成为 "+" 并清除 shift 标记。
             (_, "+") | (true, "=") if !preview => Action::NewPane,
-            (true, "left" | "right") => Action::Space(
-                self.workspace
-                    .adjacent(if key.key == "left" { -1 } else { 1 }),
-            ),
             (false, "d") if !preview => {
                 let tier = if matches!(tab.tier, Tier::Pinned(_)) {
                     Tier::Today
@@ -113,8 +125,17 @@ impl KeyInput<'_> {
         match (self.key, self.accel(), self.alt) {
             ("l", true, false) => Some(FocusAddress),
             ("r", true, false) | ("f5", _, _) => Some(Command(Action::Reload)),
-            ("left", false, true) => Some(Command(Action::Back)),
-            ("right", false, true) => Some(Command(Action::Forward)),
+            ("f", true, false) if !self.shift => Some(Command(Action::Find)),
+            ("g", true, false) | ("f3", _, _) => Some(Command(Action::FindNext(!self.shift))),
+            // Shift 加等号留给新建分栏。
+            ("=", true, false) if !self.shift => Some(Command(Action::Zoom(Step::In))),
+            ("-", true, false) => Some(Command(Action::Zoom(Step::Out))),
+            ("0", true, false) => Some(Command(Action::Zoom(Step::Reset))),
+            ("[", true, false) if self.platform => Some(Command(Action::Back)),
+            ("]", true, false) if self.platform => Some(Command(Action::Forward)),
+            // macOS 的 Option 加方向键按词移动光标。
+            ("left", false, true) if !cfg!(target_os = "macos") => Some(Command(Action::Back)),
+            ("right", false, true) if !cfg!(target_os = "macos") => Some(Command(Action::Forward)),
             ("escape", _, _) => Some(StopLoading),
             _ => None,
         }

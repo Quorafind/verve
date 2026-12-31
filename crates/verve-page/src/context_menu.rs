@@ -1,5 +1,6 @@
 //! 网页允许宿主显示菜单后，在页面线程读取一次上下文。两个宿主共用这份结果。
 
+use verve::browser_net::RequestSource;
 use verve_dom::{Document, NodeId, Pointer};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -15,7 +16,11 @@ pub struct ContextMenuParams {
     pub keyboard: bool,
     pub link_url: String,
     pub link_text: String,
+    /// 打开或保存链接时的发起方。
+    pub link_source: RequestSource,
     pub src_url: String,
+    /// 打开或保存图片、媒体时的发起方。
+    pub src_source: RequestSource,
     pub media_type: String,
     pub is_editable: bool,
     pub can_undo: bool,
@@ -38,6 +43,8 @@ pub fn context_menu_params(
         .unwrap_or_else(|| document.body());
     let base = document.base_url_for(target);
     let resolve = |s: &str| base.join(s).map_or_else(|_| s.to_owned(), String::from);
+    // 读取选区会先更新样式，必须在借出 DOM 之前完成。
+    let selection_text = document.context_selection(target);
     let dom = document.dom();
     let mut params = ContextMenuParams {
         x: pointer.x,
@@ -46,7 +53,7 @@ pub fn context_menu_params(
         keyboard: pointer.button == 0,
         media_type: "none".into(),
         form_control_type: "none".into(),
-        selection_text: document.context_selection(target),
+        selection_text,
         is_editable: dom.is_editable(target),
         ..Default::default()
     };
@@ -63,12 +70,14 @@ pub fn context_menu_params(
                 if let Some(href) = node.attr("href") {
                     params.link_url = resolve(href);
                     params.link_text = dom.text_content(id);
+                    params.link_source = document.request_source(id);
                 }
             }
             Some(tag @ ("img" | "video" | "audio" | "canvas")) if params.media_type == "none" => {
                 params.media_type = if tag == "img" { "image" } else { tag }.into();
                 params.alt_text = node.attr("alt").unwrap_or_default().to_owned();
                 params.src_url = document.current_src(id).unwrap_or_default();
+                params.src_source = document.request_source(id);
             }
             Some(tag @ ("input" | "textarea")) => {
                 params.is_editable = document.is_text_field(id);

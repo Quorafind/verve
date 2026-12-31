@@ -20,6 +20,7 @@ mod engine_helpers;
 mod engine_paint;
 mod engine_query;
 mod fieldset;
+mod find;
 mod flow;
 pub mod fonts;
 mod geometry;
@@ -71,6 +72,7 @@ pub use display_list::{
 pub use edit::Edits;
 pub use effects::{BlendMode, BorderImageRepeat, ClipPathShape, FilterOp};
 pub use engine::LayoutEngine;
+pub use find::{MAX_MATCHES, TextMatch};
 pub use fonts::{FontRegistry, Platform};
 pub use gradient::{
     ColorStop, EllipseSize, Extent, Gradient, GradientPosition, LinearDirection, RadialShape,
@@ -91,6 +93,7 @@ pub use measure::{
     FaceDescriptors, FontKey, FontMetrics, FontRequest, GlyphBuf, GlyphHalt, Glyphs,
     HeadlessMeasurer, PlacedGlyph, ShapedRun, Slant, TextMeasurer,
 };
+pub use paint_style::canvas_color;
 pub use smooth::{Glides, Smooth};
 #[cfg(feature = "svg-images")]
 pub use svg::apply_svg_filter_png;

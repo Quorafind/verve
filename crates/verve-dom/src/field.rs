@@ -10,6 +10,8 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::text_keys::{Motion, TextKey};
+
 /// What a character is to a double click.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Word {
@@ -173,6 +175,7 @@ impl Draft {
     /// Selects the word the character at byte `under` is in, as a double click does on Windows
     /// (Electron 39.8.10): [`Draft::word_span`], and for a word or a mark the spaces and tabs
     /// after it too.
+    /// macOS 只选中单词本身。
     pub fn select_word_around(&mut self, under: usize) {
         self.marked = None;
         let under = self.boundary(under);
@@ -184,7 +187,7 @@ impl Draft {
         };
         let blank = |c: &char| *c == ' ' || *c == '\t';
         let mut end = span.end;
-        if first != '\n' && !blank(&first) {
+        if !cfg!(target_os = "macos") && first != '\n' && !blank(&first) {
             end += (self.text[end..].chars().take_while(blank))
                 .map(char::len_utf8)
                 .sum::<usize>();
@@ -380,6 +383,113 @@ impl Draft {
         true
     }
 
+    /// 执行一次编辑键，返回文字、光标或选区是否改变。行以换行符为界，
+    /// 自动换行的位置由 [`Draft::apply_at`] 的调用方给出。
+    pub fn apply(&mut self, key: TextKey) -> bool {
+        self.apply_at(key, None)
+    }
+
+    /// 与 [`Draft::apply`] 相同，`to` 是排版算出的目标位置。
+    pub fn apply_at(&mut self, key: TextKey, to: Option<usize>) -> bool {
+        match key {
+            TextKey::SelectAll => self.select_all(),
+            TextKey::Move {
+                motion: Motion::Character,
+                forward,
+                extend: false,
+            } => {
+                if forward {
+                    self.right()
+                } else {
+                    self.left()
+                }
+            }
+            TextKey::Move {
+                motion,
+                forward,
+                extend,
+            } => {
+                let from = self.motion_start(forward, extend);
+                let to = to.map_or_else(
+                    || self.destination(motion, forward, from),
+                    |to| self.boundary(to),
+                );
+                if extend {
+                    self.drag_to(to)
+                } else {
+                    self.jump_to(to)
+                }
+            }
+            TextKey::Delete { motion, forward } => self.delete_to(motion, forward, to),
+        }
+    }
+
+    /// 从哪里开始移动。没有按住 Shift 时，从选区朝向移动方向的一端开始。
+    pub fn motion_start(&self, forward: bool, extend: bool) -> usize {
+        if extend {
+            self.caret
+        } else if forward {
+            self.selection().end
+        } else {
+            self.selection().start
+        }
+    }
+
+    fn delete_to(&mut self, motion: Motion, forward: bool, to: Option<usize>) -> bool {
+        self.marked = None;
+        if self.take_selection() {
+            return true;
+        }
+        let from = self.caret;
+        let mut to = to.map_or_else(
+            || self.destination(motion, forward, from),
+            |to| self.boundary(to),
+        );
+        if to == from {
+            // 已在行首或行尾时，删除相邻的换行。
+            to = self.destination(Motion::Character, forward, from);
+        }
+        if to == from {
+            return false;
+        }
+        let (start, end) = (from.min(to), from.max(to));
+        self.text.replace_range(start..end, "");
+        self.caret = start;
+        self.anchor = start;
+        true
+    }
+
+    fn destination(&self, motion: Motion, forward: bool, from: usize) -> usize {
+        let (before, after) = self.text.split_at(from);
+        let start = before.rfind('\n').map_or(0, |at| at + 1);
+        let end = from + after.find('\n').unwrap_or(after.len());
+        match (motion, forward) {
+            (Motion::Character, false) => self.before(from),
+            (Motion::Character, true) => self.after(from),
+            (Motion::Word, false) => self.word_start_before(from),
+            (Motion::Word, true) => self.word_end_after(from),
+            (Motion::Line | Motion::Paragraph, false) => start,
+            (Motion::Line | Motion::Paragraph, true) => end,
+            (Motion::Text, false) => 0,
+            (Motion::Text, true) => self.text.len(),
+            (Motion::Row, false) if start == 0 => past_the_edge(from, 0),
+            (Motion::Row, true) if end == self.text.len() => past_the_edge(from, end),
+            (Motion::Row, _) => {
+                let next = if forward {
+                    end + 1
+                } else {
+                    before[..start - 1].rfind('\n').map_or(0, |at| at + 1)
+                };
+                let column = before[start..].graphemes(true).count();
+                let line = self.text[next..].split('\n').next().unwrap_or_default();
+                next + line
+                    .grapheme_indices(true)
+                    .nth(column)
+                    .map_or(line.len(), |(at, _)| at)
+            }
+        }
+    }
+
     /// The motions this field has. Each answers whether anything actually changed, so a press at
     /// either end is not a frame redrawn for nothing.
     ///
@@ -520,6 +630,17 @@ impl Draft {
     /// behind it.
     fn word_end_after(&self, at: usize) -> usize {
         let after = &self.text[at..];
+        if cfg!(target_os = "macos") {
+            // macOS 停在单词末尾，而不是下一个单词之前。
+            let trimmed = after.trim_start_matches(char::is_whitespace);
+            let Some(first) = trimmed.chars().next() else {
+                return self.text.len();
+            };
+            let word = first.is_alphanumeric();
+            let rest = trimmed
+                .trim_start_matches(|c: char| !c.is_whitespace() && c.is_alphanumeric() == word);
+            return self.text.len() - rest.len();
+        }
         let Some(first) = after.chars().next() else {
             return at;
         };
@@ -542,6 +663,11 @@ impl Draft {
             .sum();
         at + run + spaces
     }
+}
+
+/// 在第一行向上或最后一行向下。Windows 的输入框停在原处，其他系统移到边缘。
+pub(crate) fn past_the_edge(from: usize, edge: usize) -> usize {
+    if cfg!(windows) { from } else { edge }
 }
 
 impl From<&str> for Draft {
@@ -754,6 +880,15 @@ mod tests {
         draft.selected_text().to_owned()
     }
 
+    /// 双击在 macOS 上不选中单词后面的空格。
+    fn word(with_blanks: &str) -> &str {
+        if cfg!(target_os = "macos") {
+            with_blanks.trim_end()
+        } else {
+            with_blanks
+        }
+    }
+
     #[test]
     fn a_double_click_takes_the_word_under_it() {
         let url = "https://example.com/dav";
@@ -765,14 +900,14 @@ mod tests {
     /// every other dot a word of its own.
     #[test]
     fn a_word_holds_underscores_apostrophes_between_letters_and_dots_between_digits() {
-        assert_eq!(double_click("foo_bar baz", 1), "foo_bar ");
-        assert_eq!(double_click("don't stop", 4), "don't ");
-        assert_eq!(double_click("pi 3.14 e", 5), "3.14 ");
-        assert_eq!(double_click("1,000 yen", 2), "1,000 ");
+        assert_eq!(double_click("foo_bar baz", 1), word("foo_bar "));
+        assert_eq!(double_click("don't stop", 4), word("don't "));
+        assert_eq!(double_click("pi 3.14 e", 5), word("3.14 "));
+        assert_eq!(double_click("1,000 yen", 2), word("1,000 "));
         assert_eq!(double_click("a.b c", 0), "a");
         assert_eq!(double_click("a.b c", 1), ".");
         assert_eq!(double_click("e.g. x", 0), "e");
-        assert_eq!(double_click("e.g. x", 3), ". ");
+        assert_eq!(double_click("e.g. x", 3), word(". "));
         assert_eq!(double_click("it's 'quoted'", 5), "'");
     }
 
@@ -780,7 +915,7 @@ mod tests {
     /// word, which is the one place the rule is knowingly different.
     #[test]
     fn a_run_of_cjk_letters_is_one_word() {
-        assert_eq!(double_click("你好世界 中文", 0), "你好世界 ");
+        assert_eq!(double_click("你好世界 中文", 0), word("你好世界 "));
     }
 
     #[test]
@@ -789,13 +924,14 @@ mod tests {
         let mut draft = Draft::new(text);
         draft.select_word_around(7);
         let base = draft.word_span(7);
-        assert_eq!((draft.selection(), base.clone()), (6..12, 6..11));
+        let world = 6..6 + word("world ").len();
+        assert_eq!((draft.selection(), base.clone()), (world.clone(), 6..11));
         draft.extend_by_words(&base, 1);
         assert_eq!((draft.selection(), draft.is_reversed()), (0..11, true));
         draft.extend_by_words(&base, 13);
         assert_eq!((draft.selection(), draft.is_reversed()), (6..15, false));
         draft.extend_by_words(&base, 8);
-        assert_eq!(draft.selection(), 6..12);
+        assert_eq!(draft.selection(), world);
     }
 
     /// The spellings on the way to å è½½, each standing where the last one stood. A field that

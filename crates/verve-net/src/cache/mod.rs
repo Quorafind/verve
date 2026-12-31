@@ -14,6 +14,7 @@ mod disk;
 pub(crate) mod rules;
 
 use std::collections::HashMap;
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
@@ -386,6 +387,15 @@ impl Cache {
                 disk.remove(key);
             }
         }
+    }
+
+    /// Forgets every stored response, in memory and on disk.
+    pub(crate) fn clear(&self) -> io::Result<()> {
+        let disk = self.disk.as_ref().map_or(Ok(()), |disk| disk.clear());
+        let mut memory = self.memory();
+        memory.entries.clear();
+        memory.size = 0;
+        disk
     }
 
     /// Keeps `entry` in memory, if it fits, and lets the least recently used go past the limit.

@@ -17,6 +17,7 @@ use std::process::ExitCode;
 use verve_electron::fuses::Fuses;
 use verve_electron::launcher::{self, Env, Launch, USAGE};
 use verve_electron::log::{attach_parent_console, redirect_stderr};
+use verve_gpui::finish;
 
 #[cfg(feature = "alloc-trace")]
 #[global_allocator]
@@ -246,16 +247,4 @@ fn print_line(text: &str) -> ExitCode {
 fn fail(message: &str) -> ExitCode {
     let _ = writeln!(std::io::stderr(), "{message}");
     ExitCode::FAILURE
-}
-
-/// Ends the process with the app's code, whole: Windows takes 32 bits, and GPUI's own quit would
-/// have ended a macOS process with 0.
-fn finish(code: i32) -> ! {
-    verve_electron::trace::report();
-    // The isolates are not dropped: their JavaScript profiles are written now.
-    verve::js_profile::flush();
-    verve_layout::trace::finish();
-    // A flush that fails has nowhere left to say so.
-    let _ = (std::io::stdout().flush(), std::io::stderr().flush());
-    std::process::exit(code)
 }

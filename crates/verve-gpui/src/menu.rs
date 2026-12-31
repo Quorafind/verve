@@ -151,6 +151,8 @@ mod real {
         bars: Keyed<MenuId>,
         /// The menu that is the macOS menu bar.
         app: Option<MenuId>,
+        /// The menu that macOS adds to the Dock icon's.
+        dock: Option<MenuId>,
         /// The windows whose script hid the bar: it stays hidden when the menu is sent anew.
         hidden: std::collections::BTreeSet<WindowId>,
     }
@@ -163,6 +165,7 @@ mod real {
                 menus: Keyed::new(),
                 bars: Keyed::new(),
                 app: None,
+                dock: None,
                 hidden: std::collections::BTreeSet::new(),
             }
         }
@@ -181,6 +184,7 @@ mod real {
                 MenuOp::Upsert(spec) => self.upsert(spec, windows),
                 MenuOp::Drop(id) => self.forget(*id),
                 MenuOp::SetApplicationMenu(menu) => self.set_application_menu(*menu),
+                MenuOp::SetDockMenu(menu) => self.set_dock_menu(*menu),
                 MenuOp::SetWindowMenu { window, menu } => {
                     self.set_window_menu(*window, *menu, windows);
                 }
@@ -222,6 +226,9 @@ mod real {
             if self.app == Some(spec.id) {
                 self.set_application_menu(Some(spec.id));
             }
+            if self.dock == Some(spec.id) {
+                self.set_dock_menu(Some(spec.id));
+            }
         }
 
         /// Sets the check mark of item `item` back to what the main process last said: muda flips a
@@ -239,7 +246,8 @@ mod real {
         }
 
         fn forget(&mut self, id: MenuId) {
-            if !self.bars.values().any(|bar| *bar == id) && self.app != Some(id) {
+            let shown = self.app == Some(id) || self.dock == Some(id);
+            if !shown && !self.bars.values().any(|bar| *bar == id) {
                 self.menus.remove(&id);
             }
         }
@@ -299,9 +307,21 @@ mod real {
                 }
                 if let Some(new) = menu.and_then(|id| self.menus.get(&id)) {
                     new.menu.init_for_nsapp();
+                    name_system_menus(new);
                 }
             }
             self.app = menu;
+        }
+
+        /// Gives the Dock icon's menu the items of `menu` (macOS); no other system has one.
+        fn set_dock_menu(&mut self, menu: Option<MenuId>) {
+            self.dock = menu;
+            #[cfg(target_os = "macos")]
+            crate::platform::macos_app::set_dock_menu(menu.and_then(|id| {
+                let built = self.menus.get(&id)?;
+                // SAFETY: muda answers its live `NSMenu`, which is retained here.
+                unsafe { objc2::rc::Retained::retain(built.menu.ns_menu().cast()) }
+            }));
         }
 
         fn set_bar_visible(
@@ -499,6 +519,39 @@ mod real {
         }
     }
 
+    /// The item of a role only macOS itself can do.
+    #[cfg(target_os = "macos")]
+    fn system_item(spec: &MenuItemSpec) -> Option<PredefinedMenuItem> {
+        let label = Some(spec.label.as_str());
+        Some(match spec.role.as_deref()? {
+            "hide" => PredefinedMenuItem::hide(label),
+            "hideothers" => PredefinedMenuItem::hide_others(label),
+            "unhide" => PredefinedMenuItem::show_all(label),
+            "services" => PredefinedMenuItem::services(label),
+            "front" => PredefinedMenuItem::bring_all_to_front(label),
+            "zoom" => PredefinedMenuItem::maximize(label),
+            "startspeaking" => PredefinedMenuItem::start_speaking(label),
+            "stopspeaking" => PredefinedMenuItem::stop_speaking(label),
+            _ => return None,
+        })
+    }
+
+    /// Gives AppKit the menus it adds to by itself: the windows of the app, and the search of Help.
+    #[cfg(target_os = "macos")]
+    fn name_system_menus(built: &Built) {
+        let shown = built.spec.items.iter().filter(|item| item.visible);
+        for (item, spec) in built.menu.items().iter().zip(shown) {
+            let Some(submenu) = item.as_submenu() else {
+                continue;
+            };
+            match spec.role.as_deref() {
+                Some("window" | "windowmenu") => submenu.set_as_windows_menu_for_nsapp(),
+                Some("help") => submenu.set_as_help_menu_for_nsapp(),
+                _ => {}
+            }
+        }
+    }
+
     fn make_item(spec: &MenuItemSpec, live: &mut Vec<Live>) -> Option<Box<dyn IsMenuItem>> {
         if !spec.visible {
             return None;
@@ -524,6 +577,11 @@ mod real {
                 let check = CheckMenuItem::with_id(id, label, spec.enabled, spec.checked, accel);
                 live.push(Live::Check(check.clone()));
                 Box::new(check)
+            }
+            #[cfg(target_os = "macos")]
+            _ if let Some(item) = system_item(spec) => {
+                live.push(Live::None);
+                Box::new(item)
             }
             _ => match spec.icon.as_deref().and_then(icon) {
                 Some(icon) => {

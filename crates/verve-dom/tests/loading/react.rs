@@ -247,13 +247,10 @@ fn portals_svg_selects_textareas_hover_focus_keys_and_submit() {
             page.eval("log.join(',')"),
             "escape,submit plum first line\nnext"
         );
-        assert!(
-            !page
-                .document
-                .take_requests()
-                .iter()
-                .any(|r| matches!(r, verve_dom::Request::Submit(_)))
-        );
+        assert!(!page.document.take_requests().iter().any(|r| matches!(
+            r,
+            verve_dom::Request::Submit { .. } | verve_dom::Request::Navigate { .. }
+        )));
         assert_eq!(page.console(), "");
     });
 }

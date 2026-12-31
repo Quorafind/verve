@@ -6,6 +6,9 @@ use verve_layout::HeadlessMeasurer;
 
 use super::*;
 
+mod downloads;
+mod files;
+mod forms;
 mod idle_sweep;
 mod navigation;
 
@@ -182,13 +185,9 @@ fn loads_http_enforces_zero_trust_sandbox_and_navigates_history() {
     while Instant::now() < deadline && opened.is_none() {
         let (_, actions) = tab.poll();
         for action in actions {
-            if let TabAction::OpenTab {
-                url,
-                user_activated,
-            } = action
-            {
+            if let TabAction::OpenTab { url, opening } = action {
                 assert!(
-                    !user_activated,
+                    !opening.source.user_activated,
                     "script window.open without gesture must not carry activation"
                 );
                 opened = Some(url);
@@ -1558,10 +1557,7 @@ fn clicked_link_propagates_user_activation_to_open_tab_while_script_popup_does_n
     });
     clicked.collect_requests();
     let opened_by_click = clicked.pending_events.iter().find_map(|ev| match ev {
-        TabEvent::OpenTab {
-            url,
-            user_activated,
-        } => Some((url.clone(), *user_activated)),
+        TabEvent::OpenTab { url, opening } => Some((url.clone(), opening.source.user_activated)),
         _ => None,
     });
     assert_eq!(
@@ -1578,10 +1574,7 @@ fn clicked_link_propagates_user_activation_to_open_tab_while_script_popup_does_n
     );
     unactivated.collect_requests();
     let opened_by_script = unactivated.pending_events.iter().find_map(|ev| match ev {
-        TabEvent::OpenTab {
-            url,
-            user_activated,
-        } => Some((url.clone(), *user_activated)),
+        TabEvent::OpenTab { url, opening } => Some((url.clone(), opening.source.user_activated)),
         _ => None,
     });
     assert_eq!(

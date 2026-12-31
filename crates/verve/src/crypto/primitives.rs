@@ -1,9 +1,9 @@
-//! AES-GCM and AES-CBC on bytes, for formats an embedder keeps compatible with Chromium's: the
+//! AES-GCM, AES-CBC and PBKDF2 on bytes, for formats an embedder keeps compatible with Chromium's: the
 //! ciphertexts of Electron's `safeStorage`. The ciphers are `crypto.rs`'s, the ones `crypto.subtle`
 //! runs; this is the way in that has no JavaScript value in between. A child module of `crypto`, so
 //! it reaches the ciphers without making them visible to the rest of the crate.
 
-use super::{Aes, cbc_blocks, gcm_open, gcm_seal, pad, unpad};
+use super::{Aes, HashAlg, cbc_blocks, gcm_open, gcm_seal, pad, pbkdf2, unpad};
 
 /// AES-GCM with a 16-byte tag after the ciphertext; the key is 16, 24 or 32 bytes.
 pub fn aes_gcm_seal(key: &[u8], iv: &[u8], data: &[u8]) -> Option<Vec<u8>> {
@@ -30,6 +30,11 @@ pub fn aes_cbc_decrypt(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>
         return None;
     }
     unpad(cbc_blocks(&aes, Some(&mut { *iv }), data, false))
+}
+
+/// PBKDF2 with HMAC-SHA1, as Chromium stretches the password its macOS and Linux keys come from.
+pub fn pbkdf2_sha1(password: &[u8], salt: &[u8], rounds: u32, length: usize) -> Vec<u8> {
+    pbkdf2(HashAlg::Sha1, password, salt, rounds, length)
 }
 
 #[cfg(test)]
@@ -61,6 +66,15 @@ mod tests {
             Some(&plain[..])
         );
         assert!(aes_cbc_decrypt(&key, &iv, &sealed[..15]).is_none());
+    }
+
+    #[test]
+    fn pbkdf2_matches_rfc_6070() {
+        let key = pbkdf2_sha1(b"password", b"salt", 4096, 20);
+        assert_eq!(
+            crate::encoding::hex(&key),
+            "4b007901b765489abead49d926f721d065a429c1"
+        );
     }
 
     #[test]

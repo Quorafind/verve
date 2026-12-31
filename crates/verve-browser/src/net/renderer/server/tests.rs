@@ -1,11 +1,11 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
 use super::*;
 use crate::net::renderer::{
-    CacheMode, Client, ConnectionHint, MAX_HEADERS, Transport, TransportRoute,
+    BODY_PIECE, CacheMode, Client, ConnectionHint, MAX_HEADERS, Transport, TransportRoute,
 };
 
 fn get(id: u64, url: &str) -> Hop {
@@ -179,6 +179,7 @@ fn server() -> (Server, Receiver<Response>) {
             let _ = tx.try_send(r);
         }),
         pending: Jobs::default(),
+        uploads: Uploads::default(),
         hints: 64,
     };
     (server, rx)
@@ -268,4 +269,66 @@ fn streamed_http_keeps_network_cookies_in_the_host_and_cancels_on_exit() {
     drop(server);
     assert!(jobs.lock().unwrap().jobs.is_empty());
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_large_upload_arrives_whole_in_pieces_that_fit_the_pipe() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let got = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let line = line.trim_end().to_ascii_lowercase();
+            if let Some(value) = line.strip_prefix("content-length: ") {
+                length = value.parse().unwrap();
+            }
+            if line.is_empty() {
+                break;
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        write!(socket, "HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+        body
+    });
+    let (mut server, rx) = server();
+    let body: Vec<u8> = (0..41 * 1024 * 1024 + 7).map(|i| (i % 251) as u8).collect();
+    for piece in body.chunks(BODY_PIECE) {
+        let sent = postcard::to_allocvec(&Request::Body(5, piece.to_vec())).unwrap();
+        assert!(sent.len() < BODY_PIECE + 16);
+        server
+            .receive(postcard::from_bytes(&sent).unwrap())
+            .unwrap();
+    }
+    let mut hop = get(5, &format!("http://{address}/"));
+    hop.method = "PUT".into();
+    server.receive(Request::Start(hop)).unwrap();
+    assert!(matches!(
+        rx.recv_timeout(WAIT),
+        Ok(Response::Head(5, 204, ..))
+    ));
+    assert!(got.join().unwrap() == body);
+    assert_eq!(server.uploads.bytes, 0);
+}
+
+#[test]
+fn an_upload_beyond_the_budget_fails_alone() {
+    let (mut server, rx) = server();
+    server.uploads.bytes = MAX_PENDING_BYTES - 6;
+    for (id, piece) in [(1, 4), (2, 4), (2, 4), (1, 2)] {
+        server.receive(Request::Body(id, vec![1; piece])).unwrap();
+    }
+    server
+        .receive(Request::Start(get(2, "http://127.0.0.1:9/")))
+        .unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Response::Fail(2, code, _)) if code == "ENOBUFS"));
+    assert_eq!(server.uploads.take(1), Some(vec![1; 6]));
+    assert_eq!(server.uploads.bytes, MAX_PENDING_BYTES - 6);
+    assert!(server.receive(Request::Body(0, vec![1])).is_err());
+    assert!(server.receive(Request::Body(3, Vec::new())).is_err());
 }

@@ -115,10 +115,13 @@ pub(crate) enum Event {
     Secure(super::tls::SessionInfo),
     Dns(Result<super::dns::Answer, String>),
     Datagram(Vec<u8>, SocketAddr),
-    DatagramSent(Id, Result<usize, String>),
+    /// A datagram went out, or failed with this code on its way to the address, if it had one.
+    DatagramSent(Id, Result<usize, (&'static str, Option<SocketAddr>)>),
     DatagramConnected(SocketAddr, SocketAddr),
     DatagramBuffers(usize, usize),
     Error(String, String),
+    /// A call of the system failed with this code.
+    Failed(&'static str),
     /// A child process ended: with this exit code, or because of this signal.
     Exited(Option<i64>, Option<i32>),
     /// The proxy answered a `CONNECT` with this status rather than 200.
@@ -259,6 +262,14 @@ impl Drop for Reactor {
 }
 
 pub(super) fn error_code(error: &io::Error) -> &'static str {
+    #[cfg(feature = "node")]
+    if let Some(name) = crate::os::errno_name(error) {
+        return name;
+    }
+    // `WSAEMSGSIZE`, which has no kind of its own.
+    if cfg!(windows) && error.raw_os_error() == Some(10040) {
+        return "EMSGSIZE";
+    }
     match error.kind() {
         io::ErrorKind::ConnectionRefused => "ECONNREFUSED",
         io::ErrorKind::ConnectionReset => "ECONNRESET",
@@ -268,11 +279,20 @@ pub(super) fn error_code(error: &io::Error) -> &'static str {
         io::ErrorKind::PermissionDenied => "EACCES",
         io::ErrorKind::TimedOut => "ETIMEDOUT",
         io::ErrorKind::BrokenPipe => "EPIPE",
+        io::ErrorKind::HostUnreachable => "EHOSTUNREACH",
+        io::ErrorKind::NetworkUnreachable => "ENETUNREACH",
+        io::ErrorKind::NetworkDown => "ENETDOWN",
+        io::ErrorKind::NotConnected => "ENOTCONN",
+        io::ErrorKind::InvalidInput => "EINVAL",
         _ => "EIO",
     }
 }
 
 pub(super) fn send_error(out: &Output, id: Id, e: io::Error) {
+    if e.raw_os_error().is_some() {
+        let _ = out.send((id, Event::Failed(error_code(&e))));
+        return;
+    }
     let message = e.to_string();
     let tls_code = message
         .split_once(": ")

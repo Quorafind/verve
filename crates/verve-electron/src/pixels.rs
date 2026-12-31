@@ -299,11 +299,10 @@ fn sibling_path(path: &Path, stem: &str, scale: f32) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// RGBA to the byte order of Chromium's bitmaps on this platform, and back: BGRA, except on macOS.
+/// RGBA to the byte order of Chromium's bitmaps, and back: BGRA on every desktop (Electron
+/// 39.8.10 answers `0000ffff` for a red pixel on macOS too).
 fn to_native_order(pixel: &mut [u8]) {
-    if !cfg!(target_os = "macos") {
-        pixel.swap(0, 2);
-    }
+    pixel.swap(0, 2);
 }
 
 fn from_native_order(pixel: &mut [u8]) {
@@ -333,14 +332,7 @@ mod tests {
             rgba: rgba.to_vec().into(),
         });
         let bitmap = image.to_bitmap(1.0);
-        assert_eq!(
-            bitmap,
-            if cfg!(target_os = "macos") {
-                [128, 0, 0, 128]
-            } else {
-                [0, 0, 128, 128]
-            }
-        );
+        assert_eq!(bitmap, [0, 0, 128, 128]);
         assert_eq!(NativeImage::from_bitmap(&bitmap, 1, 1, 1.0), Some(image));
     }
 

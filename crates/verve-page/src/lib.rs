@@ -7,15 +7,18 @@
 
 pub mod allocator;
 mod context_menu;
+pub mod find;
 pub mod frames;
 mod idle;
 pub mod images;
 pub mod input;
+pub mod languages;
 pub mod layout;
 pub mod media;
 pub mod memory;
 
 pub use context_menu::{ContextMenuParams, context_menu_params};
+pub use find::{Find, FindReport, FindRequest, FindStep};
 pub use idle::IdleSweep;
 pub use images::PageImages;
 pub use input::{

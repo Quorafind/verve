@@ -185,6 +185,16 @@ jobs:
           if [ "$USE_RENDERER_PROCESS" = true ]; then
             "$exe" --headless tests/electron/apps/renderer-process/main.js
           fi
+      # Headless runs never start the window system, where every macOS build up to verve.7 crashed.
+      - name: Smoke (a real window, macOS)
+        if: matrix.platform == 'darwin'
+        timeout-minutes: 3
+        env:
+          VERVE_NO_SYSTEM_DIALOGS: "1"
+        run: |
+          code=0
+          dist/Electron.app/Contents/MacOS/Electron tests/electron/apps/window-smoke/main.js || code=$?
+          [ "$code" -eq 7 ] || { echo "::error::window-smoke ended with $code, not 7"; exit 1; }
       - name: Zip (unix)
         if: matrix.platform != 'win32'
         run: cd dist && zip -r -y "../$ASSET" .

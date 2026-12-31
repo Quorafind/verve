@@ -749,6 +749,22 @@ pub(crate) fn is_dark_color_scheme(snapshot: &Snapshot, node: NodeId) -> bool {
     color_scheme_is_dark(snapshot.style(node, "color-scheme"))
 }
 
+/// 网页没有自己的背景时，画布下方铺的底色。
+///
+/// 只有根元素实际采用深色方案才用深底，与系统颜色 `Canvas` 一致。没有声明 `color-scheme` 的
+/// 网页按浅色设计，系统偏好深色时仍是白底，否则默认的黑字会看不清。
+pub fn canvas_color(snapshot: Option<&Snapshot>, prefers_dark: bool) -> Rgba {
+    const DARK: f32 = 0x12 as f32 / 255.;
+    let dark = snapshot
+        .and_then(|snapshot| snapshot.style(snapshot.dom.html, "color-scheme"))
+        .is_some_and(|scheme| verve_dom::css::takes_dark(scheme, prefers_dark));
+    if dark {
+        [DARK, DARK, DARK, 1.]
+    } else {
+        [1.; 4]
+    }
+}
+
 /// Resolves `(accent, color, caret, dark)` for [`crate::controls::ControlLook`], applying dark
 /// `color-scheme` defaults for native controls whose `appearance` is not `none`.
 pub(crate) fn control_look_colors(

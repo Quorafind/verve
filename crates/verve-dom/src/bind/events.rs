@@ -15,7 +15,8 @@ use verve::dom_events::FieldDefault as F;
 use verve::native::{self, arg, arg_text, js_text, type_error};
 
 use super::node::{read_dom, with_dom, wrap};
-use super::{Method, node_id};
+use super::window::Place;
+use super::{Method, dom_error, node_id};
 use crate::dom::{Dom, NodeId, NodeKind};
 use crate::state::shared;
 
@@ -770,6 +771,10 @@ pub fn set_focus_from(context: &mut Context, id: Option<NodeId>, trusted: bool) 
             dom.mark_focus_subjects(node);
         }
     });
+    // 与 Chromium 一致，`change` 先于 `blur`。
+    if let Some(before) = before.filter(|b| read_dom(context, |dom| dom.exists(*b))) {
+        crate::controls::field_input::commit_field(context, before)?;
+    }
     let related_in_doc = |target_node: NodeId, other: Option<NodeId>, cx: &mut Context| {
         other
             .filter(|o| {
@@ -1025,7 +1030,7 @@ pub fn click(
         Activation::Submit if read_dom(context, |dom| dom.is_connected(activator)) => {
             let form = form_of(context, activator);
             if let Some(form) = form {
-                submit(context, form, Some(activator))?;
+                super::submission::submit(context, form, Some(activator))?;
             }
         }
         // The chooser opens for a person's click and for a script's inside a person's activation,
@@ -1107,27 +1112,23 @@ fn follow_link(
         return Ok(());
     };
     let parsed = shared(context).borrow().parse_url_for(link, &href);
-    let target = read_dom(context, |dom| dom.get_attr(link, "target")).unwrap_or_default();
-    // A link in a frame's document takes that frame (or its parent's, for `_parent`) along.
-    let (doc, frame) = read_dom(context, |dom| {
-        let doc = dom.node_document(link);
-        let own = dom.iframe_host(doc);
-        let frame = match target.trim().to_ascii_lowercase().as_str() {
-            "" | "_self" => own,
-            "_parent" => own.and_then(|host| dom.iframe_host(dom.node_document(host))),
-            _ => None,
-        };
-        (doc, frame)
-    });
+    // A link in a frame's document takes that frame (or the one its `target` names) along.
+    let place = {
+        let state = shared(context);
+        let state = state.borrow();
+        let target = state.dom.get_attr(link, "target");
+        super::window::place_of(&state, link, target.as_deref())
+    };
+    let framed = matches!(place, Place::Frame(_));
     // 跳至父窗口、顶层窗口或新窗口时，来源仍是链接所在文档。
-    let source = super::window::navigation_source(context, doc, input.is_some());
+    let source = super::window::navigation_source(context, link, input.is_some());
     let download = read_dom(context, |dom| dom.get_attr(link, "download"));
     if download.is_none()
         && let Ok(url) = &parsed
     {
         // 使用 click 处理器运行后的地址。普通帧内跳转留在原帧，显式 Shift 可预览。
         if let Some(modifiers) = input
-            && (frame.is_none() || modifiers.shift)
+            && (!framed || modifiers.shift)
         {
             let shared = shared(context);
             let mut state = shared.borrow_mut();
@@ -1143,23 +1144,38 @@ fn follow_link(
                 return Ok(());
             }
         }
-        if let Some(iframe) = frame {
-            crate::load::frame_go_from(context, iframe, url.clone(), link, input.is_some());
+        if let Place::Frame(iframe) = place {
+            let trusted = input.is_some();
+            crate::load::frame_go_from(context, iframe, url.clone(), link, trusted, None);
             return Ok(());
         }
     }
     let resolved = parsed.map(|u| u.to_string()).unwrap_or(href);
     if let Some(name) = download {
         let filename = (!name.is_empty()).then_some(name);
+        let saves = shared(context).borrow().save_unshown;
+        let blob = (saves && resolved.starts_with("blob:"))
+            .then(|| verve::blob::object_url(&resolved, context))
+            .flatten();
         let request = crate::Request::Download {
             url: resolved,
             filename,
+            disposition: None,
+            blob,
         };
-        shared(context).borrow_mut().requests.push(request);
-    } else if super::window::opens_elsewhere(&target) {
-        super::window::open_window(context, &resolved, &target, source);
+        shared(context)
+            .borrow_mut()
+            .requests
+            .push_from(request, source);
+    } else if let Place::Elsewhere(name) = place {
+        super::window::open_window(context, &resolved, name, source);
     } else {
-        super::window::navigate_from(context, &resolved, false, source)?;
+        let Ok(url) = url::Url::parse(&resolved) else {
+            return Err(dom_error(context, "目标地址无效", "SyntaxError"));
+        };
+        if super::window::may_leave(context, link, &url, source.user_activated) {
+            super::window::navigate_window(context, &url, false, source)?;
+        }
     }
     Ok(())
 }
@@ -1172,47 +1188,6 @@ fn form_of(context: &Context, id: NodeId) -> Option<NodeId> {
         }
         dom.form_owner(id)
     })
-}
-
-/// The form submitted: its `submit` event, and — when nothing prevented it — the submission,
-/// which the drawer hears as a [`crate::Request::Submit`].
-pub(crate) fn queue_submit(
-    context: &mut Context,
-    form: NodeId,
-    submitter: Option<NodeId>,
-) -> JsResult<()> {
-    // A form constructing its entry list (from its `formdata` event) submits nothing.
-    if super::form_data::constructing(context, form) {
-        return Ok(());
-    }
-    let action = read_dom(context, |dom| dom.get_attr(form, "action")).unwrap_or_default();
-    super::window::http_url(context, &action)?;
-    // What it submits, which its `formdata` event hears and may add to.
-    super::form_data::entry_list(context, form, submitter)?;
-    shared(context)
-        .borrow_mut()
-        .requests
-        .push(crate::Request::Submit(form));
-    Ok(())
-}
-
-pub fn submit(context: &mut Context, form: NodeId, submitter: Option<NodeId>) -> JsResult<()> {
-    if super::form_data::constructing(context, form) {
-        return Ok(());
-    }
-    let wrapped = submitter.map_or(JsValue::null(), |s| wrap(context, s));
-    let allowed = fire_at(
-        context,
-        form,
-        "SubmitEvent",
-        "submit",
-        &[("submitter", wrapped)],
-        false,
-    )?;
-    if allowed {
-        queue_submit(context, form, submitter)?;
-    }
-    Ok(())
 }
 
 // 多个原型、世界与进程共用只读名称。JS 函数和属性描述符仍逐个原型创建。

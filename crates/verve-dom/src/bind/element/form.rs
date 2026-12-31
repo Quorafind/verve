@@ -766,12 +766,12 @@ pub(super) const FORM_METHODS: &[Method] = &[
     // `submit()` sends no `submit` event, as a browser's does not; the drawer hears it.
     ("submit", 0, |this, _, cx| {
         let id = node_of(this)?;
-        crate::bind::events::queue_submit(cx, id, None)?;
+        crate::bind::submission::send(cx, id, None)?;
         Ok(JsValue::undefined())
     }),
     ("requestSubmit", 1, |this, args, cx| {
         let id = node_of(this)?;
-        crate::bind::events::submit(cx, id, node_id(&arg(args, 0)))?;
+        crate::bind::submission::submit(cx, id, node_id(&arg(args, 0)))?;
         Ok(JsValue::undefined())
     }),
     ("reset", 0, |this, _, cx| {
@@ -816,10 +816,9 @@ pub(super) const FORM_METHODS: &[Method] = &[
         let id = node_of(this)?;
         Ok(crate::bind::validation::check_form(cx, id)?.into())
     }),
-    // Nothing shows the problems to the person: the events are the report.
     ("reportValidity", 0, |this, _, cx| {
         let id = node_of(this)?;
-        Ok(crate::bind::validation::check_form(cx, id)?.into())
+        Ok(crate::bind::validation::report_form(cx, id)?.into())
     }),
 ];
 

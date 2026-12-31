@@ -100,7 +100,7 @@ fn floating_rows_keep_the_drag_until_it_moves_onto_the_canvas(cx: &mut TestAppCo
 #[gpui::test]
 fn hovering_the_edge_temporarily_shows_tabs_without_resizing(cx: &mut TestAppContext) {
     let (browser, cx) = open_test_browser(vec!["about:blank".into()], cx);
-    cx.simulate_keystrokes("ctrl-s");
+    cx.simulate_keystrokes("secondary-s");
     cx.run_until_parked();
     let viewport = browser.update_in(cx, |b, w, cx| {
         assert!(!b.sidebar_open && !b.can_reveal_sidebar());
