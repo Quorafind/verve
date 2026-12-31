@@ -15,6 +15,9 @@ use crate::surface::SurfaceAlpha;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const MAX_SLOTS: usize = 4;
 
+#[cfg(test)]
+mod tests;
+
 fn share(device: &ID3D12Device, object: &ID3D12DeviceChild) -> Option<OwnedHandle> {
     // SAFETY: 同一设备上的共享对象，不命名、不继承，句柄仅交给 OwnedHandle 一次。
     unsafe {
