@@ -789,6 +789,27 @@ fn text_glyph_origins(page: &Laid, id: &str) -> Vec<[f32; 2]> {
 }
 
 #[test]
+fn fixed_button_centers_flex_content_between_absolute_layers() {
+    on_page(|| {
+        let laid = page(
+            "<style>button{align-self:center;position:relative;height:36px;border:0;padding:0 8px;font:14px/20px Arial}
+             .layer{position:absolute;inset:0}
+             #row{position:relative;display:flex;align-items:center;justify-content:center}
+             #icon{position:absolute;left:0;width:20px;height:20px}
+             #label{display:flex;margin-left:20px;white-space:nowrap;overflow:hidden}</style>
+             <div style='display:flex'><button id=b><div class=layer></div><div class=layer></div><div id=row><span id=icon></span><span id=label>Mode</span></div></button></div>",
+            "",
+        );
+        let button = laid.rect("b");
+        for id in ["row", "icon", "label"] {
+            let rect = laid.rect(id);
+            let offset = rect[1] + rect[3] / 2. - button[1] - button[3] / 2.;
+            assert!(offset.abs() < 1., "{id}: {rect:?} inside {button:?}");
+        }
+    });
+}
+
+#[test]
 fn tall_button_centers_its_content_vertically() {
     on_page(|| {
         let laid = page(

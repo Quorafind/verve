@@ -631,8 +631,11 @@ fn item_alignment(
     // A button has what it holds in the middle, whatever its `align-content`: Chromium's sheet
     // says so in a property of its own.
     let element = reader.snapshot.dom.get(node);
-    if matches!(display, Display::Block | Display::InlineBlock)
-        && element.is_some_and(|element| element.tag() == Some("button"))
+    // 默认的 inline-block 按钮作为 flex 或 grid 子项时会块化为 flow-root。
+    if matches!(
+        display,
+        Display::Block | Display::InlineBlock | Display::FlowRoot
+    ) && element.is_some_and(|element| element.tag() == Some("button"))
     {
         style.align_content = Some(AlignContent::CENTER);
     }
