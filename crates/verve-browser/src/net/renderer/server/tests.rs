@@ -186,6 +186,7 @@ fn server() -> (Server, Receiver<Response>) {
     let server = Server {
         tab_id: 1,
         committed_url: "https://page.example.test/".into(),
+        activated_form: false,
         security: FrameSecurityContext::top_level("https://page.example.test/"),
         on_cross_origin_redirect: None,
         observed_navigations: Arc::new(Mutex::new(observed)),
@@ -202,6 +203,28 @@ fn server() -> (Server, Receiver<Response>) {
         hints: 64,
     };
     (server, rx)
+}
+
+#[test]
+fn only_an_activated_form_navigation_gets_fetch_user_until_commit() {
+    let (mut server, _) = server();
+    let url = Url::parse("https://page.example.test/").unwrap();
+    let stamped = |server: &Server, authorized| {
+        let mut hop = get(1, url.as_str());
+        hop.resource_type = ResourceType::MainFrame;
+        hop.headers.push(("sec-fetch-user".into(), "?1".into()));
+        server.prepare_hop(&mut hop, &url, authorized).unwrap();
+        hop.headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-user"))
+            .count()
+    };
+    assert_eq!(stamped(&server, true), 0);
+    server.activate_form();
+    assert_eq!(stamped(&server, false), 0);
+    assert_eq!(stamped(&server, true), 1);
+    server.set_committed_url(url.as_str());
+    assert_eq!(stamped(&server, true), 0);
 }
 
 fn begin(server: &mut Server, listener: &TcpListener, id: u64, credentials: bool) -> TcpStream {

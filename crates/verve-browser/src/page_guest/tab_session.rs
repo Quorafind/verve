@@ -159,6 +159,8 @@ pub struct TabSession {
     freeze: BackgroundFreeze,
     /// The person typed into this document: what they typed would be lost with it.
     typed: Cell<bool>,
+    /// 主文档收到的最后一次激活输入，不能用渲染进程上报的请求头代替。
+    last_activation: Cell<Option<Instant>>,
     /// 正开着文件选择框。
     choosing: Cell<bool>,
     /// 网页打开的同步对话框（`alert`/`confirm`/`prompt`）。
@@ -336,6 +338,7 @@ impl TabSession {
             waiting: None,
             freeze: BackgroundFreeze::default(),
             typed: Cell::new(false),
+            last_activation: Cell::default(),
             choosing: Cell::new(false),
             dialogs: dialog::DialogState::default(),
             pastes: Cell::default(),
@@ -785,9 +788,21 @@ impl TabSession {
         let (frame, input) = self.frames.borrow_mut().route_input(input);
         #[cfg(not(feature = "renderer-process"))]
         let frame = 0;
+        let activates = frame == 0
+            && matches!(
+                &input,
+                PageInput::Pointer {
+                    kind: verve_page::PointerKind::Down | verve_page::PointerKind::Up,
+                    ..
+                } | PageInput::Key { down: true, .. }
+                    | PageInput::Text(_)
+            );
         let serial = self.send_to_frame(frame, input);
         if serial == 0 {
             return None;
+        }
+        if activates {
+            self.last_activation.set(Some(Instant::now()));
         }
         if typed {
             self.typed.set(true);
@@ -1245,7 +1260,8 @@ impl TabSession {
                 opening,
             } => {
                 if is_allowed_navigation(&url)
-                    && let Some(opening) = navigation::reported(self.url(), &url, opening)
+                    && let Some(opening) =
+                        navigation::reported(self.url(), &url, opening, self.last_activation.get())
                 {
                     *pending_nav = Some((url, replace, opening));
                 }
@@ -1262,7 +1278,8 @@ impl TabSession {
                 {
                     actions.push(TabAction::CommandBar);
                 } else if is_allowed_navigation(&url)
-                    && let Some(mut opening) = navigation::reported(self.url(), &url, opening)
+                    && let Some(mut opening) =
+                        navigation::reported(self.url(), &url, opening, self.last_activation.get())
                 {
                     if let Some(handle) = opening.window_handle {
                         if self.cookies.windows().claim_child(self.window_id, handle) {
@@ -1283,7 +1300,8 @@ impl TabSession {
             }
             TabEvent::Peek { url, opening } => {
                 if is_allowed_navigation(&url)
-                    && let Some(opening) = navigation::reported(self.url(), &url, opening)
+                    && let Some(opening) =
+                        navigation::reported(self.url(), &url, opening, self.last_activation.get())
                 {
                     actions.push(TabAction::Peek { url, opening });
                 }
@@ -1335,6 +1353,7 @@ impl TabSession {
 
     /// 先断开上一代文档及其视频源。原生页面和两种渲染方式都经过这里。
     fn reset_document(&mut self) {
+        self.last_activation.take();
         self.finding = false;
         self.find_job = 0;
         self.found = None;
@@ -1529,6 +1548,11 @@ pub(super) struct Load {
 }
 
 impl Load {
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn activated_form(&self) -> bool {
+        self.opening.body.is_some() && self.opening.source.user_activated
+    }
+
     pub(super) fn options(&self, generation: u64) -> IsolateOptions {
         IsolateOptions {
             name: format!("browser-tab-{}-g{generation}", self.tab_id),

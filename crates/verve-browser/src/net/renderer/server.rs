@@ -127,6 +127,7 @@ impl Uploads {
 pub(crate) struct Server {
     tab_id: u64,
     committed_url: String,
+    activated_form: bool,
     security: FrameSecurityContext,
     on_cross_origin_redirect: Option<Arc<dyn Fn(Url) + Send + Sync>>,
     observed_navigations: Arc<Mutex<HashSet<String>>>,
@@ -179,6 +180,7 @@ impl Server {
         Self {
             tab_id,
             committed_url,
+            activated_form: false,
             security,
             on_cross_origin_redirect,
             observed_navigations: Arc::new(Mutex::new(observed)),
@@ -194,7 +196,12 @@ impl Server {
         }
     }
 
+    pub(crate) fn activate_form(&mut self) {
+        self.activated_form = true;
+    }
+
     pub(crate) fn set_committed_url(&mut self, url: &str) {
+        self.activated_form = false;
         self.committed_url.clear();
         self.committed_url.push_str(url);
         self.security.update_top_level(url);
@@ -358,7 +365,7 @@ impl Server {
         let Some(route) = preconnect_route(&url, self.proxy.as_ref()) else {
             return reject("ERR_PROXY_INVALID_CONFIG");
         };
-        let (fetch_mode, size) = match self.prepare_hop(&mut hop, &url) {
+        let (fetch_mode, size) = match self.prepare_hop(&mut hop, &url, authorized_main_frame) {
             Ok(pair) => pair,
             Err(code) => return reject(code),
         };
@@ -416,7 +423,12 @@ impl Server {
         Ok(())
     }
 
-    fn prepare_hop(&self, hop: &mut Hop, url: &Url) -> Result<(&'static str, usize), &'static str> {
+    fn prepare_hop(
+        &self,
+        hop: &mut Hop,
+        url: &Url,
+        authorized_main_frame: bool,
+    ) -> Result<(&'static str, usize), &'static str> {
         // 请求里的 Cookie 与 Sec-Fetch-* 不可信：宿主按当前 Profile、SameSite 上下文与真实 Frame 层次权威签发。
         self.apply_host_cookies(hop, url);
         let fetch_mode = stamp_sec_fetch_headers(
@@ -426,6 +438,10 @@ impl Server {
             hop.resource_type,
             &self.security,
         );
+        // 只有宿主核对过手势的顶层表单及其已观测到的重定向链可签发此头。
+        if self.activated_form && authorized_main_frame && !self.security.is_subframe {
+            hop.headers.push(("Sec-Fetch-User".into(), "?1".into()));
+        }
         let size = hop.size().ok_or("ENOBUFS")?;
         if !valid_head(hop) {
             return Err("ERR_INVALID_HTTP_TOKEN");

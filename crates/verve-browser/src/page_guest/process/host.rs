@@ -623,7 +623,7 @@ impl Connection {
                 Arc::clone(&self.allowed_extensions),
             );
         let tx = Arc::clone(self);
-        let net = network::Server::new_with_security(
+        let mut net = network::Server::new_with_security(
             id,
             url.clone(),
             net_security,
@@ -632,6 +632,9 @@ impl Connection {
             config.cookies.clone(),
             Arc::new(move |reply| tx.send(ToPage::Network(reply))),
         );
+        if !is_subframe && load.activated_form() {
+            net.activate_form();
+        }
         let tx = Arc::clone(self);
         let mut profile = profile::Server::new_with_security(
             config.cookies,
