@@ -16,6 +16,9 @@ use super::{call_method, dom_error, node_id};
 use crate::dom::{Dom, NodeId};
 use crate::state::shared;
 
+mod navigation;
+pub(super) use navigation::queue_navigation;
+
 /// What an entry holds before the context makes it a value.
 enum Value {
     Text(String),

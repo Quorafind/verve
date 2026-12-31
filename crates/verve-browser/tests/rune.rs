@@ -305,6 +305,13 @@ fn little_window_returns_the_chosen_address_to_its_opener() {
 }
 
 #[test]
+fn address_completion_and_native_paste_reach_the_window() {
+    let window = capture_window("--demo", Some("rune-address-input.json"), (1200, 800));
+    assert!(window.element("address-completion").is_none());
+    assert!(window.rect("address-paste")[2] > 0.);
+}
+
+#[test]
 fn wheel_scrolls_the_webpage_instead_of_the_sidebar() {
     let frame = capture("--demo", "rune-scroll.json");
     // 页面滚过 280px 后原本 y=557 的浅绿色记录区已离开原位置。

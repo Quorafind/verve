@@ -247,12 +247,7 @@ impl BrowserWindow {
             && !self.address_focus.is_focused(window)
             && self.url_editor.is_editing()
         {
-            let url = self
-                .tabs
-                .get(self.active)
-                .map(|tab| tab.session.borrow().url().to_owned())
-                .unwrap_or_else(|| START_URL.to_owned());
-            self.url_editor.reset_to(&url);
+            self.url_editor.reset_to(&self.active_address());
         }
     }
 }

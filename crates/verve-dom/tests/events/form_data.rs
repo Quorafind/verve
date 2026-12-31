@@ -2,7 +2,7 @@
 //! order, the submitter's, its `formdata` event, and `new FormData(form, submitter)`'s checks.
 
 use crate::common::Page;
-use verve_dom::Options;
+use verve_dom::{Options, Request};
 
 fn page(markup: &str) -> Page {
     let mut page = Page::new(Options::default());
@@ -97,4 +97,113 @@ fn a_file_input_holds_the_files_a_script_gives_it() {
         page.eval("[form.querySelector('[name=file]').files[0] === file, ...log].join()"),
         "true,true,true"
     );
+}
+
+fn browser(markup: &str) -> Page {
+    let mut page = Page::new(Options {
+        url: "https://forum.test/topic/1".into(),
+        ..Options::default()
+    });
+    page.document.enable_form_navigation();
+    page.eval(&format!(
+        "document.body.innerHTML = {markup:?}; globalThis.form = document.querySelector('form');"
+    ));
+    page
+}
+
+#[test]
+fn scripted_post_snapshots_the_form_before_removal_and_redacts_its_body() {
+    let mut page = browser(
+        "<form hidden method=POST action='/auth/provider?from=login'>
+           <input type=hidden name=field value=original>
+         </form>",
+    );
+    page.eval(
+        "form.addEventListener('formdata', e => e.formData.set('field', 'after'));
+         form.addEventListener('submit', e => e.preventDefault());
+         form.requestSubmit();
+         form.submit();
+         form.action = '/late';
+         form.remove();",
+    );
+    let requests = page.document.take_requests_with_sources();
+    let [(Request::PostForm { url, body }, source)] = requests.as_slice() else {
+        panic!("{requests:?}");
+    };
+    assert_eq!(url, "https://forum.test/auth/provider?from=login");
+    assert_eq!(source.origin.as_deref(), Some("https://forum.test"));
+    assert!(!source.user_activated);
+    assert!(!format!("{body:?}").contains("field"));
+    #[cfg(feature = "renderer-process")]
+    assert_eq!(serde_json::to_value(body).unwrap(), "field=after");
+}
+
+#[test]
+fn submit_button_overrides_method_target_action_and_encoding_with_activation() {
+    let mut page = browser(
+        "<form method=get target=_blank action='/wrong' enctype='multipart/form-data'>
+           <button formmethod=post formtarget=_self formaction=../auth
+             formenctype='application/x-www-form-urlencoded' name=send value=yes>Go</button>
+         </form>",
+    );
+    let button = page.find("button");
+    page.document.press(&mut page.runtime, button);
+    let requests = page.document.take_requests_with_sources();
+    let [(Request::PostForm { url, body }, source)] = requests.as_slice() else {
+        panic!("{requests:?}");
+    };
+    assert_eq!(url, "https://forum.test/auth");
+    assert!(source.user_activated);
+    assert_eq!(source.origin.as_deref(), Some("https://forum.test"));
+    assert!(!format!("{body:?}").contains("send"));
+    #[cfg(feature = "renderer-process")]
+    assert_eq!(serde_json::to_value(body).unwrap(), "send=yes");
+}
+
+#[test]
+fn get_replaces_the_query_and_encodes_formdata_in_order() {
+    let mut page = browser(
+        "<form action='/search?old#here'>
+           <input name=q value='你 +'>
+           <input name=q value='ignored' disabled>
+           <button name=button value=go>Go</button>
+         </form>",
+    );
+    page.eval(
+        r#"form.addEventListener('formdata', e => {
+             e.formData.append('q', 'a\r\nb\nc\rd');
+             e.formData.append('file', new File(['ignored'], 'test file'));
+           });
+           form.requestSubmit(document.querySelector('button'));"#,
+    );
+    assert_eq!(
+        page.document.take_requests(),
+        [Request::Navigate {
+            url: "https://forum.test/search?q=%E4%BD%A0+%2B&button=go&q=a%0D%0Ab%0D%0Ac%0D%0Ad&file=test+file#here".into(),
+            replace: false,
+        }]
+    );
+}
+
+#[test]
+fn unsupported_submissions_never_fall_back_to_top_level_get() {
+    let mut page = browser("<form method=post><input name=token value=private></form>");
+    page.eval(
+        "form.enctype = 'multipart/form-data'; form.submit();
+         form.enctype = 'text/plain'; form.submit();
+         form.removeAttribute('enctype');
+         form.target = '_blank'; form.submit();
+         form.target = 'elsewhere'; form.submit();
+         form.target = '_self'; form.action = 'javascript:void(0)'; form.submit();
+         form.action = '/auth';
+         form.addEventListener('formdata', () => form.remove());
+         form.submit();
+         form.submit();
+         const frame = document.createElement('iframe');
+         frame.setAttribute('sandbox', 'allow-same-origin');
+         document.body.appendChild(frame);
+         frame.contentDocument.body.innerHTML = '<form action=\"https://other.test\" target=_top></form>';
+         frame.contentDocument.querySelector('form').submit();",
+    );
+    assert!(page.document.take_requests().is_empty());
 }

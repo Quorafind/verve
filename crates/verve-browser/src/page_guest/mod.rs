@@ -30,7 +30,7 @@ use verve::Runtime;
 use verve::browser_net::RequestSource;
 #[cfg(test)]
 use verve::isolate::Guest;
-use verve_dom::{AutoplayPolicy, Document, FrameClock, Options as DomOptions};
+use verve_dom::{AutoplayPolicy, Document, FormPost, FrameClock, Options as DomOptions};
 use verve_layout::TextMeasurer;
 use verve_page::{
     LiveVideoFrames, MediaBackend, MediaFetchBroker, PageImages, PageInput, PageLayout,
@@ -108,6 +108,7 @@ pub enum TabEvent {
         url: String,
         replace: bool,
         source: RequestSource,
+        post: Option<FormPost>,
     },
     ReloadRequest {
         source: RequestSource,
@@ -399,6 +400,7 @@ impl WebPageGuest {
         document.set_link_sheet_cache(styles);
         input::configure_link_previews(&document, false, true);
         document.track_in_page_urls();
+        document.enable_form_navigation();
         if !config.visible {
             document.set_visibility(&mut runtime, true);
             media.set_hidden(true);
@@ -488,10 +490,10 @@ impl WebPageGuest {
 
     /// Starts loading `url` (built-in `verve://start`, `about:blank`, or HTTP/HTTPS/data).
     pub fn load_url(&mut self, url: &str) {
-        self.load_url_from(url, Default::default());
+        self.load_url_from(url, Default::default(), None);
     }
 
-    fn load_url_from(&mut self, url: &str, source: RequestSource) {
+    fn load_url_from(&mut self, url: &str, source: RequestSource, post: Option<FormPost>) {
         self.note_activity();
         self.lifecycle.loading_sweep = LoadingSweep::Initial;
         self.lifecycle.load_finished_at = None;
@@ -524,8 +526,13 @@ impl WebPageGuest {
         }
         self.partition.set(url);
         let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::JsLoad);
-        self.document
-            .navigate_initial_from(&mut self.runtime, url, source);
+        if let Some(body) = post {
+            self.document
+                .navigate_form(&mut self.runtime, url, source, body);
+        } else {
+            self.document
+                .navigate_initial_from(&mut self.runtime, url, source);
+        }
         self.collect_load_events();
     }
 

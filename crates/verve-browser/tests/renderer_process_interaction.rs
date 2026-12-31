@@ -204,20 +204,48 @@ impl LiveTab {
     }
 }
 
-fn read_request_path(stream: &TcpStream) -> io::Result<Option<String>> {
+struct Request {
+    line: String,
+    headers: std::collections::BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl Request {
+    fn path(&self) -> &str {
+        self.line.split_whitespace().nth(1).expect("request target")
+    }
+}
+
+fn read_request(stream: &TcpStream) -> io::Result<Option<Request>> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    let mut lines = BufReader::new(stream).take(16 * 1024).lines();
-    let Some(first) = lines.next().transpose()? else {
+    // 保留同一个缓冲区，避免解析头部时丢掉已预读的表单正文。
+    let mut reader = BufReader::new(stream).take(16 * 1024);
+    let mut lines = reader.by_ref().lines();
+    let Some(line) = lines.next().transpose()? else {
         return Ok(None);
     };
+    let mut headers = std::collections::BTreeMap::new();
     for line in lines {
-        if line?.is_empty() {
+        let line = line?;
+        if line.is_empty() {
             break;
         }
+        let (name, value) = line.split_once(':').expect("header");
+        headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
     }
-    Ok(first.split_whitespace().nth(1).map(str::to_owned))
+    let len = headers
+        .get("content-length")
+        .map_or(0, |n| n.parse::<usize>().expect("content length"));
+    assert!(len <= 16 * 1024);
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body)?;
+    Ok(Some(Request {
+        line,
+        headers,
+        body,
+    }))
 }
 
 fn write_response(mut stream: TcpStream, content_type: &str, body: &[u8]) -> io::Result<()> {
@@ -230,7 +258,7 @@ fn write_response(mut stream: TcpStream, content_type: &str, body: &[u8]) -> io:
 }
 
 fn with_server(
-    handler: impl Fn(String, TcpStream) + Send + Sync + 'static,
+    handler: impl Fn(Request, TcpStream) + Send + Sync + 'static,
     visit: impl FnOnce(String),
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
@@ -248,8 +276,8 @@ fn with_server(
                     Ok((stream, _)) => {
                         let handler = Arc::clone(&handler);
                         scope.spawn(move || {
-                            if let Ok(Some(path)) = read_request_path(&stream) {
-                                handler(path, stream);
+                            if let Ok(Some(request)) = read_request(&stream) {
+                                handler(request, stream);
                             }
                         });
                     }
@@ -260,6 +288,106 @@ fn with_server(
         });
         visit(base);
     });
+}
+
+#[test]
+fn discourse_hidden_login_form_posts_and_redirects() {
+    const LOGIN: &str = r#"<!doctype html><title>Login</title>
+        <button id="google" type="button">Sign in with Google</button>
+        <script>
+        document.getElementById('google').onclick = async () => {
+            const field = await (await fetch('/prepare')).text();
+            const form = document.createElement('form');
+            form.hidden = true;
+            form.setAttribute('method', 'post');
+            form.setAttribute('action', '/auth/google_oauth2');
+            for (const [name, value] of [['authenticity_token', field], ['origin', '/t/a b']]) {
+                const input = document.createElement('input');
+                input.setAttribute('name', name);
+                input.setAttribute('value', value);
+                form.appendChild(input);
+            }
+            document.body.appendChild(form);
+            form.submit();
+        };
+        </script>"#;
+    let end = deadline();
+    for status in ["302 Found", "303 See Other"] {
+        let (tx, rx) = mpsc::channel();
+        with_server(
+            move |request, mut stream| match request.path() {
+                "/login" => write_response(stream, "text/html", LOGIN.as_bytes()).unwrap(),
+                "/prepare" => {
+                    // 预备请求和文档 POST 分属不同渲染进程，必须沿用同一份站点状态。
+                    let data = "sample +/=&";
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n\
+                         Set-Cookie: login_state=prepared; Path=/; HttpOnly; SameSite=Lax\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                        data.len()
+                    )
+                    .unwrap();
+                }
+                "/auth/google_oauth2" => {
+                    tx.send(request).unwrap();
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nLocation: /choose\r\n\
+                         Set-Cookie: login_state=temporary; Path=/; HttpOnly; SameSite=Lax\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                }
+                "/choose" => {
+                    tx.send(request).unwrap();
+                    write_response(
+                        stream,
+                        "text/html",
+                        b"<title>Choose account</title><p>Choose</p>",
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    let _ = write_response(stream, "text/plain", b"");
+                }
+            },
+            |site| {
+                let mut page = LiveTab::open(3, format!("{site}/login"), (480., 240.), end);
+                page.wait_loaded("Login");
+                let (x, y) = page.center_of("google");
+                page.click_point(x, y);
+                page.wait_loaded("Choose account");
+                assert_eq!(page.tab.url(), format!("{site}/choose"));
+                let post = rx.try_recv().expect("form submission");
+                assert_eq!(post.line, "POST /auth/google_oauth2 HTTP/1.1");
+                assert_eq!(
+                    post.headers["content-type"],
+                    "application/x-www-form-urlencoded"
+                );
+                assert_eq!(post.headers["origin"], site);
+                assert_eq!(post.headers["cookie"], "login_state=prepared");
+                assert_eq!(post.headers["sec-fetch-site"], "same-origin");
+                assert_eq!(post.headers["sec-fetch-mode"], "navigate");
+                assert_eq!(post.headers["sec-fetch-user"], "?1");
+                assert_eq!(
+                    post.body,
+                    b"authenticity_token=sample+%2B%2F%3D%26&origin=%2Ft%2Fa+b"
+                );
+                let get = rx.try_recv().expect("redirect");
+                assert_eq!(get.line, "GET /choose HTTP/1.1");
+                assert_eq!(get.headers["cookie"], "login_state=temporary");
+                assert!(get.body.is_empty());
+                assert!(!get.headers.contains_key("content-type"));
+                assert!(!get.headers.contains_key("origin"));
+                assert!(
+                    get.headers
+                        .values()
+                        .all(|v| !v.contains("sample") && !v.contains("authenticity_token"))
+                );
+            },
+        );
+    }
 }
 
 const INTERACTIVE_PAGE: &str = r#"<!doctype html>
@@ -327,8 +455,8 @@ document.getElementById('submit').addEventListener('click', function () {
 fn inline_links_js_controls_and_scroll_remain_interactive_in_renderer_process() {
     let end = deadline();
     with_server(
-        |path, stream| {
-            let body = match path.as_str() {
+        |request, stream| {
+            let body = match request.path() {
                 "/newest" => "<title>Newest</title><h1>Newest</h1>",
                 "/login" => "<title>Login</title><h1>Login</h1>",
                 _ => INTERACTIVE_PAGE,
@@ -463,7 +591,7 @@ fn loading_status_milestones_and_hover_overlay_transition_cleanly() {
     ];
 
     with_server(
-        move |path, stream| match path.as_str() {
+        move |request, stream| match request.path() {
             "/slow" => {
                 let _ = doc_seen_tx.send(());
                 let _ = doc_go_rx

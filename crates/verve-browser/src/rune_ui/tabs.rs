@@ -230,6 +230,8 @@ impl Browser {
             && !self.model().split_active()
             && (self.is_little() || self.workspace.components.is_visible(Component::Address))
         {
+            // 换到起始页时不能把上个标签或账号的地址草稿带入新的补全会话。
+            self.address.clear();
             self.focus_address();
         } else {
             self.focus_page();

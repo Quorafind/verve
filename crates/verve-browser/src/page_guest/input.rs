@@ -311,6 +311,15 @@ impl WebPageGuest {
                         url,
                         replace,
                         source,
+                        post: None,
+                    });
+                }
+                Request::PostForm { url, body } => {
+                    self.pending_events.push(TabEvent::NavigateRequest {
+                        url,
+                        replace: false,
+                        source,
+                        post: Some(body),
                     });
                 }
                 Request::Reload => self.pending_events.push(TabEvent::ReloadRequest { source }),

@@ -46,6 +46,16 @@ impl KeyInput<'_> {
         self.control || self.platform
     }
 
+    /// 地址栏接受普通粘贴和纯文本粘贴，保留 AltGr 组合输入。
+    pub fn paste_shortcut(self) -> bool {
+        !self.alt
+            && if self.accel() {
+                self.key.eq_ignore_ascii_case("v")
+            } else {
+                !cfg!(target_os = "macos") && self.shift && self.key == "insert"
+            }
+    }
+
     /// 长按只能确认、取消或切换一次。方向键可连续移动卡片和菜单选中项。
     pub fn repeats_layout_action(self) -> bool {
         self.held && matches!(self.key, "escape" | "enter" | "return" | "space" | " ")

@@ -4,6 +4,7 @@ use gpui::{Context, KeyDownEvent, Window};
 use super::commands::{Action, Mode};
 use super::{BrowserWindow, Dock, Edit, KeyInput, WindowLayout};
 use crate::shell::components::{Component, Config, Resolved};
+use crate::shell::keys::TextClipboard;
 use crate::ui::components::{LayoutHost, TabAction};
 
 impl BrowserWindow {
@@ -107,6 +108,22 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) {
         let was_open = self.component_overlay_open();
+        if edit == Edit::PasteAddress {
+            if !self.component_editor.take_address_paste() {
+                return;
+            }
+            self.component_return_focus = None;
+            if self.url_editor.is_editing() {
+                window.focus(&self.address_focus, cx);
+            } else {
+                self.focus_address_bar(window, cx);
+            }
+            if let Some(text) = cx.read_text() {
+                self.url_editor.insert(&text);
+            }
+            cx.notify();
+            return;
+        }
         let current = self.saved_component_config();
         if let Some(config) = self.component_editor.apply(edit, &current) {
             self.sidebar_open = config.left_open;
@@ -181,7 +198,10 @@ impl LayoutHost for BrowserWindow {
     }
 
     fn edit_layout(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.layout_available() {
+        if self.layout_available()
+            || (self.component_editor.menu.is_some()
+                && matches!(edit, Edit::PasteAddress | Edit::CloseMenu))
+        {
             self.apply_layout_edit(edit, window, cx);
         }
     }
@@ -193,11 +213,22 @@ impl LayoutHost for BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.layout_available() || cx.has_active_drag() {
+        if cx.has_active_drag() {
             return;
         }
-        let config = self.saved_component_config();
-        self.component_editor.open_menu(target, position, &config);
+        if target == Some(Component::Address) && !self.interaction_blocked() && !self.dom_fullscreen
+        {
+            let config = self
+                .layout_available()
+                .then(|| self.saved_component_config());
+            self.component_editor
+                .open_address_menu(position, config.as_ref());
+        } else if self.layout_available() {
+            let config = self.saved_component_config();
+            self.component_editor.open_menu(target, position, &config);
+        } else {
+            return;
+        }
         self.focus_components(window, cx);
         cx.notify();
     }

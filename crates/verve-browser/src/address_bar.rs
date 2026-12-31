@@ -1,5 +1,8 @@
 //! 地址栏的编辑状态与键盘行为，不依赖具体 UI renderer。
 
+mod completion;
+pub use completion::AddressCandidates;
+
 use crate::shell::keys::{KeyInput, TextClipboard};
 use crate::shell::{icons::ChromeIcon, theme::BrowserTheme};
 use crate::url_bar::START_URL;
@@ -69,6 +72,11 @@ pub struct UrlEditor {
     selected_all: bool,
     /// True while the user is actively editing; cleared on submit, cancel, or blur.
     editing: bool,
+    candidates: AddressCandidates,
+    /// 预览不写入草稿，继续输入、复制、粘贴时只操作用户实际输入的文字。
+    completion: String,
+    /// 原生输入法上一次写入的范围，使用 UTF-8 字节偏移。
+    marked: Option<std::ops::Range<usize>>,
 }
 
 impl UrlEditor {
@@ -137,6 +145,9 @@ impl UrlEditor {
 
     /// Force-resets text (used on tab switch, submit, or Escape cancel).
     pub fn reset_to(&mut self, url: &str) {
+        self.marked = None;
+        self.candidates = AddressCandidates::default();
+        self.completion.clear();
         self.text = if url.eq_ignore_ascii_case(START_URL) {
             String::new()
         } else {
@@ -149,6 +160,8 @@ impl UrlEditor {
 
     /// Replaces the text verbatim without URL normalization (used by the console prompt).
     pub fn set_raw(&mut self, value: &str) {
+        self.marked = None;
+        self.completion.clear();
         self.text = value.to_owned();
         self.caret = self.text.len();
         self.selected_all = false;
@@ -157,6 +170,9 @@ impl UrlEditor {
 
     /// Clears the text and resets the caret to column 0.
     pub fn clear(&mut self) {
+        self.marked = None;
+        self.candidates = AddressCandidates::default();
+        self.completion.clear();
         self.text.clear();
         self.caret = 0;
         self.selected_all = false;
@@ -168,13 +184,17 @@ impl UrlEditor {
         if !self.editing {
             self.reset_to(current_url);
         }
+        self.select_all();
+    }
+
+    fn begin_edit(&mut self) {
+        self.marked = None;
+        self.completion.clear();
         self.editing = true;
-        self.selected_all = !self.text.is_empty();
-        self.caret = self.text.len();
     }
 
     pub fn select_all(&mut self) {
-        self.editing = true;
+        self.begin_edit();
         self.selected_all = !self.text.is_empty();
         self.caret = self.text.len();
     }
@@ -187,18 +207,60 @@ impl UrlEditor {
         if clean.is_empty() {
             return;
         }
-        self.editing = true;
+        let selection = self.marked.take();
+        self.begin_edit();
         if self.selected_all {
             self.text.clear();
             self.caret = 0;
             self.selected_all = false;
+        } else if let Some(range) = selection {
+            self.caret = range.start;
+            self.text.replace_range(range, "");
         }
         self.text.insert_str(self.caret, &clean);
         self.caret += clean.len();
     }
 
+    #[cfg(feature = "gpui")]
+    pub(crate) fn marked_range(&self) -> Option<std::ops::Range<usize>> {
+        self.marked.clone()
+    }
+
+    #[cfg(feature = "gpui")]
+    pub(crate) fn unmark(&mut self) {
+        self.marked = None;
+    }
+
+    /// 平台给出显式范围时替换该范围，否则替换组合文本或当前选区。
+    #[cfg(feature = "gpui")]
+    pub(crate) fn native_edit(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        composing: bool,
+    ) {
+        let target = range.or_else(|| self.marked.take()).unwrap_or_else(|| {
+            if self.selected_all {
+                0..self.text.len()
+            } else {
+                self.caret..self.caret
+            }
+        });
+        self.begin_edit();
+        self.selected_all = false;
+        self.caret = target.start;
+        self.text.replace_range(target, "");
+        if composing {
+            let start = self.caret;
+            self.insert(text);
+            self.marked = (self.caret > start).then_some(start..self.caret);
+        } else {
+            self.type_text(text);
+        }
+    }
+
     pub fn backspace(&mut self) {
-        self.editing = true;
+        self.begin_edit();
         if self.selected_all {
             self.text.clear();
             self.caret = 0;
@@ -214,7 +276,7 @@ impl UrlEditor {
     }
 
     pub fn delete(&mut self) {
-        self.editing = true;
+        self.begin_edit();
         if self.selected_all {
             self.text.clear();
             self.caret = 0;
@@ -230,7 +292,7 @@ impl UrlEditor {
     }
 
     pub fn move_left(&mut self) {
-        self.editing = true;
+        self.begin_edit();
         if self.selected_all {
             self.selected_all = false;
             self.caret = 0;
@@ -240,7 +302,7 @@ impl UrlEditor {
     }
 
     pub fn move_right(&mut self) {
-        self.editing = true;
+        self.begin_edit();
         let len = self.text.len();
         if self.selected_all {
             self.selected_all = false;
@@ -251,13 +313,13 @@ impl UrlEditor {
     }
 
     pub fn home(&mut self) {
-        self.editing = true;
+        self.begin_edit();
         self.selected_all = false;
         self.caret = 0;
     }
 
     pub fn end(&mut self) {
-        self.editing = true;
+        self.begin_edit();
         self.selected_all = false;
         self.caret = self.text.len();
     }
@@ -266,7 +328,7 @@ impl UrlEditor {
         if self.text.is_empty() {
             return None;
         }
-        self.editing = true;
+        self.begin_edit();
         let taken = std::mem::take(&mut self.text);
         self.caret = 0;
         self.selected_all = false;
@@ -299,6 +361,22 @@ impl UrlEditor {
         if input.alt {
             return Propagate;
         }
+        if !input.accel() && !input.shift && !self.completion.is_empty() {
+            match input.key {
+                "escape" | "delete" => {
+                    self.completion.clear();
+                    return Handled;
+                }
+                "tab" | "right" | "end" | "enter" => {
+                    self.text.push_str(&self.completion);
+                    self.end();
+                    if input.key != "enter" {
+                        return Handled;
+                    }
+                }
+                _ => {}
+            }
+        }
         match (input.accel(), input.key) {
             (true, "a") => self.select_all(),
             (true, "c") => {
@@ -311,13 +389,15 @@ impl UrlEditor {
                     clipboard.write_text(cut);
                 }
             }
-            (true, "v") => {
+            _ if input.paste_shortcut() => {
                 if let Some(text) = clipboard.read_text() {
                     self.insert(&text);
                 }
             }
             (true, _) => return Propagate,
             (false, "enter") => {
+                self.candidates = AddressCandidates::default();
+                self.completion.clear();
                 self.editing = false;
                 self.selected_all = false;
                 return Submit(self.text.clone());
@@ -333,7 +413,7 @@ impl UrlEditor {
                 let Some(text) = input.text.filter(|s| !s.chars().all(char::is_control)) else {
                     return Propagate;
                 };
-                self.insert(text);
+                self.type_text(text);
             }
         }
         Handled
@@ -437,6 +517,59 @@ mod tests {
         assert_eq!(editor.text(), "地址🌱");
         assert_eq!(editor.caret(), 3);
         assert_eq!(clipboard.reads, 1);
+
+        editor.select_all();
+        clipboard.text = Some("one".into());
+        assert_eq!(editor.handle_key(ctrl("V"), &mut clipboard), Handled);
+        assert_eq!(editor.text(), "one");
+        if !cfg!(target_os = "macos") {
+            let insert = KeyInput {
+                shift: true,
+                ..key("insert")
+            };
+            clipboard.text = Some("two".into());
+            assert_eq!(editor.handle_key(insert, &mut clipboard), Handled);
+            assert_eq!(editor.text(), "onetwo");
+            assert_eq!(clipboard.reads, 3);
+        }
+    }
+
+    #[test]
+    fn address_completion_is_separate_from_typing_deletion_and_paste() {
+        use crate::shell::tabs::Tabs;
+        use crate::workspace::{SavedTab, Workspace};
+
+        let workspace = Workspace::default();
+        let tabs = Tabs::<SavedTab> {
+            workspace: &workspace,
+            tabs: &[],
+            active: 0,
+            fullscreen: false,
+        };
+        let mut editor = UrlEditor::default();
+        let mut clipboard = Clipboard::default();
+        editor.focus_address(START_URL, tabs.address_candidates(None));
+        editor.type_text("git");
+        assert_eq!(editor.completion(), "hub.com");
+        assert_eq!(editor.handle_key(key("escape"), &mut clipboard), Handled);
+        assert_eq!(editor.text(), "git");
+        assert!(editor.completion().is_empty());
+        editor.type_text("h");
+        editor.handle_key(key("backspace"), &mut clipboard);
+        assert_eq!(editor.text(), "git");
+        assert!(editor.completion().is_empty());
+        editor.select_all();
+        editor.insert("git");
+        assert!(editor.completion().is_empty());
+        editor.type_text(" search");
+        assert!(editor.completion().is_empty());
+        editor.select_all();
+        editor.type_text("git");
+        assert_eq!(
+            editor.handle_key(key("enter"), &mut clipboard),
+            Submit("github.com".into())
+        );
+        assert!(editor.completion().is_empty());
     }
 
     #[test]

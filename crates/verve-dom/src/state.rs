@@ -278,6 +278,7 @@ pub struct State {
     pub rects_stale: bool,
     pub scroll_offsets: HashMap<NodeId, [f32; 2]>,
     pub(crate) requests: Requests,
+    pub(crate) form_navigation: bool,
     pub link_preview_filter: Option<crate::request::LinkPreviewFilter>,
     /// The `FileList` each file input last answered `files` with, until its files change.
     pub file_lists: HashMap<NodeId, JsObject>,
@@ -470,6 +471,7 @@ impl State {
             rects_stale: false,
             scroll_offsets: HashMap::new(),
             requests: Requests::default(),
+            form_navigation: false,
             link_preview_filter: None,
             file_lists: HashMap::new(),
             editing: Default::default(),

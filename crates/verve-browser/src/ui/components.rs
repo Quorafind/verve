@@ -47,7 +47,7 @@ fn named(name: impl Into<SharedString>) -> Stateful<Div> {
         .debug_selector(move || key.to_string())
 }
 
-fn context<V: LayoutHost>(
+pub(super) fn context<V: LayoutHost>(
     element: Stateful<Div>,
     target: Option<Component>,
     cx: &mut Context<V>,

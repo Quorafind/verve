@@ -138,14 +138,19 @@ pub(crate) fn start_with_headers(
     start_as(context, (url, destination), headers, how, wait);
 }
 
-pub(super) fn start_document(context: &mut Context, url: Url, source: RequestSource) {
+pub(super) fn start_document(
+    context: &mut Context,
+    url: Url,
+    source: RequestSource,
+    post: Option<crate::FormPost>,
+) {
     start_from(
         context,
         (url, Destination::Document),
         Vec::new(),
         (CorsMode::NoCors, None),
         Wait::Document,
-        Some(source),
+        Some((source, post)),
     );
 }
 
@@ -165,7 +170,7 @@ pub(super) fn start_frame(
         Vec::new(),
         (CorsMode::NoCors, Some(client)),
         Wait::Frame(iframe, navigation),
-        Some(source),
+        Some((source, None)),
     );
 }
 
@@ -184,10 +189,10 @@ pub(crate) fn start_as(
 fn start_from(
     context: &mut Context,
     (url, destination): (Url, Destination),
-    headers: Vec<(String, String)>,
+    mut headers: Vec<(String, String)>,
     (cors, client): (CorsMode, Option<NodeId>),
     mut wait: Wait,
-    navigation: Option<RequestSource>,
+    navigation: Option<(RequestSource, Option<crate::FormPost>)>,
 ) {
     let (token, inbox, loader) = {
         let state = shared(context);
@@ -220,14 +225,21 @@ fn start_from(
         Destination::Document => None,
         _ => Some(shared(context).borrow().url.clone()),
     };
-    let source = navigation.unwrap_or_else(|| resource_source(context, client));
+    let (source, post) = navigation.unwrap_or_else(|| (resource_source(context, client), None));
+    let body = post.map(|post| {
+        headers.push((
+            "content-type".into(),
+            "application/x-www-form-urlencoded".into(),
+        ));
+        post.0.into_bytes()
+    });
     let request = LoadRequest {
         url,
         destination,
         initiator,
-        method: "GET".into(),
+        method: if body.is_some() { "POST" } else { "GET" }.into(),
         headers,
-        body: None,
+        body,
         cors,
     };
     send(context, (request, source), inbox, token, loader);
@@ -450,8 +462,18 @@ fn through_fetch(
             .clone()
             .unwrap_or_default();
         let mut call_args = vec![js_text(reply.url.as_str())];
-        if !headers.is_empty() || cors.is_some() {
+        if !headers.is_empty() || cors.is_some() || request.body.is_some() {
             let init = object(context);
+            if let Some(body) = request.body {
+                let bytes = JsUint8Array::from_iter(body, context)?;
+                init.set(
+                    boa_engine::js_string!("method"),
+                    js_text(&request.method),
+                    false,
+                    context,
+                )?;
+                init.set(boa_engine::js_string!("body"), bytes, false, context)?;
+            }
             if let Some(cors) = &cors {
                 let credentials = if cors.credentials {
                     "include"

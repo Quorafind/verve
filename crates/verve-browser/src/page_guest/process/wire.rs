@@ -10,7 +10,7 @@ use super::{frame::FramePacket, invalid};
 use crate::{cookies::renderer as profile, net::renderer as network};
 
 // 版本变动只涉及同一产物的两种角色。为后续能力单独留出版本，未知操作一律拒绝。
-const MAGIC: [u8; 4] = *b"VRP\x0b";
+const MAGIC: [u8; 4] = *b"VRP\x0c";
 pub(super) const MAX_EVENTS: usize = 4096;
 const MAX_CONTROL: usize = 40 * 1024 * 1024;
 const MAX_FRAME: usize = 80 * 1024 * 1024;
@@ -127,7 +127,7 @@ impl Message for ToHost {
     }
 }
 
-// VRP11 的 postcard 枚举标签。测试用真正的序列化器核对，改动枚举顺序时须同步。
+// VRP12 的 postcard 枚举标签。测试用真正的序列化器核对，改动枚举顺序时须同步。
 const NETWORK_CHUNK: &[u8] = &[5, 1]; // ToPage::Network(Response::Chunk)
 const SCREENSHOT: &[u8] = &[5]; // ToHost::Screenshot
 

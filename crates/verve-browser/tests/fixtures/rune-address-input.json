@@ -1,0 +1,13 @@
+[
+  { "t": 0.05, "type": "move", "key": "page-title:Verve Garden", "wait_s": 10 },
+  { "t": 0.10, "type": "key", "name": "l", "cmd": true },
+  { "t": 0.15, "type": "type", "text": "git", "every": 0.02 },
+  { "t": 0.27, "type": "move", "key": "address-completion", "wait_s": 5 },
+  { "t": 0.35, "type": "key", "name": "Escape" },
+  { "t": 0.40, "type": "key", "name": "a", "cmd": true },
+  { "t": 0.45, "type": "paste", "text": "verve://settings\r\n" },
+  { "t": 0.55, "type": "key", "name": "Enter" },
+  { "t": 0.65, "type": "move", "key": "page-title:Settings", "wait_s": 5 },
+  { "t": 0.72, "type": "secondary-click", "key": "address", "hold": 0.03 },
+  { "t": 0.84, "type": "move", "key": "address-paste", "wait_s": 5 }
+]

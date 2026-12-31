@@ -1,5 +1,6 @@
 //! Root GPUI multi-tab browser window (`BrowserWindow`).
 
+mod address;
 mod boosts;
 mod commands;
 mod components;
@@ -34,7 +35,7 @@ use verve_layout::TextMeasurer;
 use verve_page::{HoverNotice, PageInput};
 use verve_webview::{DomView, GpuiMeasurer, white};
 
-use crate::address_bar::{AddressKeyOutcome, UrlEditor};
+use crate::address_bar::UrlEditor;
 use crate::cookies::BrowserCookies;
 use crate::discard::{self, Background, MAX_LIVE_HIDDEN_TABS, Policy, SURFACE_RELEASE_DELAY};
 use crate::locations::Locations;
@@ -47,7 +48,6 @@ use crate::shell::layout::{DEFAULT_SIDEBAR_WIDTH, FRAME_PAD};
 use crate::shell::navigation::{Navigation, NavigationOutcome, window_title};
 use crate::shell::tabs::{self, TabInfo, TabMeta, Tabs};
 use crate::timeline::TimelineWorker;
-use crate::ui::keys::handle_key;
 use crate::ui::palette::{Palette, PaletteEvent};
 use crate::url_bar::START_URL;
 use crate::workspace::{Pin, SavedTab, Tier, Workspace, WorkspaceFile, now_ms};
@@ -1359,21 +1359,6 @@ impl BrowserWindow {
         cx.notify();
     }
 
-    fn focus_address_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.reveal_address = true;
-        if self.dom_fullscreen {
-            self.exit_active_fullscreen(window, cx);
-        }
-        let cur = self
-            .tabs
-            .get(self.active)
-            .map(|t| t.session.borrow().url().to_owned())
-            .unwrap_or_else(|| START_URL.to_owned());
-        self.url_editor.focus_select_all(&cur);
-        window.focus(&self.address_focus, cx);
-        cx.notify();
-    }
-
     fn focus_active_page(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get(self.active)
             && let Some(handle) = tab
@@ -1420,36 +1405,6 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) {
         self.apply_shortcut(KeyInput::from(event).global_shortcut(), window, cx);
-    }
-
-    fn on_address_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match handle_key(&mut self.url_editor, event, cx) {
-            AddressKeyOutcome::Handled => {
-                cx.stop_propagation();
-                cx.notify();
-            }
-            AddressKeyOutcome::Submit(text) => {
-                cx.stop_propagation();
-                self.navigate_active(&text, window, cx);
-            }
-            AddressKeyOutcome::Cancel => {
-                cx.stop_propagation();
-                let cur = self
-                    .tabs
-                    .get(self.active)
-                    .map(|t| t.session.borrow().url().to_owned())
-                    .unwrap_or_else(|| START_URL.to_owned());
-                self.url_editor.reset_to(&cur);
-                self.focus_active_page(window, cx);
-                cx.notify();
-            }
-            AddressKeyOutcome::Propagate => {}
-        }
     }
 
     fn expected_viewport(&self, window: &Window) -> (f32, f32) {

@@ -174,6 +174,16 @@ impl Hop {
         if let Some(metadata) = &mut self.metadata {
             let shared = crate::shared(cx);
             let identity = shared.navigator.borrow();
+            // 导航没有 CORS 客户端。逐跳生成 Origin，POST 转为 GET 后不再携带。
+            if metadata.mode == "navigate" && self.method == "POST" && !self.preflight {
+                let origin = match &metadata.site {
+                    Site::Page { origin, .. } if !self.cross_origin_redirect => origin.serialize(),
+                    _ => "null".to_owned(),
+                };
+                let downgrade = !trustworthy(&self.url)
+                    && Url::parse(&origin).is_ok_and(|from| trustworthy(&from));
+                set("origin", if downgrade { "null" } else { &origin });
+            }
             metadata.apply(
                 &self.url,
                 self.preflight,

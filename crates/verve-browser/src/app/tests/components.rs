@@ -26,6 +26,56 @@ fn drag(selector: &'static str, destination: &'static str, cx: &mut VisualTestCo
 }
 
 #[gpui::test]
+fn address_native_paste_uses_event_text_and_requires_focus(cx: &mut TestAppContext) {
+    use gpui::{ClipboardItem, EntityInputHandler};
+
+    let (view, cx) = open_test_browser(vec!["about:blank".into()], cx);
+    cx.simulate_keystrokes("ctrl-l");
+    view.update_in(cx, |b, w, cx| {
+        b.paste(ClipboardItem::new_string("🌱\n.test".into()), w, cx);
+        assert_eq!(b.url_editor.text(), "🌱.test");
+        assert_eq!(b.selected_text_range(false, w, cx).unwrap().range, 7..7);
+        b.replace_and_mark_text_in_range(Some(0..2), "di", None, w, cx);
+        assert_eq!(b.marked_text_range(w, cx), Some(0..2));
+        b.replace_text_in_range(None, "地", w, cx);
+        assert_eq!(b.url_editor.text(), "地.test");
+        b.focus_active_page(w, cx);
+        b.paste(ClipboardItem::new_string("ignored".into()), w, cx);
+        assert_eq!(b.url_editor.text(), "地.test");
+    });
+}
+
+#[gpui::test]
+fn address_menu_paste_and_shortcut_preserve_caret_without_navigating(cx: &mut TestAppContext) {
+    let (view, cx) = open_test_browser(vec!["about:blank".into()], cx);
+    cx.simulate_resize(size(px(1250.), px(820.)));
+    cx.run_until_parked();
+    let copy = |cx: &mut VisualTestContext, text: &str| {
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.into())));
+    };
+    copy(cx, "例子.test/\r\n");
+    secondary("component-address", cx);
+    click("address-paste", cx);
+    view.update_in(cx, |b, w, _| {
+        assert!(b.address_focus.is_focused(w));
+        assert_eq!(b.url_editor.text(), "例子.test/");
+    });
+    cx.simulate_keystrokes("home");
+    copy(cx, "https://");
+    secondary("component-address", cx);
+    click("address-paste", cx);
+    view.read_with(cx, |b, _| {
+        assert_eq!(b.url_editor.text(), "https://例子.test/")
+    });
+    copy(cx, "new.test");
+    cx.simulate_keystrokes("ctrl-a ctrl-v");
+    view.read_with(cx, |b, _| {
+        assert_eq!(b.url_editor.text(), "new.test");
+        assert_eq!(b.tabs[b.active].session.borrow().url(), "about:blank");
+    });
+}
+
+#[gpui::test]
 fn held_menu_keys_stop_after_one_layout_action(cx: &mut TestAppContext) {
     let (view, cx) = open_test_browser(vec![START_URL.into()], cx);
     cx.simulate_keystrokes("ctrl-shift-u");
@@ -311,6 +361,21 @@ fn layout_menu_preserves_draft_and_hidden_address_can_be_used_temporarily(cx: &m
     assert!(cx.debug_bounds("component-address").is_some());
     view.read_with(cx, |b, _| {
         assert_eq!(b.component_config().dock(Component::Address), Dock::Top)
+    });
+}
+
+#[gpui::test]
+fn address_completion_previews_and_accepts_a_local_link(cx: &mut TestAppContext) {
+    let (view, cx) = open_test_browser(vec!["about:blank".into()], cx);
+    cx.simulate_keystrokes("ctrl-l g i t");
+    view.read_with(cx, |b, _| {
+        assert_eq!(b.url_editor.text(), "git");
+        assert_eq!(b.url_editor.completion(), "hub.com");
+    });
+    cx.simulate_keystrokes("right");
+    view.read_with(cx, |b, _| {
+        assert_eq!(b.url_editor.text(), "github.com");
+        assert!(b.url_editor.completion().is_empty());
     });
 }
 

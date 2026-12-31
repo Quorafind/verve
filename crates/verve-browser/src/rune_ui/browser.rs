@@ -428,8 +428,9 @@ impl Browser {
         self.dismiss_popups();
         self.editing = true;
         self.preedit.clear();
+        let candidates = self.model().address_candidates(self.timeline.as_ref());
         self.address
-            .focus_select_all(self.tabs[self.active].session.url());
+            .focus_address(self.tabs[self.active].session.url(), candidates);
         self.sync_focus();
     }
 

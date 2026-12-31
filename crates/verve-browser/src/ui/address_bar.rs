@@ -1,15 +1,17 @@
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Window, div, px,
-    rgb,
+    ClickEvent, Context, ElementInputHandler, EntityInputHandler, FocusHandle, KeyDownEvent,
+    MouseButton, MouseDownEvent, Window, canvas, div, px, rgb,
 };
 
 use crate::address_bar::{AddressContent, AddressStyle as Style, UrlEditor};
+use crate::shell::components::Component;
+use crate::ui::components::{LayoutHost, context};
 use crate::ui::icons::render_icon;
 use crate::ui::theme::BrowserTheme;
 
 #[allow(clippy::too_many_arguments)]
-pub fn render<V: 'static>(
+pub fn render<V: LayoutHost + EntityInputHandler>(
     editor: &UrlEditor,
     active_url: &str,
     show_loader: bool,
@@ -22,8 +24,7 @@ pub fn render<V: 'static>(
 ) -> gpui::AnyElement {
     let focused = focus.is_focused(window);
     let style = Style::new(active_url, focused, theme);
-    div()
-        .id("address-bar")
+    context(div().id("address-bar"), Some(Component::Address), cx)
         .flex_1()
         .min_w(px(0.))
         .h(px(Style::HEIGHT))
@@ -46,6 +47,24 @@ pub fn render<V: 'static>(
         .on_key_down(cx.listener(on_key))
         .child(render_icon(style.icon, Style::ICON_SIZE, style.icon_color))
         .child(render_url_content(editor, focused, theme))
+        .when(focused, |bar| {
+            let entity = cx.entity();
+            let focus = focus.clone();
+            bar.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        window.handle_input(
+                            &focus,
+                            ElementInputHandler::new(bounds, entity.clone()),
+                            cx,
+                        );
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+        })
         .when(show_loader && !focused, |bar| {
             bar.child(crate::ui::icons::logo(
                 crate::shell::brand::Logo::Loading,
@@ -99,6 +118,16 @@ fn render_url_content(editor: &UrlEditor, focused: bool, theme: BrowserTheme) ->
                     .child(before.to_owned()),
             )
             .child(caret)
+            .when(!editor.completion().is_empty(), |row| {
+                row.child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .bg(rgb(theme.accent))
+                        .text_color(rgb(theme.page))
+                        .child(editor.completion().to_owned()),
+                )
+            })
             .child(div().min_w(px(0.)).truncate().child(after.to_owned())),
     }
 }

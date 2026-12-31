@@ -1,11 +1,23 @@
 //! 将页面排队的资源请求交给加载器，保留发起文档和跨域模式。
 
 use url::Url;
+use verve::browser_net::RequestSource;
 
 use super::{CorsMode, Destination, Wait, modules, net};
 use crate::{Document, FontOutcome, Request};
 
 impl Document {
+    /// 仅在新文档的首个请求提交表单。后续跳转由网络层根据响应码决定方法。
+    pub fn navigate_form(
+        &self,
+        runtime: &mut verve::Runtime,
+        url: &str,
+        source: RequestSource,
+        post: crate::FormPost,
+    ) {
+        self.navigate(runtime, url, source, Some(post), |_| {});
+    }
+
     /// Dispatches any newly queued image/font load requests (e.g. discovered during layout's
     /// `sync_images`) immediately without waiting for the next isolate tick.
     pub fn route_load_requests(&self, runtime: &mut verve::Runtime) -> bool {

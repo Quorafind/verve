@@ -22,6 +22,9 @@ pub(super) fn address(s: &Browser, t: Theme) -> El {
         .fill(Color::srgb(style.background))
         .border(1., Color::srgb(style.border))
         .on_press(Browser::focus_address)
+        .on_secondary_press(|s: &mut Browser, p, _| {
+            s.open_layout_menu(Some(Component::Address), (p.x, p.y));
+        })
         .child(icon(
             style.icon,
             Style::ICON_SIZE,
@@ -63,6 +66,13 @@ pub(super) fn address(s: &Browser, t: Theme) -> El {
                 content = content.child(text(preedit, t.accent).truncate_head());
             }
             content = content.child(caret.fill(Color::srgb(t.accent)));
+            if preedit.is_empty() && !s.address.completion().is_empty() {
+                content = content.child(
+                    text(s.address.completion(), t.page)
+                        .key("address-completion")
+                        .fill(Color::srgb(t.accent)),
+                );
+            }
             if !after.is_empty() {
                 content = content.child(text(after, t.text));
             }

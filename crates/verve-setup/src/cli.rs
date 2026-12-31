@@ -90,7 +90,7 @@ impl Default for CliOptions {
             silent: false,
             uninstall: false,
             remove_user_data: false,
-            launch_after: true,
+            launch_after: false,
             desktop_shortcut: true,
             register_default_browser: true,
             skip_system_integration: false,
@@ -129,6 +129,7 @@ impl CliOptions {
                 "--uninstall" => opts.uninstall = true,
                 "--remove-data" => opts.remove_user_data = true,
                 "--keep-data" => opts.remove_user_data = false,
+                "--launch" => opts.launch_after = true,
                 "--no-launch" => opts.launch_after = false,
                 "--no-desktop-shortcut" => opts.desktop_shortcut = false,
                 "--no-default-browser" => opts.register_default_browser = false,
@@ -204,7 +205,8 @@ impl CliOptions {
            --version <semver>        Install a specific browser-v<semver> release\n\
            --dir <path>              Custom installation directory\n\
            --offline <zip>           Install from a local archive instead of downloading\n\
-           --no-launch               Do not launch Verve Browser after install\n\
+           --launch                  Launch Verve Browser after install\n\
+           --no-launch               Leave Verve Browser closed after install (default)\n\
            --no-desktop-shortcut     Skip creating a Desktop shortcut\n\
            --no-default-browser      Skip registering Windows default-browser capabilities\n\
            --uninstall               Uninstall Verve Browser\n\
@@ -218,6 +220,19 @@ impl CliOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launching_after_install_requires_opt_in() {
+        let launches = |args: &[&str]| {
+            CliOptions::parse(args.iter().copied())
+                .expect("valid flags")
+                .launch_after
+        };
+        assert!(!launches(&[]));
+        assert!(!launches(&["--silent"]));
+        assert!(launches(&["--silent", "--launch"]));
+        assert!(!launches(&["--launch", "--no-launch"]));
+    }
 
     #[test]
     fn parses_install_and_uninstall_flags() {

@@ -138,6 +138,15 @@ impl Browser {
                     }
                 }
                 TimelineEvent::Page { request, result } => {
+                    if let Ok(page) = &result
+                        && self.address.receive_history(
+                            request,
+                            self.workspace.current().profile,
+                            page,
+                        )
+                    {
+                        continue;
+                    }
                     let mode = self.history_open();
                     let Some(rows) =
                         self.journal

@@ -15,6 +15,8 @@ pub enum Edit {
     Place(Component, Dock, Option<Component>),
     Toggle(Dock),
     SwapSides,
+    /// 仅地址栏宿主可请求此项，剪贴板读取留在窗口层。
+    PasteAddress,
     CloseMenu,
 }
 
@@ -46,6 +48,22 @@ impl Editor {
         self.menu = None;
     }
 
+    /// 小窗只有地址编辑操作，主窗保留组件的布局命令。
+    pub fn open_address_menu(&mut self, position: (f32, f32), layout: Option<&Config>) {
+        self.menu = Some(Menu::address(position, layout));
+    }
+
+    /// 过期的菜单点击不能触发系统剪贴板读取。
+    pub fn take_address_paste(&mut self) -> bool {
+        self.menu
+            .take_if(|menu| {
+                menu.entries
+                    .iter()
+                    .any(|item| item.action == Edit::PasteAddress)
+            })
+            .is_some()
+    }
+
     /// Some 表示已提交，宿主据此同步视口并保存。草稿、取消及无变化的提交只需刷新 UI。
     pub fn apply(&mut self, action: Edit, current: &Config) -> Option<Config> {
         self.dismiss_menu();
@@ -75,7 +93,7 @@ impl Editor {
                 }
                 return None;
             }
-            Edit::CloseMenu => return None,
+            Edit::CloseMenu | Edit::PasteAddress => return None,
             _ => {}
         }
         let mut next = self.draft.as_ref().unwrap_or(current).clone();

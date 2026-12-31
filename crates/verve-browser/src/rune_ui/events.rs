@@ -73,6 +73,95 @@ mod tests {
     }
 
     #[test]
+    fn native_paste_only_edits_the_focused_address() {
+        let mut browser = last_address_row(360.);
+        browser.focus_address();
+        let mut rt = Runtime::new(
+            browser,
+            crate::view::window,
+            (900., 360.),
+            Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        rt.paste("https://例子.test/\r\n");
+        rt.frame(0.);
+        assert_eq!(rt.state.address.text(), "https://例子.test/");
+        assert!(rt.take_clipboard_read_requests().is_empty());
+        rt.update(|b, _| b.preedit = "输".into());
+        rt.paste("ignored");
+        rt.frame(0.);
+        assert_eq!(rt.state.address.text(), "https://例子.test/");
+        rt.update(|b, _| b.focus_page());
+        rt.paste("ignored");
+        rt.frame(0.);
+        assert_eq!(rt.state.address.text(), "verve://settings");
+    }
+
+    #[test]
+    fn address_paste_from_menu_and_keyboard_checks_selection_before_delivery() {
+        use rune::{ClipboardContent, Key, KeyEvent, Mods};
+        use verve_browser::shell::components::Edit;
+
+        let mut rt = Runtime::new(
+            last_address_row(360.),
+            crate::view::window,
+            (900., 360.),
+            Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        rt.update(|b, tx| {
+            b.open_layout_menu(Some(Component::Address), (32., 60.));
+            assert_eq!(b.layout_editor.key("enter"), Some(Edit::PasteAddress));
+            b.choose_layout_item(Edit::PasteAddress, tx);
+            assert!(b.editing && !b.layout_open());
+        });
+        let reads = rt.take_clipboard_read_requests();
+        assert_eq!(reads.len(), 1);
+        assert!(rt.complete_clipboard_read(reads[0].id, ClipboardContent::new("例子.test")));
+        rt.frame(0.);
+        assert_eq!(rt.state.address.text(), "例子.test");
+        rt.update(|b, tx| {
+            assert!(b.key_down(
+                &KeyEvent {
+                    key: Key::Command('v'),
+                    mods: Mods::CTRL | Mods::CMD
+                },
+                tx
+            ));
+            b.address.home();
+        });
+        let reads = rt.take_clipboard_read_requests();
+        assert_eq!(reads.len(), 1);
+        assert!(rt.complete_clipboard_read(reads[0].id, ClipboardContent::new("ignored")));
+        rt.frame(0.);
+        assert_eq!(rt.state.address.text(), "例子.test");
+    }
+
+    #[test]
+    fn address_completion_previews_and_accepts_a_local_link() {
+        use rune::{Key, KeyEvent, Mods, Tx};
+
+        let mut browser = last_address_row(360.);
+        browser.focus_address();
+        let mut tx = Tx::default();
+        let mut event = KeyEvent {
+            key: Key::Text("git".into()),
+            mods: Mods::NONE,
+        };
+        assert!(browser.key_down(&event, &mut tx));
+        assert_eq!(browser.address.text(), "git");
+        assert_eq!(browser.address.completion(), "hub.com");
+        event.key = Key::Tab;
+        assert!(browser.key_down(&event, &mut tx));
+        assert_eq!(browser.address.text(), "github.com");
+        assert!(browser.address.completion().is_empty());
+        browser.push_deferred(verve_browser::url_bar::START_URL.into(), Tier::Today);
+        browser.activate(1);
+        assert_eq!(browser.address.text(), "");
+        assert!(browser.address.completion().is_empty());
+    }
+
+    #[test]
     fn held_enter_after_done_cannot_submit_the_address() {
         use rune::{Key, KeyEvent, Mods, Tx};
         use verve_browser::shell::components::Edit;
@@ -222,7 +311,7 @@ impl Browser {
             self.sync_focus();
             return true;
         }
-        if key.accel() && !key.alt && key.key == "v" {
+        if key.paste_shortcut() && (self.editing || key.accel()) {
             self.paste(tx, None);
             return true;
         }
@@ -318,13 +407,23 @@ impl Browser {
         false
     }
 
+    fn accepts_paste(&self) -> bool {
+        self.window_active
+            && !self.console_focused()
+            && !self.basic_interaction_blocked()
+            && !self.switcher_open()
+            && self.preedit.is_empty()
+    }
+
+    /// Rune 原生粘贴已带文本，不能再次请求系统剪贴板。
+    pub(super) fn paste_address(&mut self, text: &str, _: &mut Tx) {
+        if self.editing && self.accepts_paste() {
+            self.address.insert(text);
+        }
+    }
+
     fn paste_target(&self) -> Option<(u64, u64, u64, PastePosition)> {
-        if !self.window_active
-            || self.console_focused()
-            || self.basic_interaction_blocked()
-            || self.switcher_open()
-            || !self.preedit.is_empty()
-        {
+        if !self.accepts_paste() {
             return None;
         }
         let tab = self.current();
@@ -405,7 +504,7 @@ impl Browser {
                 CompositionEvent::Update { text, .. } => self.preedit = text,
                 CompositionEvent::Commit(text) => {
                     self.preedit.clear();
-                    self.address.insert(&text);
+                    self.address.type_text(&text);
                 }
                 CompositionEvent::Cancel => self.preedit.clear(),
             }

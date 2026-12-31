@@ -48,12 +48,38 @@ impl Browser {
     }
 
     pub(super) fn open_layout_menu(&mut self, target: Option<Component>, position: (f32, f32)) {
-        if !self.can_edit_layout() {
+        if target == Some(Component::Address)
+            && self.window_active
+            && !self.fullscreen
+            && !self.switcher_open()
+            && !self.basic_interaction_blocked()
+            && self.preedit.is_empty()
+        {
+            let config = (!self.is_little()).then_some(&self.workspace.components);
+            self.layout_editor.open_address_menu(position, config);
+        } else if self.can_edit_layout() {
+            self.layout_editor
+                .open_menu(target, position, &self.workspace.components);
+        } else {
             return;
         }
-        self.layout_editor
-            .open_menu(target, position, &self.workspace.components);
         self.sync_focus();
+    }
+
+    pub(super) fn choose_layout_item(&mut self, action: Edit, tx: &mut Tx) {
+        if action != Edit::PasteAddress {
+            self.apply_layout(action);
+            return;
+        }
+        if !self.layout_editor.take_address_paste() {
+            return;
+        }
+        if self.editing {
+            self.sync_focus();
+        } else {
+            self.focus_address();
+        }
+        self.paste(tx, None);
     }
 
     fn can_edit_layout(&self) -> bool {
@@ -65,7 +91,7 @@ impl Browser {
     }
 
     pub(super) fn apply_layout(&mut self, action: Edit) {
-        if !self.can_edit_layout() {
+        if !(self.can_edit_layout() || action == Edit::CloseMenu && self.layout_open()) {
             return;
         }
         if self.layout_editor.menu.is_some() {
@@ -133,7 +159,7 @@ impl Browser {
             key.key
         };
         if let Some(action) = self.layout_editor.key(name) {
-            self.apply_layout(action);
+            self.choose_layout_item(action, tx);
         }
         if let Some(menu) = &self.layout_editor.menu {
             if let Some(entry) = menu.entries.get(menu.selected) {

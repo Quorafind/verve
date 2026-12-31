@@ -37,6 +37,21 @@ impl Menu {
     pub const ROW_HEIGHT: f32 = 30.;
     pub const DIVIDER_HEIGHT: f32 = 9.;
 
+    pub(super) fn address(position: (f32, f32), layout: Option<&Config>) -> Self {
+        let mut entries = layout
+            .map(|config| Self::new(Some(Component::Address), position, config, false).entries)
+            .unwrap_or_default();
+        if let Some(first) = entries.first_mut() {
+            first.divider = true;
+        }
+        entries.insert(0, Entry::new("address-paste", "Paste", Edit::PasteAddress));
+        Self {
+            position,
+            entries,
+            selected: 0,
+        }
+    }
+
     pub(super) fn new(
         target: Option<Component>,
         position: (f32, f32),

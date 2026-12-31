@@ -1174,8 +1174,7 @@ fn form_of(context: &Context, id: NodeId) -> Option<NodeId> {
     })
 }
 
-/// The form submitted: its `submit` event, and — when nothing prevented it — the submission,
-/// which the drawer hears as a [`crate::Request::Submit`].
+/// 提交未取消的表单。浏览器接收导航快照，其他宿主仍接收节点。
 pub(crate) fn queue_submit(
     context: &mut Context,
     form: NodeId,
@@ -1184,6 +1183,9 @@ pub(crate) fn queue_submit(
     // A form constructing its entry list (from its `formdata` event) submits nothing.
     if super::form_data::constructing(context, form) {
         return Ok(());
+    }
+    if shared(context).borrow().form_navigation {
+        return super::form_data::queue_navigation(context, form, submitter);
     }
     let action = read_dom(context, |dom| dom.get_attr(form, "action")).unwrap_or_default();
     super::window::http_url(context, &action)?;

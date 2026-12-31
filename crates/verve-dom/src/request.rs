@@ -35,6 +35,11 @@ impl Requests {
 }
 
 impl crate::Document {
+    /// 顶层表单提交时生成导航请求。默认仍向宿主报告表单节点。
+    pub fn enable_form_navigation(&self) {
+        self.state.borrow_mut().form_navigation = true;
+    }
+
     /// 判定用户激活的链接是否交给宿主预览。参数依次为顶层页面、解析后的目标和修饰键。
     /// 不安装策略时保留标准链接行为。过滤器在默认操作中调用，不能重入文档。
     pub fn set_link_preview_filter(
@@ -42,6 +47,20 @@ impl crate::Document {
         filter: impl Fn(&url::Url, &url::Url, crate::Modifiers) -> bool + 'static,
     ) {
         self.state.borrow_mut().link_preview_filter = Some(Box::new(filter));
+    }
+}
+
+/// UTF-8 表单编码的请求体。可能包含登录凭据，不写入调试日志。
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct FormPost(pub(crate) String);
+
+impl std::fmt::Debug for FormPost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FormPost(<redacted>)")
     }
 }
 
@@ -118,4 +137,9 @@ pub enum Request {
     Image(String),
     /// A person pressed a file input: answer with [`crate::Document::choose_files`] or [`crate::Document::cancel_files`].
     ChooseFiles(FileRequest),
+    /// 同窗口提交的 application/x-www-form-urlencoded 表单，地址和正文都在提交时确定。
+    PostForm {
+        url: String,
+        body: FormPost,
+    },
 }

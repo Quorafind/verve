@@ -126,7 +126,7 @@ pub use options::Options;
 pub use permissions::PermissionBackend;
 pub(crate) use pointer_input::hit_test;
 pub use rect::Rect;
-pub use request::Request;
+pub use request::{FormPost, Request};
 pub use snapshot::{Snapshot, SnapshotData};
 pub use state::FrameClock;
 pub use storage::{

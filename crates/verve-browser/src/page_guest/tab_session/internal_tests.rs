@@ -137,12 +137,13 @@ fn renderer_navigation_keeps_the_initiator_and_cannot_claim_a_direct_visit() {
             url: "https://target.test/page".into(),
             replace: true,
             source: source.clone(),
+            post: None,
         },
         &mut actions,
         &mut nav,
         &mut reload,
     );
-    assert_eq!(nav.take().unwrap().2, source);
+    assert_eq!(nav.take().unwrap().source, source);
     for origin in [
         None,
         Some("invalid".into()),
@@ -178,6 +179,7 @@ fn guest_events_cannot_install_native_routes_in_the_session_or_history() {
             url: raw.into(),
             replace: true,
             source: page_source(tab.url(), true),
+            post: None,
         },
         TabEvent::OpenTab {
             url: raw.into(),

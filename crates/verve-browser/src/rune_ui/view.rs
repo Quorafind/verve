@@ -114,6 +114,9 @@ pub(super) fn window(s: &Browser, cx: &mut Cx<Browser>) -> El {
         .h_full()
         .on_layout_tx(Browser::resize_window)
         .child(root);
+    if s.editing {
+        root = root.on_paste(Browser::paste_address);
+    }
     for overlay in [
         panes::peek(s, t, size),
         sidebar_layout::floating(s, t, cx),

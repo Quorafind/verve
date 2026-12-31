@@ -648,7 +648,7 @@ impl Document {
         url: &str,
         source: RequestSource,
     ) {
-        self.navigate(runtime, url, source, |_| {});
+        self.navigate(runtime, url, source, None, |_| {});
     }
 
     /// [`Document::navigate_initial`], running `before` once the document is loading
@@ -660,7 +660,7 @@ impl Document {
         url: &str,
         before: impl FnOnce(&mut verve::Runtime),
     ) {
-        self.navigate(runtime, url, RequestSource::default(), before);
+        self.navigate(runtime, url, RequestSource::default(), None, before);
     }
 
     fn navigate(
@@ -668,14 +668,18 @@ impl Document {
         runtime: &mut verve::Runtime,
         url: &str,
         source: RequestSource,
+        post: Option<crate::FormPost>,
         before: impl FnOnce(&mut verve::Runtime),
     ) {
         let Ok(parsed) = Url::parse(url) else {
             return self.fail(url, -300, "ERR_INVALID_URL");
         };
+        if post.is_some() && !matches!(parsed.scheme(), "http" | "https") {
+            return self.fail(url, -301, "ERR_DISALLOWED_URL_SCHEME");
+        }
         self.start_load(runtime, &parsed);
         before(runtime);
-        net::start_document(runtime.context(), parsed, source);
+        net::start_document(runtime.context(), parsed, source, post);
         self.pump_loads(runtime);
     }
 

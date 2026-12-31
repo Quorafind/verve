@@ -290,7 +290,7 @@ fn menu(t: Theme, menu: &Menu, area: &OverlayArea) -> El {
                 }
             })
             .on_press(move |b: &mut Browser, tx: &mut rune::Tx| {
-                b.apply_layout(action);
+                b.choose_layout_item(action, tx);
                 if let Some(c) = b.layout_editor.selected() {
                     tx.scroll_into_view(format!("layout-card-{}", c.id()));
                 }
