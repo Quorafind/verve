@@ -49,6 +49,7 @@ cargo build --locked --release -p verve-browser --no-default-features --features
 - 同一轮的导航、标题和冻结通知按顺序一起交付，独立于像素帧回执。帧、观察结果和事件共用一次从空到非空的宿主唤醒。收件箱最多保留 4096 条、16 MiB 待处理事件。超限、版本不符或连接中断都会结束对应连接。
 - Rune 直接复用 RGBA 图块和原有纹理句柄。CPU 合成已带底色的整页图块时省去重复铺底，避免圆角边缘被二次混合。桌面检查模式只传文字与绘制统计，按请求在子进程截取选中的帧。脚本等待 `page-ready` 时也会等按下和松开产生的帧回执，连续移动仍可合并。
 - GPUI 直接复用 BGRA 图块，按可见区域更新。Windows 独立渲染模式对小图使用更紧凑的纹理图集。字体和大图沿用原规格。
+- Windows 顶层窗口在启动协议中声明是否接收直通表面。协议第 14 版通过 DXGI 共享视频和 GPU 画布，宿主复制纹理、就绪栅栏和释放栅栏的句柄。每个标签最多同时发布 32 个表面。节点移除只停止展示，子进程在对应帧的最后一个引用归还且 GPU 读取完成后才能复用纹理。未启用直通或导入失败时由网页提供像素图块。详见[网页合成与视频](browser-gui.zh-CN.md#网页合成与视频)。
 - Windows 独立渲染模式（未启用分配跟踪时）选择 [Segment Heap](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype)，在清理缓存时用 [HeapSetInformation](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsetinformation) 提示系统回收空闲堆空间。
 - 进程映像、独立堆、线程栈和启动期的帧交接仍有成本。比较时以整个进程树为准。已有部分场景超出单进程基线。详见[资源实测](renderer-process-performance.zh-CN.md)和[专项复测说明](../scripts/browser-bench/README.md#独立渲染进程)。
 
@@ -56,4 +57,4 @@ cargo build --locked --release -p verve-browser --no-default-features --features
 
 复用站点 Boosts 的 CSS、JS、元素选择和现有声明式请求规则。网页侧执行需要 DOM 的逻辑，宿主保留规则和授权决策。增加新能力时应增加可校验的专用消息，按文档代次绑定，导航和断管时撤销。
 
-当前实现提供崩溃隔离。它没有给子进程配置操作系统权限沙箱，也没有开放第三方原生插件 ABI、Chrome 扩展 API 或任意宿主命令。硬件视频表面跨进程直通仍需独立实现。主进程自身的故障、宿主内置页故障和系统级资源耗尽仍可能影响整个应用。
+当前实现提供崩溃隔离。它没有给子进程配置操作系统权限沙箱，也没有开放第三方原生插件 ABI、Chrome 扩展 API 或任意宿主命令。主进程自身的故障、宿主内置页故障和系统级资源耗尽仍可能影响整个应用。

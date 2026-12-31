@@ -257,7 +257,8 @@ Rune 跟随平台处理，Windows 保留原生最大化按钮命中，macOS 保�
 ## 网页合成与视频
 
 默认构建由网页子进程完成栅格化，宿主复用图块。Rune 的 CPU 窗口也能复用这些图块。
-当前协议不传递硬件视频表面。下文的原生视频直通和整页软件回退描述的是进程内文档路径。
+Windows 顶层网页还可把视频和 WebGL、WebGL2、WebGPU 画布交给宿主 GPU 合成。
+启动时由宿主协商能力。CPU 窗口、无头检查和跨进程子帧继续使用网页图块。
 
 两个窗口后端按 [paint_steps](../crates/verve-webview/src/plan/steps.rs) 遍历同一份视口计划。
 相邻的不透明填充和边框可以合并，滤镜、蒙版和组透明度保留边界。
@@ -278,6 +279,10 @@ Rune 跟随平台处理，Windows 保留原生最大化按钮命中，macOS 保�
   普通源和 MSE 优先协商 NV12。`TransferVideoFrame` 的目标就是窗口采样的共享纹理。
   每个播放器最多保留四个槽。窗口等就绪栅栏后绘制，归还帧引用且 GPU 完成读取后才可覆盖。
   窗口仍占用全部槽时跳过新帧，媒体线程继续处理音频和控制命令。
+- Windows 的 [D3D12 画布](../crates/verve-gpu/src/dxgi.rs) 在 GPU 上转换为共享 BGRA8 纹理，
+  保留原始绘制目标供截图和回退使用。宿主通过 DXGI 共享句柄打开纹理与读写栅栏。
+  每个画布最多使用四个共享槽。槽满、导入失败或页面效果需要源像素时，改为发布带像素的图块。
+  被遮挡的半透明画布即使只绘制一次，也会在回退时重新发布。
 - [Rune](../crates/verve-browser/src/rune_video_interop.rs) 在呈现用的 D3D12 设备上
   打开双平面资源，交给 `NativeSurface::push_decoded`。
   [GPUI 的 D3D11 补丁](../patches/gpui_renderer_d3d11/README.md)
@@ -288,7 +293,7 @@ Rune 跟随平台处理，Windows 保留原生最大化按钮命中，macOS 保�
   NV12 不可用时尝试共享 BGRA。GPUI 可直接采样 BGRA，Rune 的 `push_shared`
   兼容路径会做一次 GPU 内复制。跨适配器导入失败或设备不支持共享时改用软件帧。
   需要源像素的截图及离屏效果按需回读，同一帧只读一次。读取整窗合成结果不要求读取视频源。
-- `--cpu`、设备降级、纹理超预算和必须采样直通视频的复杂效果使用整页软件绘制。
+- `--cpu` 使用软件合成。设备降级、纹理超预算和复杂效果可触发软件绘制。
   [PagePixels](../crates/verve-browser/src/rune_ui/pixels.rs) 使用逻辑坐标布局和命中，
   按设备比例绘制。每帧页面纹理预算 64 MiB，单边上限 8192 像素，视频表面单独管理。
   设备缩放导致超限时会降低采样率，逻辑视口本身超限时显示提示。
@@ -297,13 +302,16 @@ Rune 跟随平台处理，Windows 保留原生最大化按钮命中，macOS 保�
 和带 libx264 的 ffmpeg，在临时目录生成无声测试片，检验换帧、色序、圆角和前景遮挡。
 
 ```powershell
-cargo test --locked -p verve-browser --no-default-features --features rune,web,devtools,renderer-process --test rune composition:: -- --ignored
+cargo test --locked -p verve-browser --no-default-features --features rune,web,devtools,renderer-process --test rune composition:: -- --ignored --test-threads=1
 cargo test --locked -p verve-browser --test gpu_video -- --ignored --test-threads=1
+cargo test --locked -p verve-gpu --lib dxgi:: -- --ignored --test-threads=1
 ```
 
-第一条命令验证独立渲染后的像素。仅在专项测试进程内视频直通时，去掉 `,renderer-process`，
-同一组 Rune 用例还会核对 NV12 导入和释放。第二条命令直接测试 GPUI 离屏管线。
-进程内可用 `VERVE_VIDEO_TRACE=1` 跟踪共享纹理写入、两端绘制和释放信号。
+第一条命令核对独立渲染时的整窗像素、跨进程导入和释放。去掉 `,renderer-process`
+可单测进程内视频。第二条命令测试 GPUI 离屏管线，第三条测试 D3D12 画布导出与 D3D11 读取。
+设置 `VERVE_VIDEO_TRACE=1` 可跟踪共享纹理写入、两端绘制和释放信号。
+独立渲染时可分别用 `VERVE_DIRECT_VIDEO_SURFACE=0` 和 `VERVE_DIRECT_GPU_SURFACE=0`
+关闭视频和画布直通。
 普通 NV12 播放应出现 `nv12` 或 `draw shared`，不应出现 `readback`、`software`
 或 `shared-copy`。单独的快照和降级用例会主动触发这些路径。
 
