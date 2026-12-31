@@ -1,17 +1,26 @@
 # Contributing to Verve
 
-Thank you for your interest in contributing to Verve!
+The [roadmap](ROADMAP.md) describes the problems we want to solve and the
+scenarios we use to check a fix. For a bug report, include a small example,
+the result you expected, and what happened instead.
 
 ## Prerequisites
 
-- **Rust 1.99.1** (pinned in CI workflows).
-- **Node.js 22+** (only needed for packaging scripts under `crates/verve-electron-npm/` or running side-by-side comparisons).
-- **Linux system libraries** (for building `verve-gpui`):
-  ```sh
-  sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev pkg-config
-  ```
+CI uses **Rust 1.99.1**. Use **Node.js 22+** for Electron packaging and
+benchmarks that run Node.js. For the browser, follow the [build guide](docs/building.md#browser).
 
-## Building & Testing
+On Ubuntu, install the system libraries used by the GPUI build in CI.
+
+```sh
+sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev pkg-config
+```
+
+## Build and test
+
+From the repository root, preview the affected tests with
+`scripts/test.ps1 changed --dry-run` or `bash scripts/test.sh changed --dry-run`.
+The [testing guide](docs/testing.md) lists module and feature selectors.
+For browser performance and window checks, see [AGENTS.md](AGENTS.md).
 
 ```sh
 # Keep parallel build jobs reasonable for fat LTO / large crates
@@ -27,14 +36,14 @@ cargo test --locked -p verve-electron
 cargo test --locked -p verve-dom -p verve-layout -p verve-asar
 cargo test --locked -p verve-gpui --lib
 
-# Release binaries (with Cranelift JIT)
+# Release binaries with the JIT enabled
 cargo build --locked --release -p verve --bin verve --features jit
 cargo build --locked --release -p verve-gpui --bin electron --features jit
 ```
 
-## Code Quality Gates
+## Before opening a pull request
 
-Before opening a pull request, make sure all four checks pass:
+Run the affected tests and the three checks in the [style workflow](.github/workflows/style.yml).
 
 ```sh
 cargo fmt --all --check
@@ -42,13 +51,17 @@ bash scripts/style-check.sh
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-Key rules enforced by `scripts/style-check.sh` and [`docs/electron/style.md`](docs/electron/style.md):
-- **Pure Rust APIs**: Do not implement Node, Web, DOM, or Electron APIs via JavaScript polyfills.
-- **File size discipline**: New source files must stay under 1,500 lines; split responsibilities cleanly into modules.
-- **One native toolkit**: Reuse `verve::native` and `verve::encoding` instead of duplicating helpers.
-- **No `dbg!`, `todo!`, or `unimplemented!`** in library code, and avoid `unwrap()` in workspace crates that enable `[lints] workspace = true`.
-- **Binary size cap**: The stripped Windows x64 `electron.exe` release binary (with JIT) must stay under **40 MiB** (`41,943,040` bytes).
-- **Boa changes**: Any edit under `crates/boa/` must be recorded in [`crates/boa/SU.md`](crates/boa/SU.md).
+The [style guide](docs/electron/style.md) and [style check](scripts/style-check.sh)
+cover these conventions.
+
+- Implement Node.js, Web, DOM, and Electron APIs in Rust. Do not use JavaScript polyfills for these APIs.
+- Keep new source files at or below 1,500 lines. Split modules by responsibility.
+- Reuse `verve::native` and `verve::encoding` for shared helpers.
+- Keep `dbg!`, `todo!`, and `unimplemented!` out of library code. Avoid `unwrap()` in crates that enable workspace lints.
+- Record changes under `crates/boa/` in [`crates/boa/SU.md`](crates/boa/SU.md).
+
+The [Electron release workflow](.github/workflows/electron-release.yml) checks
+each target's executable against a **64 MiB** limit (67,108,864 bytes).
 
 ## Licensing
 

@@ -6,8 +6,8 @@
 
 ### GitHub homepage on Windows x64
 
-On December 31, 2026, we compared local benchmark builds of [0.2.3](https://github.com/Quorafind/verve/commit/41c473407a7a8aac6bcdaf28c4d815fd4332a390)
-and [0.2.4](https://github.com/Quorafind/verve/commit/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14).
+On December 31, 2026, we compared local benchmark builds of [0.2.3](https://github.com/Quorafind/verve/commit/a6b5a82512f9ef86e858079b9ae0e46d6b7d2ce3)
+and [0.2.4](https://github.com/Quorafind/verve/commit/46006cd61ab0b2aa7a3a742a0e96450d7e485459).
 Median load times differed by 28 ms on the first visit and 24 ms on the repeat visit.
 Both gaps were smaller than the variation between runs. Three rounds provide little evidence of a change in speed.
 
@@ -45,7 +45,7 @@ run-to-run variation. Each timed scenario had 2 warm-up steps and 32 measured st
 
 ### Historical measurements for Browser 0.2.0
 
-The [0.2.0 results](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/CHANGELOG.md) used Windows x64, a Ryzen 9 7950X, JIT v2 and per-document
+The [0.2.0 results](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/CHANGELOG.md) used Windows x64, a Ryzen 9 7950X, JIT v2 and per-document
 renderer processes. The release binaries used `opt-level="s"`. The different build settings and
 live page content limit comparisons with the newer benchmark above.
 
@@ -66,8 +66,8 @@ See [how to repeat the measurements](#reproduction-复测方法) below.
 
 ### Windows x64 上的 GitHub 首页
 
-2026 年 12 月 31 日，我们在同一台机器上对比了 [0.2.3](https://github.com/Quorafind/verve/commit/41c473407a7a8aac6bcdaf28c4d815fd4332a390)
-和 [0.2.4](https://github.com/Quorafind/verve/commit/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14)
+2026 年 12 月 31 日，我们在同一台机器上对比了 [0.2.3](https://github.com/Quorafind/verve/commit/a6b5a82512f9ef86e858079b9ae0e46d6b7d2ce3)
+和 [0.2.4](https://github.com/Quorafind/verve/commit/46006cd61ab0b2aa7a3a742a0e96450d7e485459)
 的本地基准构建。首次加载完成时间的中位数相差 28 毫秒，复访相差 24 毫秒。
 两者都小于每轮测量之间的波动，三轮结果不足以说明速度有明显变化。
 
@@ -102,7 +102,7 @@ See [how to repeat the measurements](#reproduction-复测方法) below.
 
 ### Browser 0.2.0 历史数据
 
-[0.2.0 的测试](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/CHANGELOG.md)使用 Windows x64、Ryzen 9 7950X、JIT v2 和独立文档渲染进程。
+[0.2.0 的测试](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/CHANGELOG.md)使用 Windows x64、Ryzen 9 7950X、JIT v2 和独立文档渲染进程。
 发行版使用 `opt-level="s"`。编译参数和在线页面内容与上面的基准有差异，跨版本比较时需分开看。
 
 | 测试项目 | 实测结果 |
@@ -130,4 +130,4 @@ python -B scripts/browser-bench/github_home.py --renderer-process --process-stat
 
 Fixture / 离线样本 SHA-256 `efe3f5c12490d1baca88b1b0c75d9414a0653fa9f0a6a464720df01475d70dbc`.
 
-[Benchmark guide](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/scripts/browser-bench/README.md) · [Page loading](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/docs/browser-performance.md) · [网页加载指南](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/docs/browser-performance.zh-CN.md) · [进程隔离实测](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/docs/renderer-process-performance.zh-CN.md) · [Framework tests](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/scripts/browser-bench/frameworks/README.md)
+[Benchmark guide](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/scripts/browser-bench/README.md) · [Page loading](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/docs/browser-performance.md) · [网页加载指南](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/docs/browser-performance.zh-CN.md) · [进程隔离实测](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/docs/renderer-process-performance.zh-CN.md) · [Framework tests](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/scripts/browser-bench/frameworks/README.md)

@@ -4,7 +4,7 @@
 
 ## English
 
-These Windows x64 results come from the [historical README](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/README.md). Only the **50.89 MiB** executable was measured for `39.2.0-verve.5`, which enabled a separate renderer process per document by default. The remaining Verve figures cover earlier in-process renderer threads (Rust 1.95). No measurements here cover `39.2.0-verve.8`.
+These Windows x64 results come from the [historical README](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/README.md). Only the **50.89 MiB** executable was measured for `39.2.0-verve.5`, which enabled a separate renderer process per document by default. The remaining Verve figures cover earlier in-process renderer threads (Rust 1.95). No measurements here cover `39.2.0-verve.8`.
 
 ### Runtime size and application benchmarks
 
@@ -17,7 +17,7 @@ These Windows x64 results come from the [historical README](https://github.com/Q
 | Single-window `ipcRenderer.invoke`, empty payload, p50 | 0.070 ms | ~0.1 ms | Verve used in-process IPC |
 | Scrolling 2,000 rows over 5 s | 60 fps, 0 dropped | 60 fps, 0 dropped | Both presented 300 frames |
 
-The [changelog](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/CHANGELOG.md) records 53,358,080 bytes for the .5 executable. Its earlier .1 entry lists a different Obsidian package size (65.2 vs 353.1 MiB). The table retains the README numbers. The records do not explain the difference.
+The [changelog](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/CHANGELOG.md) records 53,358,080 bytes for the .5 executable. Its earlier .1 entry lists a different Obsidian package size (65.2 vs 353.1 MiB). The table retains the README numbers. The records do not explain the difference.
 
 ### Launch to ready by application
 
@@ -33,11 +33,11 @@ The first ratio is Electron time divided by Verve time. Percentages show the cha
 
 ### Repeating the tests
 
-Follow the [measurement guide](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/docs/electron/perf.md#reproducing) with a release build and unpacked Electron 39.8.10 on an idle machine. Run `ipc.ps1` and `scroll.ps1` separately for each runtime. For Obsidian, use [the P46 procedure](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/docs/electron/perf.md#p46-where-obsidians-start-up-goes) and `obsidian-start.ps1` on a copy. Record the build, renderer mode and ready event. The [early P02 baseline](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/docs/electron/perf-baseline.md#2-app-startup-to-a-window) timed different events on each runtime and cannot validate the five launch times above.
+Follow the [measurement guide](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/docs/electron/perf.md#reproducing) with a release build and unpacked Electron 39.8.10 on an idle machine. Run `ipc.ps1` and `scroll.ps1` separately for each runtime. For Obsidian, use [the P46 procedure](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/docs/electron/perf.md#p46-where-obsidians-start-up-goes) and `obsidian-start.ps1` on a copy. Record the build, renderer mode and ready event. The [early P02 baseline](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/docs/electron/perf-baseline.md#2-app-startup-to-a-window) timed different events on each runtime and cannot validate the five launch times above.
 
 ## 简体中文
 
-以下 Windows x64 数据来自[历史 README](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/README.zh-CN.md)。其中只有 **50.89 MiB** 是 `39.2.0-verve.5` 的可执行文件体积。该版默认每个文档使用独立渲染进程。其余 Verve 数据来自早期进程内渲染线程模式（Rust 1.95）。这里没有 `39.2.0-verve.8` 的实测结果。
+以下 Windows x64 数据来自[历史 README](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/README.zh-CN.md)。其中只有 **50.89 MiB** 是 `39.2.0-verve.5` 的可执行文件体积。该版默认每个文档使用独立渲染进程。其余 Verve 数据来自早期进程内渲染线程模式（Rust 1.95）。这里没有 `39.2.0-verve.8` 的实测结果。
 
 ### 运行时体积与应用实测
 
@@ -50,7 +50,7 @@ Follow the [measurement guide](https://github.com/Quorafind/verve/blob/f05a02e71
 | 单窗口 `ipcRenderer.invoke` 空载往返延迟 p50 | 0.070 ms | 约 0.1 ms | Verve 使用进程内通信 |
 | 2,000 行列表滚动 5 秒 | 60 fps，0 掉帧 | 60 fps，0 掉帧 | 均呈现 300 帧 |
 
-[更新日志](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/CHANGELOG.md)记录的 .5 可执行文件体积为 53,358,080 字节。较早的 .1 条目给出的 Obsidian 整包体积为 65.2 MiB 和 353.1 MiB。上表保留 README 原值，现有记录未说明差异原因。
+[更新日志](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/CHANGELOG.md)记录的 .5 可执行文件体积为 53,358,080 字节。较早的 .1 条目给出的 Obsidian 整包体积为 65.2 MiB 和 353.1 MiB。上表保留 README 原值，现有记录未说明差异原因。
 
 ### 各应用从启动到就绪的耗时
 
@@ -66,4 +66,4 @@ Follow the [measurement guide](https://github.com/Quorafind/verve/blob/f05a02e71
 
 ### 如何复测
 
-按[测量指南](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/docs/electron/perf.md#reproducing)在空闲机器上准备 Verve 发布构建和解压后的 Electron 39.8.10，分别对两个运行时单独执行 `ipc.ps1` 和 `scroll.ps1`。测 Obsidian 时按 [P46 步骤](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/docs/electron/perf.md#p46-where-obsidians-start-up-goes)在副本上运行 `obsidian-start.ps1`。记录构建版本、渲染模式和就绪事件。[早期 P02 基线](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/docs/electron/perf-baseline.md#2-app-startup-to-a-window)在两个运行时采用了不同的计时终点，无法用来验证上表五款应用的启动耗时。
+按[测量指南](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/docs/electron/perf.md#reproducing)在空闲机器上准备 Verve 发布构建和解压后的 Electron 39.8.10，分别对两个运行时单独执行 `ipc.ps1` 和 `scroll.ps1`。测 Obsidian 时按 [P46 步骤](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/docs/electron/perf.md#p46-where-obsidians-start-up-goes)在副本上运行 `obsidian-start.ps1`。记录构建版本、渲染模式和就绪事件。[早期 P02 基线](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/docs/electron/perf-baseline.md#2-app-startup-to-a-window)在两个运行时采用了不同的计时终点，无法用来验证上表五款应用的启动耗时。

@@ -2,7 +2,7 @@
 
 **Verve 是用 Rust 从零构建的 GPU 加速浏览器。** 从执行 JavaScript、排版到画面合成，Verve 都使用自己的引擎，无需 Chromium 或 V8。
 
-[**下载浏览器**](https://github.com/Quorafind/verve/releases?q=browser-v) · [在线体验](https://verve.rs/#sandbox) · [文档](https://github.com/Quorafind/verve/tree/main/docs) · [更新日志](https://github.com/Quorafind/verve/blob/main/CHANGELOG.md) · [English](README.md)
+[**下载浏览器**](https://github.com/Quorafind/verve/releases?q=browser-v) · [在线体验](https://verve.rs/#sandbox) · [文档](https://github.com/Quorafind/verve/tree/main/docs) · [路线图（英文）](ROADMAP.md) · [更新日志](https://github.com/Quorafind/verve/blob/main/CHANGELOG.md) · [English](README.md)
 
 ## 快速上手
 

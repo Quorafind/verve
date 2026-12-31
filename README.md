@@ -2,7 +2,7 @@
 
 **A GPU-accelerated browser built in Rust.** Verve runs JavaScript, lays out pages and draws them on the GPU without Chromium or V8.
 
-[**Download**](https://github.com/Quorafind/verve/releases?q=browser-v) · [Try online](https://verve.rs/#sandbox) · [Documentation](https://github.com/Quorafind/verve/tree/main/docs) · [Changelog](https://github.com/Quorafind/verve/blob/main/CHANGELOG.md) · [简体中文](README.zh-CN.md)
+[**Download**](https://github.com/Quorafind/verve/releases?q=browser-v) · [Try online](https://verve.rs/#sandbox) · [Documentation](https://github.com/Quorafind/verve/tree/main/docs) · [Roadmap](ROADMAP.md) · [Changelog](https://github.com/Quorafind/verve/blob/main/CHANGELOG.md) · [简体中文](README.zh-CN.md)
 
 ## Quick start
 

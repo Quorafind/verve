@@ -1,36 +1,153 @@
-# Verve Chrome 扩展兼容与多进程沙箱架构
+# Chrome extension support in Verve
 
-Verve 的 Chrome 扩展兼容与隔离体系由公共 OS 沙箱层 [`crates/verve-sandbox`](../crates/verve-sandbox/)、无 GUI 依赖的扩展运行时 [`crates/verve-extensions`](../crates/verve-extensions/) 以及 [`crates/verve-browser`](../crates/verve-browser/) 多进程宿主管线共同构成，默认以**多进程隔离为第一公民**设计。
+Use [`--load-extension`](browser-start.md#extensions) to load a compatible
+Manifest V2 (MV2) or Manifest V3 (MV3) extension. The
+[`verve-extensions`](../crates/verve-extensions/) runtime has no GUI dependency.
+[`verve-browser`](../crates/verve-browser/) hosts the runtime and brokers access
+to browser services. [`verve-sandbox`](../crates/verve-sandbox/) applies OS
+policies to child processes.
 
-## 四层安全沙箱抽象
+## Compatibility
 
-1. **统一跨平台 OS 进程沙箱层（[`crates/verve-sandbox`](../crates/verve-sandbox/)）**
-   - 网页渲染进程（`verve-page` / `--verve-renderer`，启动失败 fail-closed 拒绝降级继续运行）、Electron 渲染进程与扩展后台进程（`--verve-extension`）共用一套 `OsSandbox` trait、[`SandboxProfile`](../crates/verve-sandbox/src/lib.rs) 模板（`PageRenderer` / `ExtensionWorker` / `ElectronRenderer`）、`ChildSandboxGuard` 句柄守卫与内核级强制实现：
-     - **macOS**：真正调用 Apple Seatbelt `sandbox_init` / `sandbox_free_error` 强制执行 SBPL 策略，将 `mach-lookup` 按角色收紧到最小必需服务白名单（非全局放行，字体/显示服务仅向 `allow_system_fonts` 开放），叠加 `RLIMIT_CORE=0` / `RLIMIT_NOFILE` 与 `DYLD_*`/`LD_*`/`NODE_OPTIONS` 环境变量清理。
-     - **Linux**：强制执行 `PR_SET_NO_NEW_PRIVS`、`PR_SET_DUMPABLE=0`、无 root 权限的 **Landlock LSM** 文件系统只读收口（只允许系统库与策略显式白名单目录）、经典 BPF **seccomp-bpf** 系统调用过滤器（禁用 `ptrace`/`mount`/`execve`/`bpf`/`unshare`/`io_uring_*` 等高危系统调用，禁用 `AF_UNIX`，并在禁网策略下返回 `EPERM` 拒绝 `AF_INET`/`AF_INET6` 套接字）及 `setrlimit`。
-     - **Windows**：统一 Win32 Job Object（总池 + 单进程内存上限、`ACTIVE_PROCESS`、`KILL_ON_JOB_CLOSE` 由 `ChildSandboxGuard` 持有至子进程生命周期结束、`JOBOBJECT_BASIC_UI_RESTRICTIONS` 隔离桌面与剪贴板），并在子进程启动后降权至低完整性令牌（Low Integrity `S-1-16-4096` + 禁用全部特权，并提供 `create_restricted_low_integrity_token` 供受限令牌拉起）。
+Verve accepts unpacked directories, ZIP archives (including a single enclosing
+directory), and CRX2 or CRX3 packages. Extraction checks paths for traversal.
+Extension IDs consist of 32 letters from `a` through `p`.
 
-2. **进程级与执行环境隔离层（`sandbox::worker_process`、`sandbox::background`、`sandbox::world`、`sandbox::csp`）**
-   - **独立扩展后台子进程（`--verve-extension --ext-id=<id>`）**：在 `renderer-process` 启用时，每个扩展的 MV3 Service Worker / MV2 Background 运行在独立的 OS 沙箱子进程中；浏览器主进程只保留 `ExtensionManager` 权威控制面，负责权限裁决、磁盘存储、VFS 校验与 Tabs/Cookies/DNR 仲裁。子进程崩溃、OOM 或看门狗超时不会影响浏览器主进程。
-   - **独立扩展页隔离与完整特权控制面**：`chrome-extension://<id>/...` 顶层页面（Popup / Options）同样路由到受限渲染子进程，通过按单个扩展 ID 绑定的 `RemoteVfsClient` 加载资源，并在非 `sandbox.pages` 页面中通过受宿主鉴权的 `RendererToHost::PrivilegedRpc` 直连宿主权威 `ExtensionHost`（`tabs`/`scripting`/`cookies`/`action`/`contextMenus`/`alarms`）与 `DnrEngine`；普通网页渲染子进程与沙箱扩展页无权调用 `PrivilegedRpc`，普通网页亦无权调用 `VfsRead`，对 `web_accessible_resources` 的访问统一由宿主网络网关按 `CapabilityGate` 授权后返回只读字节。
-   - **内容脚本隔离世界（`ContentScriptHost`）**：通过 `verve_dom::create_world` 为同一页面上的每个扩展分配独立 `WorldId`，独立 JS 原型链与 DOM 包装对象，强制 `ModuleRules::Web` 与零 Node 全局变量；首跳匹配的 `ContentScriptBundle` 随 `ToPage::Start` 在 HTML 解析前同步送达，彻底消除 `document_start` 竞态，并携带本地化 `i18n` 消息与双向 `ContentIpcClient`。
+- **MV3** supports service workers with ES modules (`"type": "module"`) and
+  relative `fetch()` URLs, `action`, `scripting`, `host_permissions`,
+  `web_accessible_resources`, `content_security_policy`, `options_ui`, and
+  `sandbox.pages`. The `declarative_net_request` implementation loads static
+  rulesets on demand, indexes domains and initiators, and supports query
+  parameter removal through `UrlTransform`.
+- **MV2** supports common manifest fields, including `background.page` with a
+  DOM and a virtual file system (VFS) loader.
 
-3. **能力门禁、宿主权威导航校验、白名单与只读 VFS 层（`sandbox::capability`、`sandbox::vfs`、`host::extensions`）**
-   - **默认拒绝门禁（`CapabilityGate`）**：严格校验 API 权限、主机权限、`activeTab`、敏感标签元数据脱敏、`web_accessible_resources`、`externally_connectable`，禁止访问 `verve://`、`chrome://` 等内部协议。
-   - **宿主权威导航校验与 `(tab_id, generation)` 白名单**：宿主网络网关记录当前进程实际观测到的 `MainFrame` 导航及 3xx / 拦截重定向目标；`TabEvent::Committed` 必须落在宿主观测集合内，否则宿主直接断开不可信子进程，`TabEvent::InPageUrl` 强制校验与当前文档同源；主帧重定向提交时以新匹配集合**覆盖替换**（而非追加）`allowed_extensions`，收回仅属于跳转前站点的旧扩展权限；所有回行消息的 `MessageSender`（`tab`、`url`、`origin`）均由宿主按权威已提交地址覆盖填写。
-   - **只读扩展 VFS（`ExtensionVfs`）**：拒绝 `..`、反斜杠、NUL、盘符、百分号编码穿越及符号链接逃逸，并支持跨进程 `RemoteVfsClient` 代理。
+The runtime exposes a `globalThis.browser` alias, `chrome.runtime.lastError`,
+and callback and Promise forms for MV3 APIs. Coverage varies by method.
 
-4. **宿主权威网络拦截网关与有界 IPC 边界（`net::renderer::intercept`、`wire::BoundedExtBytes`）**
-   - **宿主网络网关**：[`crates/verve-browser/src/net/renderer/intercept.rs`](../crates/verve-browser/src/net/renderer/intercept.rs) 与 [`server.rs`](../crates/verve-browser/src/net/renderer/server.rs) 在宿主侧统一执行 `Protection`、`chrome.declarativeNetRequest`（完整支持 `Block`、`Allow`、`Redirect` 合成 `307`、`ModifyHeaders` 请求头/响应头改写并过滤危险逐跳头）、`chrome.webRequest`（`onBeforeRequest` / `onBeforeSendHeaders` / `onHeadersReceived`，响应头重定向或取消时原子移除 `pending`、取消上游 `NetService` 并闭合 `Response::End` 防止响应体串流）以及 `chrome-extension://` `web_accessible_resources` 网关服务。
-   - **有界 IPC 与存量标签实时调度**：所有跨进程扩展消息受 `MAX_EXTENSION_IPC_BYTES`（4 MiB）、`BoundedExtBytes` 分配前长度校验与 `MAX_INFLIGHT_EXTENSION_CALLS`（64）并发上限约束；`TabSession` 无论当前是否已安装扩展都会注册轻量元数据与真实无死锁 `TabExtensionDispatch` / `TabPushSink`（销毁时自动注销），确保先开标签、后装首个扩展时存量标签立即可用 `chrome.tabs.*`、`chrome.scripting.*` 与 `Port` 通信。
+| Area | Chrome API namespaces |
+| --- | --- |
+| Messaging and permissions | `runtime`, `extension`, `permissions`, `privacy` |
+| Browser UI | `tabs`, `windows`, `action`, `browserAction`, `pageAction`, `contextMenus`, `commands` |
+| Pages and requests | `scripting`, `webNavigation`, `declarativeNetRequest`, `webRequest`, `cookies` |
+| Data and utilities | `storage` (`local`, `sync`, `session`, `managed`, `getKeys`, and an IPC proxy), `alarms`, `i18n` |
 
-## Manifest、打包与 Chrome API 兼容范围
+## Process and execution boundaries
 
-- **Manifest & 包格式**：支持 Manifest V3（Service Worker 含 `"type": "module"` 原生 ES 模块加载与相对 `fetch()`、`action`、`scripting`、`declarative_net_request` 懒加载静态规则集与域名/发起源索引、`UrlTransform` 参数剥离、`host_permissions`、`web_accessible_resources`、`content_security_policy`、`options_ui`、`sandbox.pages`）与常用 MV2 兼容字段（含带真实 DOM + VFS Loader 的 `background.page`）；支持解压目录、`.zip`（含单层根目录自动解包）、`.crx`（CRX2 / CRX3 及防 Zip Slip 解压）以及 32 位 `a`–`p` 扩展 ID 派生。
-- **JS API 命名空间**（MV3 回调 + Promise 双形态、`chrome.runtime.lastError`、`globalThis.browser` 别名）：`runtime`、`extension`、`storage`（`local`/`sync`/`session`/`managed`、`getKeys` 与跨进程 IPC 代理）、`tabs`、`scripting`、`action`（+ `browserAction`/`pageAction`）、`declarativeNetRequest`、`permissions`、`alarms`、`i18n`、`cookies`、`contextMenus`、`webRequest`、`commands`、`windows`、`webNavigation`、`privacy`。
-- **真实扩展验证**：已直接加载官方未修改的 **uBlock Origin Lite（MV3 `2026.1228.1533` `.zip`）**（0 启动报错、20,198 条实时 DNR 规则、广告替身重定向与 `fbclid` 参数剥离、`popupPanelData` 通信及 4 套动态内容脚本网页注入）与 **uBlock Origin（MV2 `1.78.2` `.zip` / `.crx`）**（0 启动报错、`µBlock`/`vAPI`/`webRequest.onBeforeRequest` 正常注册）。
+### OS sandbox
 
-## 验证命令
+Web renderers (`verve-page`, `--verve-renderer`), extension workers
+(`--verve-extension`), and Electron renderers use the `OsSandbox` trait.
+Their [sandbox profiles](../crates/verve-sandbox/src/lib.rs) are
+`PageRenderer`, `ExtensionWorker`, and `ElectronRenderer`, respectively.
+The parent retains the `ChildSandboxGuard` for the child's lifetime.
+A web renderer exits if sandbox initialization returns an error.
+
+- **macOS** uses Seatbelt (`sandbox_init` and `sandbox_free_error`) with an
+  SBPL policy. The `mach-lookup` allowlist depends on the role.
+  `allow_system_fonts` enables font and display services. The sandbox also
+  sets `RLIMIT_CORE=0`, limits `RLIMIT_NOFILE`, and removes selected `DYLD_*`,
+  `LD_*`, and `NODE_OPTIONS` environment variables. A non-strict policy can
+  accept an existing Seatbelt sandbox when nesting is unavailable.
+- **Linux** uses `PR_SET_NO_NEW_PRIVS`, `PR_SET_DUMPABLE=0`, and `setrlimit`.
+  Landlock restricts filesystem access to system resources and paths allowed
+  by policy. Non-strict policies can proceed on kernels without Landlock.
+  A seccomp BPF filter blocks calls including `ptrace`, `mount`, `execve`,
+  `bpf`, `unshare`, and `io_uring_*`. The filter can block `AF_UNIX` sockets
+  and returns `EPERM` for `AF_INET` and `AF_INET6` sockets when the policy
+  denies outbound networking.
+- **Windows** uses Job Objects for pool and per-process memory limits,
+  active process limits, and desktop and clipboard restrictions
+  (`JOBOBJECT_BASIC_UI_RESTRICTIONS`). The extension worker profile enables
+  `KILL_ON_JOB_CLOSE`. The child lowers its token to Low Integrity
+  (`S-1-16-4096`) and disables privileges at startup.
+  `create_restricted_low_integrity_token` also supports launching with a
+  restricted token.
+
+### Workers, extension pages, and content scripts
+
+With `renderer-process` enabled, Verve runs each extension's MV3 service
+worker or MV2 background context in a separate sandboxed process
+(`--verve-extension --ext-id=<id>`). This isolates worker crashes, memory
+limit failures, and watchdog timeouts. The browser's `ExtensionManager`
+retains control of permissions, disk storage, VFS checks, tabs, cookies,
+and declarative net request (DNR) rules.
+
+Top-level `chrome-extension://<id>/...` pages such as popups and options
+pages run in restricted renderers. A `RemoteVfsClient` loads resources for
+one extension ID. The host authorizes `RendererToHost::PrivilegedRpc` calls
+to `ExtensionHost` (`tabs`, `scripting`, `cookies`, `action`, `contextMenus`,
+and `alarms`) and `DnrEngine`. Pages listed in `sandbox.pages` can read their
+extension's resources but cannot make privileged calls. Ordinary web
+renderers cannot use either `PrivilegedRpc` or `VfsRead`.
+
+`ContentScriptHost` uses `verve_dom::create_world` to give each extension
+on a page its own `WorldId`, JavaScript prototypes, and DOM wrappers.
+These worlds use `ModuleRules::Web` and have no Node globals. For the
+initial URL, matching `ContentScriptBundle` entries arrive with
+`ToPage::Start` before HTML parsing so scripts can run at `document_start`.
+The renderer provides localized `i18n` messages and a bidirectional
+`ContentIpcClient`.
+
+### Permissions and navigation
+
+`CapabilityGate` denies access by default. It checks API and host permissions,
+`activeTab`, `web_accessible_resources`, and `externally_connectable`. It
+filters sensitive tab metadata and blocks internal schemes such as
+`verve://` and `chrome://`. The read-only `ExtensionVfs` rejects `..`,
+backslashes, NUL bytes, drive prefixes, percent-encoded traversal, and
+symlinks that lead outside the extension root.
+
+The host tracks permissions for each `(tab_id, generation)` pair.
+
+1. The network gateway records main-frame requests and redirect targets,
+   including HTTP 3xx responses and redirects from request interception.
+2. The host disconnects a renderer if `TabEvent::Committed` names a URL it
+   did not observe. A `TabEvent::InPageUrl` must share the committed
+   document's origin.
+3. When a redirect commits, the host replaces `allowed_extensions` with the
+   IDs that match the new URL. This revokes grants specific to the previous
+   site. The host fills in `MessageSender.tab`, `url`, and `origin` using
+   the verified navigation state.
+
+### Network interception and IPC limits
+
+The host runs [request interception](../crates/verve-browser/src/net/renderer/intercept.rs)
+and the [network server](../crates/verve-browser/src/net/renderer/server.rs).
+It applies `Protection` filters and serves read-only `web_accessible_resources`
+after checking access through `CapabilityGate`.
+
+- `chrome.declarativeNetRequest` supports `Block`, `Allow`, `Redirect`
+  (a synthetic HTTP 307), and `ModifyHeaders` for requests and responses.
+  The gateway filters unsafe hop-by-hop headers.
+- `chrome.webRequest` supports `onBeforeRequest`, `onBeforeSendHeaders`, and
+  `onHeadersReceived`. If a handler redirects or cancels a response at the
+  headers stage, the host removes the pending request, cancels the upstream
+  `NetService` operation, and sends `Response::End` to stop body delivery.
+
+Extension IPC payloads are limited to 4 MiB (`MAX_EXTENSION_IPC_BYTES`).
+`wire::BoundedExtBytes` checks the length before allocation. The host limits
+concurrent calls to 64 (`MAX_INFLIGHT_EXTENSION_CALLS`).
+
+Each `TabSession` registers tab metadata, a `TabExtensionDispatch`, and a
+`TabPushSink` even when no extensions are installed. This lets extensions
+use `chrome.tabs.*`, `chrome.scripting.*`, and `Port` messaging with tabs
+that were already open at installation. Closing the session removes the
+registrations.
+
+## Verification
+
+Both unmodified packages below started without errors in the recorded runs.
+
+| Package | Observed behavior |
+| --- | --- |
+| uBlock Origin Lite, MV3 `2026.1228.1533` (ZIP) | 20,198 active DNR rules, ad replacement redirects, `fbclid` removal, `popupPanelData` messaging, and injection of four sets of dynamic content scripts |
+| uBlock Origin, MV2 `1.78.2` (ZIP and CRX) | Registered `µBlock`, `vAPI`, and `webRequest.onBeforeRequest` |
+
+To repeat the [package smoke tests](../crates/verve-extensions/tests/ublock_compat.rs),
+set `VERVE_UBLOCK_DIR` to a directory containing `uBOLite.chromium.zip`,
+`uBlock0.chromium.zip`, or `uBlock0.chromium.crx`. The tests skip missing
+packages. Run the following checks from the repository root.
 
 ```sh
 cargo test --offline -p verve-sandbox

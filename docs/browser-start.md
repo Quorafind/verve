@@ -29,7 +29,7 @@ input and frame delays, completed stages of at least 50 ms and available rendere
 If the tab stalls or shows **This tab stopped unexpectedly**, press **Ctrl+Shift+P** (**⇧⌘P** on macOS)
 before reloading. You can also choose **Library → Copy Feedback Report** or search for `>feedback`.
 The report stays on your clipboard. It omits URLs, titles, typed text and console output.
-Review the contents before sharing.
+Review the contents before sharing. [How to read a feedback report](browser-feedback.md)
 
 To save two new visits in a fresh session, use a new output file. This command cannot recover a previous tab.
 
@@ -46,7 +46,7 @@ For example, from the extracted folder in Windows PowerShell, replace the exampl
 .\verve-browser.exe --load-extension ".\my-extension.zip"
 ```
 
-Compatibility varies. Tests cover [Dark Reader themes](https://github.com/Quorafind/verve/blob/main/crates/verve-extensions/tests/darkreader_compat.rs),
+[Extension support](browser-extensions.md) varies by API. Tests cover [Dark Reader themes](https://github.com/Quorafind/verve/blob/main/crates/verve-extensions/tests/darkreader_compat.rs),
 [uBlock Origin Lite filtering and uBlock Origin startup](https://github.com/Quorafind/verve/blob/main/crates/verve-extensions/tests/ublock_compat.rs).
 
 ## 简体中文

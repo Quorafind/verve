@@ -67,16 +67,16 @@ agreement between two Verve execution modes. Both can agree on a failing test.
 ### Sources and reproduction
 
 The tables preserve the [README figures for CLI v0.2.1](https://github.com/Quorafind/verve/blob/d8e222d1a113cda5367a03afea87cc6110c5aa3c/README.md).
-The [changelog](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/CHANGELOG.md) also reports the Showcase JSON result.
-[JS performance notes](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/docs/electron/perf-js.md) explain the method and include other builds.
+The [changelog](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/CHANGELOG.md) also reports the Showcase JSON result.
+[JS performance notes](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/docs/electron/perf-js.md) explain the method and include other builds.
 For example, the `e9ec15893` run used `-e 0` for cold start and measured `sort` at 79.4 ms.
-See the [CLI guide](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/docs/verve-cli.md) and [JIT verification notes](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/docs/jit-v2/08-verification.md)
+See the [CLI guide](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/docs/verve-cli.md) and [JIT verification notes](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/docs/jit-v2/08-verification.md)
 for runtime behavior and differential testing.
 
 From the repository root, use PowerShell with the specified `node` and JIT-enabled `verve`
-executables on PATH. The following commands run [P60](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/scripts/js-bench/bench.js),
-[Classic](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/scripts/js-bench/classic.js) and the [Showcase comparison](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/examples/showcase/node/05-bench-vs-node/compare.mjs).
-[Showcase workloads](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/examples/showcase/node/05-bench-vs-node/bench.mjs) include additional cases
+executables on PATH. The following commands run [P60](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/scripts/js-bench/bench.js),
+[Classic](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/scripts/js-bench/classic.js) and the [Showcase comparison](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/examples/showcase/node/05-bench-vs-node/compare.mjs).
+[Showcase workloads](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/examples/showcase/node/05-bench-vs-node/bench.mjs) include additional cases
 for which the release notes give no timings.
 
 ```powershell
@@ -160,15 +160,15 @@ Classic 使用与 P60 相同的预热和计时方法。Verve 在 `splay` 上用�
 
 ### 数据来源与复现
 
-表格保留了 [CLI v0.2.1 的 README 数据](https://github.com/Quorafind/verve/blob/d8e222d1a113cda5367a03afea87cc6110c5aa3c/README.md)，Showcase 的 JSON 成绩来自[更新日志](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/CHANGELOG.md)。
-[JS 性能记录](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/docs/electron/perf-js.md)说明了测试方法，也收录了其他构建的数据。
+表格保留了 [CLI v0.2.1 的 README 数据](https://github.com/Quorafind/verve/blob/d8e222d1a113cda5367a03afea87cc6110c5aa3c/README.md)，Showcase 的 JSON 成绩来自[更新日志](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/CHANGELOG.md)。
+[JS 性能记录](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/docs/electron/perf-js.md)说明了测试方法，也收录了其他构建的数据。
 例如 `e9ec15893` 使用 `-e 0` 测试冷启动，`sort` 用时 79.4 毫秒。
-运行时行为与差分测试分别见 [CLI 指南](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/docs/verve-cli.md)和 [JIT 验证说明](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/docs/jit-v2/08-verification.md)。
+运行时行为与差分测试分别见 [CLI 指南](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/docs/verve-cli.md)和 [JIT 验证说明](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/docs/jit-v2/08-verification.md)。
 
 请在仓库根目录打开 PowerShell，确保 PATH 中的 `node` 和启用 JIT 的 `verve` 均为上文所列版本。
-以下命令依次运行 [P60](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/scripts/js-bench/bench.js)、[Classic](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/scripts/js-bench/classic.js)
-和 [Showcase 对照测试](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/examples/showcase/node/05-bench-vs-node/compare.mjs)。
-[Showcase 脚本](https://github.com/Quorafind/verve/blob/f05a02e71230b5a30cd445d4bf3ddb99f93a8e14/examples/showcase/node/05-bench-vs-node/bench.mjs)还包含发布记录中没有列出耗时的其他测试项。
+以下命令依次运行 [P60](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/scripts/js-bench/bench.js)、[Classic](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/scripts/js-bench/classic.js)
+和 [Showcase 对照测试](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/examples/showcase/node/05-bench-vs-node/compare.mjs)。
+[Showcase 脚本](https://github.com/Quorafind/verve/blob/46006cd61ab0b2aa7a3a742a0e96450d7e485459/examples/showcase/node/05-bench-vs-node/bench.mjs)还包含发布记录中没有列出耗时的其他测试项。
 
 ```powershell
 foreach ($suite in 'scripts/js-bench/bench.js', 'scripts/js-bench/classic.js') {

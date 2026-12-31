@@ -1,105 +1,129 @@
-# Verve Browser 快速反馈与报告解读
+# Capture and read a Verve Browser feedback report
 
-从 0.2.4 起，标准版 `verve-browser` 默认打开 Rune 窗口。遇到卡顿或
-**This tab stopped unexpectedly**，**先在出问题的标签页复制报告，再重新加载**。
-浏览器会在打开网页时开始记录，复现问题前无需打开控制台。
+If a tab stalls or shows **This tab stopped unexpectedly**, **copy the report
+from that tab before reloading**. Verve starts recording as soon as you open a
+page, so you can reproduce the problem with the console closed. The standard
+`verve-browser` build uses Rune by default as of 0.2.4.
 
-## 直接从标签页取报告
+## Copy a report from the tab
 
-1. 保持出问题的标签页处于选中状态。按 **Ctrl+Shift+P**，macOS 按 **⇧⌘P**。
-   也可以点侧栏的 **Library → Copy Feedback Report**，或在命令栏里输入
-   `>feedback` 并选择这条命令。
-2. 将剪贴板中的文本粘贴到编辑器。第一行是 `Verve Browser feedback v1`。
-   如需继续观察，按 **F12**（macOS 可按 **⌥⌘I**）打开 **Performance**（窄面板显示 **Perf**）。
-   **Refresh** 更新快照并保留网页当前状态，**Copy report** 复制报告。
-3. 检查内容后再分享。附上刚才的操作、预期结果、实际现象和大致等待时长。
-   如果是公开页面且你愿意分享，可以另附去掉私人参数的网址。
+1. Keep the affected tab selected. Press **Ctrl+Shift+P** (**⇧⌘P** on macOS),
+   choose **Library → Copy Feedback Report** in the sidebar, or type `>feedback`
+   in the command bar and select the command.
+2. Paste the clipboard contents into a text editor. The first line should read
+   `Verve Browser feedback v1`. To keep watching the tab, press **F12**
+   (**⌥⌘I** also works on macOS) and open **Performance** (**Perf** in narrow
+   panels). **Refresh** updates the snapshot without changing the page state.
+   **Copy report** copies the report.
+3. Review the text before sharing it. Include what you did, what you expected,
+   what happened and roughly how long you waited. For a public page, you can
+   also share the URL after removing any private parameters.
 
-报告由浏览器窗口根据已有记录生成，不需要等待网页响应。渲染进程异常退出时，
-恢复页保留原文档的报告。新导航或重新加载会开始新一轮记录。
-如果整个浏览器窗口也已退出，快捷键无法取回上一轮数据。
+The browser window builds the report from existing records without waiting for
+the page to respond. If the renderer exits unexpectedly, the recovery page
+keeps the original document's report. Navigating or reloading starts a new
+recording. If the browser window itself closes, the shortcut cannot recover
+the previous recording.
 
-报告只在本地生成，Verve 不自动上传。它包含版本、操作系统、架构、视口和缩放信息，
-可能包含渲染进程编号、错误码和退出码。它省略网址、标题、网页正文、输入内容、
-Cookie、文件路径和控制台文本。请勿把登录凭据或私人内容另行贴进反馈。
+**Privacy.** Verve generates reports locally and never uploads them automatically.
+They include the version, operating system, architecture, viewport and zoom,
+and may include a renderer process ID, error codes and exit codes. Verve omits
+URLs, titles, page content, typed input, cookies, file paths and console text.
+Keep credentials and private content out of any notes you add.
 
-## 怎样判断先查哪里
+## Read the report
 
-`backend` 标明运行模式。默认窗口显示 `rune`，命令行检查显示 `check`。
-使用 `--console`、`--control` 或 `--control-file` 启动图形界面时会进入 GPUI 诊断模式。
-对比性能时请使用相同的运行模式。
+Check `backend` before comparing results. The default window reports `rune`
+and command-line checks report `check`. Launching the GUI with `--console`,
+`--control` or `--control-file` selects GPUI diagnostics. Compare results from
+the same mode.
 
-再看 `state`。若为 `renderer_exited`，先读退出信息。若页面仍在运行，
-间隔几秒再取一份，比较同一标签页、同一 `generation` 的两份快照。
-时间字段以毫秒为单位。`n/a` 表示没有对应的观测值。
+Next, check `state`. For `renderer_exited`, start with the [renderer exit details](#renderer-exits).
+If the page is still running, take a second snapshot a few seconds later.
+Compare snapshots from the same tab and `generation`. Times are in milliseconds.
+`n/a` means no observation was available.
 
-| 现象 | 优先检查 | 如何理解 |
+| Symptom | Fields to check | What to look for |
 | --- | --- | --- |
-| 打开后一直等 | `commit_ms`、`dom_content_loaded_ms`、`load_ms`、`load_error` | 前三项从本次导航起算，分别记录宿主观察到文档提交、DOM 就绪和加载结束的时刻。`navigation_ms` 是快照时的文档年龄，包含载入后的停留时间。 |
-| 已加载但画面不动 | `frames_received`、`first_frame_ms`、`last_frame_ago_ms` | 宿主收到页面帧时计数。首帧可能还没有文字，也不保证已经显示到屏幕上。静态页面可以很久没有新帧。 |
-| 动画或滚动不连贯 | `requested_intervals`、`max_interval_ms` | 统计可见页面上一次请求了下一帧时，两次收帧之间的间隔。最大间隔是本次导航的峰值，不能直接换算成平均帧率。 |
-| 点击、键入或滚轮后迟迟没反应 | `input_to_frame` 下的 `samples`、`last_ms`、`max_ms`、`pending_ms` | 从宿主发出主文档输入到收到已处理该序号的页面帧。连续输入可能合并。若 `pending_ms` 还在增长，检查作业队列和已完成的慢阶段。 |
-| 怀疑渲染进程积压 | `jobs_enqueued`、`jobs_applied`、`jobs_pending`、`jobs_in_flight` | 对照两次快照，看已处理序号是否推进、排队与在途作业是否持续增加。某一刻队列非空也可能只是正常工作。 |
+| The page keeps loading | `commit_ms`, `dom_content_loaded_ms`, `load_ms`, `load_error` | The first three measure time from navigation until the host observes document commit, DOM readiness and load completion, respectively. `navigation_ms` is the document's age at capture, including time spent on the page after loading. |
+| The page loaded but looks frozen | `frames_received`, `first_frame_ms`, `last_frame_ago_ms` | The host counts frames as they arrive. The first frame may lack text or may still be waiting for display. A static page can go a long time without a new frame. |
+| Animation or scrolling stutters | `requested_intervals`, `max_interval_ms` | Verve measures gaps between frames received while the page is visible and the previous frame requested another. The maximum is the worst gap since navigation. It cannot tell you the average frame rate. |
+| Clicks, typing or wheel input feel slow | `input_to_frame` fields `samples`, `last_ms`, `max_ms`, `pending_ms` | Timing starts when the host sends input to the main document and ends when a frame acknowledges that input sequence. Consecutive inputs can merge. If `pending_ms` keeps growing, inspect the job queue and completed slow phases. |
+| The renderer may be falling behind | `jobs_enqueued`, `jobs_applied`, `jobs_pending`, `jobs_in_flight` | Compare snapshots to see whether the applied sequence advances and whether queued and in-flight work keeps growing. A nonempty queue in a single snapshot can be normal. |
 
-### 慢阶段
+### Completed slow phases
 
-`completed_slow_phases` 汇总已完成、耗时至少 50 毫秒且宿主已收到的阶段。
-`longest` 和 `peak_ms` 标出峰值所在阶段及其时长。每一行的 `count` 是观测次数，
-`max_ms` 是峰值，`last_ms` 是最近一次耗时，`received_ago_ms` 是距收到最近一次记录的时间。
+`completed_slow_phases` covers phases that finished, took at least 50 ms and
+reached the host. `longest` identifies the slowest phase and `peak_ms` gives
+its duration. Each row lists the observation count (`count`), peak duration
+(`max_ms`), latest duration (`last_ms`) and time since the host received the
+latest record (`received_ago_ms`).
 
-| 阶段 | 对应工作 |
+| Phase | Work |
 | --- | --- |
-| `js::timers_and_microtasks` | 定时器、Worker 和微任务 |
-| `dom::pump_loads` | 文档加载处理，包括响应处理、脚本编译与执行 |
-| `dom::frame_or_animation` | 动画帧、动画回调和相关观察器 |
-| `dom::input_dispatch` | 输入事件分发及网页处理函数 |
-| `browser::layout` | 样式、排版及相关布局更新 |
-| `browser::media` | 媒体解码和播放相关处理 |
-| `browser::gc_sweep` | 垃圾回收和文档资源清理 |
-| `browser::publish` | 准备并发布页面帧，同步图片和画布 |
+| `js::timers_and_microtasks` | Timers, workers and microtasks |
+| `dom::pump_loads` | Document loading, including response handling and script compilation and execution |
+| `dom::frame_or_animation` | Animation frames, callbacks and related observers |
+| `dom::input_dispatch` | Input event dispatch and page event handlers |
+| `browser::layout` | Style, typesetting and layout updates |
+| `browser::media` | Media decoding and playback |
+| `browser::gc_sweep` | Garbage collection and document resource cleanup |
+| `browser::publish` | Frame preparation and publication, image and canvas synchronization |
 
-例如，刚点击按钮后出现一次长等待，可以先看 `input_to_frame` 的最近一次耗时，
-再看 `dom::input_dispatch` 或 `browser::layout` 是否刚收到新的慢阶段记录。
-某阶段的历史峰值可能来自更早的一次操作。不同指标覆盖的时间可能重叠，不能直接相加。
-尚未完成、退出前未送达或事件队列繁忙时省略的阶段可能缺失。
-`none_observed` 只表示没有收到符合门槛的记录。此快照不含完整的调用栈或连续火焰图。
+After a slow button click, check the latest `input_to_frame` duration. Then look
+for a recent `dom::input_dispatch` or `browser::layout` record. A historical
+peak may belong to an earlier action. Avoid adding durations because they can
+overlap.
 
-### 渲染进程退出
+A phase may still be running, fail to reach the host before exit or be skipped
+when the event queue is busy. `none_observed` means only that the host received
+no qualifying records. The snapshot contains neither full call stacks nor a
+continuous flame graph.
 
-- `ipc_phase` 区分启动（`launch`）、握手（`handshake`）和已就绪（`ready`）。
-  `ipc_source` 和 `ipc_error` 描述宿主最先发现异常的位置与错误类别。
-  例如，接收时读到管道结束，仍需结合退出状态来判断进程发生了什么。
-- `termination=observed` 表示宿主在请求终止前已取得进程状态。Windows 退出码用十六进制表示，
-  Unix 平台还可能有 `signal`。若为 `host_requested`，当时宿主还没观察到进程自行退出。
-  `unknown` 或 `unavailable` 表示缺少可靠的数值，不能据此断定内存不足或特定代码崩溃。
-- 本地渲染的内置页没有独立渲染进程的通信记录。读取队列时若锁正忙，报告可能显示
-  `queue=unavailable` 或 `inbox=unavailable`，以便窗口立即返回报告。
+### Renderer exits
 
-## 在命令行重新访问
+- `ipc_phase` tells you whether the renderer was starting (`launch`), connecting
+  (`handshake`) or ready (`ready`). `ipc_source` and `ipc_error` identify where
+  the host first detected trouble and the error category. If a read reached
+  the end of a pipe, check the exit status to understand what happened.
+- `termination=observed` means the host obtained the process status before
+  requesting termination. Windows exit codes appear in hexadecimal. Unix may
+  also report a `signal`. With `host_requested`, the host had yet to observe
+  an independent exit. `unknown` and `unavailable` mean no reliable value was
+  available. Neither establishes memory exhaustion or a crash in specific code.
+- Locally rendered built-in pages have no separate renderer communication
+  records. If a queue lock is busy, the window can return immediately with
+  `queue=unavailable` or `inbox=unavailable`.
 
-命令行适合复测公开页面。它会新建内存会话，不读取当前窗口的登录状态。
-登录后可见的页面可能在此处返回登录页或缺页提示。此时优先保留原标签页的反馈。
-以下命令在同一个浏览器宿主中先后访问两次，按顺序把两份报告写进同一文件。
-请选用新的输出文件名，避免覆盖原报告。
+## Revisit a public page from the command line
 
-Windows PowerShell，在解压目录中运行
+A command-line check starts a fresh in-memory session without the current
+window's sign-in state. A protected page may show a sign-in prompt or a
+page-not-found message. In that case, keep the original tab's report.
+
+Each command below visits the page twice in the same browser host and writes
+both reports in order to one file. Choose a new filename to avoid overwriting
+an earlier report.
+
+**Windows PowerShell** — Run from the extracted folder.
 
 ```powershell
 .\verve-browser.exe --check "https://example.org/" --feedback --web-fonts --repeat-once > feedback.txt
 ```
 
-Linux，在解压目录中运行
+**Linux** — Run from the extracted folder.
 
 ```sh
 ./verve-browser --check 'https://example.org/' --feedback --web-fonts --repeat-once > feedback.txt
 ```
 
-macOS，在包含应用的目录中运行
+**macOS** — Run from the folder containing the app.
 
 ```sh
 "./Verve Browser.app/Contents/MacOS/verve-browser" --check 'https://example.org/' --feedback --web-fonts --repeat-once > feedback.txt
 ```
 
-去掉 `--repeat-once` 只访问一次。去掉 `> feedback.txt` 可直接查看标准输出。
-分享时只选取报告文本，保留标准错误和原始计时日志在本机。
-`--timings` 提供另一套详细日志，可能包含网址和标题，请勿直接公开。
+Omit `--repeat-once` for a single visit. Omit `> feedback.txt` to read standard
+output directly. Share only the report text. Keep standard error and raw timing
+logs local. The separate `--timings` logs can contain URLs and page titles,
+so avoid posting them publicly.

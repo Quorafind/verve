@@ -12,6 +12,8 @@ dist-release/
 examples/showcase/dist/
 .claude/
 .rebon/
+/.plan/
+/.plans/
 *.pdb
 *.log
 .DS_Store
