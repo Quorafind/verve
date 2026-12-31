@@ -15,6 +15,13 @@ use crate::cookies::BrowserCookies;
 use crate::diag;
 use crate::locations::{Location, Locations};
 
+mod page_probe;
+pub use page_probe::{
+    BoxModel, ComputedStyleRow, DomNodeRow, NetworkRow, PAGE_INSPECT_SCRIPT, PageInspectPayload,
+    PageResourceRow, format_duration_ms, parse_css_rgb, parse_page_inspect, preview_inline_text,
+    scroll_into_view_script,
+};
+
 /// Configured HTTP memory cache cap in bytes (16 MiB).
 pub const HTTP_MEMORY_CACHE_CAP: u64 = 16 * 1024 * 1024;
 /// Configured HTTP disk cache cap in bytes (128 MiB).
@@ -22,68 +29,7 @@ pub const HTTP_DISK_CACHE_CAP: u64 = 128 * 1024 * 1024;
 
 const MAX_SCAN_FILES: usize = 512;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024;
-const MAX_PREVIEW_LINES: usize = 140;
-
-/// Read-only JavaScript probe evaluated on the active tab to collect page-side storage and DOM
-/// asset metadata without mutating document state.
-pub const PAGE_INSPECT_SCRIPT: &str = r#"(() => {
-    const cap = (s, n) => {
-        const str = String(s ?? '');
-        return str.length > n ? str.slice(0, n) + '…' : str;
-    };
-    const readArea = (area) => {
-        const out = [];
-        try {
-            if (!area) return out;
-            const len = Math.min(area.length || 0, 120);
-            for (let i = 0; i < len; i++) {
-                const k = area.key(i);
-                if (k == null) continue;
-                const v = area.getItem(k) ?? '';
-                out.push({ key: cap(k, 160), value: cap(v, 240), bytes: k.length + v.length });
-            }
-        } catch (_) {}
-        return out;
-    };
-    const resources = [];
-    const pushRes = (kind, name, detail, bytes) => {
-        if (resources.length < 180) {
-            resources.push({ kind, name: cap(name, 220), detail: cap(detail, 140), bytes: bytes || 0 });
-        }
-    };
-    try {
-        const htmlLen = document.documentElement ? document.documentElement.outerHTML.length : 0;
-        pushRes('DOC', location.href || document.URL || '', document.title || 'Document', htmlLen);
-        document.querySelectorAll('link[href]').forEach((el) => {
-            const rel = (el.getAttribute('rel') || 'link').toLowerCase();
-            const kind = rel.includes('stylesheet') ? 'CSS' : 'LINK';
-            pushRes(kind, el.getAttribute('href') || '', rel, 0);
-        });
-        document.querySelectorAll('style').forEach((el, idx) => {
-            const cls = el.className ? '.' + String(el.className).trim().replace(/\s+/g, '.') : '';
-            const txt = el.textContent || '';
-            const kind = cls.includes('darkreader') ? 'EXT' : 'STYLE';
-            pushRes(kind, `<style#${idx + 1}${cls}>`, cls || 'inline stylesheet', txt.length);
-        });
-        document.querySelectorAll('script[src]').forEach((el) => {
-            pushRes('JS', el.getAttribute('src') || '', el.type || 'text/javascript', 0);
-        });
-        document.querySelectorAll('img[src]').forEach((el) => {
-            const src = el.getAttribute('src') || '';
-            const dims = el.naturalWidth ? `${el.naturalWidth}x${el.naturalHeight}` : 'img';
-            pushRes('IMG', src.startsWith('data:') ? 'data:image/...' : src, dims, src.length);
-        });
-    } catch (_) {}
-    return JSON.stringify({
-        origin: (() => { try { return location.origin || ''; } catch (_) { return ''; } })(),
-        url: (() => { try { return location.href || ''; } catch (_) { return ''; } })(),
-        title: (() => { try { return document.title || ''; } catch (_) { return ''; } })(),
-        htmlBytes: (() => { try { return document.documentElement ? document.documentElement.outerHTML.length : 0; } catch (_) { return 0; } })(),
-        localStorage: readArea(typeof localStorage !== 'undefined' ? localStorage : null),
-        sessionStorage: readArea(typeof sessionStorage !== 'undefined' ? sessionStorage : null),
-        resources,
-    });
-})()"#;
+pub(super) const MAX_PREVIEW_LINES: usize = 140;
 
 /// One Cookie row rendered in the Storage tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,17 +121,6 @@ pub struct CacheSnapshot {
     pub extensions: Vec<ExtCacheRow>,
 }
 
-/// One resource discovered in the active page DOM.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct PageResourceRow {
-    pub kind: String,
-    pub name: String,
-    #[serde(default)]
-    pub detail: String,
-    #[serde(default)]
-    pub bytes: usize,
-}
-
 /// One file inside an installed Chrome extension's VFS.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtFileRow {
@@ -224,37 +159,6 @@ pub struct FilesSnapshot {
     pub extension_files: Vec<ExtFileRow>,
     pub browser_paths: Vec<BrowserPathRow>,
     pub preview: Option<FilePreview>,
-}
-
-/// Parsed payload returned by [`PAGE_INSPECT_SCRIPT`].
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PageInspectPayload {
-    #[serde(default)]
-    pub origin: String,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub html_bytes: usize,
-    #[serde(default)]
-    pub local_storage: Vec<KvRow>,
-    #[serde(default)]
-    pub session_storage: Vec<KvRow>,
-    #[serde(default)]
-    pub resources: Vec<PageResourceRow>,
-}
-
-/// Parses the string value returned by `eval_console(PAGE_INSPECT_SCRIPT)`.
-pub fn parse_page_inspect(raw: &str) -> Option<PageInspectPayload> {
-    let trimmed = raw.trim();
-    if let Ok(parsed) = serde_json::from_str::<PageInspectPayload>(trimmed) {
-        return Some(parsed);
-    }
-    // `eval_console` may format string results wrapped in quotes or escaped JSON.
-    let unquoted: String = serde_json::from_str(trimmed).ok()?;
-    serde_json::from_str(&unquoted).ok()
 }
 
 /// Builds a fresh host-side [`StorageSnapshot`] for `active_url`, optionally merged with the most
@@ -482,6 +386,7 @@ pub fn collect_files(
                 name: active_url.to_owned(),
                 detail: active_title.to_owned(),
                 bytes: 0,
+                preview_text: None,
             }],
         ),
     };
@@ -702,7 +607,7 @@ fn scan_dir_stats(
     (files, bytes)
 }
 
-fn truncate_text(s: &str, max_chars: usize) -> String {
+pub(super) fn truncate_text(s: &str, max_chars: usize) -> String {
     let mut iter = s.chars();
     let head: String = iter.by_ref().take(max_chars).collect();
     if iter.next().is_some() {
@@ -719,15 +624,28 @@ mod tests {
 
     #[test]
     fn parses_raw_and_quoted_page_inspect_json() {
-        let raw = r#"{"origin":"https://a.test","url":"https://a.test/p","title":"Hi","htmlBytes":420,"localStorage":[{"key":"k","value":"v","bytes":2}],"sessionStorage":[],"resources":[{"kind":"CSS","name":"app.css","detail":"stylesheet","bytes":0}]}"#;
+        let raw = r#"{"origin":"https://a.test","url":"https://a.test/p","title":"Hi","htmlBytes":420,"localStorage":[{"key":"k","value":"v","bytes":2}],"sessionStorage":[],"resources":[{"kind":"CSS","name":"app.css","detail":"stylesheet","bytes":0}],"domNodes":[{"index":0,"depth":0,"tag":"html","selector":"html","boxModel":{"width":800,"height":600,"margin":[0,0,0,0],"border":[0,0,0,0],"padding":[0,0,0,0]},"styles":[{"name":"color","value":"rgb(24, 26, 27)"}]}],"network":[{"kind":"DOC","name":"https://a.test/p","shortName":"p","initiator":"document","status":200,"startMs":0,"durationMs":12.4,"transferBytes":720,"decodedBytes":420}]}"#;
         let p = parse_page_inspect(raw).expect("raw json");
         assert_eq!(p.origin, "https://a.test");
         assert_eq!(p.local_storage.len(), 1);
         assert_eq!(p.resources[0].kind, "CSS");
+        assert_eq!(p.dom_nodes.len(), 1);
+        assert_eq!(p.dom_nodes[0].tag, "html");
+        assert_eq!(p.network.len(), 1);
+        assert_eq!(p.network[0].status, 200);
 
         let quoted = serde_json::to_string(raw).expect("quote");
         let p2 = parse_page_inspect(&quoted).expect("quoted json");
         assert_eq!(p2.title, "Hi");
+
+        assert_eq!(parse_css_rgb("rgb(24, 26, 27)"), Some(0x181a1b));
+        assert_eq!(parse_css_rgb("rgba(255, 0, 128, 0.5)"), Some(0xff0080));
+        assert_eq!(parse_css_rgb("rgba(0, 0, 0, 0)"), None);
+        assert_eq!(parse_css_rgb("#60a5fa"), Some(0x60a5fa));
+        assert_eq!(parse_css_rgb("#fff"), Some(0xffffff));
+        assert_eq!(format_duration_ms(0.4), "0.4 ms");
+        assert_eq!(format_duration_ms(24.0), "24 ms");
+        assert_eq!(format_duration_ms(1450.0), "1.45 s");
     }
 
     #[test]

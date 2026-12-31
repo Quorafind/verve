@@ -3,9 +3,11 @@ use crate::address_bar::UrlEditor;
 use crate::diag::{DiagEntry, Verdict};
 
 /// Default height of the bottom-docked DevTools console panel.
-pub const PANEL_HEIGHT: f32 = 280.;
-/// Comfortable expanded height when inspecting Storage, Cache, or Files tables.
-pub const PANEL_HEIGHT_EXPANDED: f32 = 420.;
+pub const PANEL_HEIGHT: f32 = 288.;
+/// Comfortable expanded height when inspecting Elements, Network, Storage, Cache, or Files.
+pub const PANEL_HEIGHT_EXPANDED: f32 = 440.;
+/// Minimum height allowed when drag-resizing the DevTools drawer.
+pub const PANEL_HEIGHT_MIN: f32 = 176.;
 
 /// Maximum number of console commands retained for `Up`/`Down` history recall.
 const MAX_HISTORY: usize = 100;
@@ -15,20 +17,80 @@ const MAX_HISTORY: usize = 100;
 pub enum ConsoleTab {
     #[default]
     Console,
+    Elements,
+    Network,
     Storage,
     Cache,
     Files,
 }
 
 impl ConsoleTab {
-    pub const ALL: [Self; 4] = [Self::Console, Self::Storage, Self::Cache, Self::Files];
+    pub const ALL: [Self; 6] = [
+        Self::Console,
+        Self::Elements,
+        Self::Network,
+        Self::Storage,
+        Self::Cache,
+        Self::Files,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Console => "Console",
+            Self::Elements => "Elements",
+            Self::Network => "Network",
             Self::Storage => "Storage",
             Self::Cache => "Cache",
             Self::Files => "Files",
+        }
+    }
+}
+
+/// Resource type filter inside the DevTools Network tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetworkFilter {
+    #[default]
+    All,
+    Doc,
+    Css,
+    Js,
+    Fetch,
+    Img,
+    Other,
+}
+
+impl NetworkFilter {
+    pub const ALL: [Self; 7] = [
+        Self::All,
+        Self::Doc,
+        Self::Css,
+        Self::Js,
+        Self::Fetch,
+        Self::Img,
+        Self::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Doc => "Doc",
+            Self::Css => "CSS",
+            Self::Js => "JS",
+            Self::Fetch => "Fetch",
+            Self::Img => "Img",
+            Self::Other => "Other",
+        }
+    }
+
+    pub fn matches_kind(self, kind: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Doc => kind == "DOC",
+            Self::Css => kind == "CSS",
+            Self::Js => kind == "JS",
+            Self::Fetch => kind == "FETCH" || kind == "XHR",
+            Self::Img => kind == "IMG",
+            Self::Other => !matches!(kind, "DOC" | "CSS" | "JS" | "FETCH" | "XHR" | "IMG"),
         }
     }
 }
@@ -126,10 +188,15 @@ impl ConsoleFilter {
 pub struct ConsoleState {
     pub open: bool,
     pub tab: ConsoleTab,
+    pub network_filter: NetworkFilter,
     pub storage_section: StorageSection,
     pub files_section: FilesSection,
     pub expanded: bool,
+    /// User-dragged custom height; cleared when toggling Expand/Compact.
+    pub custom_height: Option<f32>,
     pub filter: ConsoleFilter,
+    /// Optional case-insensitive text query active in the Console log view (`:find <text>`).
+    pub search_query: String,
     pub input: UrlEditor,
     history: Vec<String>,
     history_cursor: Option<usize>,
@@ -140,13 +207,42 @@ pub struct ConsoleState {
 impl ConsoleState {
     /// Target drawer height in logical pixels clamped to the window height.
     pub fn preferred_height(&self, window_height: f32) -> f32 {
+        let max_h = (window_height * 0.78).max(PANEL_HEIGHT_MIN);
+        if let Some(custom) = self.custom_height {
+            return custom
+                .clamp(PANEL_HEIGHT_MIN, max_h)
+                .min(window_height * 0.82);
+        }
         let target = if self.expanded {
             PANEL_HEIGHT_EXPANDED
         } else {
             PANEL_HEIGHT
         };
-        let ratio = if self.expanded { 0.62 } else { 0.45 };
+        let ratio = if self.expanded { 0.64 } else { 0.45 };
         (window_height * ratio).min(target)
+    }
+
+    /// Sets an interactive drag-resized height clamped to a safe window band.
+    pub fn set_custom_height(&mut self, height: f32, window_height: f32) {
+        let max_h = (window_height * 0.78).max(PANEL_HEIGHT_MIN);
+        let clamped = height.clamp(PANEL_HEIGHT_MIN, max_h);
+        self.custom_height = Some(clamped);
+        self.expanded = clamped >= (PANEL_HEIGHT + PANEL_HEIGHT_EXPANDED) * 0.5;
+    }
+
+    /// Returns whether `entry` matches both the active category filter and text search query.
+    pub fn matches_entry(&self, entry: &DiagEntry) -> bool {
+        if !self.filter.matches(entry) {
+            return false;
+        }
+        let query = self.search_query.trim();
+        if query.is_empty() {
+            return true;
+        }
+        let needle = query.to_ascii_lowercase();
+        entry.message.to_ascii_lowercase().contains(&needle)
+            || entry.kind.to_ascii_lowercase().contains(&needle)
+            || entry.url.to_ascii_lowercase().contains(&needle)
     }
     pub fn push_history(&mut self, line: &str) {
         let trimmed = line.trim();
@@ -327,10 +423,15 @@ mod tests {
 
     #[test]
     fn tabs_sections_and_preferred_height_behave_consistently() {
-        assert_eq!(ConsoleTab::ALL.len(), 4);
+        assert_eq!(ConsoleTab::ALL.len(), 6);
+        assert_eq!(ConsoleTab::Elements.label(), "Elements");
+        assert_eq!(ConsoleTab::Network.label(), "Network");
         assert_eq!(ConsoleTab::Storage.label(), "Storage");
         assert_eq!(ConsoleTab::Cache.label(), "Cache");
         assert_eq!(ConsoleTab::Files.label(), "Files");
+        assert_eq!(NetworkFilter::ALL.len(), 7);
+        assert!(NetworkFilter::Css.matches_kind("CSS"));
+        assert!(!NetworkFilter::Css.matches_kind("JS"));
         assert_eq!(StorageSection::ALL.len(), 5);
         assert_eq!(FilesSection::ALL.len(), 3);
 
@@ -340,5 +441,16 @@ mod tests {
         assert_eq!(st.preferred_height(400.), 180.);
         st.expanded = true;
         assert_eq!(st.preferred_height(800.), PANEL_HEIGHT_EXPANDED);
+
+        st.set_custom_height(350., 800.);
+        assert_eq!(st.preferred_height(800.), 350.);
+        st.set_custom_height(50., 800.);
+        assert_eq!(st.preferred_height(800.), PANEL_HEIGHT_MIN);
+
+        let entry = sample_entry(Verdict::Page, "console_warn");
+        st.search_query = "WARN".into();
+        assert!(st.matches_entry(&entry));
+        st.search_query = "nomatch".into();
+        assert!(!st.matches_entry(&entry));
     }
 }

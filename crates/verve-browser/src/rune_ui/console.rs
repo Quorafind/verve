@@ -5,17 +5,20 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rune::{ClipboardContent, El, Ime, Tx};
+use rune::{ClipboardContent, Drag, El, Ime, Phase, Tx};
 use verve_browser::{
     address_bar::AddressKeyOutcome,
     diag::{self, DiagEntry, LocalConsole, Verdict},
     page_guest::ConsoleEval,
     shell::{
         browsing_data::{Data as ClearData, Source as DataSource, Task as DataTask},
-        console::{ConsoleFilter, ConsoleState, ConsoleTab, FilesSection, StorageSection},
+        console::{
+            ConsoleFilter, ConsoleState, ConsoleTab, FilesSection, NetworkFilter, StorageSection,
+        },
         console_inspect::{
-            self, CacheSnapshot, FilesSnapshot, PAGE_INSPECT_SCRIPT, PageInspectPayload,
-            StorageSnapshot, format_bytes, parse_page_inspect, remove_storage_key_script,
+            self, CacheSnapshot, DomNodeRow, FilesSnapshot, NetworkRow, PAGE_INSPECT_SCRIPT,
+            PageInspectPayload, StorageSnapshot, format_bytes, parse_page_inspect,
+            preview_inline_text, remove_storage_key_script, scroll_into_view_script,
         },
         keys::{ConsoleShortcut, KeyInput},
         line::{LineEditor, LineUpdate},
@@ -25,6 +28,7 @@ use verve_extensions::{ExtensionId, StorageAreaKind};
 
 use super::{browser::Browser, events::Clipboard, line};
 
+mod inspect_view;
 mod tabs_view;
 mod view;
 
@@ -72,15 +76,42 @@ pub(super) struct Console {
     // 相对最新日志的偏移行数（Console 标签页专用）。
     pub(super) offset: usize,
     pub(super) wheel: f32,
-    // Storage / Cache / Files / Preview 的独立顶部滚动偏移。
+    // Elements / Network / Storage / Cache / Files / Preview 的独立滚动与选中态。
+    pub(super) elements_scroll: usize,
+    pub(super) styles_scroll: usize,
+    pub(super) network_scroll: usize,
     pub(super) storage_scroll: usize,
     pub(super) cache_scroll: usize,
     pub(super) files_scroll: usize,
     pub(super) preview_scroll: usize,
     pub(super) tab_wheel: f32,
+    pub(super) selected_dom: usize,
+    pub(super) selected_network: Option<usize>,
+    pub(super) selected_storage: Option<(String, String)>,
+    resize_origin: Option<f32>,
 }
 
 impl Console {
+    pub(super) fn dom_nodes(&self) -> &[DomNodeRow] {
+        self.page_inspect
+            .as_ref()
+            .map_or(&[], |p| p.dom_nodes.as_slice())
+    }
+
+    pub(super) fn selected_dom_node(&self) -> Option<&DomNodeRow> {
+        let nodes = self.dom_nodes();
+        nodes.get(self.selected_dom).or_else(|| nodes.first())
+    }
+
+    pub(super) fn network_rows(&self) -> &[NetworkRow] {
+        self.page_inspect
+            .as_ref()
+            .map_or(&[], |p| p.network.as_slice())
+    }
+
+    pub(super) fn has_pending_eval(&self) -> bool {
+        !self.pending.is_empty()
+    }
     pub(super) fn log_for(&self, profile: u64) -> Option<&Arc<LocalConsole>> {
         self.log.as_ref().filter(|_| self.profile == Some(profile))
     }
@@ -139,6 +170,11 @@ impl Console {
     pub(super) fn reset_tab_scroll(&mut self) {
         match self.state.tab {
             ConsoleTab::Console => self.follow(),
+            ConsoleTab::Elements => {
+                self.elements_scroll = 0;
+                self.styles_scroll = 0;
+            }
+            ConsoleTab::Network => self.network_scroll = 0,
             ConsoleTab::Storage => self.storage_scroll = 0,
             ConsoleTab::Cache => self.cache_scroll = 0,
             ConsoleTab::Files => self.files_scroll = 0,
@@ -278,23 +314,134 @@ impl Browser {
     pub(super) fn select_storage_section(&mut self, section: StorageSection) {
         self.console.state.storage_section = section;
         self.console.storage_scroll = 0;
+        self.console.selected_storage = None;
         self.console.tab_wheel = 0.;
     }
 
     pub(super) fn select_files_section(&mut self, section: FilesSection) {
         self.console.state.files_section = section;
         self.console.files_scroll = 0;
+        self.console.files.preview = None;
+        self.console.preview_scroll = 0;
         self.console.tab_wheel = 0.;
     }
 
+    pub(super) fn select_network_filter(&mut self, filter: NetworkFilter) {
+        self.console.state.network_filter = filter;
+        self.console.network_scroll = 0;
+        self.console.tab_wheel = 0.;
+    }
+
+    pub(super) fn select_console_network_row(&mut self, idx: usize) {
+        self.console.selected_network = if self.console.selected_network == Some(idx) {
+            None
+        } else {
+            Some(idx)
+        };
+    }
+
+    pub(super) fn select_console_dom_node(&mut self, idx: usize) {
+        self.console.selected_dom = idx;
+        self.console.styles_scroll = 0;
+    }
+
+    pub(super) fn highlight_console_dom_node(&mut self, selector: String) {
+        if self.tabs.is_empty() || selector.is_empty() {
+            return;
+        }
+        let script = scroll_into_view_script(&selector);
+        let _ = self.current().session.eval_console(script, None);
+        self.toast(format!("Highlighted {selector}"));
+    }
+
+    pub(super) fn select_console_storage_detail(&mut self, title: String, value: String) {
+        self.console.selected_storage = Some((title, value));
+    }
+
+    pub(super) fn clear_console_storage_detail(&mut self) {
+        self.console.selected_storage = None;
+    }
+
+    pub(super) fn clear_console_search(&mut self) {
+        self.console.state.search_query.clear();
+        self.console.follow();
+    }
+
     pub(super) fn toggle_console_expand(&mut self) {
+        self.console.state.custom_height = None;
         self.console.state.expanded = !self.console.state.expanded;
     }
 
+    pub(super) fn resize_console_drag(&mut self, drag: &Drag) {
+        let win_h = self.window_size.1;
+        if win_h <= 0. {
+            return;
+        }
+        match drag.phase {
+            Phase::Down => {
+                self.console.resize_origin = Some(self.console.height(win_h, false, false));
+            }
+            Phase::Move => {
+                if let Some(start_h) = self.console.resize_origin {
+                    self.console
+                        .state
+                        .set_custom_height(start_h - drag.dy, win_h);
+                }
+            }
+            Phase::Up => {
+                if let Some(start_h) = self.console.resize_origin.take()
+                    && !drag.cancelled()
+                {
+                    self.console
+                        .state
+                        .set_custom_height(start_h - drag.dy, win_h);
+                }
+            }
+        }
+    }
+
+    pub(super) fn copy_console_text(&mut self, text: String, label: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.pending_clipboard = Some(ClipboardContent::new(text));
+        self.toast(format!("Copied {label} to clipboard"));
+    }
+
+    pub(super) fn compact_single_extension(&mut self, ext_id: ExtensionId) {
+        let mgr = self.cookies.extensions().manager();
+        match mgr.compact_extension(&ext_id, true) {
+            Ok(snap) => {
+                self.toast(format!(
+                    "Compacted extension to {}",
+                    format_bytes(snap.total_bytes)
+                ));
+                self.refresh_console_inspector(false);
+            }
+            Err(err) => self.toast(format!("Compaction failed: {err}")),
+        }
+    }
+
+    pub(super) fn preview_console_page_resource(&mut self, idx: usize) {
+        let Some(res) = self.console.files.page_resources.get(idx) else {
+            return;
+        };
+        let Some(src) = res.preview_text.as_deref() else {
+            return;
+        };
+        let preview = preview_inline_text(res.name.clone(), src, res.bytes as u64);
+        self.console.files.preview = Some(preview);
+        self.console.preview_scroll = 0;
+    }
+
     pub(super) fn copy_console_logs(&mut self) {
-        let filter = self.console.state.filter;
         let mut out = String::new();
-        for entry in self.console.entries.iter().filter(|e| filter.matches(e)) {
+        for entry in self
+            .console
+            .entries
+            .iter()
+            .filter(|e| self.console.state.matches_entry(e))
+        {
             out.push_str(&format!(
                 "[{}] ({}) tab={} {}\n",
                 entry.verdict.as_str(),
@@ -491,6 +638,15 @@ impl Browser {
             && let Ok(raw) = result
             && let Some(payload) = parse_page_inspect(&raw)
         {
+            let dom_len = payload.dom_nodes.len();
+            if self.console.selected_dom >= dom_len {
+                // Default selection to `<body>` when present for immediate Box Model inspection.
+                self.console.selected_dom = payload
+                    .dom_nodes
+                    .iter()
+                    .position(|n| n.tag == "body")
+                    .unwrap_or(0);
+            }
             self.console.page_inspect = Some(payload);
             self.refresh_console_inspector(false);
             return true;
@@ -676,13 +832,73 @@ impl Browser {
 
     fn run_console_command(&mut self, cmd: &str, log: &LocalConsole, tab_id: u64, tab_url: &str) {
         let out = |msg: &str| log.emit_repl(Verdict::Info, "repl_out", tab_id, tab_url, msg);
-        match cmd.to_ascii_lowercase().as_str() {
+        let (head, arg) = match cmd.split_once(char::is_whitespace) {
+            Some((h, rest)) => (h.to_ascii_lowercase(), rest.trim()),
+            None => (cmd.to_ascii_lowercase(), ""),
+        };
+        match head.as_str() {
             "" | "help" => out(
-                ":tabs · :mem · :ext · :storage · :cache · :files · :compact · :clear-cache · :clear · :help",
+                ":dom · :net · :storage · :cache · :files · :ext · :mem · :tabs · :find <text> · :compact · :clear-cache · :clear",
             ),
+            "find" => {
+                self.console.state.search_query = arg.to_owned();
+                self.console.follow();
+                if arg.is_empty() {
+                    out("Cleared log search filter.");
+                } else {
+                    out(&format!("Filtering Console logs by \"{arg}\"."));
+                }
+            }
+            "dom" | "elements" | "net" | "network" | "storage" | "cache" | "files" => {
+                self.switch_tab_from_command(&head, log, tab_id, tab_url);
+            }
             "mem" => self.emit_memory_summary(log, tab_id, tab_url),
             "tabs" => self.emit_tabs_summary(log, tab_id, tab_url),
             "ext" => self.emit_extension_summary(log, tab_id, tab_url),
+            "compact" => {
+                self.compact_console_extensions();
+                out("Triggered GC compaction for enabled extension workers.");
+            }
+            "clear-cache" => {
+                self.clear_console_data(ClearData::Cache);
+                out("Clearing HTTP and JS code cache in background...");
+            }
+            _ => log.emit_repl(
+                Verdict::Page,
+                "repl_err",
+                tab_id,
+                tab_url,
+                "Unknown local command. Try :help.",
+            ),
+        }
+    }
+
+    fn switch_tab_from_command(
+        &mut self,
+        head: &str,
+        log: &LocalConsole,
+        tab_id: u64,
+        tab_url: &str,
+    ) {
+        let out = |msg: &str| log.emit_repl(Verdict::Info, "repl_out", tab_id, tab_url, msg);
+        match head {
+            "dom" | "elements" => {
+                self.select_console_tab(ConsoleTab::Elements);
+                out(&format!(
+                    "Elements · {} DOM nodes captured",
+                    self.console.dom_nodes().len()
+                ));
+            }
+            "net" | "network" => {
+                self.select_console_tab(ConsoleTab::Network);
+                let rows = self.console.network_rows();
+                let total: u64 = rows.iter().map(|r| r.transfer_bytes).sum();
+                out(&format!(
+                    "Network · {} requests · {} transferred",
+                    rows.len(),
+                    format_bytes(total)
+                ));
+            }
             "storage" => {
                 self.select_console_tab(ConsoleTab::Storage);
                 let st = &self.console.storage;
@@ -717,21 +933,7 @@ impl Browser {
                     fi.browser_paths.len()
                 ));
             }
-            "compact" => {
-                self.compact_console_extensions();
-                out("Triggered GC compaction for enabled extension workers.");
-            }
-            "clear-cache" => {
-                self.clear_console_data(ClearData::Cache);
-                out("Clearing HTTP and JS code cache in background...");
-            }
-            _ => log.emit_repl(
-                Verdict::Page,
-                "repl_err",
-                tab_id,
-                tab_url,
-                "Unknown local command. Try :help.",
-            ),
+            _ => {}
         }
     }
 
