@@ -369,31 +369,26 @@ impl Browser {
 
     #[cfg(feature = "renderer-process")]
     pub(super) fn renderer_exited(&mut self, index: usize) {
-        let id = self.tabs[index].meta.id;
-        // 来源页退出不能连带关闭仍在工作的预览。
-        if self.model().peek_parent() == Some(id) {
-            self.keep_peek();
-        }
-        if self.tabs[index].meta.tier.fixed() {
+        // 临时预览弹层自身崩溃时直接收起预览，回到仍在正常工作的来源页。
+        if matches!(self.tabs[index].meta.tier, Tier::Peek { .. }) {
             if self.model().tab_in_scope(index) {
-                self.close(id);
+                self.dismiss_peek();
             } else {
-                self.workspace.forget_tab(id);
+                self.remove_tab(index);
                 self.persist_workspace();
             }
-            // 保留固定入口，清空旧文档和画面，选择时再恢复。
-            let tab = &mut self.tabs[index];
-            tab.session.discard_exited_renderer();
-            tab.new_document();
-        } else if !self.model().tab_in_scope(index) {
-            self.remove_tab(index);
-            self.persist_workspace();
-        } else if self.tabs.len() == 1 {
-            self.remove_tab(index);
-            self.open(START_URL.into(), true);
-        } else {
-            self.close(id);
+            return;
         }
+        let visible = self.model().tab_visible(index);
+        let tab = &mut self.tabs[index];
+        if visible {
+            // 前台可见标签（含分屏、预览来源页和固定页）展示 Sad Tab 崩溃恢复页，保留地址、历史与分屏布局。
+            tab.session.show_crashed_page();
+        } else {
+            // 后台、其他空间或隐藏的固定标签转入休眠丢弃态，不删除标签也不切换焦点，切入时自动重建进程。
+            tab.session.discard_exited_renderer();
+        }
+        tab.new_document();
     }
 
     pub(super) fn close(&mut self, id: u64) {

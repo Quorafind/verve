@@ -37,13 +37,88 @@ impl Frame<'_> {
     }
 }
 
+#[cfg(feature = "renderer-process")]
+struct Projection {
+    segments: Vec<(std::sync::Weak<[verve_layout::PaintItem]>, bool)>,
+    background: [f32; 4],
+}
+
+#[cfg(feature = "renderer-process")]
+impl Projection {
+    // 投影协议把命中和滚动信息放在独立段。仅这些段变化时，无需重建窗口图层。
+    fn draws(items: &[verve_layout::PaintItem]) -> bool {
+        use verve_layout::PaintItem::*;
+        items.iter().any(|item| {
+            !matches!(
+                item,
+                Hitbox { .. }
+                    | Scroller {
+                        scrollbar: false,
+                        ..
+                    }
+                    | PushScroll { .. }
+                    | PopScroll
+                    | PushClip { .. }
+                    | PopClip
+            )
+        })
+    }
+
+    fn capture(frame: &Frame<'_>) -> Self {
+        let segments = frame
+            .list
+            .items
+            .segments()
+            .iter()
+            .map(|items| (std::sync::Arc::downgrade(items), Self::draws(items)))
+            .collect();
+        Self {
+            segments,
+            background: frame.background,
+        }
+    }
+
+    fn matches(&mut self, frame: &Frame<'_>) -> bool {
+        if self.background != frame.background {
+            return false;
+        }
+        let current = frame.list.items.segments();
+        for (i, items) in current.iter().enumerate() {
+            if let Some((old, draws)) = self.segments.get_mut(i) {
+                if std::ptr::eq(old.as_ptr(), std::sync::Arc::as_ptr(items)) {
+                    continue;
+                }
+                if *draws || Self::draws(items) {
+                    return false;
+                }
+                *old = std::sync::Arc::downgrade(items);
+            } else if Self::draws(items) {
+                return false;
+            } else {
+                self.segments
+                    .push((std::sync::Arc::downgrade(items), false));
+            }
+        }
+        if self.segments[current.len()..]
+            .iter()
+            .any(|(_, draws)| *draws)
+        {
+            return false;
+        }
+        self.segments.truncate(current.len());
+        true
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PagePixels {
     image: Pixels,
     viewport: Option<(f32, f32, f32)>,
     scene: Option<Scene>,
     #[cfg(feature = "renderer-process")]
-    projection: Option<(std::sync::Weak<[verve_layout::PaintItem]>, [f32; 4])>,
+    projection: Option<Projection>,
+    #[cfg(feature = "renderer-process")]
+    scene_direct: bool,
     scene_on_cpu: bool,
     gpu_requested: bool,
 }
@@ -106,21 +181,16 @@ impl PagePixels {
         self.viewport == Some(viewport)
     }
 
-    // 投影清单首段是绘制几何，第二段是命中框。Weak 保证旧地址不会被新文档重用。
+    // 子帧图层可以出现在主文档之前或之后。逐段核对，Weak 防止旧地址被重用。
     #[cfg(feature = "renderer-process")]
     fn refresh_projection(&mut self, frame: &Frame<'_>) -> bool {
-        let Some((visuals, background)) = &self.projection else {
+        let Some(projection) = &mut self.projection else {
             return false;
         };
-        *background == frame.background
-            && frame
-                .list
-                .items
-                .segments()
-                .first()
-                .is_some_and(|items| std::ptr::eq(visuals.as_ptr(), std::sync::Arc::as_ptr(items)))
+        projection.matches(frame)
             && self.viewport == Some(frame.viewport)
             && self.scene_on_cpu != frame.gpu
+            && self.scene_direct == frame.direct.is_some()
             && self
                 .scene
                 .as_mut()
@@ -133,10 +203,9 @@ impl PagePixels {
             return false;
         };
         #[cfg(feature = "renderer-process")]
-        let projected =
-            frame.direct.is_none() && verve_browser::page_guest::is_projected_frame(frame.list);
+        let projected = verve_browser::page_guest::is_projected_frame(frame.list);
         #[cfg(feature = "renderer-process")]
-        let reusable = projected && frame.sink.is_none() && frame.videos.is_empty();
+        let reusable = projected && frame.videos.is_empty();
         #[cfg(feature = "renderer-process")]
         if reusable && self.refresh_projection(&frame) {
             return true;
@@ -151,6 +220,9 @@ impl PagePixels {
             glyphs: frame.glyphs,
             scale,
         };
+        let has_video = commands
+            .iter()
+            .any(|c| matches!(c.shape, Shape::Video { .. }));
         // 独立渲染进程已完成栅格化。纯图块场景不含 NativeSurface，
         // CPU 窗口也能直接复用未变化的 Pixels，避免再绘制一张整页位图。
         #[cfg(feature = "renderer-process")]
@@ -166,8 +238,9 @@ impl PagePixels {
                 &commands,
                 &raster,
                 window,
-                // CPU 场景的非空投影已带整页底色。再铺一层会在圆角边缘重复混合。
-                (frame.gpu || commands.is_empty()).then_some(frame.background),
+                // CPU 场景的非空投影已带整页底色。再铺一层会在圆角边缘重复混合；
+                // 但存在直通视频/GPU 画布挖孔时需保留底色兜底，防止首帧到达前透出窗口底色。
+                (frame.gpu || commands.is_empty() || has_video).then_some(frame.background),
                 frame.direct.is_some(),
                 self.scene.as_ref(),
             )
@@ -178,13 +251,8 @@ impl PagePixels {
             self.scene = Some(scene);
             #[cfg(feature = "renderer-process")]
             {
-                self.projection = frame
-                    .list
-                    .items
-                    .segments()
-                    .first()
-                    .filter(|_| reusable)
-                    .map(|items| (std::sync::Arc::downgrade(items), frame.background));
+                self.projection = reusable.then(|| Projection::capture(&frame));
+                self.scene_direct = frame.direct.is_some();
             }
             self.scene_on_cpu = !frame.gpu;
             self.viewport = Some(frame.viewport);
@@ -258,6 +326,47 @@ mod tests {
             rgba.chunks_exact(4)
                 .all(|p| p[3] == 255 && p[..3].iter().all(|&c| c < 32))
         );
+    }
+
+    #[cfg(feature = "renderer-process")]
+    #[test]
+    fn projection_checks_child_segments_even_when_the_root_is_unchanged() {
+        use verve_layout::{BoxItem, PaintItem, PaintItems};
+        let solid = |x| -> Arc<[PaintItem]> {
+            Arc::from([PaintItem::Box(Box::new(BoxItem::solid(
+                0,
+                Rect::new(x, 0., 2., 2.),
+                [0.; 4],
+                WHITE,
+            )))])
+        };
+        let root = solid(0.);
+        let list = |segments| DisplayList {
+            revision: u64::MAX,
+            items: PaintItems::from_segments(segments),
+            ..Default::default()
+        };
+        let first = list(vec![root.clone(), solid(2.)]);
+        let moved = list(vec![root.clone(), solid(1.)]);
+        let removed = list(vec![root]);
+        let mut page = PagePixels::default();
+        let mut frame = Frame {
+            list: &first,
+            images: &ImageTable::default(),
+            videos: &VideoFrameTable::default(),
+            glyphs: &NoText,
+            direct: None,
+            sink: None,
+            viewport: (4., 4., 1.),
+            background: WHITE,
+            gpu: false,
+        };
+        assert!(page.paint(Frame { ..frame }));
+        assert!(page.refresh_projection(&frame));
+        frame.list = &moved;
+        assert!(!page.refresh_projection(&frame));
+        frame.list = &removed;
+        assert!(!page.refresh_projection(&frame));
     }
 
     #[cfg(feature = "renderer-process")]

@@ -66,7 +66,10 @@ pub mod page_guest;
 pub mod protection;
 #[cfg(any(feature = "shell", feature = "net-service"))]
 pub mod proxy;
-#[cfg(all(windows, feature = "rune", feature = "media"))]
+#[cfg(all(
+    feature = "rune",
+    any(all(windows, feature = "media"), target_os = "macos")
+))]
 pub mod rune_video_interop;
 #[cfg(any(feature = "shell", feature = "render-core"))]
 mod sandbox;

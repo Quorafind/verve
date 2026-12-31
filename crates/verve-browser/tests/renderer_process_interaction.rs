@@ -618,6 +618,77 @@ fn upload(stream: TcpStream, received: &mpsc::Sender<(String, usize)>) -> Option
     write_response(stream, "text/html", page.as_bytes()).ok()
 }
 
+#[test]
+fn remote_frame_key_release_navigates_only_the_child() {
+    let end = deadline();
+    with_server(
+        |path, stream| {
+            let body = if path == "/next" {
+                "<!doctype html><script>alert('child navigated')</script>"
+            } else {
+                r#"<!doctype html><body>Child<script>
+                    let pressed = false;
+                    addEventListener('keydown', () => pressed = true);
+                    addEventListener('keyup', () => { if (pressed) location.href = '/next' });
+                </script>"#
+            };
+            let _ = write_response(stream, "text/html", body.as_bytes());
+        },
+        |child| {
+            with_server(
+                move |_, stream| {
+                    let html = format!(
+                        r#"<!doctype html><title>Parent</title>
+                        <iframe id="remote" src="{child}/" style="border:0;border-radius:16px;width:200px;height:120px"
+                         onload="document.title='ChildReady'"></iframe>"#
+                    );
+                    let _ = write_response(stream, "text/html", html.as_bytes());
+                },
+                |base| {
+                    let mut tab = LiveTab::open(943, format!("{base}/"), (640., 480.), end);
+                    tab.wait_loaded("ChildReady");
+                    let generation = tab.tab.generation();
+                    let (x, y) = tab.center_of("remote");
+                    for (kind, buttons) in [(PointerKind::Down, 1), (PointerKind::Up, 0)] {
+                        assert_eq!(
+                            tab.tab.dispatch_input(PageInput::Pointer {
+                                kind,
+                                pointer: Pointer {
+                                    x,
+                                    y,
+                                    buttons,
+                                    count: 1,
+                                    ..Default::default()
+                                },
+                                target: None,
+                            }),
+                            Some(0)
+                        );
+                    }
+                    assert_ne!(tab.tab.keyboard_target().2, 0);
+                    for down in [true, false] {
+                        assert_eq!(
+                            tab.tab.dispatch_input(PageInput::Key {
+                                down,
+                                key: verve_dom::Key::named("Enter"),
+                            }),
+                            Some(0)
+                        );
+                    }
+                    tab.wait("new child document", |t| !t.dialogs.is_empty());
+                    let dialog = tab.dialogs.remove(0);
+                    assert_eq!(dialog.message, "child navigated");
+                    assert_eq!(tab.tab.generation(), generation);
+                    assert_eq!(tab.tab.url(), format!("{base}/"));
+                    tab.tab
+                        .answer_dialog(&dialog, verve_dom::DialogAnswer::Ok(None), false);
+                    tab.tab.close();
+                },
+            );
+        },
+    );
+}
+
 /// 独立渲染进程里的 `alert`/`confirm`/`prompt` 经管道双向往返，切页或勾选拦截后都能恢复。
 #[test]
 fn page_dialogs_roundtrip_across_the_renderer_process() {

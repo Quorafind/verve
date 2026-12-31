@@ -557,6 +557,12 @@ fn page_goes(
             url,
             name,
             features,
+        }
+        | Request::OpenLinked {
+            url,
+            name,
+            features,
+            ..
         } => window_open::requested(context, contents, (url, name, features), options),
         Request::Submit { url, window, body } => {
             options.body = Some(body);

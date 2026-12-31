@@ -1,5 +1,5 @@
 //! 冷藏只覆盖一次无截止时间的原生等待。保持 JS 堆、原地址和提交额度，
-//! 唤醒时不再向可能已满的总 Job 申请一份同样大的缓冲区。
+//! 唤醒时不再向可能已满的总 Job 或受限内存池申请一份同样大的缓冲区。
 
 use std::sync::mpsc::Receiver;
 use verve::Runtime;
@@ -15,20 +15,21 @@ pub unsafe fn park<R>(runtime: &mut Runtime, jobs: &Receiver<R>) -> Option<R> {
         Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
         Err(std::sync::mpsc::TryRecvError::Empty) => {}
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     {
         let heap = runtime.context().heap();
-        let _cold = windows::compress(heap);
+        let _cold = native::compress(heap);
         // SAFETY: 独占 Runtime，只等原生通道。普通数组与 ArrayBuffer 存储不重叠。
         unsafe {
-            verve::boa_engine::object::elements::recv_with_cold_elements(
+            verve::boa_engine::object::elements::recv_with_cold_elements_using(
                 heap,
                 jobs,
-                windows::page_size(),
+                native::page_size(),
+                native::discard_pages,
             )
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = runtime;
         jobs.recv().ok()
@@ -37,24 +38,21 @@ pub unsafe fn park<R>(runtime: &mut Runtime, jobs: &Receiver<R>) -> Option<R> {
 
 /// 仅回收 GC 已证明空闲的完整物理页。保留 Immix 块和已有的分配元数据。
 pub(crate) fn trim_unused(runtime: &mut Runtime) {
-    #[cfg(windows)]
-    windows::trim_unused(runtime);
-    #[cfg(not(windows))]
+    #[cfg(any(windows, unix))]
+    native::trim_unused(runtime);
+    #[cfg(not(any(windows, unix)))]
     let _ = runtime;
 }
 
-#[cfg(windows)]
-mod windows {
+#[cfg(any(windows, unix))]
+mod native {
     use super::Runtime;
+    use core::ffi::c_void;
     use lz4_flex::block::{
         CompressTable, compress_into_with_table, decompress_into, get_maximum_output_size,
     };
     use std::{cell::RefMut, ptr, time::Instant};
     use verve::boa_engine::object::cell::{ARRAY_BUFFER_OBJECT_CELL_KIND, cell_array_buffer_ref};
-    use windows_sys::Win32::System::{
-        Memory::DiscardVirtualMemory,
-        SystemInformation::{GetSystemInfo, SYSTEM_INFO},
-    };
 
     const CHUNK: usize = 256 * 1024;
     const MIN_BUFFER: usize = 1024 * 1024;
@@ -89,13 +87,39 @@ mod windows {
     }
 
     pub(super) fn page_size() -> usize {
-        static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *PAGE.get_or_init(|| {
-            let mut info = SYSTEM_INFO::default();
-            // SAFETY: 传入完整的可写 SDK 结构。
-            unsafe { GetSystemInfo(&mut info) };
-            info.dwPageSize as usize
-        })
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+            static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *PAGE.get_or_init(|| {
+                let mut info = SYSTEM_INFO::default();
+                // SAFETY: 传入完整的可写 SDK 结构。
+                unsafe { GetSystemInfo(&mut info) };
+                info.dwPageSize as usize
+            })
+        }
+        #[cfg(unix)]
+        {
+            verve_sandbox::memory::page_size()
+        }
+    }
+
+    /// 归还独占、页对齐区域的物理页（Windows `DiscardVirtualMemory`，macOS `MADV_FREE`，Linux `MADV_DONTNEED`）。
+    ///
+    /// # Safety
+    /// 调用方保证 `[addr, addr + len)` 归本线程独占、页对齐且之后重新初始化再读。
+    pub(super) unsafe fn discard_pages(addr: *mut c_void, len: usize) -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory::DiscardVirtualMemory;
+            // SAFETY: 调用方保证独占且页对齐。
+            unsafe { DiscardVirtualMemory(addr, len) == 0 }
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: 调用方保证独占且页对齐。
+            unsafe { verve_sandbox::memory::discard_pages(addr, len) }
+        }
     }
 
     pub(super) fn trim_unused(runtime: &mut Runtime) {
@@ -106,7 +130,7 @@ mod windows {
             .for_each_unused_page(page_size(), |bytes| {
                 if budget > 0 {
                     // SAFETY: 堆只交出独占的、按系统页对齐的未使用区域，后续分配会重新初始化。
-                    unsafe { DiscardVirtualMemory(bytes.as_mut_ptr().cast(), bytes.len()) };
+                    let _ = unsafe { discard_pages(bytes.as_mut_ptr().cast(), bytes.len()) };
                     budget -= 1;
                 }
             });
@@ -122,6 +146,49 @@ mod windows {
                     || compress_into_with_table(sample, scratch, table)
                         .is_ok_and(|n| n * 4 <= SAMPLE * 3)
             })
+    }
+
+    fn compress_buffer(
+        buffer: &mut Buffer<'_>,
+        start: usize,
+        page: usize,
+        remaining: &mut usize,
+        began: Instant,
+        scratch: &mut [u8],
+        table: &mut CompressTable,
+    ) {
+        let mut last_compressed = false;
+        for offset in (start..buffer.bytes.len()).step_by(CHUNK) {
+            let len = (buffer.bytes.len() - offset).min(CHUNK) / page * page;
+            if len < 2 * page {
+                break;
+            }
+            if len > *remaining || began.elapsed().as_millis() >= 40 {
+                *remaining = 0;
+                break;
+            }
+            *remaining -= len;
+            let block = &mut buffer.bytes[offset..offset + len];
+            if !last_compressed && !worth_trying(block, scratch, table) {
+                continue;
+            }
+            last_compressed = false;
+            let Ok(stored) = compress_into_with_table(block, scratch, table) else {
+                continue;
+            };
+            let keep = stored.next_multiple_of(page);
+            if keep > len / 2 || buffer.blocks.try_reserve(1).is_err() {
+                continue;
+            }
+            let tail = &mut block[keep..];
+            // SAFETY: 仅归还独占数组内部的完整页，首尾与分配器元数据均不动。
+            // 失败时系统保留原内容。成功时后续只读前缀，恢复会覆盖全部尾页。
+            if unsafe { discard_pages(tail.as_mut_ptr().cast(), tail.len()) } {
+                last_compressed = true;
+                block[..stored].copy_from_slice(&scratch[..stored]);
+                buffer.blocks.push((offset, len, stored));
+            }
+        }
     }
 
     pub(super) fn compress(heap: &verve::boa_heap::Heap) -> Option<Cold<'_>> {
@@ -173,39 +240,18 @@ mod windows {
                 bytes,
                 blocks: Vec::new(),
             });
-            let buffer = cold.buffers.last_mut().unwrap();
-            let mut last_compressed = false;
-            for offset in (start..buffer.bytes.len()).step_by(CHUNK) {
-                let len = (buffer.bytes.len() - offset).min(CHUNK) / page * page;
-                if len < 2 * page {
-                    break;
-                }
-                if len > remaining || began.elapsed().as_millis() >= 40 {
-                    remaining = 0;
-                    break;
-                }
-                remaining -= len;
-                let block = &mut buffer.bytes[offset..offset + len];
-                if !last_compressed && !worth_trying(block, &mut cold.scratch, table) {
-                    continue;
-                }
-                last_compressed = false;
-                let Ok(stored) = compress_into_with_table(block, &mut cold.scratch, table) else {
-                    continue;
-                };
-                let keep = stored.next_multiple_of(page);
-                if keep > len / 2 || buffer.blocks.try_reserve(1).is_err() {
-                    continue;
-                }
-                let tail = &mut block[keep..];
-                // SAFETY: 仅归还独占数组内部的完整页，首尾与分配器元数据均不动。
-                // 失败时 Windows 保留原内容。成功时后续只读前缀，恢复会覆盖全部尾页。
-                if unsafe { DiscardVirtualMemory(tail.as_mut_ptr().cast(), tail.len()) } == 0 {
-                    last_compressed = true;
-                    block[..stored].copy_from_slice(&cold.scratch[..stored]);
-                    buffer.blocks.push((offset, len, stored));
-                }
-            }
+            let Some(buffer) = cold.buffers.last_mut() else {
+                return;
+            };
+            compress_buffer(
+                buffer,
+                start,
+                page,
+                &mut remaining,
+                began,
+                &mut cold.scratch,
+                table,
+            );
             if buffer.blocks.is_empty() {
                 cold.buffers.pop();
             }
@@ -293,6 +339,16 @@ mod windows {
             assert!(!worth_trying(&bytes, &mut work, &mut table));
             bytes[CHUNK / 2..].fill(19);
             assert!(worth_trying(&bytes, &mut work, &mut table));
+        }
+
+        #[test]
+        fn trim_unused_runs_cleanly_on_live_heap() {
+            let mut runtime = Runtime::new_web();
+            runtime
+                .eval("let arr = Array.from({length: 50000}, (_, i) => ({ i })); arr = null;")
+                .unwrap();
+            runtime.context().heap_mut().collect_full(&[]);
+            trim_unused(&mut runtime);
         }
     }
 }

@@ -1,18 +1,27 @@
 //! 按文档代次独占一个收件箱，所有服务和解码状态随连接一起销毁。
+use std::collections::HashSet;
 use std::io::{self, BufRead};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
+use verve_dom::NodeId;
+use verve_page::LiveVideoFrames;
+use verve_page::surface::{LiveSurfaceControl, LiveSurfaceEvent, MAX_LIVE_SURFACES_PER_TAB};
+
 use super::extensions::HostExtensionBridge;
+use super::wire::FrameToHost;
 use super::{
-    Connection, Decoder, Incoming, Mode, Observation, PageView, TabEvent, ToHost, ToPage, invalid,
-    network, profile, wire,
+    Connection, Decoder, Incoming, Mode, Observation, PageView, ProjectedOverlay, TabEvent, ToHost,
+    ToPage, invalid, network, profile, wire,
 };
 use crate::downloads::MAX_PAGE_FILE;
 use crate::net::Partition;
 
 const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DIALOG_BYTES: usize = 64 * 1024;
+const MAX_PENDING_FRAME_EVENTS: usize = 128;
+const MAX_FRAME_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FRAME_URL_BYTES: usize = 64 * 1024;
 
 impl Connection {
     fn publish(&self, push: impl FnOnce(&mut Incoming) -> io::Result<bool>) -> io::Result<()> {
@@ -35,6 +44,8 @@ impl Incoming {
             && self.frame.is_none()
             && self.observed.is_none()
             && self.dialog.is_none()
+            && self.remote_frames.is_none()
+            && self.frame_events.is_empty()
     }
 
     fn push_dialog(&mut self, ticket: u64, request: verve_dom::DialogRequest) -> io::Result<bool> {
@@ -55,12 +66,28 @@ impl Incoming {
         Ok(wake)
     }
 
-    fn push_frame(&mut self, view: PageView) -> io::Result<bool> {
+    fn push_frame(
+        &mut self,
+        view: PageView,
+        remote_frames: Option<Vec<ProjectedOverlay>>,
+    ) -> io::Result<bool> {
         if self.frame.is_some() {
             return Err(invalid("renderer exceeded frame credit"));
         }
         let wake = self.is_empty();
         self.frame = Some(view);
+        if let Some(frames) = remote_frames {
+            self.remote_frames = Some(frames);
+        }
+        Ok(wake)
+    }
+
+    fn push_frame_event(&mut self, event: FrameToHost) -> io::Result<bool> {
+        if self.frame_events.len() >= MAX_PENDING_FRAME_EVENTS {
+            return Err(invalid("renderer exceeded pending frame event limit"));
+        }
+        let wake = self.is_empty();
+        self.frame_events.push(event);
         Ok(wake)
     }
 
@@ -121,6 +148,12 @@ pub(super) struct Inbox {
     profile: profile::Server,
     extensions: HostExtensionBridge,
     decoder: Decoder,
+    frame_shm: Option<verve_page::shm::ShmHost>,
+    live_videos: Arc<LiveVideoFrames>,
+    active_surfaces: HashSet<NodeId>,
+    last_remote_frames: Vec<ProjectedOverlay>,
+    is_subframe: bool,
+    sandbox: verve_dom::SandboxFlags,
     /// 尚未与下载事件配对的文件内容。
     file: Vec<u8>,
 }
@@ -136,11 +169,17 @@ impl Inbox {
         net: network::Server,
         profile: profile::Server,
         extensions: HostExtensionBridge,
+        frame_shm: Option<verve_page::shm::ShmHost>,
+        live_videos: Arc<LiveVideoFrames>,
+        slot_base: u32,
+        is_subframe: bool,
+        sandbox: verve_dom::SandboxFlags,
     ) -> Self {
         let mut decoder = Decoder::default();
         if mode == Mode::Rune {
             decoder.use_rgba_tiles();
         }
+        decoder.set_slot_base(slot_base);
         Self {
             #[cfg(feature = "devtools")]
             id: _id,
@@ -152,6 +191,12 @@ impl Inbox {
             profile,
             extensions,
             decoder,
+            frame_shm,
+            live_videos,
+            active_surfaces: HashSet::new(),
+            last_remote_frames: Vec::new(),
+            is_subframe,
+            sandbox,
             file: Vec::new(),
         }
     }
@@ -176,9 +221,7 @@ impl Inbox {
                         link.send(ToPage::Profile(ticket, response));
                     }
                 }
-                ToHost::Dialog(ticket, request) => {
-                    link.publish(|incoming| incoming.push_dialog(ticket, request))?;
-                }
+                ToHost::Dialog(ticket, request) => self.handle_dialog(link, ticket, request)?,
                 ToHost::Reply(serial, reply) => link.outgoing.complete(serial, reply)?,
                 ToHost::Events(events) => self.events(link, events)?,
                 ToHost::File(piece) => {
@@ -203,8 +246,17 @@ impl Inbox {
                     if matches!(self.mode, Mode::Check { .. }) {
                         return Err(invalid("unexpected renderer frame"));
                     }
-                    let view = self.decoder.receive(frame)?;
-                    link.publish(|incoming| incoming.push_frame(view))?;
+                    let view = self
+                        .decoder
+                        .receive_with_shm(frame, self.frame_shm.as_ref())?;
+                    let next_rf = self.decoder.remote_frames();
+                    let remote_frames = if next_rf != self.last_remote_frames.as_slice() {
+                        self.last_remote_frames = next_rf.to_vec();
+                        Some(self.last_remote_frames.clone())
+                    } else {
+                        None
+                    };
+                    link.publish(|incoming| incoming.push_frame(view, remote_frames))?;
                 }
                 ToHost::Hidden => self.decoder.reset(),
                 #[cfg(feature = "devtools")]
@@ -222,9 +274,181 @@ impl Inbox {
                             tx.send(ToPage::Extension(ticket, reply));
                         })?;
                 }
+                ToHost::LiveSurface(event) => self.handle_live_surface(link, event)?,
+                ToHost::FrameEvent(event) => self.handle_frame_event(link, event)?,
             }
         }
         Ok(())
+    }
+
+    fn handle_dialog(
+        &self,
+        link: &Arc<Connection>,
+        ticket: u64,
+        mut request: verve_dom::DialogRequest,
+    ) -> io::Result<()> {
+        if !self.sandbox.allows_modals() {
+            link.send(ToPage::Dialog(ticket, verve_dom::DialogAnswer::Cancel));
+            return Ok(());
+        }
+        // 宿主强制用权威已提交源覆盖对话框显示的 origin，防止不可信子进程伪造父页源。
+        if self.is_subframe {
+            request.origin = authoritative_origin_text(&self.url, self.sandbox);
+        }
+        link.publish(|incoming| incoming.push_dialog(ticket, request))
+    }
+
+    fn handle_frame_event(&mut self, link: &Arc<Connection>, event: FrameToHost) -> io::Result<()> {
+        match &event {
+            FrameToHost::NavigateChild(req) => {
+                if req.url.len() > MAX_FRAME_URL_BYTES || req.name.len() > 4096 {
+                    return Err(invalid("invalid remote frame navigation request"));
+                }
+            }
+            FrameToHost::PostMessage {
+                payload,
+                target_origin,
+                ..
+            } => {
+                if payload.len() > MAX_FRAME_MESSAGE_BYTES
+                    || target_origin.as_ref().is_some_and(|o| o.len() > 4096)
+                {
+                    return Err(invalid("oversized remote frame postMessage"));
+                }
+            }
+            FrameToHost::NavigateTop { url, .. } => {
+                if url.len() > MAX_FRAME_URL_BYTES {
+                    return Err(invalid("oversized remote frame top navigation"));
+                }
+                if !self.is_subframe {
+                    return Ok(());
+                }
+            }
+            FrameToHost::RemoveChild { .. } => {}
+        }
+        link.publish(|incoming| incoming.push_frame_event(event))
+    }
+
+    fn handle_live_surface(
+        &mut self,
+        link: &Arc<Connection>,
+        event: LiveSurfaceEvent,
+    ) -> io::Result<()> {
+        match event {
+            LiveSurfaceEvent::Remove { node } => {
+                self.active_surfaces.remove(&node);
+                self.live_videos.remove_frame(node);
+                Ok(())
+            }
+            LiveSurfaceEvent::Present {
+                node,
+                seq,
+                kind: _,
+                desc,
+            } => {
+                if self.is_subframe {
+                    // OOPIF 不接入宿主顶层 LiveVideoFrames 轮询，拒绝直通后子进程自动回落到
+                    // 自身 SHM 瓦片光栅化，保证 iframe 内视频/WebGL 100% 可见且不泄漏跨进程句柄。
+                    link.send(ToPage::LiveSurface(LiveSurfaceControl::Release {
+                        node,
+                        seq,
+                    }));
+                    link.send(ToPage::LiveSurface(LiveSurfaceControl::Disable { node }));
+                    return Ok(());
+                }
+                desc.validate()?;
+                if !self.active_surfaces.contains(&node)
+                    && self.active_surfaces.len() >= MAX_LIVE_SURFACES_PER_TAB
+                {
+                    return Err(invalid("renderer exceeded live surface limit"));
+                }
+                self.import_live_surface(link, node, seq, desc);
+                Ok(())
+            }
+        }
+    }
+
+    fn import_live_surface(
+        &mut self,
+        link: &Arc<Connection>,
+        node: NodeId,
+        seq: u64,
+        desc: verve_page::surface::SharedSurfaceDescriptor,
+    ) {
+        use verve_page::surface::SharedSurfaceDescriptor;
+
+        let imported = match desc {
+            #[cfg(all(windows, feature = "media"))]
+            SharedSurfaceDescriptor::Dxgi {
+                texture_handle,
+                ready_handle,
+                release_handle,
+                ready_value,
+                width,
+                height,
+                format,
+                bt601,
+            } => link
+                .duplicate_dxgi(texture_handle, ready_handle, release_handle)
+                .ok()
+                .map(|handles| {
+                    let (on_disable, on_drop) = surface_callbacks(link, node, seq);
+                    let output = match format {
+                        verve_page::surface::SharedSurfaceFormat::Nv12 => {
+                            verve_page::media::VideoOutput::Nv12
+                        }
+                        _ => verve_page::media::VideoOutput::Bgra,
+                    };
+                    let frame = verve_page::media::SharedVideoFrame::from_imported_handles(
+                        seq,
+                        width,
+                        height,
+                        bt601,
+                        output,
+                        handles.texture,
+                        handles.ready,
+                        handles.release,
+                        ready_value,
+                        Some(on_disable),
+                        Some(on_drop),
+                    );
+                    verve_page::media::VideoSample::Texture(frame)
+                }),
+            #[cfg(target_os = "macos")]
+            SharedSurfaceDescriptor::IoSurface {
+                surface_id,
+                width,
+                height,
+                format,
+                bt601,
+            } => verve_page::surface::macos::OwnedIoSurface::lookup(
+                surface_id, width, height, format,
+            )
+            .ok()
+            .map(|surface| {
+                let (on_disable, on_drop) = surface_callbacks(link, node, seq);
+                let frame = verve_page::media::SharedIoSurfaceFrame::new(
+                    seq,
+                    bt601,
+                    surface,
+                    Some(on_disable),
+                    Some(on_drop),
+                );
+                verve_page::media::VideoSample::IoSurface(frame)
+            }),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        };
+        if let Some(sample) = imported {
+            self.active_surfaces.insert(node);
+            self.live_videos.set_sample(node, sample);
+        } else {
+            link.send(ToPage::LiveSurface(LiveSurfaceControl::Release {
+                node,
+                seq,
+            }));
+            link.send(ToPage::LiveSurface(LiveSurfaceControl::Disable { node }));
+        }
     }
 
     fn events(&mut self, link: &Connection, mut events: Vec<TabEvent>) -> io::Result<()> {
@@ -250,6 +474,18 @@ impl Inbox {
         if file.is_some_and(|file| !file.is_empty()) {
             return Err(invalid("unclaimed renderer file"));
         }
+        // 宿主按权威 `SandboxFlags` 与子帧身份过滤越权事件，防止被攻破的 OOPIF 绕过 DOM 沙箱。
+        let sandbox = self.sandbox;
+        let is_subframe = self.is_subframe;
+        events.retain(|event| match event {
+            TabEvent::OpenTab { .. } | TabEvent::Peek { .. } if !sandbox.allows_popups() => false,
+            TabEvent::Download(_) if !sandbox.allows_downloads() => false,
+            TabEvent::TitleChanged(_) | TabEvent::FullscreenChanged(_) if is_subframe => false,
+            _ => true,
+        });
+        if events.is_empty() {
+            return Ok(());
+        }
         link.publish(|incoming| incoming.push_events(events, bytes))
     }
 
@@ -263,6 +499,7 @@ impl Inbox {
             self.partition.set(next);
             self.url.clone_from(next);
             self.net.set_committed_url(next);
+            self.profile.set_committed_url(next);
             link.set_committed_url(next);
             if redirected {
                 self.extensions.replace_allowed_for_url(next);
@@ -274,6 +511,7 @@ impl Inbox {
             }
             self.url.clone_from(next);
             self.net.set_committed_url(next);
+            self.profile.set_committed_url(next);
             link.set_committed_url(next);
         }
         #[cfg(feature = "devtools")]
@@ -322,6 +560,37 @@ impl Inbox {
     }
 }
 
+#[cfg(any(target_os = "macos", all(windows, feature = "media")))]
+#[allow(clippy::type_complexity)]
+fn surface_callbacks(
+    link: &Arc<Connection>,
+    node: NodeId,
+    seq: u64,
+) -> (Arc<dyn Fn() + Send + Sync>, Box<dyn FnOnce() + Send + Sync>) {
+    let disable_tx = Arc::clone(link);
+    let drop_tx = Arc::clone(link);
+    let on_disable: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        disable_tx.send(ToPage::LiveSurface(LiveSurfaceControl::Disable { node }));
+    });
+    let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+        drop_tx.send(ToPage::LiveSurface(LiveSurfaceControl::Release {
+            node,
+            seq,
+        }));
+    });
+    (on_disable, on_drop)
+}
+
+fn authoritative_origin_text(url: &str, sandbox: verve_dom::SandboxFlags) -> String {
+    if !sandbox.allows_same_origin() {
+        return "null".to_owned();
+    }
+    url::Url::parse(url)
+        .ok()
+        .map(|u| verve::origin::OriginValue::from_url(&u).serialize())
+        .unwrap_or_else(|| "null".to_owned())
+}
+
 fn same_nav_address(a: &str, b: &str) -> bool {
     if a == b {
         return true;
@@ -359,48 +628,34 @@ fn same_document_origin(current: &str, next: &str) -> bool {
 mod tests {
     use super::super::RendererProcess;
     use super::*;
-    use std::sync::{Arc, Mutex, atomic::AtomicUsize};
+    use std::sync::{Arc, atomic::AtomicUsize};
 
     #[test]
     fn frame_and_events_share_a_wake_until_poll_in_either_order() {
         let wakes = Arc::new(AtomicUsize::new(0));
         let count = wakes.clone();
-        let link = Arc::new(Connection {
-            stopped: Default::default(),
-            child: Default::default(),
-            outgoing: Default::default(),
-            incoming: Mutex::new(Incoming {
-                visible: true,
-                ..Default::default()
-            }),
-            capture: Default::default(),
-            allowed_extensions: Arc::default(),
-            committed_url: Default::default(),
-            wake: Arc::new(move || {
-                count.fetch_add(1, Ordering::Relaxed);
-            }),
-            #[cfg(feature = "devtools")]
-            console: Default::default(),
-        });
-        let mut process = RendererProcess {
-            link: link.clone(),
-            observation: None,
-        };
+        let mut process = RendererProcess::test_process(Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+        let link = process.link.clone();
         let event = || link.publish(|state| state.push_events(vec![TabEvent::LoadStarted], 1));
         let frame = || {
             link.publish(|state| {
-                state.push_frame(PageView {
-                    applied: 1,
-                    update: None,
-                    wants_frame: false,
-                    gliding: Vec::new(),
-                    ime_rect: None,
-                    drop_effect: None,
-                    display_list: None,
-                    images: Arc::default(),
-                    videos: Arc::default(),
-                    open_select: None,
-                })
+                state.push_frame(
+                    PageView {
+                        applied: 1,
+                        update: None,
+                        wants_frame: false,
+                        gliding: Vec::new(),
+                        ime_rect: None,
+                        drop_effect: None,
+                        display_list: None,
+                        images: Arc::default(),
+                        videos: Arc::default(),
+                        open_select: None,
+                    },
+                    None,
+                )
             })
         };
         for round in 1..=2 {

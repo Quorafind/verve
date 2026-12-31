@@ -14,6 +14,7 @@ use verve::origin::OriginValue;
 
 use super::lock;
 use super::store::Store;
+use crate::cookies::brokers::IdbStore;
 use crate::cookies::{Area, Areas, Entries, WebStorageArea, persistable_origin};
 
 const INTERVAL: Duration = Duration::from_millis(500);
@@ -100,22 +101,24 @@ impl Saver {
         identity: &[u8; 16],
         entries: &Arc<Mutex<Entries>>,
         areas: &Areas,
+        idb: &IdbStore,
     ) -> io::Result<()> {
         let mut writer = lock(&self.writer);
         if writer.is_some() {
             return Ok(());
         }
-        let (store, saved, local) = Store::open(directory, identity)?;
+        let (store, saved, local, saved_idb) = Store::open(directory, identity)?;
         lock(entries).restore(saved);
         self.restore(local, areas);
+        idb.restore(saved_idb);
         let (commands, incoming) = mpsc::sync_channel(1);
         let thread = {
-            let (entries, areas) = (Arc::clone(entries), Arc::clone(areas));
+            let (entries, areas, idb) = (Arc::clone(entries), Arc::clone(areas), idb.clone());
             let signal = Arc::clone(&self.signal);
             let notifications = Arc::clone(&self.notifications);
             thread::Builder::new()
                 .name("verve-profile-save".into())
-                .spawn(move || run(incoming, store, entries, areas, signal, notifications))?
+                .spawn(move || run(incoming, store, entries, areas, idb, signal, notifications))?
         };
         self.signal.dirty.store(false, Ordering::Release);
         *lock(&self.signal.commands) = Some(commands.clone());
@@ -201,6 +204,7 @@ fn run(
     mut store: Store,
     entries: Arc<Mutex<Entries>>,
     areas: Areas,
+    idb: IdbStore,
     signal: Arc<Signal>,
     notifications: Arc<Mutex<Notifications>>,
 ) {
@@ -216,7 +220,7 @@ fn run(
             break;
         }
         let result = if signal.dirty.swap(false, Ordering::AcqRel) || retry {
-            store.save(&entries, &areas)
+            store.save(&entries, &areas, &idb)
         } else {
             Ok(())
         };

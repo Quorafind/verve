@@ -63,6 +63,14 @@ pub(crate) fn read_picture(
             (poster.as_str(), 1.)
         }
         "canvas" => return read_surface(snapshot, node, units),
+        "iframe" if snapshot.dom.is_remote_iframe(node) => {
+            return Some(Replaced {
+                kind: ReplacedKind::Video,
+                natural: [300., 150.],
+                fit: ObjectFit::Fill,
+                position: [Pos::START; 2],
+            });
+        }
         _ => return None,
     };
     let (width, height) = snapshot.images.get(url)?.natural;
@@ -112,6 +120,7 @@ pub(crate) fn is_atomic_inline(snapshot: &Snapshot, node: NodeId) -> bool {
 /// (`<svg>`, `<canvas>`, `<video>`, `<audio>`, or self-drawing form controls).
 pub(crate) fn has_no_inner_boxes(snapshot: &Snapshot, node: NodeId) -> bool {
     crate::svg::is_root(snapshot, node)
+        || snapshot.dom.is_remote_iframe(node)
         || matches!(
             snapshot.dom.get(node).and_then(|n| n.tag()),
             Some("canvas" | "video" | "audio")
@@ -124,8 +133,15 @@ pub(crate) fn has_no_inner_boxes(snapshot: &Snapshot, node: NodeId) -> bool {
 fn read_surface(snapshot: &Snapshot, node: NodeId, units: &Units) -> Option<Replaced> {
     let frame = snapshot.canvases.get(&node)?;
     let style = |property: &str| snapshot.style(node, property);
+    // Out-of-band direct GPU canvases (zero CPU `CanvasFrame` copy) reuse the live per-node
+    // surface path (`PaintItem::Video`) so 60 fps animation never rebuilds display lists or tiles.
+    let kind = if frame.pixels.is_empty() && frame.width > 0 && frame.height > 0 {
+        ReplacedKind::Video
+    } else {
+        ReplacedKind::Picture(canvas_key(node, frame.generation))
+    };
     Some(Replaced {
-        kind: ReplacedKind::Picture(canvas_key(node, frame.generation)),
+        kind,
         natural: [frame.width as f32, frame.height as f32],
         fit: object_fit(style("object-fit").unwrap_or("fill")),
         position: style("object-position")
@@ -554,5 +570,98 @@ mod tests {
         assert_eq!((space.count, space.step), (3, 35.));
         assert_eq!(repeat("repeat-x"), [Repeat::Tile, Repeat::Single]);
         assert_eq!(repeat("space no-repeat"), [Repeat::Space, Repeat::Single]);
+    }
+
+    #[test]
+    fn remote_iframe_paints_as_replaced_video_and_skips_fallback_children() {
+        struct PanicLoader;
+        impl verve_dom::Loader for PanicLoader {
+            fn handles(&self, _scheme: &str) -> bool {
+                true
+            }
+            fn fetch(
+                &self,
+                req: verve_dom::LoadRequest,
+                _done: Box<dyn FnOnce(verve_dom::LoadResult)>,
+            ) {
+                panic!("cross-origin iframe must not fetch locally: {}", req.url);
+            }
+        }
+        struct NoopBridge;
+        impl verve_dom::RemoteFrameBridge for NoopBridge {
+            fn navigate_frame(&self, _request: verve_dom::RemoteFrameRequest) {}
+            fn remove_frame(&self, _owner_node: NodeId) {}
+            fn post_message(
+                &self,
+                _target: verve_dom::RemoteFrameTarget,
+                _target_origin: Option<String>,
+                _payload: Vec<u8>,
+            ) {
+            }
+            fn navigate_top(&self, _url: String, _user_activated: bool) {}
+        }
+
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let mut runtime = verve::Runtime::new();
+                let document = verve_dom::install(
+                    &mut runtime,
+                    verve_dom::Options {
+                        url: "https://parent.test/".to_owned(),
+                        loader: Some(Box::new(PanicLoader)),
+                        ..verve_dom::Options::default()
+                    },
+                )
+                .expect("install document");
+                document.set_remote_frame_bridge(Some(std::sync::Arc::new(NoopBridge)));
+                runtime
+                    .eval(
+                        r#"document.body.innerHTML =
+                        '<iframe id="f" src="https://cross.test/embed" style="width:240px;height:120px;border-radius:10px">fallback</iframe>'"#,
+                    )
+                    .expect("insert iframe");
+                runtime.run_microtasks();
+                let iframe = {
+                    let dom = document.dom();
+                    let node = dom.query(dom.document, "#f").expect("iframe node");
+                    assert!(dom.is_remote_iframe(node));
+                    node
+                };
+                let update = document.update();
+                let units = Units::new(16., 16., (800., 600.));
+                let replaced = read_picture(&update.snapshot, iframe, Some("iframe"), &units)
+                    .expect("remote iframe replaced");
+                assert_eq!(replaced.kind, ReplacedKind::Video);
+                assert_eq!(replaced.fit, ObjectFit::Fill);
+                assert!(has_no_inner_boxes(&update.snapshot, iframe));
+
+                let mut engine =
+                    crate::LayoutEngine::new(std::sync::Arc::new(crate::HeadlessMeasurer));
+                engine.update_geometry(&update.snapshot, &update.changes);
+                let list = engine.ensure_display_list();
+                let has_video = list.items.iter().any(|item| {
+                    matches!(item, crate::PaintItem::Video { node, .. } if *node == iframe)
+                });
+                let has_rounded_clip = list.items.iter().any(|item| {
+                    matches!(item, crate::PaintItem::PushClip { radii, .. } if radii[0] > 0.)
+                });
+                let has_glyphs = list
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, crate::PaintItem::Glyphs { .. }));
+                assert!(has_video, "remote iframe must emit PaintItem::Video");
+                assert!(
+                    has_rounded_clip,
+                    "border-radius on remote iframe must emit PushClip"
+                );
+                assert!(
+                    !has_glyphs,
+                    "remote iframe must not paint fallback rawtext glyphs"
+                );
+            })
+            .expect("spawn test thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     }
 }

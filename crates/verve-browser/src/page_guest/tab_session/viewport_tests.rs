@@ -27,7 +27,7 @@ fn read(tab: &TabSession, script: &str) -> String {
     tab.eval_blocking(script.into(), WAIT).expect("read page")
 }
 
-fn local(tab: &TabSession) -> &Isolate<WebPageGuest> {
+fn local(tab: &TabSession) -> std::sync::MutexGuard<'_, Isolate<WebPageGuest>> {
     tab.renderer
         .as_ref()
         .and_then(Renderer::local)
@@ -98,6 +98,7 @@ fn viewport_scale_only_updates_do_not_fire_resize() {
     assert_eq!(*tail.slot.lock().unwrap(), Some((640., 480., 2.)));
     gate.1.send(()).unwrap();
     isolate.wait_for(scale_job, WAIT).expect("scale applied");
+    drop(isolate);
     // 没有插入任何其他作业时，已被取走的队尾也必须重新投递。
     tab.set_viewport(640., 480., 1.5);
     assert_eq!(local(&tab).last_sent(), scale_job + 1);

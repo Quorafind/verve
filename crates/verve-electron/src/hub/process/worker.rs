@@ -97,6 +97,7 @@ pub(in crate::hub) struct Worker {
     pending: Mutex<Pending>,
     trace_frames: bool,
     background_throttling: bool,
+    credit: verve_page::FrameCredit,
     retired: Mutex<Option<mpsc::Sender<()>>>,
     wake: mpsc::SyncSender<()>,
 }
@@ -177,6 +178,11 @@ impl Worker {
                     .try_send(answer)
                     .map_err(|_| invalid("unexpected renderer session reply"))?,
                 Command::Port(packet) => self.ports.receive(packet)?,
+                Command::FrameConsumed => {
+                    if self.credit.consumed() {
+                        self.wake();
+                    }
+                }
                 Command::Sync(value) => {
                     let reply = lock(&self.sync)
                         .take()
@@ -278,6 +284,43 @@ impl Worker {
     }
 }
 
+fn maybe_harden_electron_sandbox(
+    contents: ContentsId,
+    generation: u64,
+    prefs: &crate::msg::WebPreferences,
+    mut ro_paths: Vec<std::path::PathBuf>,
+    rw_paths: Vec<std::path::PathBuf>,
+) -> io::Result<()> {
+    let enabled = prefs.sandbox
+        && !prefs.node_integration
+        && !prefs.node_integration_in_worker
+        && !prefs.node_integration_in_sub_frames
+        && !matches!(
+            std::env::var_os("VERVE_ELECTRON_SANDBOX")
+                .map(|v| v.to_string_lossy().trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        );
+    if !enabled {
+        return Ok(());
+    }
+    if let Some(preload) = &prefs.preload {
+        let dir = preload
+            .parent()
+            .map_or_else(|| preload.clone(), std::path::PathBuf::from);
+        if !dir.as_os_str().is_empty() && !ro_paths.contains(&dir) {
+            ro_paths.push(dir);
+        }
+    }
+    verve_page::memory::harden_electron_renderer_sandbox(ro_paths, rw_paths, true).inspect_err(
+        |err| {
+            crate::log::stderr!(
+                "electron renderer {contents}/{generation} OS sandbox failed: {err}"
+            );
+        },
+    )
+}
+
 fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
     let (input, output) = pipe::worker_stdio()?;
     let mut reader = BufReader::new(input);
@@ -287,7 +330,9 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
         generation,
         prefs,
         graphical,
+        frame_shm,
     } = pipe::read(&mut reader)?;
+    let (ro_paths, rw_paths) = start.sandbox_paths();
     let hub = start.open()?;
     let glyphs = if graphical {
         let (measurer, glyphs) = fonts();
@@ -296,6 +341,12 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
     } else {
         None
     };
+    // 在启用内核态 OS 沙箱前映射宿主帧共享内存；映射在沙箱内持续有效。
+    let mut frame_shm = verve_page::shm::open_renderer_frame_shm(
+        frame_shm.as_ref(),
+        &format!("electron renderer {contents}/{generation}"),
+    );
+    maybe_harden_electron_sandbox(contents, generation, &prefs, ro_paths, rw_paths)?;
     let output = Output(Arc::new(Mutex::new(output)));
     let session = output.clone();
     let answers = start::connect(&hub, &prefs, move |query| {
@@ -329,6 +380,7 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
         }),
         trace_frames: pipe::frame_trace(),
         background_throttling: prefs.background_throttling,
+        credit: verve_page::FrameCredit::new(),
         retired: Mutex::new(Some(retired)),
         wake,
     };
@@ -376,8 +428,17 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
     while signal.recv().is_ok() {
         let (view, display, trim, published) = {
             let mut pending = lock(&worker.pending);
+            let is_hidden = pending
+                .view
+                .as_ref()
+                .is_some_and(|v| v.display_list.is_none());
+            let view = if is_hidden {
+                pending.view.take()
+            } else {
+                worker.credit.take(true, || pending.view.take())
+            };
             (
-                pending.view.take(),
+                view,
                 pending.display,
                 std::mem::take(&mut pending.trim),
                 pending.published.take(),
@@ -389,7 +450,10 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
             } else {
                 let started = published.map(|_| Instant::now());
                 encoder.set_zoom(display.zoom);
-                let frame = encoder.encode(view, glyphs.as_deref(), display.dark)?;
+                let mut frame = encoder.encode(view, glyphs.as_deref(), display.dark)?;
+                if let Some(shm) = &mut frame_shm {
+                    frame.externalize_to_shm(shm);
+                }
                 let event = Event::Frame(frame.into_packet());
                 let repeat = matches!(&event, Event::Frame(FramePacket::Repeat { .. }));
                 if let (Some(published), Some(started)) = (published, started) {

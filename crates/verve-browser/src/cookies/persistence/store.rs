@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use verve::origin::OriginValue;
 
 use super::vault::{FILE_NAME, Vault};
+use crate::cookies::brokers::{
+    IdbEntry, IdbStore, MAX_IDB_DATABASES_PER_ORIGIN, MAX_IDB_NAME_BYTES,
+};
 use crate::cookies::{Areas, Entries, MAX_PAIR, StoredCookie, WebStorageArea, persistable_origin};
 
 const VERSION: u8 = 1;
@@ -19,6 +22,7 @@ const MAX_COOKIES: usize = 8192;
 const MAX_ITEMS: usize = 131_072;
 
 type Restored = HashMap<OriginValue, WebStorageArea>;
+type RestoredIdb = HashMap<OriginValue, HashMap<String, IdbEntry>>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +31,8 @@ struct Snapshot {
     identity: [u8; 16],
     cookies: Vec<StoredCookie>,
     local: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    idb: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 pub(super) struct Store {
@@ -118,19 +124,23 @@ impl Store {
         delete(&self.path)
     }
 
-    pub(super) fn open(root: &Path, identity: &[u8; 16]) -> io::Result<(Self, Entries, Restored)> {
+    pub(super) fn open(
+        root: &Path,
+        identity: &[u8; 16],
+    ) -> io::Result<(Self, Entries, Restored, RestoredIdb)> {
         if !root.is_absolute() || *identity == [0; 16] {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Invalid profile location or ID",
             ));
         }
-        fs::create_dir_all(root)?;
-        let lock = acquire(root)?;
         let path = root.join(FILE_NAME);
         let revision = revision(&path)?;
+        // 先校验系统密钥库可用，无密钥服务时不创建目录或锁文件，拒绝任何未受保护落盘。
         let vault = Vault::open(revision.is_some())?;
-        let (entries, areas) = if let Some((size, _)) = revision {
+        fs::create_dir_all(root)?;
+        let lock = acquire(root)?;
+        let (entries, areas, idb) = if let Some((size, _)) = revision {
             let mut encrypted = Vec::with_capacity(size as usize);
             File::open(&path)?
                 .take(MAX_FILE as u64 + 1)
@@ -142,7 +152,11 @@ impl Store {
                 Snapshot::decode(bytes, identity)
             })?
         } else {
-            (Entries::default(), Restored::default())
+            (
+                Entries::default(),
+                Restored::default(),
+                RestoredIdb::default(),
+            )
         };
         Ok((
             Self {
@@ -154,11 +168,17 @@ impl Store {
             },
             entries,
             areas,
+            idb,
         ))
     }
 
-    pub(super) fn save(&mut self, entries: &Mutex<Entries>, areas: &Areas) -> io::Result<()> {
-        let snapshot = Snapshot::capture(self.identity, entries, areas)?;
+    pub(super) fn save(
+        &mut self,
+        entries: &Mutex<Entries>,
+        areas: &Areas,
+        idb: &IdbStore,
+    ) -> io::Result<()> {
+        let snapshot = Snapshot::capture(self.identity, entries, areas, idb)?;
         let mut buffer = BoundedBuffer::default();
         serde_json::to_writer(&mut buffer, &snapshot).map_err(|_| full())?;
         let encrypted = self.vault.protect(&buffer.0, &self.identity)?;
@@ -211,7 +231,12 @@ impl Drop for BoundedBuffer {
 }
 
 impl Snapshot {
-    fn capture(identity: [u8; 16], entries: &Mutex<Entries>, areas: &Areas) -> io::Result<Self> {
+    fn capture(
+        identity: [u8; 16],
+        entries: &Mutex<Entries>,
+        areas: &Areas,
+        idb_store: &IdbStore,
+    ) -> io::Result<Self> {
         let now = SystemTime::now();
         let mut bytes = 0;
         let mut cookies = Vec::new();
@@ -256,15 +281,28 @@ impl Snapshot {
             }
             local.insert(origin.serialize(), area.items().clone());
         }
+        let idb = idb_store.snapshot_persistable();
+        if idb.len() > MAX_ORIGINS {
+            return Err(full());
+        }
+        for dbs in idb.values() {
+            for (name, json) in dbs {
+                bytes += name.len() + json.len();
+                if bytes > MAX_BYTES {
+                    return Err(full());
+                }
+            }
+        }
         Ok(Self {
             version: VERSION,
             identity,
             cookies,
             local,
+            idb,
         })
     }
 
-    fn decode(bytes: &[u8], identity: &[u8; 16]) -> io::Result<(Entries, Restored)> {
+    fn decode(bytes: &[u8], identity: &[u8; 16]) -> io::Result<(Entries, Restored, RestoredIdb)> {
         if bytes.len() > MAX_BYTES {
             return Err(full());
         }
@@ -273,6 +311,7 @@ impl Snapshot {
             || snapshot.identity != *identity
             || snapshot.cookies.len() > MAX_COOKIES
             || snapshot.local.len() > MAX_ORIGINS
+            || snapshot.idb.len() > MAX_ORIGINS
         {
             return Err(invalid());
         }
@@ -302,6 +341,27 @@ impl Snapshot {
             }
             areas.insert(origin, WebStorageArea::restore(items).ok_or_else(invalid)?);
         }
-        Ok((entries, areas))
+        let mut idb = RestoredIdb::default();
+        for (origin_raw, dbs) in snapshot.idb {
+            let origin = OriginValue::parse(&origin_raw).ok_or_else(invalid)?;
+            if origin.serialize() != origin_raw
+                || !persistable_origin(&origin)
+                || dbs.len() > MAX_IDB_DATABASES_PER_ORIGIN
+            {
+                return Err(invalid());
+            }
+            let mut restored_dbs = HashMap::with_capacity(dbs.len());
+            for (name, json) in dbs {
+                if name.len() > MAX_IDB_NAME_BYTES {
+                    return Err(invalid());
+                }
+                let entry = IdbEntry::parse(json.into_bytes()).ok_or_else(invalid)?;
+                restored_dbs.insert(name, entry);
+            }
+            if !restored_dbs.is_empty() {
+                idb.insert(origin, restored_dbs);
+            }
+        }
+        Ok((entries, areas, idb))
     }
 }

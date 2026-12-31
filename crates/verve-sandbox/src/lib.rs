@@ -20,6 +20,8 @@ pub mod linux;
 pub mod macos;
 #[cfg(unix)]
 pub mod memory;
+pub mod shm;
+pub mod surface;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -205,6 +207,14 @@ impl OsSandboxPolicy {
                     (global-name \"com.apple.CoreServices.coreservicesd\") \
                     (global-name \"com.apple.lsd.mapdb\") \
                     (global-name \"com.apple.windowserver.active\"))\n",
+            );
+        }
+        if matches!(
+            self.profile,
+            SandboxProfile::PageRenderer | SandboxProfile::ElectronRenderer
+        ) {
+            sbpl.push_str(
+                "(allow iokit-open (iokit-user-client-class \"IOSurfaceRootUserClient\"))\n",
             );
         }
         sbpl.push_str("(allow file-read-metadata)\n");

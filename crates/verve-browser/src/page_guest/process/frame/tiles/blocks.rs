@@ -1,8 +1,10 @@
 //! 在大图块内逐行比较相邻的十六像素组。掩码置位时复用上一行，
 //! 仅保留变化的组和不足十六像素的行尾。首行始终完整写入。
-use super::{Buffer, SIDE, Tile, read_tile};
+use super::{Buffer, SIDE, Tile, invalid, read_tile};
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::sync::Arc;
+use verve_page::shm::ShmHost;
 
 const GROUP: usize = 16;
 const BYTES: usize = 4 * GROUP;
@@ -13,20 +15,65 @@ fn full_mask(tile: Tile) -> u32 {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Blocks(
-    #[serde(
-        serialize_with = "serde_bytes::serialize",
-        deserialize_with = "read_tile"
-    )]
-    Vec<u8>,
-);
+pub(super) enum Blocks {
+    Inline(
+        #[serde(
+            serialize_with = "serde_bytes::serialize",
+            deserialize_with = "read_tile"
+        )]
+        Vec<u8>,
+    ),
+    Shm {
+        offset: u32,
+        len: u32,
+    },
+}
 
 impl Blocks {
     pub(super) fn fingerprint(&self, keys: &std::hash::RandomState) -> u64 {
         use std::hash::{BuildHasher, Hasher};
         let mut hash = keys.build_hasher();
-        hash.write(&self.0);
+        if let Self::Inline(bytes) = self {
+            hash.write(bytes);
+        }
         hash.finish()
+    }
+
+    pub(super) fn externalize(&mut self, shm: &mut [u8], cursor: &mut usize) -> bool {
+        let Self::Inline(bytes) = self else {
+            return true;
+        };
+        let len = bytes.len();
+        let offset = (*cursor + 7) & !7;
+        let Some(end) = offset.checked_add(len) else {
+            return false;
+        };
+        if len == 0 || end > shm.len() || end > u32::MAX as usize {
+            return false;
+        }
+        shm[offset..end].copy_from_slice(bytes);
+        *cursor = end;
+        *self = Self::Shm {
+            offset: offset as u32,
+            len: len as u32,
+        };
+        true
+    }
+
+    pub(super) fn materialize(&mut self, shm: Option<&ShmHost>) -> io::Result<()> {
+        let Self::Shm { offset, len } = *self else {
+            return Ok(());
+        };
+        let len = len as usize;
+        if len == 0 || len > (SIDE * SIDE * 4) as usize || !len.is_multiple_of(4) {
+            return Err(invalid("invalid renderer shm blocks length"));
+        }
+        let shm = shm.ok_or_else(|| invalid("unexpected renderer shm blocks"))?;
+        let bytes = shm
+            .copy_to_vec(offset as usize, len)
+            .ok_or_else(|| invalid("out-of-bounds renderer shm blocks"))?;
+        *self = Self::Inline(bytes);
+        Ok(())
     }
     pub(super) fn encode(tile: Tile, data: &[u8], width: u32, rgba: bool) -> Option<Self> {
         if tile.len() < 16 * 1024 || tile.w < GROUP as u32 {
@@ -97,29 +144,35 @@ impl Blocks {
                 pixel.swap(0, 2);
             }
         }
-        Some(Self(encoded))
+        Some(Self::Inline(encoded))
     }
 
     pub(super) fn valid(&self, tile: Tile) -> bool {
+        let Self::Inline(raw) = self else {
+            return false;
+        };
         let header = tile.h as usize * 4;
-        if self.0.len() < header || self.0.len() > tile.len() / 2 {
+        if raw.len() < header || raw.len() > tile.len() / 2 {
             return false;
         }
         let allowed = full_mask(tile);
         let mut size = tile.len() + header;
-        for (row, &bytes) in self.0[..header].as_chunks::<4>().0.iter().enumerate() {
+        for (row, &bytes) in raw[..header].as_chunks::<4>().0.iter().enumerate() {
             let mask = u32::from_le_bytes(bytes);
             if mask & !allowed != 0 || (row == 0 && mask != 0) {
                 return false;
             }
             size -= mask.count_ones() as usize * BYTES;
         }
-        size == self.0.len()
+        size == raw.len()
     }
 
     /// 在整帧槽位、裁边及编码长度通过校验后，直接写到最终像素所有者。
     pub(super) fn expand(self, tile: Tile, rgba: bool) -> Buffer {
-        let (masks, mut data) = self.0.split_at(tile.h as usize * 4);
+        let Self::Inline(raw) = self else {
+            unreachable!("validated inline blocks");
+        };
+        let (masks, mut data) = raw.split_at(tile.h as usize * 4);
         let mut out = if rgba {
             Buffer::Shared(std::iter::repeat_n(0u8, tile.len()).collect())
         } else {
@@ -196,9 +249,12 @@ mod tests {
             let packed = Blocks::encode(tile, &data, tile.w, rgba).unwrap();
             assert!(packed.valid(tile));
             let header = tile.h as usize * 4;
-            assert_eq!(packed.0.len(), header + 2 * BYTES + tile.h as usize * 4);
+            let Blocks::Inline(ref raw) = packed else {
+                panic!("expected inline blocks");
+            };
+            assert_eq!(raw.len(), header + 2 * BYTES + tile.h as usize * 4);
             assert!(
-                packed.0[4..header]
+                raw[4..header]
                     .chunks_exact(4)
                     .all(|mask| mask == 3u32.to_le_bytes())
             );
@@ -265,7 +321,10 @@ mod tests {
         let images = Arc::clone(&tiles.images);
         let tile = grid.tile(1);
         let bytes = vec![55; (grid.width * grid.height * 4) as usize];
-        let pack = || Blocks::encode(tile, &bytes, grid.width, false).unwrap().0;
+        let pack = || match Blocks::encode(tile, &bytes, grid.width, false).unwrap() {
+            Blocks::Inline(raw) => raw,
+            Blocks::Shm { .. } => unreachable!(),
+        };
         let mut bad_mask = pack();
         bad_mask[5] |= 128;
         // 最高一位指向行尾的十个像素，不能把它当作完整的十六像素组。
@@ -280,7 +339,7 @@ mod tests {
         for bytes in [bad_mask, bad_first, short, long, vec![0; 4]] {
             let invalid = Patch {
                 slot: 1,
-                pixels: Pixels::Blocks(None, Blocks(bytes)),
+                pixels: Pixels::Blocks(None, Blocks::Inline(bytes)),
             };
             let first = Patch {
                 slot: 0,

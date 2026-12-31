@@ -102,7 +102,8 @@ pub(super) fn spawn(command: &mut Command) -> io::Result<Child> {
 
 fn spawn_in(job: &OwnedHandle, command: &mut Command) -> io::Result<Child> {
     let mut child = command.spawn()?;
-    let result = assign_process(job, child.as_raw_handle()).and_then(|()| send_ready(&mut child, job));
+    let result =
+        assign_process(job, child.as_raw_handle()).and_then(|()| send_ready(&mut child, job));
     if let Err(error) = result {
         drop(child.stdin.take());
         let _ = child.kill();

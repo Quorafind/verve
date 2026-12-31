@@ -12,6 +12,11 @@ pub mod file_name;
 mod geometry;
 #[cfg(target_os = "macos")]
 pub mod keychain;
+#[cfg(target_os = "linux")]
+#[path = "keychain_linux.rs"]
+pub mod keychain;
+#[cfg(all(test, not(target_os = "linux")))]
+mod keychain_linux;
 mod menu;
 pub mod mime;
 #[cfg(target_os = "macos")]

@@ -1,5 +1,5 @@
-//! 密钥是登录钥匙串里的 256 位随机数，所有 Profile 共用。文件用 AES-256-GCM 加密，
-//! 每次写入都换新的随机数。Profile 身份写在密文内部，由存储层核对。
+//! 密钥是系统密钥库（macOS 登录钥匙串 / Linux Secret Service 或 KWallet）里的 256 位随机数，
+//! 所有 Profile 共用。文件用 AES-256-GCM 加密，每次写入都换新的随机数。Profile 身份写在密文内部，由存储层核对。
 
 use std::io;
 use std::sync::OnceLock;

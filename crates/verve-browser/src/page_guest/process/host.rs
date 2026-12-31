@@ -16,22 +16,34 @@ use std::thread;
 use std::time::Duration;
 
 use verve_extensions::{ExtensionId, HostToRenderer, encode_bounded_ipc};
-use verve_page::PageView;
+use verve_page::{LiveVideoFrames, PageView, shm, surface::LiveSurfaceControl};
 
 use super::super::job::{Complete, Job, Reply};
 use super::super::{PageConfig, TabEvent, tab_session::Load};
-use super::wire::{self, BoundedExtBytes, Start, ToHost, ToPage};
+use super::frame::ProjectedOverlay;
+use super::wire::{self, BoundedExtBytes, FrameToHost, HostToFrame, Start, ToHost, ToPage};
 use super::{Mode, Observation, ROLE, Settings, frame::Decoder, invalid};
 use crate::extensions::{TabExtensionDispatch, TabPushSink};
+use crate::net::renderer::security::FrameSecurityContext;
 use crate::{cookies::renderer as profile, net::renderer as network};
 
 type CaptureSender = mpsc::SyncSender<Vec<u8>>;
+
+/// Host-authoritative configuration for spawning an out-of-process cross-origin `<iframe>` (OOPIF).
+pub(in crate::page_guest) struct SubframeConfig {
+    pub context: verve_dom::RemoteFrameContext,
+    pub security: FrameSecurityContext,
+    pub slot_base: u32,
+    pub on_cross_origin_redirect: Option<Arc<dyn Fn(url::Url) + Send + Sync>>,
+}
 
 #[derive(Default)]
 struct Incoming {
     frame: Option<PageView>,
     observed: Option<Observation>,
     dialog: Option<(u64, verve_dom::DialogRequest)>,
+    remote_frames: Option<Vec<ProjectedOverlay>>,
+    frame_events: Vec<FrameToHost>,
     visible: bool,
     visible_since: u64,
     events: Vec<TabEvent>,
@@ -62,6 +74,8 @@ pub(in crate::page_guest) struct Polled {
     pub frame: Option<PageView>,
     pub events: Vec<TabEvent>,
     pub dialog: Option<(u64, verve_dom::DialogRequest)>,
+    pub remote_frames: Option<Vec<ProjectedOverlay>>,
+    pub frame_events: Vec<FrameToHost>,
 }
 
 pub(in crate::page_guest) struct RendererProcess {
@@ -78,29 +92,43 @@ impl RendererProcess {
         wake: verve::Waker,
         #[cfg(feature = "devtools")] console: std::sync::Weak<crate::diag::LocalConsole>,
     ) -> Self {
-        let link = Arc::new(Connection {
-            stopped: AtomicBool::new(false),
-            child: Mutex::default(),
-            outgoing: queue::Queue::default(),
-            incoming: Mutex::new(Incoming {
-                visible: config.visible,
-                ..Default::default()
-            }),
-            capture: Mutex::default(),
-            allowed_extensions: Arc::default(),
-            committed_url: Mutex::new(load.url.clone()),
+        Self::start_with_subframe(
+            settings,
+            generation,
+            load,
+            config,
+            wake,
+            None,
+            #[cfg(feature = "devtools")]
+            console,
+        )
+    }
+
+    pub(in crate::page_guest) fn start_with_subframe(
+        settings: &'static Settings,
+        generation: u64,
+        load: Load,
+        config: PageConfig,
+        wake: verve::Waker,
+        subframe: Option<SubframeConfig>,
+        #[cfg(feature = "devtools")] console: std::sync::Weak<crate::diag::LocalConsole>,
+    ) -> Self {
+        let process = Self::unstarted(
+            load.url.clone(),
+            config.visible,
             wake,
             #[cfg(feature = "devtools")]
-            console: Mutex::new(console),
-        });
-        let reader = Arc::clone(&link);
+            console,
+        );
+        let link = &process.link;
+        let reader = Arc::clone(link);
         let id = load.tab_id;
         let result = thread::Builder::new()
             .name(format!("tab-{id}-reader"))
             .stack_size(2 * 1024 * 1024)
             .spawn(move || {
                 let guard = Reap(reader);
-                if let Err(error) = guard.0.run(settings, generation, load, config)
+                if let Err(error) = guard.0.run(settings, generation, load, config, subframe)
                     && !guard.0.stopped.load(Ordering::Acquire)
                 {
                     eprintln!("verve renderer {id}/{generation} disconnected: {error}");
@@ -110,10 +138,53 @@ impl RendererProcess {
             eprintln!("could not start renderer reader: {error}");
             link.stop();
         }
+        process
+    }
+
+    fn unstarted(
+        url: String,
+        visible: bool,
+        wake: verve::Waker,
+        #[cfg(feature = "devtools")] console: std::sync::Weak<crate::diag::LocalConsole>,
+    ) -> Self {
+        let link = Arc::new(Connection {
+            stopped: AtomicBool::new(false),
+            child: Mutex::default(),
+            outgoing: queue::Queue::default(),
+            incoming: Mutex::new(Incoming {
+                visible,
+                ..Default::default()
+            }),
+            capture: Mutex::default(),
+            allowed_extensions: Arc::default(),
+            committed_url: Mutex::new(url),
+            wake,
+            #[cfg(feature = "devtools")]
+            console: Mutex::new(console),
+        });
         Self {
             link,
             observation: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::page_guest) fn test_process(wake: verve::Waker) -> Self {
+        Self::unstarted(
+            String::new(),
+            true,
+            wake,
+            #[cfg(feature = "devtools")]
+            Default::default(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::page_guest) fn take_test_job(&self) -> Option<Job> {
+        let ToPage::Job { job, .. } = self.link.outgoing.try_next()? else {
+            panic!("expected job")
+        };
+        Some(job)
     }
 
     pub(in crate::page_guest) fn submit(&self, job: Job, callback: Option<Complete>) -> u64 {
@@ -156,6 +227,8 @@ impl RendererProcess {
         let received = state.frame.take();
         self.observation = state.observed.take();
         let dialog = state.dialog.take();
+        let remote_frames = state.remote_frames.take();
+        let frame_events = std::mem::take(&mut state.frame_events);
         let consumed = received.is_some() || self.observation.is_some();
         // 切回前可能还在管道中的旧帧也要还额度，但不能再挂到这次显示上。
         let frame = received.filter(|view| state.visible && view.applied >= state.visible_since);
@@ -170,7 +243,13 @@ impl RendererProcess {
             frame,
             events,
             dialog,
+            remote_frames,
+            frame_events,
         })
+    }
+
+    pub(in crate::page_guest) fn send_frame_command(&self, cmd: HostToFrame) {
+        self.link.send(ToPage::Frame(cmd));
     }
 
     pub(in crate::page_guest) fn answer_dialog(
@@ -404,19 +483,27 @@ impl Connection {
         }
     }
 
-    fn launch(&self, settings: &Settings, id: u64, generation: u64) -> io::Result<Option<Pipes>> {
+    fn launch(
+        &self,
+        settings: &'static Settings,
+        id: u64,
+        generation: u64,
+    ) -> io::Result<Option<Pipes>> {
         if self.stopped.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let mut child = verve_page::memory::spawn_renderer(
-            Command::new(&settings.executable)
-                .arg(ROLE)
-                .arg(format!("--tab-id={id}"))
-                .arg(format!("--generation={generation}"))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit()),
-        )?;
+        let mut child = match super::spare::take(settings) {
+            Some(spare) => spare,
+            None => verve_page::memory::spawn_renderer(
+                Command::new(&settings.executable)
+                    .arg(ROLE)
+                    .arg(format!("--tab-id={id}"))
+                    .arg(format!("--generation={generation}"))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::inherit()),
+            )?,
+        };
         let pid = child.id();
         let input = child.stdin.take().expect("piped stdin");
         let output = BufReader::new(child.stdout.take().expect("piped stdout"));
@@ -434,12 +521,35 @@ impl Connection {
         Ok(Some(Pipes { pid, input, output }))
     }
 
+    fn create_frame_shm(&self, mode: Mode) -> Option<(shm::ShmHost, shm::ShmDescriptor)> {
+        if matches!(mode, Mode::Check { .. }) {
+            return None;
+        }
+        let child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        shm::create_renderer_frame_shm(child.as_ref()?)
+    }
+
+    #[cfg(all(windows, feature = "media"))]
+    fn duplicate_dxgi(
+        &self,
+        texture: u64,
+        ready: u64,
+        release: u64,
+    ) -> io::Result<verve_page::surface::windows::ImportedDxgiHandles> {
+        let child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        let child = child
+            .as_ref()
+            .ok_or_else(|| invalid("renderer process exited before handle import"))?;
+        verve_page::surface::windows::duplicate_dxgi_from_child(child, texture, ready, release)
+    }
+
     fn run(
         self: &Arc<Self>,
-        settings: &Settings,
+        settings: &'static Settings,
         generation: u64,
         load: Load,
         config: PageConfig,
+        subframe: Option<SubframeConfig>,
     ) -> io::Result<()> {
         let id = load.tab_id;
         let Some(Pipes {
@@ -450,27 +560,85 @@ impl Connection {
         else {
             return Ok(());
         };
+        let (mut frame_shm, frame_shm_desc) = self.create_frame_shm(settings.mode).unzip();
+        let live_videos = Arc::new(LiveVideoFrames::new());
+        let live_waker = config
+            .frame_waker
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&self.wake));
+        live_videos.set_waker(Some(live_waker));
+        let size_tx = Arc::clone(self);
+        live_videos.set_display_size_observer(Some(Arc::new(move |node, width, height| {
+            size_tx.send(ToPage::LiveSurface(LiveSurfaceControl::DisplaySize {
+                node,
+                width,
+                height,
+            }));
+        })));
+        if let Some(slot) = &config.live_videos {
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&live_videos));
+        }
         let url = load.url.clone();
         let zoom = load.zoom;
         let partition = config.cookies.partition();
-        partition.set(&url);
-        let (ext_bridge, initial_extensions) = extensions::HostExtensionBridge::prepare_start(
-            id,
-            &url,
-            config.cookies.extensions().clone(),
-            Arc::clone(&self.allowed_extensions),
-        );
+        let (remote_frame_ctx, slot_base, is_subframe, sandbox, net_security, on_swap) =
+            match subframe {
+                Some(sf) => {
+                    if let Some(top_site) = &sf.security.top_level_site {
+                        partition.set(top_site);
+                    } else {
+                        partition.set(&url);
+                    }
+                    let sandbox = sf.context.sandbox;
+                    (
+                        Some(sf.context),
+                        sf.slot_base,
+                        true,
+                        sandbox,
+                        sf.security,
+                        sf.on_cross_origin_redirect,
+                    )
+                }
+                None => {
+                    partition.set(&url);
+                    (
+                        None,
+                        0,
+                        false,
+                        verve_dom::SandboxFlags::NONE,
+                        FrameSecurityContext::top_level(&url),
+                        None,
+                    )
+                }
+            };
+        let third_party = net_security.is_third_party(&url);
+        let frame_id = remote_frame_ctx.as_ref().map_or(0, |c| c.frame_id);
+        let (ext_bridge, initial_extensions) =
+            extensions::HostExtensionBridge::prepare_start_for_frame(
+                id,
+                frame_id,
+                &url,
+                sandbox,
+                config.cookies.extensions().clone(),
+                Arc::clone(&self.allowed_extensions),
+            );
         let tx = Arc::clone(self);
-        let net = network::Server::new(
+        let net = network::Server::new_with_security(
             id,
             url.clone(),
+            net_security,
+            on_swap,
             partition.clone(),
             config.cookies.clone(),
             Arc::new(move |reply| tx.send(ToPage::Network(reply))),
         );
         let tx = Arc::clone(self);
-        let mut profile = profile::Server::new(
+        let mut profile = profile::Server::new_with_security(
             config.cookies,
+            load.window_id,
+            &url,
+            sandbox,
+            third_party,
             Arc::new(move |rules| tx.send(ToPage::Profile(0, rules))),
         );
         let start = Start {
@@ -493,6 +661,8 @@ impl Connection {
             timings: verve::timing::enabled(),
             trace: verve_layout::trace::enabled(),
             initial_extensions,
+            frame_shm: frame_shm_desc,
+            remote_frame: remote_frame_ctx,
         };
         wire::write(&mut input, &ToPage::Start(Box::new(start)))?;
         match wire::read::<ToHost>(&mut output)? {
@@ -502,6 +672,10 @@ impl Connection {
                 pid: process,
             } if (tab, gen_id, process) == (id, generation, pid) => {}
             _ => return Err(invalid("invalid renderer handshake")),
+        }
+        // 子进程已在 Ready 前完成共享内存映射并关闭描述符，宿主立即移除系统命名/临时链接。
+        if let Some(shm) = &mut frame_shm {
+            shm.unlink();
         }
         crate::diag::emit_lifecycle(
             id,
@@ -526,6 +700,11 @@ impl Connection {
             net,
             profile,
             ext_bridge,
+            frame_shm,
+            live_videos,
+            slot_base,
+            is_subframe,
+            sandbox,
         )
         .read(self, output)
     }

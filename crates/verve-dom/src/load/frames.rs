@@ -389,12 +389,13 @@ impl State {
     }
 
     /// Whether the frame that shows `doc`, or a frame it is in, is sandboxed without the keyword
-    /// `allow`: it has a `sandbox` attribute, and that does not name it.
+    /// `allow`: it has a `sandbox` attribute (or inherited host/CSP sandbox), and that does not
+    /// name it.
     pub(crate) fn sandboxed(&self, doc: NodeId, allow: &str) -> bool {
         let mut doc = doc;
         for _ in 0..=DEEPEST {
             let Some(iframe) = self.dom.iframe_host(doc) else {
-                return false;
+                return !self.inherited_sandbox.allows(allow);
             };
             if let Some(tokens) = self.dom.get_attr(iframe, "sandbox")
                 && !tokens
@@ -405,7 +406,45 @@ impl State {
             }
             doc = self.dom.node_document(iframe);
         }
-        false
+        !self.inherited_sandbox.allows(allow)
+    }
+
+    /// Computes the monotonically narrowed effective `SandboxFlags` that a child frame hosted by
+    /// `iframe` must inherit (combining host-inherited sandbox, every enclosing `<iframe>`'s
+    /// `sandbox` attribute, and `iframe`'s own `sandbox` attribute).
+    pub(crate) fn effective_iframe_sandbox(&self, iframe: NodeId) -> crate::SandboxFlags {
+        let mut flags = self.inherited_sandbox;
+        let mut chain = Vec::new();
+        let mut cur = Some(iframe);
+        while let Some(node) = cur
+            && chain.len() <= DEEPEST
+        {
+            chain.push(node);
+            let doc = self.dom.node_document(node);
+            cur = self.dom.iframe_host(doc);
+        }
+        for node in chain.into_iter().rev() {
+            if let Some(tokens) = self.dom.get_attr(node, "sandbox") {
+                flags = flags.restrict(crate::SandboxFlags::from_attr(&tokens));
+            }
+        }
+        flags
+    }
+
+    /// Whether navigating `iframe` to `url` should be delegated to an out-of-process child
+    /// renderer (Site Isolation / OOPIF): enabled whenever a [`RemoteFrameBridge`] is attached,
+    /// `web_security` is enabled, `url` is `http:`/`https:`, and either `url` is cross-origin
+    /// relative to `iframe`'s owner document or the effective sandbox strips `allow-same-origin`.
+    pub(crate) fn should_delegate_remote_iframe(&self, iframe: NodeId, url: &Url) -> bool {
+        if self.frame_bridge.is_none() || self.universal_access {
+            return false;
+        }
+        if !matches!(url.scheme(), "http" | "https") {
+            return false;
+        }
+        let parent_doc = self.dom.node_document(iframe);
+        let sandbox = self.effective_iframe_sandbox(iframe);
+        !sandbox.allows_same_origin() || !self.shares_origin(url, parent_doc)
     }
 
     /// Whether the scripts and the handlers of the node `id` run: its document is shown by a
@@ -442,6 +481,8 @@ enum Target {
     Script(Url),
     /// A new `about:blank`, for a `src` that does not parse or names `about:`.
     Blank,
+    /// Delegate to an out-of-process cross-origin renderer via [`crate::RemoteFrameBridge`].
+    Remote(Url),
     Fetch(Url, u64),
 }
 
@@ -471,17 +512,23 @@ pub(crate) fn navigate(context: &mut Context, iframe: NodeId) {
             Some(url) if url.scheme() == "about" => Target::Blank,
             Some(url) if url.scheme() == "javascript" => Target::Script(url),
             Some(url) if !state.load.active || framed(&url) => Target::Stay,
+            Some(url) if state.should_delegate_remote_iframe(iframe, &url) => Target::Remote(url),
             Some(url) => Target::Fetch(url, state.load.frames.begin(iframe)),
         }
     };
     match target {
         Target::Stay => {}
+        Target::Remote(url) => {
+            delegate_remote(context, iframe, url, false);
+        }
         Target::Script(url) => {
+            clear_remote_if_needed(context, iframe);
             let captures = (iframe, url.as_str().to_owned());
             let callback = verve::native::closure(context, "", 0, javascript_url, captures);
             verve::set_timeout(context, callback.into(), 0., false, Vec::new());
         }
         Target::Blank => {
+            clear_remote_if_needed(context, iframe);
             let doc = {
                 let state = shared(context);
                 let mut state = state.borrow_mut();
@@ -495,9 +542,55 @@ pub(crate) fn navigate(context: &mut Context, iframe: NodeId) {
         }
         // src 由承载 iframe 元素的父文档发起。
         Target::Fetch(url, navigation) => {
+            clear_remote_if_needed(context, iframe);
             net::start_frame(context, url, (iframe, navigation), (iframe, false), None);
         }
     }
+}
+
+pub(crate) fn clear_remote_if_needed(context: &Context, iframe: NodeId) {
+    let bridge = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        if state.dom.set_remote_iframe(iframe, false) {
+            state.frame_bridge.clone()
+        } else {
+            None
+        }
+    };
+    if let Some(bridge) = bridge {
+        bridge.remove_frame(iframe);
+    }
+}
+
+fn delegate_remote(context: &Context, iframe: NodeId, url: Url, user_activated: bool) {
+    let (bridge, req) = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        let Some(bridge) = state.frame_bridge.clone() else {
+            return;
+        };
+        state.load.frames.begin(iframe);
+        state.dom.detach_iframe_document(iframe);
+        state.dom.set_remote_iframe(iframe, true);
+        let sandbox = state.effective_iframe_sandbox(iframe);
+        let name = state.dom.get_attr(iframe, "name").unwrap_or_default();
+        let referrer_policy = state.dom.get_attr(iframe, "referrerpolicy");
+        let parent_doc = state.dom.node_document(iframe);
+        let referrer = (!state.sandboxed(parent_doc, "allow-same-origin"))
+            .then(|| state.document_url(parent_doc).to_string());
+        let req = crate::RemoteFrameRequest {
+            owner_node: iframe,
+            url: url.to_string(),
+            sandbox,
+            name,
+            referrer_policy,
+            referrer,
+            user_activated,
+        };
+        (bridge, req)
+    };
+    bridge.navigate_frame(req);
 }
 
 /// HTML's "navigate to a `javascript:` URL", in its task: the script runs in the window of the
@@ -580,6 +673,16 @@ pub(crate) fn go_from(
     user_activated: bool,
     body: Option<FormBody>,
 ) {
+    let delegate = {
+        let state = shared(context);
+        let state = state.borrow();
+        body.is_none() && state.should_delegate_remote_iframe(iframe, &url)
+    };
+    if delegate {
+        delegate_remote(context, iframe, url, user_activated);
+        return;
+    }
+    clear_remote_if_needed(context, iframe);
     let navigation = {
         let state = shared(context);
         let mut state = state.borrow_mut();
@@ -742,7 +845,7 @@ fn arrived_at(context: &mut Context, iframe: NodeId, doc: NodeId, url: Url) {
 
 /// Settles what the new document brought (its sheets and pictures are asked for), then fires
 /// `load` at the frame: before its window's, which waited for it.
-pub(super) fn fire_load(context: &mut Context, iframe: NodeId) {
+pub(crate) fn fire_load(context: &mut Context, iframe: NodeId) {
     crate::bind::node::with_dom(context, |_| ());
     if let Err(error) = crate::bind::events::fire_at(context, iframe, "Event", "load", &[], true) {
         verve::report(context, &error);

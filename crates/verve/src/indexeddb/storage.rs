@@ -10,7 +10,7 @@ use boa_engine::{
 use serde::{Deserialize, Serialize};
 
 use super::key::{Key, KeyPath, Range, extract_key};
-use super::{dom_error, idb};
+use super::{DbKey, dom_error, idb};
 use crate::native::{js_text, list_from, object, text_of};
 
 /// A value as it is kept: a structured clone, in Rust.
@@ -330,7 +330,7 @@ pub(super) enum Undo {
 }
 
 pub(super) struct Transaction {
-    pub(super) db: String,
+    pub(super) db: DbKey,
     pub(super) mode: Mode,
     pub(super) stores: Vec<String>,
     pub(super) object: JsObject,
@@ -452,7 +452,7 @@ pub(super) fn remember(context: &Context, tx: u32, undo: impl IntoIterator<Item 
 
 pub(super) fn with_store<R>(
     context: &Context,
-    db: &str,
+    db: &DbKey,
     store: &str,
     f: impl FnOnce(&mut Store) -> R,
 ) -> JsResult<R> {
@@ -468,7 +468,7 @@ pub(super) fn with_store<R>(
 /// The entries a read walks: (key, primary key) in order, of the store or the index.
 pub(super) fn entries_for(
     context: &Context,
-    db: &str,
+    db: &DbKey,
     store: &str,
     index: Option<&str>,
     range: &Range,
@@ -492,7 +492,7 @@ pub(super) fn entries_for(
 
 pub(super) fn record(
     context: &Context,
-    db: &str,
+    db: &DbKey,
     store: &str,
     primary: &Key,
 ) -> JsResult<Option<Stored>> {

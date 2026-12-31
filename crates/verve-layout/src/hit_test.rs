@@ -122,9 +122,7 @@ impl<'a> HitWalk<'a> {
             }
             PaintItem::PushScroll { node } => {
                 self.shifts.push(self.shift);
-                let offset = offset_of(*node)
-                    .or_else(|| list.scrolls.get(node).copied())
-                    .unwrap_or([0.; 2]);
+                let offset = list.scroll_delta(*node, offset_of);
                 self.shift = [self.shift[0] + offset[0], self.shift[1] + offset[1]];
             }
             PaintItem::PushSticky(spec) => {

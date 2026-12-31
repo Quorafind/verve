@@ -148,13 +148,6 @@ impl Remote {
         };
         let start = start::Start::capture(hub, &prefs)?;
         let session = hub.session_for(prefs.partition.as_deref()).id();
-        let boot = Boot {
-            start,
-            contents,
-            generation,
-            prefs: prefs.clone(),
-            graphical: *graphical,
-        };
         let mut child = verve_page::memory::spawn_renderer(
             Launch::new(executable)
                 .arg(ROLE)
@@ -162,6 +155,16 @@ impl Remote {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit()),
         )?;
+        let (frame_shm, frame_shm_desc) =
+            verve_page::shm::create_renderer_frame_shm(&child).unzip();
+        let boot = Boot {
+            start,
+            contents,
+            generation,
+            prefs: prefs.clone(),
+            graphical: *graphical,
+            frame_shm: frame_shm_desc,
+        };
         let pid = child.id();
         let mut input = child.stdin.take().expect("piped renderer input");
         let output = child.stdout.take().expect("piped renderer output");
@@ -178,7 +181,7 @@ impl Remote {
             }
         });
         let closing = Arc::default();
-        let reader = Reader {
+        let mut reader = Reader {
             hub: Arc::downgrade(hub),
             contents,
             generation,
@@ -188,6 +191,7 @@ impl Remote {
             out: Arc::downgrade(&out),
             ports: ports.clone(),
             closing: Arc::clone(&closing),
+            frame_shm,
         };
         let writer_child = Arc::downgrade(&child);
         let (ready, started) = mpsc::channel();
@@ -340,17 +344,21 @@ struct Reader {
     out: Weak<Outgoing>,
     ports: Ports,
     closing: Arc<Mutex<Option<Instant>>>,
+    frame_shm: Option<verve_page::shm::ShmHost>,
 }
 
 impl Reader {
     fn receive(
-        &self,
+        &mut self,
         mut stream: impl io::Read,
         reason: &mut GoneReason,
         ready: &mpsc::Sender<()>,
     ) -> io::Result<()> {
         if !matches!(pipe::read(&mut stream)?, Event::Ready(pid) if pid == self.pid) {
             return Err(invalid("wrong renderer pid"));
+        }
+        if let Some(shm) = &mut self.frame_shm {
+            shm.unlink();
         }
         *reason = GoneReason::Crashed;
         ready.send(()).map_err(|_| invalid("writer stopped"))?;
@@ -377,8 +385,9 @@ impl Reader {
             match event {
                 Event::Ready(_) => return Err(invalid("duplicate renderer greeting")),
                 Event::Frame(frame) => {
-                    // 增量必须逐帧解码，只有通知可以合并。
-                    let view = decoder.receive(frame)?;
+                    // 增量必须逐帧解码，解码完成后立即归还帧额度以便渲染器复用 SHM。
+                    let view = decoder.receive_with_shm(frame, self.frame_shm.as_ref())?;
+                    out.send(Command::FrameConsumed);
                     let decoded = received.map(|_| Instant::now());
                     let wake = slot.received(self.generation, view);
                     if wake {

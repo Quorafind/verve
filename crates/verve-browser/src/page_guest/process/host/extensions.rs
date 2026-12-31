@@ -26,6 +26,8 @@ use crate::extensions::BrowserExtensions;
 #[derive(Clone)]
 pub(super) struct HostExtensionBridge {
     tab_id: u64,
+    frame_id: u64,
+    sandbox: verve_dom::SandboxFlags,
     extensions: BrowserExtensions,
     allowed_extensions: Arc<Mutex<HashSet<ExtensionId>>>,
     /// Set for any `chrome-extension://<id>/...` top-level page (including sandboxed pages) so it
@@ -46,23 +48,46 @@ impl Drop for InflightGuard {
 }
 
 impl HostExtensionBridge {
-    /// Builds the bridge for one `(tab_id, generation)` renderer process, pre-computing matching
-    /// `InitialExtensions` for `initial_url` and populating `allowed_extensions`.
+    /// Builds the bridge for one top-level `(tab_id, generation)` renderer process.
+    #[cfg(test)]
     pub(super) fn prepare_start(
         tab_id: u64,
         initial_url: &str,
         extensions: BrowserExtensions,
         allowed_extensions: Arc<Mutex<HashSet<ExtensionId>>>,
     ) -> (Self, BoundedExtBytes) {
-        let initial = extensions.initial_for_url(initial_url);
+        Self::prepare_start_for_frame(
+            tab_id,
+            0,
+            initial_url,
+            verve_dom::SandboxFlags::NONE,
+            extensions,
+            allowed_extensions,
+        )
+    }
+
+    /// Builds the bridge for one `(tab_id, frame_id, generation)` renderer process, enforcing
+    /// subframe `all_frames` filtering, opaque sandbox restrictions, and zero privileged access for
+    /// cross-origin `<iframe>` processes.
+    pub(super) fn prepare_start_for_frame(
+        tab_id: u64,
+        frame_id: u64,
+        initial_url: &str,
+        sandbox: verve_dom::SandboxFlags,
+        extensions: BrowserExtensions,
+        allowed_extensions: Arc<Mutex<HashSet<ExtensionId>>>,
+    ) -> (Self, BoundedExtBytes) {
+        let is_subframe = frame_id != 0;
+        let initial = extensions.initial_for_frame(initial_url, is_subframe, sandbox);
         let privileged_page_id = initial
             .extension_page
             .as_ref()
-            .filter(|p| !p.is_sandboxed)
+            .filter(|p| !p.is_sandboxed && !is_subframe)
             .map(|p| p.extension_id.clone());
         let vfs_page_id = initial
             .extension_page
             .as_ref()
+            .filter(|_| !is_subframe)
             .map(|p| p.extension_id.clone());
         {
             let mut guard = allowed_extensions
@@ -86,6 +111,8 @@ impl HostExtensionBridge {
         };
         let bridge = Self {
             tab_id,
+            frame_id,
+            sandbox,
             extensions,
             allowed_extensions,
             vfs_page_id,
@@ -98,18 +125,23 @@ impl HostExtensionBridge {
     /// Replaces `allowed_extensions` after a validated server-side redirect commits a new URL,
     /// revoking any pre-redirect extensions that do not match the post-redirect document.
     pub(super) fn replace_allowed_for_url(&self, committed_url: &str) {
+        let is_subframe = self.frame_id != 0;
         let mut next = HashSet::new();
         if let Ok(parsed) = Url::parse(committed_url) {
             if parsed.scheme() == "chrome-extension" {
-                if let Some(ref id) = self.privileged_page_id
+                if !is_subframe
+                    && let Some(ref id) = self.privileged_page_id
                     && parsed
                         .host_str()
                         .is_some_and(|h| h.eq_ignore_ascii_case(id.as_str()))
                 {
                     next.insert(id.clone());
                 }
-            } else {
-                for (bundle, _) in self.extensions.content_scripts_for_url(&parsed) {
+            } else if !is_subframe || self.sandbox.allows_same_origin() {
+                for (bundle, _) in self
+                    .extensions
+                    .content_scripts_for_frame(&parsed, is_subframe)
+                {
                     next.insert(bundle.extension_id);
                 }
             }
@@ -271,15 +303,19 @@ impl HostExtensionBridge {
     }
 
     fn authoritative_sender(&self, ext_id: &ExtensionId, committed_url: &str) -> MessageSender {
-        let origin = Url::parse(committed_url).ok().map(|u| {
-            if u.scheme() == "chrome-extension"
-                && let Some(host) = u.host_str()
-            {
-                format!("chrome-extension://{}", host.to_ascii_lowercase())
-            } else {
-                u.origin().ascii_serialization()
-            }
-        });
+        let origin = if !self.sandbox.allows_same_origin() {
+            Some("null".to_owned())
+        } else {
+            Url::parse(committed_url).ok().map(|u| {
+                if u.scheme() == "chrome-extension"
+                    && let Some(host) = u.host_str()
+                {
+                    format!("chrome-extension://{}", host.to_ascii_lowercase())
+                } else {
+                    u.origin().ascii_serialization()
+                }
+            })
+        };
         MessageSender {
             id: Some(ext_id.as_str().to_owned()),
             tab: Some(TabSnapshot {
@@ -288,8 +324,8 @@ impl HostExtensionBridge {
                 status: "complete".to_owned(),
                 ..Default::default()
             }),
-            frame_id: Some(0),
-            document_id: Some(format!("doc-{}-0", self.tab_id)),
+            frame_id: Some(u32::try_from(self.frame_id).unwrap_or(u32::MAX)),
+            document_id: Some(format!("doc-{}-{}", self.tab_id, self.frame_id)),
             url: Some(committed_url.to_owned()),
             origin,
         }

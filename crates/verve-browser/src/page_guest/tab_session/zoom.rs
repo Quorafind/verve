@@ -1,8 +1,8 @@
 //! 网页缩放。比例按网站保存，由窗口告知每个标签何时更新。
 
+use super::TabSession;
 #[cfg(feature = "renderer-process")]
-use super::Job;
-use super::{Renderer, TabSession};
+use super::{Job, Renderer};
 use crate::zoom::Step;
 
 impl TabSession {
@@ -43,7 +43,9 @@ impl TabSession {
         self.zoom = zoom;
         #[cfg(feature = "renderer-process")]
         if let Some(renderer) = &self.renderer {
-            renderer.send(Job::Zoom(f32::from(zoom) / 100.));
+            let factor = f32::from(zoom) / 100.;
+            renderer.send(Job::Zoom(factor));
+            self.frames.borrow_mut().set_zoom(factor);
         }
         true
     }

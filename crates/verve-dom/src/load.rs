@@ -22,9 +22,9 @@ use crate::html::{Step, StreamParser};
 use crate::{Document, FontFaceId, FontOutcome, Request};
 
 mod frame_parse;
-mod frame_policy;
+pub(crate) mod frame_policy;
 mod frame_tree;
-mod frames;
+pub(crate) mod frames;
 mod handlers;
 mod modules;
 mod net;

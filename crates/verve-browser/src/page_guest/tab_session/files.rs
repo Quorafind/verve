@@ -16,6 +16,7 @@ const ACCEPT_LIMIT: usize = 4096;
 pub struct FileChoice {
     request: FileRequest,
     tab: u64,
+    frame: u64,
     generation: u64,
 }
 
@@ -47,7 +48,7 @@ impl FileChoice {
 
 impl TabSession {
     /// 页面进程不可信：看不见的标签不能弹出选择框，同一页面同时只有一个。
-    pub(super) fn ask_files(&self, mut request: FileRequest) -> Option<FileChoice> {
+    pub(super) fn ask_files(&self, frame: u64, mut request: FileRequest) -> Option<FileChoice> {
         if !self.visible || self.choosing.replace(true) {
             return None;
         }
@@ -57,6 +58,7 @@ impl TabSession {
         Some(FileChoice {
             request,
             tab: self.id,
+            frame,
             generation: self.generation(),
         })
     }
@@ -71,9 +73,12 @@ impl TabSession {
             // 选好的文件和填过的内容一样，后台休眠会丢掉它。
             self.typed.set(true);
         }
-        self.send_input(PageInput::Files {
-            node: choice.request.node,
-            paths,
-        });
+        self.send_to_frame(
+            choice.frame,
+            PageInput::Files {
+                node: choice.request.node,
+                paths,
+            },
+        );
     }
 }

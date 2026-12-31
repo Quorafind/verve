@@ -72,6 +72,8 @@ struct VideoSurface {
     surface: NativeSurface,
     #[cfg(all(windows, feature = "media"))]
     texture: windows::Texture,
+    #[cfg(target_os = "macos")]
+    iosurface: Option<Arc<verve_page::media::SharedIoSurfaceFrame>>,
 }
 
 #[derive(Default)]
@@ -112,6 +114,10 @@ impl Videos {
             if let Some(frame) = &video.texture.frame {
                 return Some((node, VideoSample::Texture(frame.clone())));
             }
+            #[cfg(target_os = "macos")]
+            if let Some(frame) = &video.iosurface {
+                return Some((node, VideoSample::IoSurface(Arc::clone(frame))));
+            }
             let latest = video.surface.latest_video_frame()?;
             let bytes = latest.as_bytes()?;
             let frame = VideoFrame {
@@ -127,11 +133,13 @@ impl Videos {
 }
 
 fn upload(sample: VideoSample, previous: Option<VideoSurface>) -> Option<VideoSurface> {
-    let video = previous.unwrap_or_default();
-    #[cfg(all(windows, feature = "media"))]
+    let previous = previous.unwrap_or_default();
     let mut video = VideoSurface {
-        surface: video.surface,
+        surface: previous.surface,
+        #[cfg(all(windows, feature = "media"))]
         texture: windows::Texture::default(),
+        #[cfg(target_os = "macos")]
+        iosurface: None,
     };
     #[cfg(all(windows, feature = "media"))]
     if let VideoSample::Texture(frame) = &sample {
@@ -150,6 +158,38 @@ fn upload(sample: VideoSample, previous: Option<VideoSurface>) -> Option<VideoSu
                 frame.disable();
                 if trace() {
                     eprintln!("[rune-video] fallback seq={} error={error}", frame.seq);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let VideoSample::IoSurface(frame) = &sample {
+        let seq = frame.seq;
+        let result = match video.surface.last_error() {
+            Some(error) => Err(error),
+            None => verve_browser::rune_video_interop::open_iosurface(
+                frame,
+                ColorInfo::default(),
+                move || {
+                    if trace() {
+                        eprintln!("[rune-video] iosurface-release seq={seq}");
+                    }
+                },
+            )
+            .and_then(|pb| video.surface.push(pb, seq)),
+        };
+        match result {
+            Ok(()) => {
+                video.iosurface = Some(Arc::clone(frame));
+                if trace() {
+                    eprintln!("[rune-video] iosurface seq={seq}");
+                }
+                return Some(video);
+            }
+            Err(error) => {
+                frame.disable();
+                if trace() {
+                    eprintln!("[rune-video] iosurface fallback seq={seq} error={error}");
                 }
             }
         }

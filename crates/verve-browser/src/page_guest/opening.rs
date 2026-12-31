@@ -19,11 +19,22 @@ pub struct Opening {
     pub source: RequestSource,
     /// 用 `POST` 提交的表单内容。刷新和后退只重新请求地址，不会再次提交。
     pub body: Option<FormBody>,
+    /// `window.open` 申请的跨进程子窗口句柄，须由宿主通过 `WindowBroker::claim_child` 核验。
+    #[cfg_attr(feature = "renderer-process", serde(default))]
+    pub window_handle: Option<u64>,
+    /// 宿主签发的打开者逻辑窗口句柄（仅由宿主写入，渲染进程上报的值一律丢弃）。
+    #[cfg_attr(feature = "renderer-process", serde(default))]
+    pub opener_window: Option<u64>,
 }
 
 impl From<RequestSource> for Opening {
     fn from(source: RequestSource) -> Self {
-        Self { source, body: None }
+        Self {
+            source,
+            body: None,
+            window_handle: None,
+            opener_window: None,
+        }
     }
 }
 
@@ -49,12 +60,22 @@ impl Opening {
 
     /// 核对页面进程报告的内容。内容过大时整条作废，改成不带内容的请求会是另一个操作。
     pub(super) fn reported(self) -> Option<Self> {
-        let Self { source, body } = self;
+        let Self {
+            source,
+            body,
+            window_handle,
+            opener_window: _,
+        } = self;
         if body.as_ref().is_some_and(|b| b.bytes.len() > MAX_FORM) {
             return None;
         }
         let source = reported(source);
-        Some(Self { source, body })
+        Some(Self {
+            source,
+            body,
+            window_handle,
+            opener_window: None,
+        })
     }
 }
 
@@ -146,6 +167,8 @@ mod tests {
                 content_type: "text/plain".into(),
                 bytes: vec![0; size],
             }),
+            window_handle: None,
+            opener_window: None,
         };
         assert!(form(MAX_FORM).reported().is_some());
         assert_eq!(form(MAX_FORM + 1).reported(), None);

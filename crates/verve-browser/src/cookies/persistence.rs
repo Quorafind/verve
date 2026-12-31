@@ -11,15 +11,15 @@ use super::BrowserCookies;
 #[cfg(windows)]
 #[path = "persistence/dpapi.rs"]
 mod vault;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "persistence/keychain.rs"]
 mod vault;
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 #[path = "persistence/unsupported.rs"]
 mod vault;
 
 mod store;
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
 mod tests;
 mod writer;
 
@@ -30,10 +30,10 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl BrowserCookies {
-    /// 此平台能否加密保存站点数据。
-    pub const CAN_PERSIST: bool = cfg!(any(windows, target_os = "macos"));
+    /// 此平台能否加密保存站点数据（Windows DPAPI / macOS Keychain / Linux Secret Service & KWallet）。
+    pub const CAN_PERSIST: bool = cfg!(any(windows, target_os = "macos", target_os = "linux"));
 
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
     pub(crate) const SAVED_FILE: &str = vault::FILE_NAME;
 
     /// 显式打开用户选择的 Profile 目录。identity 是工作区保存的随机身份，和展示名无关。
@@ -51,7 +51,7 @@ impl BrowserCookies {
             ));
         }
         self.saver
-            .start(directory, identity, &self.entries, &self.local)
+            .start(directory, identity, &self.entries, &self.local, &self.idb)
     }
 
     /// 在使用中开始保存，当前的登录状态随即写入。
@@ -72,13 +72,14 @@ impl BrowserCookies {
         self.saver.is_running()
     }
 
-    /// 删除所有 Cookie 和 localStorage。打开的页面随即读到空的存储。
+    /// 删除所有 Cookie、localStorage 和 IndexedDB。打开的页面随即读到空的存储。
     pub fn clear_site_data(&self) -> io::Result<()> {
         lock(&self.entries).cookies.clear();
         let areas: Vec<_> = lock(&self.local).values().cloned().collect();
         for area in areas {
             lock(&area).access(StorageOperation::Change(StorageChange::Clear));
         }
+        self.idb.clear();
         self.saver.changed();
         self.flush()
     }
@@ -99,7 +100,7 @@ impl BrowserCookies {
     }
 }
 
-#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+#[cfg(all(test, not(any(windows, target_os = "macos", target_os = "linux"))))]
 #[test]
 fn unsupported_platform_never_creates_plaintext_profiles() {
     let dir = tempfile::tempdir().expect("test directory");

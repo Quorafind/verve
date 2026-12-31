@@ -324,11 +324,9 @@ impl Browser {
     fn page_key(&mut self, e: &KeyEvent, tx: &Tx, down: bool) -> bool {
         if let Some(input) = input::page_key(e, tx, down) {
             let session = &self.tabs[self.active].session;
-            return self
-                .keys
-                .send((session.id(), session.generation()), input, |event| {
-                    session.send_input(event) != 0
-                });
+            return self.keys.send(session.keyboard_target(), input, |event| {
+                session.dispatch_input(event).is_some()
+            });
         }
         false
     }
@@ -566,8 +564,10 @@ impl Browser {
         }
         let tab = &mut self.tabs[i];
         let input = tab.mouse.wheel(event, |x, y| hit(&tab.surface, x, y));
-        let serial = tab.session.send_input(input);
+        let Some(serial) = tab.session.dispatch_input(input) else {
+            return false;
+        };
         tab.frames.wait_for_input(serial);
-        serial != 0
+        true
     }
 }

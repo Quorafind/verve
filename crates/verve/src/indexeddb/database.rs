@@ -18,7 +18,10 @@ use super::key::{key_path_of, require_key};
 use super::request::{abort, answer, check_done, fire, new_request, task};
 use super::storage::{Job, Mode, Store, Transaction};
 use super::store_cursor::store_object;
-use super::{dom_error, hidden_number, hidden_text, idb, make_interface, with_proto};
+use super::{
+    DbKey, current_origin, decode_origin, dom_error, encode_origin, hidden_number, hidden_text,
+    idb, make_interface, with_proto,
+};
 use crate::native::{arg, arg_text, get, hidden, js_text, lazy_global, list_from, object, text_of};
 
 // ─── IDBFactory and IDBVersionChangeEvent ───────────────────────────────────────────────────
@@ -35,11 +38,14 @@ fn open(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValu
     for handler in ["onupgradeneeded", "onblocked"] {
         request.set(JsString::from(handler), JsValue::null(), false, context)?;
     }
-    let current = idb(context)
-        .idb
-        .borrow_mut()
-        .database(&name)
-        .map(|db| db.version);
+    let origin = current_origin(context);
+    let key = DbKey::new(origin, name.clone());
+    let current = {
+        let holder = idb(context);
+        let mut state = holder.idb.borrow_mut();
+        state.refresh_from_backend(&key);
+        state.database(&key).map(|db| db.version)
+    };
     let version = asked.unwrap_or(current.unwrap_or(1)).max(1);
     if current.is_some_and(|c| version < c) {
         answer(
@@ -58,7 +64,7 @@ fn open(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValu
     }
     let upgrade = current.is_none_or(|c| version > c);
     let old = current.unwrap_or(0);
-    let db_object = database_object(context, &name)?;
+    let db_object = database_object(context, &key)?;
     request.set(js_string!("result"), db_object.clone(), false, context)?;
     if !upgrade {
         answer(context, &request, None, Ok(db_object.into()))?;
@@ -68,8 +74,8 @@ fn open(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValu
     let (tx_id, before) = {
         let state = idb(context);
         let mut state = state.idb.borrow_mut();
-        let before = state.database(&name).cloned();
-        let db = state.databases.entry(name.clone()).or_default();
+        let before = state.database(&key).cloned();
+        let db = state.databases.entry(key.clone()).or_default();
         db.version = version;
         let id = state.id();
         (id, before)
@@ -78,7 +84,7 @@ fn open(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValu
     idb(context).idb.borrow_mut().transactions.insert(
         tx_id,
         Transaction {
-            db: name.clone(),
+            db: key,
             mode: Mode::VersionChange,
             stores: Vec::new(),
             object: tx_object.clone(),
@@ -122,13 +128,18 @@ fn open(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValu
 
 fn delete_database(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let name = arg_text(args, 0, context)?;
+    let key = DbKey::new(current_origin(context), name);
     let request = new_request(context, JsValue::null(), None, "IDBOpenDBRequest")?;
     {
         let state = idb(context);
         let mut state = state.idb.borrow_mut();
-        state.databases.remove(&name);
-        state.dirty.remove(&name);
-        if let Some(file) = state.file(&name) {
+        state.databases.remove(&key);
+        state.dirty.remove(&key);
+        if let Some(backend) = state.backend.as_ref() {
+            if !key.origin.is_opaque() {
+                backend.delete(&key.origin, &key.name);
+            }
+        } else if let Some(file) = state.file(&key.name) {
             // Through the writer when there is one, so a write of it it has yet to do does not
             // put the file back.
             let queued = state
@@ -228,24 +239,51 @@ const FACTORY_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         .into())
     }),
     ("databases", 0, |_, _, cx| {
+        let origin = current_origin(cx);
         let names: Vec<(String, u64)> = {
             let holder = idb(cx);
             let mut state = holder.idb.borrow_mut();
-            if let Some(dir) = state.dir.clone()
-                && let Ok(entries) = std::fs::read_dir(dir)
-            {
-                for entry in entries.flatten() {
-                    let file = entry.file_name().to_string_lossy().into_owned();
-                    if let Some(name) = file.strip_suffix(".idb.json") {
-                        state.database(name);
+            let mut listed = std::collections::BTreeMap::<String, u64>::new();
+            if let Some(backend) = state.backend.as_ref() {
+                if !origin.is_opaque() {
+                    for (name, version) in backend.list(&origin) {
+                        listed.insert(name, version);
+                    }
+                    for tx in state.transactions.values() {
+                        if !tx.finished
+                            && tx.mode == Mode::VersionChange
+                            && tx.db.origin == origin
+                            && let Some(db) = state.databases.get(&tx.db)
+                        {
+                            listed.insert(tx.db.name.clone(), db.version);
+                        }
+                    }
+                } else {
+                    for (k, d) in &state.databases {
+                        if k.origin == origin {
+                            listed.insert(k.name.clone(), d.version);
+                        }
+                    }
+                }
+            } else {
+                if let Some(dir) = state.dir.clone()
+                    && let Ok(entries) = std::fs::read_dir(dir)
+                {
+                    for entry in entries.flatten() {
+                        let file = entry.file_name().to_string_lossy().into_owned();
+                        if let Some(name) = file.strip_suffix(".idb.json") {
+                            let key = DbKey::new(origin.clone(), name.to_owned());
+                            state.database(&key);
+                        }
+                    }
+                }
+                for (k, d) in &state.databases {
+                    if k.origin == origin {
+                        listed.insert(k.name.clone(), d.version);
                     }
                 }
             }
-            state
-                .databases
-                .iter()
-                .map(|(n, d)| (n.clone(), d.version))
-                .collect()
+            listed.into_iter().collect()
         };
         let mut out = Vec::new();
         for (name, version) in names {
@@ -261,10 +299,16 @@ const FACTORY_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 
 // ─── IDBDatabase ────────────────────────────────────────────────────────────────────────────
 
-fn database_object(context: &mut Context, name: &str) -> JsResult<JsObject> {
+fn database_object(context: &mut Context, key: &DbKey) -> JsResult<JsObject> {
     let db = with_proto(context, "IDBDatabase");
-    db.set(js_string!("name"), js_text(name), false, context)?;
-    hidden(&db, js_string!("__db"), js_text(name), context)?;
+    db.set(js_string!("name"), js_text(&key.name), false, context)?;
+    hidden(&db, js_string!("__db"), js_text(&key.name), context)?;
+    hidden(
+        &db,
+        js_string!("__db_origin"),
+        js_text(&encode_origin(&key.origin)),
+        context,
+    )?;
     for handler in ["onversionchange", "onclose", "onerror", "onabort"] {
         db.set(JsString::from(handler), JsValue::null(), false, context)?;
     }
@@ -305,51 +349,55 @@ pub(super) fn string_list(context: &mut Context, names: Vec<String>) -> JsValue 
     list.into()
 }
 
-fn db_name(this: &JsValue, context: &mut Context) -> JsResult<String> {
-    hidden_text(this, "__db", context).ok_or_else(|| {
-        JsNativeError::typ()
-            .with_message("Illegal invocation: not an IDBDatabase")
-            .into()
-    })
+fn db_key(this: &JsValue, context: &mut Context) -> JsResult<DbKey> {
+    let name = hidden_text(this, "__db", context).ok_or_else(|| {
+        boa_engine::JsError::from(
+            JsNativeError::typ().with_message("Illegal invocation: not an IDBDatabase"),
+        )
+    })?;
+    let origin = hidden_text(this, "__db_origin", context)
+        .and_then(|raw| decode_origin(&raw))
+        .unwrap_or_else(|| current_origin(context));
+    Ok(DbKey::new(origin, name))
 }
 
 pub(super) const DATABASE_GETTERS: &[(&str, NativeFunctionPointer)] = &[
     ("version", |this, _, cx| {
-        let name = db_name(this, cx)?;
+        let key = db_key(this, cx)?;
         Ok((idb(cx)
             .idb
             .borrow_mut()
-            .database(&name)
+            .database(&key)
             .map_or(0, |d| d.version) as f64)
             .into())
     }),
     ("objectStoreNames", |this, _, cx| {
-        let name = db_name(this, cx)?;
+        let key = db_key(this, cx)?;
         let names: Vec<String> = idb(cx)
             .idb
             .borrow_mut()
-            .database(&name)
+            .database(&key)
             .map(|d| d.stores.keys().cloned().collect())
             .unwrap_or_default();
         Ok(string_list(cx, names))
     }),
 ];
 
-/// The version change transaction open on database `name`, if one is.
-fn upgrading(context: &Context, name: &str) -> Option<u32> {
+/// The version change transaction open on database `key`, if one is.
+fn upgrading(context: &Context, key: &DbKey) -> Option<u32> {
     idb(context)
         .idb
         .borrow()
         .transactions
         .iter()
-        .find(|(_, t)| t.db == name && t.mode == Mode::VersionChange && !t.finished)
+        .find(|(_, t)| t.db == *key && t.mode == Mode::VersionChange && !t.finished)
         .map(|(id, _)| *id)
 }
 
 pub(super) const DATABASE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("createObjectStore", 2, |this, args, cx| {
-        let name = db_name(this, cx)?;
-        let tx = upgrading(cx, &name).ok_or_else(|| {
+        let key = db_key(this, cx)?;
+        let tx = upgrading(cx, &key).ok_or_else(|| {
             dom_error(
                 "InvalidStateError",
                 "createObjectStore is only allowed in a version change.",
@@ -368,7 +416,7 @@ pub(super) const DATABASE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             let state = idb(cx);
             let mut state = state.idb.borrow_mut();
             let db = state
-                .database(&name)
+                .database(&key)
                 .ok_or_else(|| dom_error("InvalidStateError", "The database is not open."))?;
             if db.stores.contains_key(&store) {
                 return Err(dom_error(
@@ -389,21 +437,21 @@ pub(super) const DATABASE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         Ok(store_object(cx, tx, &store, None)?.into())
     }),
     ("deleteObjectStore", 1, |this, args, cx| {
-        let name = db_name(this, cx)?;
-        upgrading(cx, &name).ok_or_else(|| {
+        let key = db_key(this, cx)?;
+        upgrading(cx, &key).ok_or_else(|| {
             dom_error(
                 "InvalidStateError",
                 "deleteObjectStore is only allowed in a version change.",
             )
         })?;
         let store = arg_text(args, 0, cx)?;
-        if let Some(db) = idb(cx).idb.borrow_mut().database(&name) {
+        if let Some(db) = idb(cx).idb.borrow_mut().database(&key) {
             db.stores.remove(&store);
         }
         Ok(JsValue::undefined())
     }),
     ("transaction", 2, |this, args, cx| {
-        let name = db_name(this, cx)?;
+        let key = db_key(this, cx)?;
         let names = arg(args, 0);
         let stores: Vec<String> = if names.is_string() {
             vec![text_of(&names, cx)?]
@@ -424,7 +472,7 @@ pub(super) const DATABASE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             let state = idb(cx);
             let mut state = state.idb.borrow_mut();
             let db = state
-                .database(&name)
+                .database(&key)
                 .ok_or_else(|| dom_error("InvalidStateError", "The database is not open."))?;
             if let Some(missing) = stores.iter().find(|s| !db.stores.contains_key(*s)) {
                 return Err(dom_error(
@@ -448,7 +496,7 @@ pub(super) const DATABASE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         idb(cx).idb.borrow_mut().transactions.insert(
             id,
             Transaction {
-                db: name,
+                db: key,
                 mode,
                 stores,
                 object: object.clone(),
@@ -501,7 +549,7 @@ pub(super) fn tx_of(this: &JsValue, context: &mut Context) -> JsResult<u32> {
 }
 
 /// The transaction, its database, and whether it may still be asked things.
-pub(super) fn tx_info(context: &Context, tx: u32) -> JsResult<(String, Mode, Vec<String>)> {
+pub(super) fn tx_info(context: &Context, tx: u32) -> JsResult<(DbKey, Mode, Vec<String>)> {
     let state = idb(context);
     let state = state.idb.borrow();
     let t = state

@@ -35,19 +35,21 @@ use super::node::read_dom;
 use crate::dom::NodeId;
 use crate::state::{State, shared};
 
-/// What a `WindowProxy` stands for: the window's own browsing context, or a frame's.
+/// What a `WindowProxy` stands for: the window's own browsing context, a local frame's, or a
+/// cross-process remote ancestor/frame's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Browsing {
     Top,
     Frame(NodeId),
+    Remote(crate::FrameToken),
 }
 
 impl Browsing {
     /// The `<iframe>` of a frame's.
     pub(crate) fn iframe(self) -> Option<NodeId> {
         match self {
-            Self::Top => None,
             Self::Frame(iframe) => Some(iframe),
+            Self::Top | Self::Remote(_) => None,
         }
     }
 }
@@ -180,6 +182,26 @@ pub(crate) fn discard(context: &Context, iframe: NodeId, doc: NodeId, window: Op
     });
 }
 
+/// Discards the `WindowProxy` of a remote `<iframe>` that was removed from the DOM.
+pub(crate) fn discard_remote(context: &Context, iframe: NodeId) {
+    let browsing = Browsing::Frame(iframe);
+    let proxy = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        state.location_proxies.remove(&browsing);
+        state
+            .cross_origin_functions
+            .retain(|(_, of, ..), _| *of != browsing);
+        state.window_proxies.remove(&browsing)
+    };
+    if let Some(data) = proxy
+        .as_ref()
+        .and_then(|proxy| proxy.downcast_mut::<ProxyData>())
+    {
+        data.discarded.set(true);
+    }
+}
+
 /// The `Location` of the window `window` (a `WindowProxy`) stands for, as code of another origin
 /// holds it, made the first time.
 fn location(context: &mut Context, window: &JsObject) -> JsObject {
@@ -233,6 +255,7 @@ pub(crate) fn window_of_proxy(object: &JsObject, context: &Context) -> Option<Js
     let world = match data.browsing {
         Browsing::Top => MAIN_WORLD,
         Browsing::Frame(_) => shared(context).borrow().load.frames.world_of(doc)?,
+        Browsing::Remote(_) => return None,
     };
     verve::world_global(context, world)
 }
@@ -260,6 +283,7 @@ fn showing_in(state: &State, object: &JsObject) -> Option<NodeId> {
     match data.browsing {
         Browsing::Top => Some(state.dom.document),
         Browsing::Frame(iframe) => state.dom.iframe_document(iframe),
+        Browsing::Remote(_) => None,
     }
 }
 
@@ -284,10 +308,19 @@ fn viewer(context: &Context) -> NodeId {
 /// origin.
 fn reached(context: &mut Context, object: &JsObject) -> JsResult<Option<JsObject>> {
     let browsing = browsing_of(object);
+    if matches!(browsing, Browsing::Remote(_)) {
+        return Ok(None);
+    }
     let running = verve::current_world(context);
     let (doc, world, reach) = {
         let state = shared(context);
         let state = state.borrow();
+        if browsing
+            .iframe()
+            .is_some_and(|iframe| state.dom.is_remote_iframe(iframe))
+        {
+            return Ok(None);
+        }
         let Some(doc) = showing_in(&state, object) else {
             // A frame discarded or between two documents: its last window, for code of that
             // window's origin.
@@ -313,6 +346,7 @@ fn reached(context: &mut Context, object: &JsObject) -> JsResult<Option<JsObject
         let world = match browsing {
             Browsing::Top => Some(MAIN_WORLD),
             Browsing::Frame(_) => state.load.frames.world_of(doc),
+            Browsing::Remote(_) => None,
         };
         // The window's own code reaches it at once.
         let reach = world == Some(running) || {
@@ -742,14 +776,34 @@ fn window_steps(
             Ok(JsValue::undefined())
         }
         ("window" | "self" | "frames", _) => Ok(holder.object.to_js_object().into()),
-        ("closed", _) => Ok(is_discarded(&holder.object.to_js_object()).into()),
+        ("closed", _) => {
+            let closed = match browsing {
+                Browsing::Remote(token) => shared(context)
+                    .borrow()
+                    .closed_remote_frames
+                    .contains(&token),
+                Browsing::Top | Browsing::Frame(_) => is_discarded(&holder.object.to_js_object()),
+            };
+            Ok(closed.into())
+        }
         ("length", _) => {
             let count = doc.map_or(0, |doc| child_frames(context, doc).len());
             Ok(JsValue::from(u32::try_from(count).unwrap_or(u32::MAX)))
         }
         ("opener", _) => Ok(JsValue::null()),
         ("top", _) => {
-            if doc.is_none() {
+            let remote_top = shared(context)
+                .borrow()
+                .remote_frame
+                .as_ref()
+                .map(|ctx| ctx.top_frame);
+            if let Some(top_token) = remote_top {
+                return Ok(proxy(context, Browsing::Remote(top_token)).into());
+            }
+            let live_remote_child = browsing
+                .iframe()
+                .is_some_and(|i| read_dom(context, |dom| dom.is_remote_iframe(i)));
+            if doc.is_none() && !live_remote_child && !matches!(browsing, Browsing::Remote(_)) {
                 return Ok(JsValue::null());
             }
             let main = read_dom(context, |dom| dom.document);
@@ -757,19 +811,48 @@ fn window_steps(
         }
         ("parent", _) => match browsing {
             Browsing::Top => Ok(holder.object.to_js_object().into()),
-            Browsing::Frame(_) if doc.is_none() => Ok(JsValue::null()),
+            Browsing::Remote(token) => {
+                let top_token = shared(context)
+                    .borrow()
+                    .remote_frame
+                    .as_ref()
+                    .map_or(token, |ctx| ctx.top_frame);
+                Ok(proxy(context, Browsing::Remote(top_token)).into())
+            }
             Browsing::Frame(iframe) => {
+                let live_remote = read_dom(context, |dom| dom.is_remote_iframe(iframe));
+                if doc.is_none() && !live_remote {
+                    return Ok(JsValue::null());
+                }
                 let parent = read_dom(context, |dom| dom.node_document(iframe));
                 Ok(seen_by(context, viewer(context), parent))
             }
         },
         ("postMessage", _) => {
+            if let Browsing::Remote(token) = browsing {
+                super::remote_window::post_remote_frame_message(
+                    context,
+                    crate::RemoteFrameTarget::Frame(token),
+                    args,
+                )?;
+                return Ok(JsValue::undefined());
+            }
+            if let Browsing::Frame(iframe) = browsing
+                && read_dom(context, |dom| dom.is_remote_iframe(iframe))
+            {
+                super::remote_window::post_remote_frame_message(
+                    context,
+                    crate::RemoteFrameTarget::Child(iframe),
+                    args,
+                )?;
+                return Ok(JsValue::undefined());
+            }
             let target = match (browsing, doc) {
                 (Browsing::Top, _) => Some(MAIN_WORLD),
                 (Browsing::Frame(_), Some(doc)) => {
                     shared(context).borrow().load.frames.world_of(doc)
                 }
-                (Browsing::Frame(_), None) => None,
+                (Browsing::Frame(_), None) | (Browsing::Remote(_), _) => None,
             };
             super::messages::post_across(context, target, args)?;
             Ok(JsValue::undefined())
@@ -800,6 +883,23 @@ fn go(context: &mut Context, window: &JsObject, href: &str) -> JsResult<()> {
         Browsing::Frame(iframe) => {
             if !is_discarded(window) {
                 crate::load::frame_go(context, iframe, url);
+            }
+        }
+        Browsing::Remote(token) => {
+            let is_top = shared(context)
+                .borrow()
+                .remote_frame
+                .as_ref()
+                .is_some_and(|ctx| ctx.top_frame == token);
+            if is_top {
+                let activated = shared(context).borrow().has_activation();
+                super::window::navigate_remote_top(context, &url, activated);
+            } else {
+                let mine = shared(context).borrow().document_origin(base);
+                let message = format!(
+                    "Unsafe attempt to navigate a cross-origin ancestor frame from origin '{mine}' to '{url}'."
+                );
+                verve::console_line(context, verve::Level::Error, message);
             }
         }
         Browsing::Top => {

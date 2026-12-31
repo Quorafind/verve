@@ -272,6 +272,81 @@ impl OffscreenSurface {
         Ok(pixels)
     }
 
+    /// Maps the staging buffer populated by [`Self::encode_readback_copy`] and writes straight-
+    /// alpha BGRA8 pixels directly into `dst` (with row stride `dst_stride`, e.g. a locked macOS
+    /// `IOSurface`) without allocating an intermediate `Vec<u8>`.
+    pub fn finish_readback_into_bgra_strided(
+        &self,
+        device: &wgpu::Device,
+        ticket: ReadbackTicket,
+        flip_y: bool,
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) -> Result<(), GpuError> {
+        let row_bytes = (ticket.width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| GpuError::validation("Surface width overflow"))?;
+        let required = dst_stride
+            .checked_mul(ticket.height as usize)
+            .ok_or_else(|| GpuError::validation("Surface stride overflow"))?;
+        if dst_stride < row_bytes || dst.len() < required {
+            return Err(GpuError::validation(
+                "Destination shared surface slice too small for readback",
+            ));
+        }
+        let staging = self
+            .staging
+            .as_ref()
+            .ok_or_else(|| GpuError::internal("Missing staging buffer for readback"))?;
+        let slice = staging.slice(0..ticket.total_bytes);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|_| GpuError::internal("Readback channel closed unexpectedly"))?
+            .map_err(|err| GpuError::internal(format!("Failed to map readback buffer: {err}")))?;
+
+        let mapped = slice.get_mapped_range();
+        unpack_straight_bgra8_strided(
+            &mapped,
+            ticket.width,
+            ticket.height,
+            ticket.padded_row as usize,
+            self.format,
+            self.alpha,
+            flip_y,
+            dst,
+            dst_stride,
+        );
+        drop(mapped);
+        staging.unmap();
+        Ok(())
+    }
+
+    /// Reads the current offscreen texture back directly into a strided straight-alpha BGRA8
+    /// destination slice (such as a locked cross-process shared surface).
+    pub fn readback_bgra_strided(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        flip_y: bool,
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) -> Result<Option<(u32, u32)>, GpuError> {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("verve-surface-direct-readback"),
+        });
+        let Some(ticket) = self.encode_readback_copy(device, &mut encoder)? else {
+            return Ok(None);
+        };
+        queue.submit(Some(encoder.finish()));
+        let size = (ticket.width, ticket.height);
+        self.finish_readback_into_bgra_strided(device, ticket, flip_y, dst, dst_stride)?;
+        Ok(Some(size))
+    }
+
     /// Reads the current offscreen texture back to CPU as premultiplied RGBA8 pixels.
     ///
     /// When `flip_y` is true, rows are reversed vertically (converting bottom-left OpenGL
@@ -383,6 +458,138 @@ fn unpack_rgba8(
     out
 }
 
+#[inline]
+fn unpremul_channel(c: u8, a: u8) -> u8 {
+    if a == 0 {
+        0
+    } else if a == 255 {
+        c
+    } else {
+        ((u16::from(c) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8
+    }
+}
+
+fn unpack_straight_bgra8_row(
+    src_row: &[u8],
+    dst_row: &mut [u8],
+    format: wgpu::TextureFormat,
+    alpha: SurfaceAlpha,
+) {
+    match format {
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+            if alpha == SurfaceAlpha::Opaque =>
+        {
+            dst_row.copy_from_slice(src_row);
+            for px in dst_row.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
+            for (out_px, in_px) in dst_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<4>().0)
+            {
+                let a = in_px[3];
+                *out_px = [
+                    unpremul_channel(in_px[0], a),
+                    unpremul_channel(in_px[1], a),
+                    unpremul_channel(in_px[2], a),
+                    a,
+                ];
+            }
+        }
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => {
+            for (out_px, in_px) in dst_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<4>().0)
+            {
+                let a = if alpha == SurfaceAlpha::Opaque {
+                    255
+                } else {
+                    in_px[3]
+                };
+                *out_px = if alpha == SurfaceAlpha::Opaque {
+                    [in_px[2], in_px[1], in_px[0], 255]
+                } else {
+                    [
+                        unpremul_channel(in_px[2], a),
+                        unpremul_channel(in_px[1], a),
+                        unpremul_channel(in_px[0], a),
+                        a,
+                    ]
+                };
+            }
+        }
+        wgpu::TextureFormat::Rgba16Float => {
+            for (out_px, in_px) in dst_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<8>().0)
+            {
+                let ch = |i: usize| -> u8 {
+                    let bits = u16::from_le_bytes([in_px[i * 2], in_px[i * 2 + 1]]);
+                    (f16::from_bits(bits).to_f32().clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                };
+                let (r, g, b) = (ch(0), ch(1), ch(2));
+                let a = if alpha == SurfaceAlpha::Opaque {
+                    255
+                } else {
+                    ch(3)
+                };
+                *out_px = if alpha == SurfaceAlpha::Opaque {
+                    [b, g, r, 255]
+                } else {
+                    [
+                        unpremul_channel(b, a),
+                        unpremul_channel(g, a),
+                        unpremul_channel(r, a),
+                        a,
+                    ]
+                };
+            }
+        }
+        _ => dst_row.fill(0),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unpack_straight_bgra8_strided(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    padded_row: usize,
+    format: wgpu::TextureFormat,
+    alpha: SurfaceAlpha,
+    flip_y: bool,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    let w = width as usize;
+    let h = height as usize;
+    let src_row_bytes = if format == wgpu::TextureFormat::Rgba16Float {
+        w * 8
+    } else {
+        w * 4
+    };
+    let dst_row_bytes = w * 4;
+    for y in 0..h {
+        let src_y = if flip_y { h - 1 - y } else { y };
+        let src_off = src_y * padded_row;
+        let dst_row = &mut dst[y * dst_stride..y * dst_stride + dst_row_bytes];
+        unpack_straight_bgra8_row(
+            &raw[src_off..src_off + src_row_bytes],
+            dst_row,
+            format,
+            alpha,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,5 +671,32 @@ mod tests {
         assert_eq!(align_row_bytes(4), 256);
         assert_eq!(align_row_bytes(256), 256);
         assert_eq!(align_row_bytes(260), 512);
+    }
+
+    #[test]
+    fn strided_bgra_unpack_unpremultiplies_and_respects_padding() {
+        // 2x2 premultiplied RGBA8 input with 256-byte row stride:
+        // pixel (0,0): premul (128, 64, 0, 128) -> straight BGRA (0, 128, 255, 128)
+        // pixel (1,1): premul (10, 20, 30, 255) -> straight BGRA (30, 20, 10, 255)
+        let mut raw = vec![0u8; 256 * 2];
+        raw[0..4].copy_from_slice(&[128, 64, 0, 128]);
+        raw[256 + 4..256 + 8].copy_from_slice(&[10, 20, 30, 255]);
+        let stride = 32;
+        let mut dst = vec![0xeeu8; stride * 2];
+        unpack_straight_bgra8_strided(
+            &raw,
+            2,
+            2,
+            256,
+            wgpu::TextureFormat::Rgba8Unorm,
+            SurfaceAlpha::Premultiplied,
+            false,
+            &mut dst,
+            stride,
+        );
+        assert_eq!(&dst[0..4], &[0, 128, 255, 128]);
+        assert_eq!(&dst[stride + 4..stride + 8], &[30, 20, 10, 255]);
+        // Padding bytes past row width remain untouched.
+        assert_eq!(dst[8], 0xee);
     }
 }

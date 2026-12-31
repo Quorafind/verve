@@ -282,6 +282,18 @@ pub struct State {
     pub(crate) requests: Requests,
     pub link_preview_filter: Option<crate::request::LinkPreviewFilter>,
     pub dialog_handler: Option<crate::request::DialogHandler>,
+    pub window_bridge: Option<std::sync::Arc<dyn crate::RemoteWindowBridge>>,
+    pub opener_window: Option<u64>,
+    pub closed_remote_windows: HashSet<u64>,
+    pub remote_window_proxies: HashMap<(WorldId, u64), WeakJsObject>,
+    /// Host-inherited sandbox restrictions (for OOPIFs or CSP `sandbox` documents).
+    pub inherited_sandbox: crate::SandboxFlags,
+    /// Out-of-process iframe lifecycle & messaging bridge (installed in multi-process workers).
+    pub frame_bridge: Option<std::sync::Arc<dyn crate::RemoteFrameBridge>>,
+    /// Present when this document itself is an out-of-process child `<iframe>`.
+    pub remote_frame: Option<crate::RemoteFrameContext>,
+    /// Remote ancestor/sibling `FrameToken`s marked closed by the host.
+    pub closed_remote_frames: HashSet<crate::FrameToken>,
     /// 顶层导航得到无法显示的类型时请求下载。
     pub save_unshown: bool,
     /// The `FileList` each file input last answered `files` with, until its files change.
@@ -482,6 +494,14 @@ impl State {
             requests: Requests::default(),
             link_preview_filter: None,
             dialog_handler: None,
+            window_bridge: None,
+            opener_window: None,
+            closed_remote_windows: HashSet::new(),
+            remote_window_proxies: HashMap::new(),
+            inherited_sandbox: crate::SandboxFlags::NONE,
+            frame_bridge: None,
+            remote_frame: None,
+            closed_remote_frames: HashSet::new(),
             save_unshown: false,
             file_lists: HashMap::new(),
             editing: Default::default(),

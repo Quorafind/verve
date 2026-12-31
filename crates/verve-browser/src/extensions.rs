@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -334,6 +335,10 @@ impl ExtensionHost for BrowserExtensionHost {
                 guard.dispatchers.get(&tab_id).cloned(),
             )
         };
+        // Prefer the non-blocking `ToPage::Extension(0, ...)` push channel so bidirectional
+        // `runtime.sendMessage` <-> `tabs.sendMessage` handshakes (such as Dark Reader's
+        // `DOCUMENT_CONNECT` -> `ADD_DYNAMIC_THEME`) can never deadlock the background worker
+        // against a renderer thread waiting on a runtime message reply.
         if let Some(sink) = push {
             sink(HostToRenderer::DeliverMessage(message));
             return Ok(Value::Null);
@@ -399,6 +404,41 @@ impl ExtensionHost for BrowserExtensionHost {
             .unwrap_or_else(|e| e.into_inner())
             .menus
             .insert(extension_id.clone(), items.to_vec());
+    }
+}
+
+/// 两个前端在已有的页面唤醒中检查扩展预算。没有扩展时不启动线程，
+/// 多窗口共享一个执行中的任务，上一轮失败或退出后仍可再次调度。
+pub fn poll_extension_memory<'a>(
+    due: &mut Instant,
+    profiles: impl Iterator<Item = &'a BrowserCookies>,
+) {
+    static TASK: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+    let now = Instant::now();
+    if now < *due {
+        return;
+    }
+    let mut task = TASK.lock().unwrap_or_else(|e| e.into_inner());
+    if task.as_ref().is_some_and(|handle| !handle.is_finished()) {
+        *due = now + Duration::from_secs(1);
+        return;
+    }
+    *due = now + Duration::from_secs(5);
+    let mut seen = std::collections::HashSet::new();
+    let managers: Vec<_> = profiles
+        .map(BrowserCookies::extensions)
+        .filter(|ext| seen.insert(Arc::as_ptr(&ext.manager)) && !ext.is_empty())
+        .map(BrowserExtensions::manager)
+        .collect();
+    if !managers.is_empty() {
+        *task = std::thread::Builder::new()
+            .name("verve-ext-mem-sweep".to_owned())
+            .spawn(move || {
+                for manager in managers {
+                    let _ = manager.enforce_memory_limits();
+                }
+            })
+            .ok();
     }
 }
 
@@ -511,6 +551,18 @@ impl BrowserExtensions {
     /// Builds the pre-matched [`InitialExtensions`] payload sent in `ToPage::Start` before the
     /// renderer begins parsing HTML.
     pub fn initial_for_url(&self, raw_url: &str) -> InitialExtensions {
+        self.initial_for_frame(raw_url, false, verve_dom::SandboxFlags::NONE)
+    }
+
+    /// Frame-aware variant of [`Self::initial_for_url`]. Subframes never receive privileged
+    /// `chrome-extension://` page APIs or `all_frames: false` content scripts, and opaque-origin
+    /// sandboxed subframes receive no content-script injection.
+    pub fn initial_for_frame(
+        &self,
+        raw_url: &str,
+        is_subframe: bool,
+        sandbox: verve_dom::SandboxFlags,
+    ) -> InitialExtensions {
         let has_active_dnr = !self.is_empty() && self.dnr().compiled_rule_count() > 0;
         let Ok(parsed) = Url::parse(raw_url) else {
             return InitialExtensions {
@@ -519,6 +571,16 @@ impl BrowserExtensions {
             };
         };
         if parsed.scheme() == "chrome-extension" {
+            if is_subframe {
+                // Subframes MUST NOT receive privileged `extension_page` handles or unrestricted
+                // VFS access; `web_accessible_resources` subframes go through the host net gateway.
+                return InitialExtensions {
+                    url: raw_url.to_owned(),
+                    bundles: Vec::new(),
+                    extension_page: None,
+                    has_active_dnr,
+                };
+            }
             let page = parsed
                 .host_str()
                 .and_then(|h| ExtensionId::parse(h).ok())
@@ -545,11 +607,16 @@ impl BrowserExtensions {
                 has_active_dnr,
             };
         }
-        if self.is_empty() {
-            return InitialExtensions::default();
+        if self.is_empty() || (is_subframe && !sandbox.allows_same_origin()) {
+            return InitialExtensions {
+                url: raw_url.to_owned(),
+                bundles: Vec::new(),
+                extension_page: None,
+                has_active_dnr,
+            };
         }
         let bundles = self
-            .content_scripts_for_url(&parsed)
+            .content_scripts_for_frame(&parsed, is_subframe)
             .into_iter()
             .map(|(b, _)| b)
             .collect();
@@ -583,10 +650,23 @@ impl BrowserExtensions {
         self.manager().uninstall(id)
     }
 
-    /// Returns matching content-script bundles and live contexts for `url`.
+    /// Returns matching content-script bundles and live contexts for a top-level `url`.
     pub fn content_scripts_for_url(
         &self,
         url: &Url,
+    ) -> Vec<(
+        ContentScriptBundle,
+        Arc<verve_extensions::api::bridge::ExtensionContext>,
+    )> {
+        self.content_scripts_for_frame(url, false)
+    }
+
+    /// Returns matching content-script bundles for `url`, filtering to `all_frames: true` when
+    /// `is_subframe` is set.
+    pub fn content_scripts_for_frame(
+        &self,
+        url: &Url,
+        is_subframe: bool,
     ) -> Vec<(
         ContentScriptBundle,
         Arc<verve_extensions::api::bridge::ExtensionContext>,
@@ -595,7 +675,7 @@ impl BrowserExtensions {
         if mgr.is_empty() {
             return Vec::new();
         }
-        mgr.content_scripts_for_url(url)
+        mgr.content_scripts_for_frame(url, is_subframe)
     }
 
     /// Returns whether `url` points to an installed, enabled extension.
@@ -796,7 +876,7 @@ mod tests {
                 "name": "Browser Integration Ext",
                 "version": "1.0.0",
                 "description": "Tests Verve browser integration",
-                "permissions": ["storage", "cookies", "declarativeNetRequest"],
+                "permissions": ["storage", "cookies", "declarativeNetRequest", "scripting"],
                 "host_permissions": ["https://site.test/*"],
                 "background": { "service_worker": "sw.js" },
                 "options_ui": { "page": "options.html", "open_in_tab": true },
@@ -867,8 +947,7 @@ mod tests {
 
         // 1. Web page gets content script CSS + isolated world JS + background messaging.
         let mut guest = make_guest(&cookies);
-        guest.document.load_html(
-            &mut guest.runtime,
+        guest.load_test_html(
             "https://site.test/article",
             r#"<!doctype html><div id="ad" style="display:block">ad</div><p id="status">plain</p>"#,
         );

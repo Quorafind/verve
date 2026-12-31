@@ -3,6 +3,7 @@
 pub mod frame;
 mod host;
 mod inspection;
+mod spare;
 mod trace;
 mod wire;
 mod worker;
@@ -16,12 +17,15 @@ use verve_layout::TextMeasurer;
 use verve_webview::screenshot::GlyphRaster;
 
 pub use frame::is_projected_frame;
-pub(super) use host::RendererProcess;
+pub(super) use frame::{FRAME_SLOT_STRIDE, ProjectedOverlay};
+pub(super) use host::{RendererProcess, SubframeConfig};
 pub use inspection::Observation;
+pub(super) use wire::{FrameToHost, HostToFrame};
 #[cfg(windows)]
 pub(super) use worker::media::deferred;
 
 const ROLE: &str = "--verve-renderer";
+const SPARE: &str = "--spare";
 type Fonts = (Arc<dyn TextMeasurer>, Arc<dyn GlyphRaster>);
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
 
@@ -60,6 +64,9 @@ pub fn enable(executable: PathBuf, mode: Mode) {
     SETTINGS
         .set(Settings { executable, mode })
         .unwrap_or_else(|_| panic!("renderer process configured twice"));
+    if let Some(settings) = SETTINGS.get() {
+        spare::warm(settings);
+    }
 }
 
 /// 启动子角色要早于窗口、工作区、控制台和普通命令行参数解析。
@@ -72,9 +79,31 @@ pub fn worker_entry(fonts: impl FnOnce() -> Result<Fonts, String>) -> Option<Exi
     if args.next().as_deref() != Some(ROLE.as_ref()) {
         return None;
     }
-    let mut number =
-        |prefix: &str| -> Option<u64> { args.next()?.to_str()?.strip_prefix(prefix)?.parse().ok() };
-    let (Some(id), Some(generation)) = (number("--tab-id="), number("--generation=")) else {
+    let Some(first) = args.next() else {
+        return Some(ExitCode::FAILURE);
+    };
+    if first == SPARE {
+        if args.next().is_some() {
+            return Some(ExitCode::FAILURE);
+        }
+        let result =
+            verve_page::memory::limit_renderer_process().and_then(|()| worker::run_spare(fonts));
+        return Some(match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("verve spare renderer: {error}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+    let parse_arg = |raw: Option<std::ffi::OsString>, prefix: &str| -> Option<u64> {
+        raw?.to_str()?.strip_prefix(prefix)?.parse().ok()
+    };
+    let (Some(id), Some(generation)) = (
+        parse_arg(Some(first), "--tab-id="),
+        parse_arg(args.next(), "--generation="),
+    ) else {
         return Some(ExitCode::FAILURE);
     };
     if args.next().is_some() {

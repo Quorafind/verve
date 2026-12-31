@@ -63,6 +63,7 @@ struct Boot {
     generation: u64,
     prefs: WebPreferences,
     graphical: bool,
+    frame_shm: Option<verve_page::shm::ShmDescriptor>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,6 +84,7 @@ enum Command {
     Sync(#[serde(with = "messages::optional_cloned")] Option<Cloned>),
     Session(start::Answer),
     Port(ports::Packet),
+    FrameConsumed,
 }
 
 #[derive(Serialize, Deserialize)]

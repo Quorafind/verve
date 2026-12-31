@@ -11,7 +11,7 @@ use crate::state::State;
 
 /// Why a frame may not show what came.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     /// `X-Frame-Options` said `value`; `ancestor` is the origin of the first document the frame is
     /// in that it does not let frame it (for `sameorigin`).
     FrameOptions {
@@ -23,6 +23,23 @@ pub(crate) enum Refusal {
     FrameAncestors { directive: String, ancestor: String },
 }
 
+/// Standalone host-side evaluator for `Content-Security-Policy: frame-ancestors` and
+/// `X-Frame-Options` against an authoritative list of ancestor origins (`None` denotes an opaque
+/// origin such as a sandboxed frame without `allow-same-origin` or `data:`).
+pub fn check_framing_policy(
+    ancestors: &[Option<Url>],
+    url: &Url,
+    headers: &[(String, String)],
+) -> Option<Refusal> {
+    let origin_text = |u: &Url| -> String {
+        if u.scheme() == "file" {
+            return "file://".to_owned();
+        }
+        u.origin().ascii_serialization()
+    };
+    eval_framing_policy(ancestors, url, headers, &origin_text)
+}
+
 /// Why the frame of `iframe` may not show what came from `url` with `headers`; `None` when it may.
 pub(crate) fn refusal(
     state: &State,
@@ -30,11 +47,6 @@ pub(crate) fn refusal(
     url: &Url,
     headers: &[(String, String)],
 ) -> Option<Refusal> {
-    let policies = frame_ancestors_directives(headers);
-    let says = |(name, _): &(String, String)| name.eq_ignore_ascii_case("x-frame-options");
-    if policies.is_empty() && !headers.iter().any(says) {
-        return None;
-    }
     let own = state.origin_text(url);
     if state.framing_allowed.contains(&own) {
         return None;
@@ -44,6 +56,20 @@ pub(crate) fn refusal(
         .into_iter()
         .map(|doc| ancestor_origin(state, doc))
         .collect();
+    eval_framing_policy(&ancestors, url, headers, &|u| state.origin_text(u))
+}
+
+fn eval_framing_policy(
+    ancestors: &[Option<Url>],
+    url: &Url,
+    headers: &[(String, String)],
+    origin_text: &dyn Fn(&Url) -> String,
+) -> Option<Refusal> {
+    let policies = frame_ancestors_directives(headers);
+    let says = |(name, _): &(String, String)| name.eq_ignore_ascii_case("x-frame-options");
+    if policies.is_empty() && !headers.iter().any(says) {
+        return None;
+    }
     // A policy that says `frame-ancestors` decides, and `X-Frame-Options` is not read.
     if !policies.is_empty() {
         for directive in policies {
@@ -51,21 +77,21 @@ pub(crate) fn refusal(
                 .split_ascii_whitespace()
                 .skip(1)
                 .collect::<Vec<_>>();
-            for ancestor in &ancestors {
+            for ancestor in ancestors {
                 if !ancestor
                     .as_ref()
-                    .is_some_and(|ancestor| allows(state, &sources, ancestor, url))
+                    .is_some_and(|ancestor| allows(origin_text, &sources, ancestor, url))
                 {
                     return Some(Refusal::FrameAncestors {
                         directive,
-                        ancestor: written(state, ancestor.as_ref()),
+                        ancestor: written(origin_text, ancestor.as_ref()),
                     });
                 }
             }
         }
         return None;
     }
-    frame_options(state, &ancestors, url, headers)
+    frame_options(origin_text, ancestors, url, headers)
 }
 
 /// The origin of the document `doc`, one a frame is in, as an address; `None` for an opaque one.
@@ -79,20 +105,20 @@ fn ancestor_origin(state: &State, doc: NodeId) -> Option<Url> {
 }
 
 /// Whether the addresses `a` and `b` have one origin, an opaque one never.
-fn same_origin(state: &State, a: &Url, b: &Url) -> bool {
-    let origin = state.origin_text(a);
-    origin != "null" && origin == state.origin_text(b)
+fn same_origin(origin_text: &dyn Fn(&Url) -> String, a: &Url, b: &Url) -> bool {
+    let origin = origin_text(a);
+    origin != "null" && origin == origin_text(b)
 }
 
-fn written(state: &State, origin: Option<&Url>) -> String {
-    origin.map_or_else(|| "null".to_owned(), |url| state.origin_text(url))
+fn written(origin_text: &dyn Fn(&Url) -> String, origin: Option<&Url>) -> String {
+    origin.map_or_else(|| "null".to_owned(), origin_text)
 }
 
 /// HTML's `X-Frame-Options` steps: `deny` refuses; `sameorigin` refuses unless every document the
 /// frame is in has the origin of `url`; several values that differ refuse when one of them is
 /// known; anything else lets it show.
 fn frame_options(
-    state: &State,
+    origin_text: &dyn Fn(&Url) -> String,
     ancestors: &[Option<Url>],
     url: &Url,
     headers: &[(String, String)],
@@ -127,9 +153,9 @@ fn frame_options(
             let foreign = ancestors.iter().find(|ancestor| {
                 ancestor
                     .as_ref()
-                    .is_none_or(|ancestor| !same_origin(state, ancestor, url))
+                    .is_none_or(|ancestor| !same_origin(origin_text, ancestor, url))
             })?;
-            refused(Some(written(state, foreign.as_ref())))
+            refused(Some(written(origin_text, foreign.as_ref())))
         }
         [_] => None,
     }
@@ -160,17 +186,22 @@ fn frame_ancestors_directives(headers: &[(String, String)]) -> Vec<String> {
 
 /// Whether the source list `sources` lets the document of origin `ancestor` frame the resource at
 /// `own` (CSP's "does url match source list", for `frame-ancestors`: a path is not looked at).
-fn allows(state: &State, sources: &[&str], ancestor: &Url, own: &Url) -> bool {
+fn allows(
+    origin_text: &dyn Fn(&Url) -> String,
+    sources: &[&str],
+    ancestor: &Url,
+    own: &Url,
+) -> bool {
     sources
         .iter()
-        .any(|source| matches(state, &source.to_ascii_lowercase(), ancestor, own))
+        .any(|source| matches(origin_text, &source.to_ascii_lowercase(), ancestor, own))
 }
 
-fn matches(state: &State, source: &str, ancestor: &Url, own: &Url) -> bool {
+fn matches(origin_text: &dyn Fn(&Url) -> String, source: &str, ancestor: &Url, own: &Url) -> bool {
     match source {
         "'none'" => false,
         "'self'" => {
-            same_origin(state, ancestor, own)
+            same_origin(origin_text, ancestor, own)
                 || (scheme_matches(own.scheme(), ancestor.scheme())
                     && ancestor.host_str() == own.host_str()
                     && (ancestor.port_or_known_default() == own.port_or_known_default()
@@ -271,7 +302,7 @@ fn default_port(scheme: &str) -> Option<u16> {
 
 /// What the console says of `refusal`, of the frame sent to `url`: Chromium's words, then whose
 /// header it was and what would let it show.
-pub(crate) fn console_text(refusal: &Refusal, url: &Url) -> String {
+pub fn console_text(refusal: &Refusal, url: &Url) -> String {
     match refusal {
         Refusal::FrameOptions { value, .. } => format!(
             "Refused to display '{url}' in a frame because it set 'X-Frame-Options' to '{value}'."
@@ -284,7 +315,7 @@ pub(crate) fn console_text(refusal: &Refusal, url: &Url) -> String {
 }
 
 /// The document a refused frame shows: what refused it, and why, in words.
-pub(crate) fn refused_document(refusal: &Refusal, url: &Url, framing: &str) -> String {
+pub fn refused_document(refusal: &Refusal, url: &Url, framing: &str) -> String {
     let site = escape(url.host_str().unwrap_or(url.as_str()));
     let address = escape(url.as_str());
     let framing = escape(framing);

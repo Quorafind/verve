@@ -527,7 +527,7 @@ fn defaults(kind: &str) -> (bool, bool) {
     match kind {
         "mouseenter" | "mouseleave" | "pointerenter" | "pointerleave" | "focus" | "blur"
         | "load" | "unload" | "scroll" | "scrollend" | "resize" | "toggle" | "close" | "play"
-        | "pause" | "invalid" => (false, false),
+        | "pause" | "invalid" | "storage" => (false, false),
         "beforetoggle" => (false, true),
         "input" | "change" | "focusin" | "focusout" | "select" | "selectionchange"
         | "compositionend" | "pointercancel" | "gotpointercapture" | "lostpointercapture"
@@ -595,6 +595,7 @@ pub fn fire_with(
                 | "beforetoggle"
                 | "invalid"
                 | "cancel"
+                | "storage"
         );
     dict.set(js_string!("composed"), composed, false, context)?;
     if class != "Event" && class != "CustomEvent" {
@@ -1152,6 +1153,16 @@ fn follow_link(
     }
     let resolved = parsed.map(|u| u.to_string()).unwrap_or(href);
     if let Some(name) = download {
+        let doc = read_dom(context, |dom| dom.node_document(link));
+        if shared(context).borrow().sandboxed(doc, "allow-downloads") {
+            verve::console_line(
+                context,
+                verve::Level::Error,
+                "Blocked download because the frame is sandboxed and lacks 'allow-downloads'."
+                    .to_owned(),
+            );
+            return Ok(());
+        }
         let filename = (!name.is_empty()).then_some(name);
         let saves = shared(context).borrow().save_unshown;
         let blob = (saves && resolved.starts_with("blob:"))
@@ -1167,6 +1178,11 @@ fn follow_link(
             .borrow_mut()
             .requests
             .push_from(request, source);
+    } else if matches!(place, Place::RemoteTop) {
+        let Ok(url) = url::Url::parse(&resolved) else {
+            return Err(dom_error(context, "目标地址无效", "SyntaxError"));
+        };
+        super::window::navigate_remote_top(context, &url, source.user_activated);
     } else if let Place::Elsewhere(name) = place {
         super::window::open_window(context, &resolved, name, source);
     } else {

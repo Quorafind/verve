@@ -439,6 +439,8 @@ pub(crate) enum Inbound {
     /// A [`Decision`]; `None` when the [`Decider`] was dropped, which lets the request pass as it was.
     Request(Option<Decision>),
     Response(Option<ResponseDecision>),
+    /// A [`crate::transport::WsReply`] lifecycle or frame-bytes event.
+    Ws(crate::transport::WsEvent),
 }
 
 /// The realm's mailbox: what other threads say about its requests, and a way to wake it.
@@ -618,12 +620,19 @@ pub(crate) struct State {
     pub transport: Option<Arc<dyn Transport>>,
     /// The hops out on it, by the id they were sent with.
     pub flights: HashMap<u64, Flight>,
+    /// Open or connecting host-proxied WebSockets (GC-rooted handles), keyed by transport id.
+    #[cfg(all(feature = "websocket", not(target_arch = "wasm32")))]
+    pub websockets: HashMap<u64, (boa_engine::JsObject, Arc<dyn Transport>)>,
 }
 
 impl State {
     /// How many requests wait on the host.
     pub fn pending(&self) -> usize {
-        self.waiting.len() + self.custom.len() + self.flights.len()
+        #[cfg(all(feature = "websocket", not(target_arch = "wasm32")))]
+        let ws = self.websockets.len();
+        #[cfg(not(all(feature = "websocket", not(target_arch = "wasm32"))))]
+        let ws = 0;
+        self.waiting.len() + self.custom.len() + self.flights.len() + ws
     }
 }
 
@@ -854,6 +863,12 @@ fn hear(ticket: u64, what: Inbound, cx: &mut Context) {
             if let Some(Waiting::Response(then)) = waiting {
                 then(decision, cx);
             }
+        }
+        Inbound::Ws(event) => {
+            #[cfg(all(feature = "websocket", not(target_arch = "wasm32")))]
+            crate::network::websocket::heard_transport(ticket, event, cx);
+            #[cfg(not(all(feature = "websocket", not(target_arch = "wasm32"))))]
+            let _ = event;
         }
         reply => match flight::of(ticket, cx) {
             Some(flight) => flight.heard(reply, cx),

@@ -14,6 +14,7 @@ const PASTE_LIMIT: usize = 32 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClipboardCall {
     pub(super) call: u64,
+    pub(super) frame: u64,
     pub(super) tab: u64,
     pub(super) generation: u64,
 }

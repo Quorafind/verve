@@ -31,7 +31,13 @@ impl DialogCall {
     }
 
     pub fn belongs_to(&self, session: &TabSession) -> bool {
-        self.tab == session.id() && self.generation == session.generation()
+        self.tab == session.id()
+            && self.generation == session.generation()
+            && session
+                .dialogs
+                .pending
+                .as_ref()
+                .is_some_and(|(id, _)| *id == self.ticket)
     }
 }
 
@@ -89,12 +95,16 @@ pub(super) enum IncomingDialog {
     Local(DialogRequest, mpsc::SyncSender<DialogAnswer>),
     #[cfg(feature = "renderer-process")]
     Process(u64, DialogRequest),
+    #[cfg(feature = "renderer-process")]
+    Subframe(verve_dom::FrameToken, u64, DialogRequest),
 }
 
 enum Responder {
     Local(mpsc::SyncSender<DialogAnswer>),
     #[cfg(feature = "renderer-process")]
     Process(u64),
+    #[cfg(feature = "renderer-process")]
+    Subframe(verve_dom::FrameToken, u64),
 }
 
 #[derive(Default)]
@@ -107,6 +117,15 @@ pub(super) struct DialogState {
 }
 
 impl DialogState {
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn prune_subframe(&mut self, frames: &super::frames::FrameTree) {
+        if let Some((_, Responder::Subframe(token, _))) = &self.pending
+            && !frames.is_live(*token)
+        {
+            self.pending = None;
+        }
+    }
+
     pub(super) fn attach_local(&mut self, wake: verve::Waker) -> Arc<LocalDialog> {
         let local = Arc::new(LocalDialog::new(wake));
         self.local = Some(Arc::clone(&local));
@@ -173,6 +192,10 @@ impl TabSession {
             IncomingDialog::Local(request, tx) => (request, Responder::Local(tx)),
             #[cfg(feature = "renderer-process")]
             IncomingDialog::Process(remote, request) => (request, Responder::Process(remote)),
+            #[cfg(feature = "renderer-process")]
+            IncomingDialog::Subframe(frame, remote, request) => {
+                (request, Responder::Subframe(frame, remote))
+            }
         };
         if !self.visible || self.dialogs.blocked || self.dialogs.pending.is_some() {
             self.send_dialog_answer(responder, DialogAnswer::Cancel);
@@ -204,15 +227,7 @@ impl TabSession {
 
     /// 把用户对对话框的回答送回页面。期间换了文档或不是当前对话框时自动作废。
     pub fn answer_dialog(&mut self, call: &DialogCall, answer: DialogAnswer, block_more: bool) {
-        if call.tab != self.id || call.generation != self.generation() {
-            return;
-        }
-        let matches = self
-            .dialogs
-            .pending
-            .as_ref()
-            .is_some_and(|(ticket, _)| *ticket == call.ticket);
-        if !matches {
+        if !call.belongs_to(self) {
             return;
         }
         if block_more {
@@ -240,6 +255,10 @@ impl TabSession {
                 if let Some(Renderer::Process(process)) = &self.renderer {
                     process.answer_dialog(remote, answer);
                 }
+            }
+            #[cfg(feature = "renderer-process")]
+            Responder::Subframe(frame, remote) => {
+                self.frames.borrow().answer_dialog(frame, remote, answer);
             }
         }
     }

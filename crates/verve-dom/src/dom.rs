@@ -1015,10 +1015,15 @@ impl Dom {
                 stack.extend(self.shadows.root_of_host(at));
                 if connected {
                     stack.extend(self.iframes.doc_of_host(at));
-                } else if let Some(doc) = self.iframes.forget(at) {
-                    self.iframes.discarded.push((at, doc));
-                    detached_docs.push(doc);
-                    stack.push(doc);
+                } else {
+                    if let Some(doc) = self.iframes.forget(at) {
+                        self.iframes.discarded.push((at, doc));
+                        detached_docs.push(doc);
+                        stack.push(doc);
+                    }
+                    if self.iframes.remote.remove(&at) {
+                        self.iframes.removed_remote.push(at);
+                    }
                 }
                 if node.namespace == Namespace::Html
                     && matches!(node.tag(), Some("video" | "audio"))

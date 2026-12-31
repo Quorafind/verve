@@ -276,4 +276,12 @@ pub enum Request {
     Image(String),
     /// A person pressed a file input: answer with [`crate::Document::choose_files`] or [`crate::Document::cancel_files`].
     ChooseFiles(FileRequest),
+    /// `window.open(url, name, features)` with a host-allocated cross-process window handle
+    /// (for `window.opener` / `postMessage` / `closed` / `close()`).
+    OpenLinked {
+        url: String,
+        name: String,
+        features: String,
+        handle: u64,
+    },
 }

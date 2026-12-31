@@ -15,7 +15,7 @@ use super::{TabSession, Viewport};
 #[derive(Default)]
 pub(super) struct ViewportTail {
     job: u64,
-    slot: Arc<Mutex<Option<Viewport>>>,
+    pub(super) slot: Arc<Mutex<Option<Viewport>>>,
 }
 
 impl ViewportTail {
@@ -191,5 +191,6 @@ impl TabSession {
 impl Drop for TabSession {
     fn drop(&mut self) {
         self.unregister_extension_tab();
+        self.cookies.windows().close_window(self.window_id);
     }
 }

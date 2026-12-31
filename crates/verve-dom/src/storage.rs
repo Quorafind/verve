@@ -32,6 +32,29 @@ pub trait StorageBackend {
         };
         Ok(area.lock().unwrap_or_else(|e| e.into_inner()).access(op))
     }
+
+    /// 带当前文档 URL 的存储操作，便于宿主向同源兄弟标签派发 `StorageEvent`。
+    fn access_with_url(
+        &self,
+        origin: OriginValue,
+        session: bool,
+        _url: &str,
+        op: StorageOperation,
+    ) -> Result<StorageReply, StorageOperation> {
+        self.access(origin, session, op)
+    }
+}
+
+/// 一次 `localStorage` 实质变更的差异，用于向同 Profile 其他同源窗口广播 `StorageEvent`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "renderer-process",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct StorageDelta {
+    pub key: Option<String>,
+    pub old_value: Option<String>,
+    pub new_value: Option<String>,
 }
 
 /// 同一源的实时存储。按键维护已用字节数，写入和配额检查在同一把锁内完成。
@@ -134,9 +157,20 @@ impl WebStorageArea {
     const LIMIT: usize = 5 * 1024 * 1024;
 
     pub fn access(&mut self, op: StorageOperation) -> StorageReply {
+        self.access_with_delta(op).0
+    }
+
+    /// 执行一次存储操作，并在写入实际改变了键值时返回对应的 [`StorageDelta`]。
+    pub fn access_with_delta(
+        &mut self,
+        op: StorageOperation,
+    ) -> (StorageReply, Option<StorageDelta>) {
         match op {
-            StorageOperation::Read(read) => read.read(&self.items),
-            StorageOperation::Change(change) => StorageReply::Flag(self.change(change)),
+            StorageOperation::Read(read) => (read.read(&self.items), None),
+            StorageOperation::Change(change) => {
+                let (ok, delta) = self.change_with_delta(change);
+                (StorageReply::Flag(ok), delta)
+            }
         }
     }
 
@@ -160,29 +194,63 @@ impl WebStorageArea {
         &self.items
     }
 
+    #[cfg(test)]
     pub(crate) fn change(&mut self, change: StorageChange) -> bool {
-        let bytes = match &change {
+        self.change_with_delta(change).0
+    }
+
+    /// 应用一次变更并在状态实际变化时返回 `(true, Some(StorageDelta))`；未变化返回 `(true, None)`；超配额返回 `(false, None)`。
+    pub fn change_with_delta(&mut self, change: StorageChange) -> (bool, Option<StorageDelta>) {
+        let (bytes, delta) = match &change {
             StorageChange::Set(key, value) => match self.items.get(key) {
-                Some(old) if old == value => return true,
-                Some(old) => self.bytes - old.len() + value.len(),
-                None => self.bytes + key.len() + value.len(),
+                Some(old) if old == value => return (true, None),
+                Some(old) => (
+                    self.bytes - old.len() + value.len(),
+                    StorageDelta {
+                        key: Some(key.clone()),
+                        old_value: Some(old.clone()),
+                        new_value: Some(value.clone()),
+                    },
+                ),
+                None => (
+                    self.bytes + key.len() + value.len(),
+                    StorageDelta {
+                        key: Some(key.clone()),
+                        old_value: None,
+                        new_value: Some(value.clone()),
+                    },
+                ),
             },
             StorageChange::Remove(key) => match self.items.get(key) {
-                Some(old) => self.bytes - key.len() - old.len(),
-                None => return true,
+                Some(old) => (
+                    self.bytes - key.len() - old.len(),
+                    StorageDelta {
+                        key: Some(key.clone()),
+                        old_value: Some(old.clone()),
+                        new_value: None,
+                    },
+                ),
+                None => return (true, None),
             },
-            StorageChange::Clear if self.items.is_empty() => return true,
-            StorageChange::Clear => 0,
+            StorageChange::Clear if self.items.is_empty() => return (true, None),
+            StorageChange::Clear => (
+                0,
+                StorageDelta {
+                    key: None,
+                    old_value: None,
+                    new_value: None,
+                },
+            ),
         };
         if bytes > Self::LIMIT {
-            return false;
+            return (false, None);
         }
         change.apply(&mut self.items);
         self.bytes = bytes;
         if let Some(notify) = &self.notify {
             notify();
         }
-        true
+        (true, Some(delta))
     }
 }
 

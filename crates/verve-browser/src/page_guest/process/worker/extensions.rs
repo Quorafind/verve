@@ -56,9 +56,15 @@ impl ExtensionCalls {
             .pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&ticket)
-            .ok_or_else(|| invalid("unknown extension response"))?;
-        tx.send(raw).map_err(|_| invalid("extension receiver gone"))
+            .remove(&ticket);
+        if let Some(tx) = tx {
+            // 取出发送端与投递之间，调用者也可能刚好超时。
+            let _ = tx.send(raw);
+        } else if ticket == 0 || ticket > self.next.load(Ordering::Relaxed) {
+            return Err(invalid("unknown extension response"));
+        }
+        // 编号在进程内单调分配且不复用。迟到或重复的回复不能中止控制循环。
+        Ok(())
     }
 
     fn call(&self, req: RendererToHost) -> Result<HostRpcReply, String> {
@@ -401,5 +407,33 @@ fn expect_ok(reply: WorkerRpcReply) -> Result<(), String> {
         WorkerRpcReply::Ok => Ok(()),
         WorkerRpcReply::Err(e) => Err(e),
         _ => Err("Unexpected privileged extension RPC reply.".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_and_duplicate_replies_do_not_interrupt_live_calls() {
+        let calls = ExtensionCalls::default();
+        calls.next.store(3, Ordering::Relaxed);
+        let (expired, receiver) = mpsc::sync_channel(1);
+        drop(receiver);
+        let (live, receiver) = mpsc::sync_channel(1);
+        calls
+            .pending
+            .lock()
+            .unwrap()
+            .extend([(2, expired), (3, live)]);
+        let answer = |id| calls.answer(id, BoundedExtBytes(vec![id as u8]));
+        answer(1).unwrap(); // already removed on timeout
+        answer(2).unwrap(); // receiver dropped before delivery
+        answer(3).unwrap();
+        answer(3).unwrap();
+        assert_eq!(receiver.try_recv().unwrap().0, vec![3]);
+        assert!(calls.pending.lock().unwrap().is_empty());
+        assert!(answer(0).is_err());
+        assert!(answer(4).is_err());
     }
 }

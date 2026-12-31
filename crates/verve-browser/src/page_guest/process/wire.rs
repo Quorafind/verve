@@ -71,6 +71,39 @@ impl<'de> Deserialize<'de> for BoundedExtBytes {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum HostToFrame {
+    /// Deliver a host-verified, host-origin-stamped cross-process `postMessage`.
+    DeliverMessage {
+        source: verve_dom::RemoteFrameSource,
+        source_origin: String,
+        target_origin: Option<String>,
+        #[serde(with = "serde_bytes")]
+        payload: Vec<u8>,
+    },
+    /// Notify parent renderer that its remote child `<iframe>` finished loading (fires `load`).
+    MarkLoaded { owner_node: verve_dom::NodeId },
+    /// Notify child renderer that an ancestor/remote frame has closed.
+    MarkClosed { frame_id: verve_dom::FrameToken },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum FrameToHost {
+    /// Parent renderer requests spawning or navigating an OOPIF for `owner_node`.
+    NavigateChild(verve_dom::RemoteFrameRequest),
+    /// Parent renderer disconnected or navigated `owner_node` back to local.
+    RemoveChild { owner_node: verve_dom::NodeId },
+    /// Cross-process `postMessage` sent to a direct child OOPIF or remote ancestor frame.
+    PostMessage {
+        target: verve_dom::RemoteFrameTarget,
+        target_origin: Option<String>,
+        #[serde(with = "serde_bytes")]
+        payload: Vec<u8>,
+    },
+    /// OOPIF requests top-level navigation (re-validated by host sandbox & scheme policy).
+    NavigateTop { url: String, user_activated: bool },
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Start {
     pub load: Load,
@@ -92,12 +125,19 @@ pub(super) struct Start {
     pub trace: bool,
     /// Pre-matched content scripts / extension-page init delivered before HTML parsing begins.
     pub initial_extensions: BoundedExtBytes,
+    /// Optional OS shared memory region for zero-copy frame pixel transport (opened before sandbox).
+    pub frame_shm: Option<verve_page::shm::ShmDescriptor>,
+    /// Present when this renderer process hosts an out-of-process cross-origin `<iframe>` (OOPIF).
+    pub remote_frame: Option<verve_dom::RemoteFrameContext>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum ToPage {
     Start(Box<Start>),
-    Job { serial: u64, job: Job },
+    Job {
+        serial: u64,
+        job: Job,
+    },
     FrameConsumed,
     Capture(u64),
     Diagnostics,
@@ -107,6 +147,10 @@ pub(super) enum ToPage {
     Interrupt,
     /// Extension IPC reply (`ticket != 0`) or host-pushed notification (`ticket == 0`).
     Extension(u64, BoundedExtBytes),
+    /// Host-to-renderer cross-process GPU/video shared surface control (release/size/disable).
+    LiveSurface(verve_page::surface::LiveSurfaceControl),
+    /// Host-to-renderer OOPIF `FrameTree` command (postMessage / load / close).
+    Frame(HostToFrame),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,6 +180,10 @@ pub(super) enum ToHost {
     },
     /// Extension IPC request (`ticket != 0`) or async event (`ticket == 0`) from renderer.
     Extension(u64, BoundedExtBytes),
+    /// Out-of-band cross-process GPU/video shared surface presentation or removal.
+    LiveSurface(verve_page::surface::LiveSurfaceEvent),
+    /// Renderer-to-host OOPIF `FrameTree` event (navigate/remove child, postMessage, top nav).
+    FrameEvent(FrameToHost),
 }
 
 pub(super) trait Message: Serialize + DeserializeOwned {

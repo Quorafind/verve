@@ -38,6 +38,8 @@ pub(super) fn grant_of(context: &Context) -> Grant {
         filter: state.browser.borrow().filter.clone(),
         blobs: state.blobs.borrow().clone(),
         broadcast: state.broadcast.borrow().clone(),
+        #[cfg(feature = "indexeddb")]
+        idb_backend: crate::indexeddb::backend_of(context),
         #[cfg(feature = "native-http")]
         trusted: network.trusted.clone(),
         proxy: network.proxy.clone(),

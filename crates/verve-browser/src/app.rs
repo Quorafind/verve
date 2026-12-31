@@ -168,6 +168,7 @@ pub struct BrowserWindow {
     /// When background tabs are discarded, and when a wake-up to look again is already set.
     discard: Policy,
     discard_wake_at: Option<Instant>,
+    ext_memory_due: Instant,
     /// Foreground UI idle trim tracking (releases retired/idle GPU & allocator memory when quiet).
     last_ui_activity: Instant,
     last_ui_purge: Instant,
@@ -443,6 +444,7 @@ impl BrowserWindow {
             fullscreen_transition: None,
             discard: Policy::default(),
             discard_wake_at: None,
+            ext_memory_due: Instant::now() + Duration::from_secs(5),
             last_ui_activity: Instant::now(),
             last_ui_purge: Instant::now(),
             ui_idle_trimmed: false,
@@ -504,6 +506,9 @@ impl BrowserWindow {
                             pending.push((self.tabs[idx].id, action));
                         }
                     }
+                    TabAction::CloseRequested => {
+                        closing.push(self.tabs[idx].id);
+                    }
                     TabAction::Download { request, abandoned } => {
                         closing.extend(self.page_download(idx, *request, abandoned));
                     }
@@ -545,6 +550,10 @@ impl BrowserWindow {
         if self.pending_allocator_purge.swap(false, Ordering::AcqRel) {
             verve_page::allocator::purge();
         }
+        crate::extensions::poll_extension_memory(
+            &mut self.ext_memory_due,
+            std::iter::once(&self.cookies).chain(self.profiles.values()),
+        );
         changed |= self.discard_background_tabs(window, cx);
         self.trim_ui_if_idle(window, cx);
         if self.fullscreen_transition.is_some_and(|(want, since)| {
@@ -617,6 +626,7 @@ impl BrowserWindow {
         match action {
             #[cfg(feature = "renderer-process")]
             TabAction::RendererExited => unreachable!("renderer exits are handled after polling"),
+            TabAction::CloseRequested => unreachable!("window closes are handled after polling"),
             TabAction::ContextMenu(params) => is_active && self.open_page_menu(params, window, cx),
             TabAction::MetaChanged => true,
             TabAction::Download { .. } => unreachable!("downloads start while polling"),
@@ -1129,30 +1139,47 @@ impl BrowserWindow {
         if self.tabs[index].session.borrow().generation() != generation {
             return;
         }
-        // 来源页退出不能连带关闭仍在工作的预览。
-        if self.peek_parent() == Some(id) {
-            self.keep_peek(window, cx);
-        }
-        if self.tabs[index].tier.fixed() {
+        // 临时预览弹层自身崩溃时直接收起预览，回到仍在正常工作的来源页。
+        if matches!(self.tabs[index].tier, Tier::Peek { .. }) {
             if self.tab_in_scope(index) {
-                self.close_tab(index, window, cx);
+                self.dismiss_peek(window, cx);
             } else {
-                self.workspace.forget_tab(id);
+                self.remove_tab(index, window, cx);
                 self.persist_workspace();
             }
-            // 固定入口继续保留，下次选择时重新加载，不能复用已死亡的页面。
+            return;
+        }
+        if self.tab_visible(index) {
+            // 前台可见标签（含分屏、预览来源页和固定页）展示 Sad Tab 崩溃恢复页，保留地址、历史与分屏布局。
+            if index == self.active {
+                self.page_menu = None;
+            }
+            let next_generation = {
+                let mut session = self.tabs[index].session.borrow_mut();
+                session.show_crashed_page();
+                session.generation()
+            };
+            self.tabs[index].frames.document_changed();
+            self.tabs[index].fullscreen = false;
+            self.tabs[index].hover_url.borrow_mut().clear();
+            self.tabs[index].rendered_hover_url.clear();
+            self.tabs[index].surface_released = false;
+            if index == self.active && self.dom_fullscreen {
+                self.sync_fullscreen(false, window, cx);
+            }
+            self.tabs[index].view.update(cx, |v, cx| {
+                v.release_surface(window);
+                let _ = v.note_document(next_generation);
+                cx.notify();
+            });
+            cx.notify();
+        } else {
+            // 后台、其他空间或隐藏的固定标签转入休眠丢弃态（零内存），不删除标签也不抢占焦点，下次切入自动重新加载。
             let tab = &mut self.tabs[index];
             tab.session.borrow_mut().discard_exited_renderer();
             tab.view.update(cx, |v, _| v.release_surface(window));
             tab.surface_released = true;
-        } else if !self.tab_in_scope(index) {
-            self.remove_tab(index, window, cx);
-            self.persist_workspace();
-        } else if self.tabs.len() == 1 {
-            self.remove_tab(index, window, cx);
-            self.open_tab(START_URL.into(), true, window, cx);
-        } else {
-            self.close_tab(index, window, cx);
+            cx.notify();
         }
     }
 

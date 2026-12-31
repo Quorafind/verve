@@ -704,13 +704,11 @@ impl WebPageGuest {
         }
         changed
     }
-}
 
-impl Guest for WebPageGuest {
-    type View = PageView;
-    type Event = TabEvent;
-
-    fn tick(&mut self) {
+    pub(super) fn tick_with_memory_check(
+        &mut self,
+        check: impl FnOnce(&mut Self) -> verve_page::memory::Pressure,
+    ) {
         if self.lifecycle.frozen {
             self.process_freeze_request();
             return;
@@ -724,6 +722,7 @@ impl Guest for WebPageGuest {
             != ResumeTurn::Normal
             && !self.document.is_hidden();
         if !resume_first_frame {
+            self.drain_local_profile_events();
             let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::JsTimer);
             if self.document.is_hidden() && self.lifecycle.timers_ran.elapsed() < HIDDEN_BEAT {
                 self.runtime.run_due_free();
@@ -757,11 +756,7 @@ impl Guest for WebPageGuest {
         if self.document.is_hidden() && (self.images.pending() > 0 || self.images.release_due()) {
             self.images.poll_decoded();
         }
-        let pressure = self.lifecycle.idle.relieve_pressure(
-            &self.document,
-            &mut self.runtime,
-            &mut self.images,
-        );
+        let pressure = check(self);
         if pressure == verve_page::memory::Pressure::Critical
             && self.lifecycle.manual_freeze.is_none()
         {
@@ -792,6 +787,21 @@ impl Guest for WebPageGuest {
             }
         }
         self.maybe_dump_memory(false);
+    }
+}
+
+impl Guest for WebPageGuest {
+    type View = PageView;
+    type Event = TabEvent;
+
+    fn tick(&mut self) {
+        self.tick_with_memory_check(|page| {
+            page.lifecycle.idle.relieve_pressure(
+                &page.document,
+                &mut page.runtime,
+                &mut page.images,
+            )
+        });
     }
 
     fn next_due(&self) -> Option<Duration> {

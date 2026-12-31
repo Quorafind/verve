@@ -13,16 +13,70 @@ use cookie::Cookie;
 use url::Url;
 use verve::browser_net::CookieJar;
 use verve::origin::OriginValue;
-use verve_dom::{CookieBackend, StorageBackend, WebStorageArea};
+use verve_dom::{CookieBackend, StorageBackend, StorageOperation, StorageReply, WebStorageArea};
 
 use crate::net::{CacheProfile, Partition};
 
+pub(crate) mod brokers;
 mod persistence;
 #[cfg(feature = "renderer-process")]
 pub(crate) mod renderer;
+pub(crate) mod windows;
 
 /// The most bytes of a cookie's name and value together (RFC 6265bis 5.6).
 const MAX_PAIR: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum CookieSameSite {
+    #[default]
+    Unspecified,
+    None,
+    Lax,
+    Strict,
+}
+
+/// Request/script cookie attachment context for RFC 6265bis `SameSite` enforcement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "renderer-process"), allow(dead_code))]
+pub(crate) enum SameSiteContext {
+    /// Same-site top-level navigation, same-site subresource, or same-site iframe chain.
+    SameSite,
+    /// Cross-site top-level safe navigation (e.g. clicking a link across sites) — allows `Lax`.
+    TopLevelCrossSiteNavigation,
+    /// Cross-site `<iframe>` (third-party context) or cross-site subresource — only `SameSite=None; Secure`.
+    CrossSite,
+}
+
+impl CookieSameSite {
+    fn allowed_in(self, ctx: SameSiteContext) -> bool {
+        match self {
+            Self::Strict => ctx == SameSiteContext::SameSite,
+            Self::Lax | Self::Unspecified => matches!(
+                ctx,
+                SameSiteContext::SameSite | SameSiteContext::TopLevelCrossSiteNavigation
+            ),
+            Self::None => true,
+        }
+    }
+
+    fn as_extension_str(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::None => "no_restriction",
+            Self::Lax => "lax",
+            Self::Strict => "strict",
+        }
+    }
+
+    fn from_extension_str(s: Option<&str>) -> Self {
+        match s.map(str::to_ascii_lowercase).as_deref() {
+            Some("strict") => Self::Strict,
+            Some("lax") => Self::Lax,
+            Some("no_restriction" | "none") => Self::None,
+            _ => Self::Unspecified,
+        }
+    }
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +88,8 @@ struct StoredCookie {
     path: String,
     secure: bool,
     http_only: bool,
+    #[serde(default)]
+    same_site: CookieSameSite,
     expires: Option<SystemTime>,
     /// When it was first set, as a count: of two cookies with paths as long, the older goes
     /// first.
@@ -67,13 +123,17 @@ impl Entries {
 type Area = Arc<Mutex<WebStorageArea>>;
 type Areas = Arc<Mutex<HashMap<OriginValue, Area>>>;
 
-/// 一个 Profile 一份 Cookie、localStorage 和 HTTP 缓存分区。克隆共用登录态。
+/// 一个 Profile 一份 Cookie、localStorage、IndexedDB、跨进程广播与 HTTP 缓存分区。克隆共用登录态。
 #[derive(Clone, Default)]
 pub struct BrowserCookies {
     entries: Arc<Mutex<Entries>>,
     cache: CacheProfile,
     pub(crate) styles: verve_dom::css::LinkSheetCache,
     local: Areas,
+    idb: brokers::IdbStore,
+    storage_events: brokers::EventBroker<brokers::StorageNotice>,
+    broadcasts: brokers::EventBroker<brokers::BroadcastNotice>,
+    windows: windows::WindowBroker,
     saver: Arc<persistence::Saver>,
     session: Option<Areas>,
     pub(crate) protection: crate::protection::Protection,
@@ -94,6 +154,8 @@ struct DocumentStorage {
     local: Areas,
     session: Areas,
     saver: Arc<persistence::Saver>,
+    events: brokers::EventBroker<brokers::StorageNotice>,
+    sender_id: u64,
     /// 沙箱、data: 等不透明源的状态随文档释放，不能落入共享的 "null" 分区。
     opaque: Mutex<HashMap<(u64, bool), Area>>,
 }
@@ -127,6 +189,55 @@ impl StorageBackend for DocumentStorage {
                 slot.insert(area).clone()
             }
         })
+    }
+
+    fn access_with_url(
+        &self,
+        origin: OriginValue,
+        session: bool,
+        url: &str,
+        op: StorageOperation,
+    ) -> Result<StorageReply, StorageOperation> {
+        let notify_origin = (!session && !origin.is_opaque()).then(|| origin.clone());
+        let Some(area) = self.shared_area(origin, session) else {
+            return Err(op);
+        };
+        let (reply, delta) = area
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .access_with_delta(op);
+        if let (Some(origin), Some(delta)) = (notify_origin, delta) {
+            self.events.publish(
+                self.sender_id,
+                brokers::StorageNotice {
+                    origin,
+                    delta,
+                    url: url.to_owned(),
+                },
+            );
+        }
+        Ok(reply)
+    }
+}
+
+struct LocalBroadcastRelay {
+    sender_id: u64,
+    broker: brokers::EventBroker<brokers::BroadcastNotice>,
+}
+
+impl verve::BroadcastRelay for LocalBroadcastRelay {
+    fn post(&self, origin: &OriginValue, name: &str, payload: Vec<u8>) {
+        if origin.is_opaque() {
+            return;
+        }
+        self.broker.publish(
+            self.sender_id,
+            brokers::BroadcastNotice {
+                origin: origin.clone(),
+                name: name.to_owned(),
+                payload,
+            },
+        );
     }
 }
 
@@ -303,6 +414,7 @@ impl BrowserCookies {
                 entries.next
             }
         };
+        let same_site = CookieSameSite::from_extension_str(details.same_site.as_deref());
         let stored = StoredCookie {
             name,
             value,
@@ -311,6 +423,7 @@ impl BrowserCookies {
             path,
             secure,
             http_only,
+            same_site,
             expires,
             created,
         };
@@ -366,22 +479,77 @@ impl BrowserCookies {
         Partition::for_profile(self.cache.clone())
     }
 
+    #[cfg(test)]
     pub(crate) fn document_storage(&self) -> Box<dyn StorageBackend> {
-        Box::new(self.storage())
+        Box::new(self.storage(0))
     }
 
-    fn storage(&self) -> DocumentStorage {
+    pub(crate) fn document_storage_for(&self, sender_id: u64) -> Box<dyn StorageBackend> {
+        Box::new(self.storage(sender_id))
+    }
+
+    fn storage(&self, sender_id: u64) -> DocumentStorage {
         DocumentStorage {
             local: Arc::clone(&self.local),
             session: self.session.clone().unwrap_or_default(),
             saver: Arc::clone(&self.saver),
+            events: self.storage_events.clone(),
+            sender_id,
             opaque: Mutex::default(),
         }
+    }
+
+    pub(crate) fn subscribe_storage(
+        &self,
+        listener: Arc<dyn Fn(brokers::StorageNotice) + Send + Sync>,
+    ) -> brokers::Subscription<brokers::StorageNotice> {
+        self.storage_events.subscribe(listener)
+    }
+
+    pub(crate) fn subscribe_broadcast(
+        &self,
+        listener: Arc<dyn Fn(brokers::BroadcastNotice) + Send + Sync>,
+    ) -> brokers::Subscription<brokers::BroadcastNotice> {
+        self.broadcasts.subscribe(listener)
+    }
+
+    #[cfg(feature = "renderer-process")]
+    pub(crate) fn publish_broadcast(&self, sender_id: u64, notice: brokers::BroadcastNotice) {
+        self.broadcasts.publish(sender_id, notice);
+    }
+
+    pub(crate) fn local_broadcast_relay(&self, sender_id: u64) -> Arc<dyn verve::BroadcastRelay> {
+        Arc::new(LocalBroadcastRelay {
+            sender_id,
+            broker: self.broadcasts.clone(),
+        })
+    }
+
+    pub(crate) fn idb_backend(&self) -> Arc<dyn verve::IdbBackend> {
+        Arc::new(brokers::ProfileIdbBackend::new(
+            self.idb.clone(),
+            Arc::clone(&self.saver),
+        ))
+    }
+
+    pub(crate) fn windows(&self) -> &windows::WindowBroker {
+        &self.windows
     }
 
     /// The `name=value` pairs of the cookies that go with `url`, longest path first, then
     /// oldest; a script does not see the `HttpOnly` ones.
     fn pairs(&self, url: &Url, script: bool) -> String {
+        self.pairs_for_context(url, script, SameSiteContext::SameSite)
+    }
+
+    /// Context-aware variant enforcing RFC 6265bis `SameSite` rules for cross-site iframes and
+    /// subresources.
+    pub(crate) fn pairs_for_context(
+        &self,
+        url: &Url,
+        script: bool,
+        ctx: SameSiteContext,
+    ) -> String {
         let Some(host) = url.host_str() else {
             return String::new();
         };
@@ -397,6 +565,7 @@ impl BrowserCookies {
             .cookies
             .iter()
             .filter(|c| !(script && c.http_only) && (secure || !c.secure))
+            .filter(|c| c.same_site.allowed_in(ctx))
             .filter(|c| {
                 let domain = if c.host_only {
                     host.eq_ignore_ascii_case(&c.domain)
@@ -429,6 +598,9 @@ impl BrowserCookies {
         };
         let http_only = parsed.http_only() == Some(true);
         let secure = parsed.secure() == Some(true);
+        let Some(same_site) = parse_same_site_attr(parsed.same_site(), secure) else {
+            return;
+        };
         if parsed.name().len() + parsed.value().len() > MAX_PAIR
             || (script && http_only)
             || (secure && !secure_transport(url, &host))
@@ -487,6 +659,7 @@ impl BrowserCookies {
                 path,
                 secure,
                 http_only,
+                same_site,
                 expires,
                 created,
             });
@@ -494,6 +667,16 @@ impl BrowserCookies {
         if persist {
             self.saver.changed();
         }
+    }
+}
+
+fn parse_same_site_attr(raw: Option<cookie::SameSite>, secure: bool) -> Option<CookieSameSite> {
+    match raw {
+        Some(cookie::SameSite::Strict) => Some(CookieSameSite::Strict),
+        Some(cookie::SameSite::Lax) => Some(CookieSameSite::Lax),
+        // RFC 6265bis: `SameSite=None` MUST carry `Secure`, otherwise reject.
+        Some(cookie::SameSite::None) => secure.then_some(CookieSameSite::None),
+        None => Some(CookieSameSite::Unspecified),
     }
 }
 
@@ -506,7 +689,7 @@ fn stored_to_record(c: &StoredCookie) -> verve_extensions::CookieRecord {
         path: c.path.clone(),
         secure: c.secure,
         http_only: c.http_only,
-        same_site: "unspecified".to_owned(),
+        same_site: c.same_site.as_extension_str().to_owned(),
         session: c.expires.is_none(),
         expiration_date: c.expires.and_then(|t| {
             t.duration_since(SystemTime::UNIX_EPOCH)
@@ -656,5 +839,39 @@ mod tests {
             "i=6; Expires=01 Jan 2099 00:00:00 GMT",
         );
         assert_eq!(jar.header(&at("http://www.a.test/")), "e=1; i=6");
+    }
+
+    #[test]
+    fn same_site_enforces_strict_lax_and_none_secure_across_iframe_contexts() {
+        let jar = BrowserCookies::new();
+        let target = at("https://bank.test/account");
+        jar.store(&target, "strict=1; Secure; SameSite=Strict");
+        jar.store(&target, "lax=2; Secure; SameSite=Lax");
+        jar.store(&target, "default=3; Secure");
+        jar.store(&target, "none_ok=4; Secure; SameSite=None");
+        // SameSite=None without Secure MUST be rejected.
+        jar.store(&target, "none_bad=5; SameSite=None");
+
+        let same = jar.pairs_for_context(&target, false, SameSiteContext::SameSite);
+        assert!(same.contains("strict=1"));
+        assert!(same.contains("lax=2"));
+        assert!(same.contains("default=3"));
+        assert!(same.contains("none_ok=4"));
+        assert!(!same.contains("none_bad=5"));
+
+        let top_nav =
+            jar.pairs_for_context(&target, false, SameSiteContext::TopLevelCrossSiteNavigation);
+        assert!(!top_nav.contains("strict=1"));
+        assert!(top_nav.contains("lax=2"));
+        assert!(top_nav.contains("default=3"));
+        assert!(top_nav.contains("none_ok=4"));
+
+        // Cross-site iframe only receives SameSite=None; Secure cookies (Lax-by-default blocked).
+        let cross = jar.pairs_for_context(&target, false, SameSiteContext::CrossSite);
+        assert_eq!(cross, "none_ok=4");
+        assert_eq!(
+            jar.pairs_for_context(&target, true, SameSiteContext::CrossSite),
+            "none_ok=4"
+        );
     }
 }

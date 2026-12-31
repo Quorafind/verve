@@ -27,6 +27,7 @@ mod peek_tests;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -182,6 +183,8 @@ pub enum TabAction {
     /// 仅限当前文档的渲染进程意外退出。由窗口在本轮遍历结束后处理。
     #[cfg(feature = "renderer-process")]
     RendererExited,
+    /// 脚本打开的窗口请求关闭自身或被打开者调用 `popup.close()` 关闭。
+    CloseRequested,
     ContextMenu(Box<verve_page::ContextMenuParams>),
     /// 用户点击内置起始页的搜索入口。
     CommandBar,
@@ -366,6 +369,96 @@ impl PublishState {
     }
 }
 
+/// 本地同进程标签页对 Profile 级 `StorageEvent` / `BroadcastChannel` / `WindowEvent` 的订阅与收件队列。
+struct LocalProfileEvents {
+    cookies: BrowserCookies,
+    _storage_sub: crate::cookies::brokers::Subscription<crate::cookies::brokers::StorageNotice>,
+    _broadcast_sub: crate::cookies::brokers::Subscription<crate::cookies::brokers::BroadcastNotice>,
+    window_att: Option<crate::cookies::windows::WindowAttachment>,
+    window_origin: Arc<Mutex<Option<verve::origin::OriginValue>>>,
+    storage_queue: Arc<Mutex<VecDeque<crate::cookies::brokers::StorageNotice>>>,
+    broadcast_queue: Arc<Mutex<VecDeque<crate::cookies::brokers::BroadcastNotice>>>,
+    window_queue: Arc<Mutex<VecDeque<crate::cookies::windows::WindowEvent>>>,
+    waker: Arc<Mutex<Option<verve::Waker>>>,
+}
+
+impl LocalProfileEvents {
+    fn attach(cookies: &BrowserCookies) -> (Self, u64, u64) {
+        let storage_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let broadcast_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let window_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let waker: Arc<Mutex<Option<verve::Waker>>> = Arc::default();
+
+        let sq = Arc::clone(&storage_queue);
+        let sw = Arc::clone(&waker);
+        let storage_sub = cookies.subscribe_storage(Arc::new(move |notice| {
+            sq.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(notice);
+            if let Some(wake) = sw.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                wake();
+            }
+        }));
+        let storage_id = storage_sub.id();
+
+        let bq = Arc::clone(&broadcast_queue);
+        let bw = Arc::clone(&waker);
+        let broadcast_sub = cookies.subscribe_broadcast(Arc::new(move |notice| {
+            bq.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(notice);
+            if let Some(wake) = bw.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                wake();
+            }
+        }));
+        let broadcast_id = broadcast_sub.id();
+
+        (
+            Self {
+                cookies: cookies.clone(),
+                _storage_sub: storage_sub,
+                _broadcast_sub: broadcast_sub,
+                window_att: None,
+                window_origin: Arc::default(),
+                storage_queue,
+                broadcast_queue,
+                window_queue,
+                waker,
+            },
+            storage_id,
+            broadcast_id,
+        )
+    }
+
+    fn bind_window(&mut self, window_id: u64) -> Arc<dyn verve_dom::RemoteWindowBridge> {
+        let wq = Arc::clone(&self.window_queue);
+        let ww = Arc::clone(&self.waker);
+        let att = self.cookies.windows().attach(
+            window_id,
+            Arc::new(move |event| {
+                wq.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(event);
+                if let Some(wake) = ww.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                    wake();
+                }
+            }),
+        );
+        self.window_att = Some(att);
+        self.cookies
+            .windows()
+            .local_bridge(window_id, Arc::clone(&self.window_origin))
+    }
+
+    fn set_url(&self, url: &str) {
+        let origin = url::Url::parse(url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| verve::origin::OriginValue::from_url(&u));
+        *self.window_origin.lock().unwrap_or_else(|e| e.into_inner()) = origin;
+    }
+}
+
 /// One sandboxed web page running inside a dedicated Verve isolate thread.
 pub struct WebPageGuest {
     runtime: Runtime,
@@ -391,6 +484,7 @@ pub struct WebPageGuest {
     remote_ext_apis: Option<extensions::RemoteExtensionApis>,
     preloaded_extensions: Option<crate::extensions::InitialExtensions>,
     content_scripts_url: Option<String>,
+    local_profile_events: Option<LocalProfileEvents>,
 }
 
 impl Drop for WebPageGuest {
@@ -417,9 +511,14 @@ impl WebPageGuest {
             config.cookies.extensions().dnr(),
         );
         runtime.set_cookie_jar(Some(Arc::new(config.cookies.clone())));
-        let storage = config.cookies.document_storage();
+        let (local_events, storage_id, broadcast_id) = LocalProfileEvents::attach(&config.cookies);
+        runtime.set_broadcast_relay(Some(config.cookies.local_broadcast_relay(broadcast_id)));
+        runtime.set_idb_backend(Some(config.cookies.idb_backend()));
+        let storage = config.cookies.document_storage_for(storage_id);
         let cookies = Box::new(config.cookies.clone());
-        Self::install(config, media, partition, runtime, storage, cookies)
+        let mut guest = Self::install(config, media, partition, runtime, storage, cookies);
+        guest.local_profile_events = Some(local_events);
+        guest
     }
 
     fn install(
@@ -430,7 +529,9 @@ impl WebPageGuest {
         storage: Box<dyn verve_dom::StorageBackend>,
         cookies: Box<dyn verve_dom::CookieBackend>,
     ) -> Self {
-        Self::install_with_extensions(config, media, partition, runtime, storage, cookies, None, None, None)
+        Self::install_with_extensions(
+            config, media, partition, runtime, storage, cookies, None, None, None, None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -444,17 +545,16 @@ impl WebPageGuest {
         ext_loader: Option<Box<dyn verve_dom::Loader>>,
         remote_ext_apis: Option<extensions::RemoteExtensionApis>,
         preloaded_extensions: Option<crate::extensions::InitialExtensions>,
+        remote_frame: Option<verve_dom::RemoteFrameContext>,
     ) -> Self {
-        // `VERVE_JS_PROFILE=<dir>` samples each page's JavaScript, as Electron renderers do;
-        // every page gets its own role so two pages of the process never share a file.
-        if verve::js_profile::Settings::from_env().is_some() {
-            static PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let page = PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            runtime.start_js_profile_from_env(&format!("page{page}"));
-        }
+        maybe_start_js_profile(&mut runtime);
         let styles = config.cookies.styles.clone();
         let extensions = config.cookies.extensions().clone();
-        let loader = ext_loader.or_else(|| (!extensions.is_empty()).then(|| extensions.dom_loader()));
+        let loader =
+            ext_loader.or_else(|| (!extensions.is_empty()).then(|| extensions.dom_loader()));
+        let sandbox_flags = remote_frame
+            .as_ref()
+            .map_or(verve_dom::SandboxFlags::NONE, |ctx| ctx.sandbox);
         let document = verve_dom::install(
             &mut runtime,
             DomOptions {
@@ -462,6 +562,8 @@ impl WebPageGuest {
                 viewport: config.viewport,
                 device_pixel_ratio: config.scale,
                 dark: config.dark,
+                sandbox_flags,
+                remote_frame,
                 frames: FrameClock::Host,
                 loader,
                 storage: Some(storage),
@@ -527,6 +629,7 @@ impl WebPageGuest {
             remote_ext_apis,
             preloaded_extensions,
             content_scripts_url: None,
+            local_profile_events: None,
         }
     }
 
@@ -560,10 +663,162 @@ impl WebPageGuest {
 
     /// Attaches the isolate poker so async network/image/media completions wake this thread immediately.
     pub fn attach_waker(&mut self, waker: verve::Waker) {
+        if let Some(events) = &self.local_profile_events {
+            *events.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(waker.clone());
+        }
         self.runtime.set_waker(Some(waker.clone()));
         self.images.set_waker(waker.clone());
         self.media.broker.set_waker(Some(waker.clone()));
         self.media.backend.set_waker(Some(waker));
+    }
+
+    pub(crate) fn dispatch_storage_event(
+        &mut self,
+        origin: &verve::origin::OriginValue,
+        delta: &verve_dom::StorageDelta,
+        url: &str,
+    ) {
+        if self.lifecycle.frozen {
+            return;
+        }
+        self.note_activity();
+        self.document
+            .dispatch_storage_event(&mut self.runtime, origin, delta, url);
+        self.collect_requests();
+    }
+
+    pub(crate) fn deliver_broadcast(
+        &mut self,
+        origin: verve::origin::OriginValue,
+        name: &str,
+        payload: &[u8],
+    ) {
+        if !self.runtime.deliver_broadcast(origin, name, payload) || self.lifecycle.frozen {
+            return;
+        }
+        self.note_activity();
+        self.runtime.run_workers();
+        self.runtime.run_microtasks();
+        self.collect_requests();
+    }
+
+    pub(super) fn drain_local_profile_events(&mut self) {
+        let Some(events) = &self.local_profile_events else {
+            return;
+        };
+        let storage_batch: Vec<_> = events
+            .storage_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        let broadcast_batch: Vec<_> = events
+            .broadcast_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        let window_batch: Vec<_> = events
+            .window_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for notice in storage_batch {
+            self.dispatch_storage_event(&notice.origin, &notice.delta, &notice.url);
+        }
+        for notice in broadcast_batch {
+            self.deliver_broadcast(notice.origin, &notice.name, &notice.payload);
+        }
+        for event in window_batch {
+            match event {
+                crate::cookies::windows::WindowEvent::Message(msg) => {
+                    self.dispatch_remote_window_message(
+                        msg.source,
+                        &msg.source_origin,
+                        msg.target_origin.as_deref(),
+                        &msg.payload,
+                    );
+                }
+                crate::cookies::windows::WindowEvent::Closed(id) => {
+                    self.mark_remote_window_closed(id);
+                }
+            }
+        }
+    }
+
+    pub(super) fn bind_window_handle(&mut self, window_id: u64, opener_window: Option<u64>) {
+        if let Some(events) = self.local_profile_events.as_mut() {
+            let bridge = events.bind_window(window_id);
+            self.document.set_window_bridge(Some(bridge));
+        }
+        if opener_window.is_some() {
+            self.document
+                .set_opener_window(&mut self.runtime, opener_window);
+        }
+    }
+
+    pub(crate) fn dispatch_remote_window_message(
+        &mut self,
+        source: u64,
+        source_origin: &verve::origin::OriginValue,
+        target_origin: Option<&str>,
+        payload: &[u8],
+    ) {
+        if self.lifecycle.frozen {
+            return;
+        }
+        self.note_activity();
+        self.document.dispatch_remote_window_message(
+            &mut self.runtime,
+            source,
+            source_origin,
+            target_origin,
+            payload,
+        );
+        self.collect_requests();
+    }
+
+    pub(crate) fn mark_remote_window_closed(&mut self, id: u64) {
+        self.document.mark_remote_window_closed(id);
+    }
+
+    #[cfg(feature = "renderer-process")]
+    pub(crate) fn dispatch_remote_frame_message(
+        &mut self,
+        source: verve_dom::RemoteFrameSource,
+        source_origin: &verve::origin::OriginValue,
+        target_origin: Option<&str>,
+        payload: &[u8],
+    ) {
+        if self.lifecycle.frozen {
+            return;
+        }
+        self.note_activity();
+        self.document.dispatch_remote_frame_message(
+            &mut self.runtime,
+            source,
+            source_origin,
+            target_origin,
+            payload,
+        );
+        self.collect_requests();
+    }
+
+    #[cfg(feature = "renderer-process")]
+    pub(crate) fn notify_remote_frame_loaded(&mut self, owner_node: verve_dom::NodeId) {
+        if self.lifecycle.frozen {
+            return;
+        }
+        self.note_activity();
+        self.document
+            .notify_remote_frame_loaded(&mut self.runtime, owner_node);
+        self.collect_requests();
+    }
+
+    #[cfg(feature = "renderer-process")]
+    pub(crate) fn mark_remote_frame_closed(&mut self, frame_id: verve_dom::FrameToken) {
+        self.document.mark_remote_frame_closed(frame_id);
     }
 
     /// Grants sticky media autoplay activation for a user-initiated navigation without granting
@@ -614,7 +869,10 @@ impl WebPageGuest {
         }
         self.partition.set(url);
         let _phase = crate::diag::enter(&self.diag, crate::diag::Phase::JsLoad);
-        let Opening { source, body } = opening;
+        if let Some(events) = &self.local_profile_events {
+            events.set_url(url);
+        }
+        let Opening { source, body, .. } = opening;
         let navigation = verve_dom::Navigation {
             source,
             body,
@@ -627,6 +885,11 @@ impl WebPageGuest {
             (self.document).navigate_initial_as(&mut self.runtime, url, navigation, |_| {});
         }
         self.collect_load_events();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_test_html(&mut self, url: &str, html: &str) {
+        self.document.load_html(&mut self.runtime, url, html);
     }
 
     /// Evaluates a snippet inside the page (primarily for headless tests and diagnostics).
@@ -776,6 +1039,27 @@ impl WebPageGuest {
         let html = error_page::render(url, code, description);
         self.document.load_html(&mut self.runtime, url, &html);
         self.collect_load_events();
+    }
+
+    #[cfg(feature = "renderer-process")]
+    pub(super) fn load_crashed_page(&mut self, url: &str) {
+        self.note_activity();
+        self.stopped = false;
+        self.url = "about:blank".to_owned();
+        let html = error_page::render_crashed(url);
+        self.document
+            .load_html(&mut self.runtime, "about:blank", &html);
+        self.collect_load_events();
+    }
+}
+
+fn maybe_start_js_profile(runtime: &mut Runtime) {
+    // `VERVE_JS_PROFILE=<dir>` samples each page's JavaScript, as Electron renderers do;
+    // every page gets its own role so two pages of the process never share a file.
+    if verve::js_profile::Settings::from_env().is_some() {
+        static PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let page = PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        runtime.start_js_profile_from_env(&format!("page{page}"));
     }
 }
 

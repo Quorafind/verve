@@ -16,12 +16,15 @@ mod dialog;
 mod extensions;
 mod files;
 mod find;
+#[cfg(feature = "renderer-process")]
+mod frames;
 mod freeze;
 mod previous;
 mod save;
 mod zoom;
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -105,6 +108,12 @@ pub enum LoadStage {
 /// Owns one browser tab's navigation history and live [`Isolate<WebPageGuest>`].
 pub struct TabSession {
     id: u64,
+    /// Profile 内跨导航保持稳定的逻辑窗口句柄（供 `window.open`/`opener`/`postMessage`/`close` 使用）。
+    window_id: u64,
+    /// 打开本标签的父窗口句柄（仅对未指定 `noopener`/`noreferrer` 的脚本弹窗生效）。
+    opener_window: Option<u64>,
+    /// 收到宿主授权的 `window.close()` 请求时置位，在下一次 `poll` 中发出 [`TabAction::CloseRequested`]。
+    close_requested: Arc<AtomicBool>,
     #[cfg(feature = "devtools")]
     console: std::sync::Weak<crate::diag::LocalConsole>,
     generation: u64,
@@ -133,12 +142,17 @@ pub struct TabSession {
     remote_fonts: bool,
     wake: Arc<dyn Fn() + Send + Sync>,
     renderer: Option<Renderer>,
+    /// 跨进程 `<iframe>` (OOPIF) 宿主权威 FrameTree（随文档换代/关闭自动回收）。
+    #[cfg(feature = "renderer-process")]
+    frames: std::cell::RefCell<frames::FrameTree>,
     /// Direct UI-thread video frame channel populated when the active media backend supports it.
     live_videos: Arc<Mutex<Option<Arc<LiveVideoFrames>>>>,
     last_live_video_rev: u64,
     /// The page was let go in the background ([`TabSession::discard`]); showing the tab loads
     /// its current history entry again.
     discarded: bool,
+    /// 当前标签因渲染子进程异常退出而显示本地崩溃恢复页（Sad Tab），保留原有地址与历史。
+    crashed: bool,
     /// 页面打开的标签可以晚些加载。首次显示时仍按当初的来源和表单内容请求。
     waiting: Option<Opening>,
     freeze: BackgroundFreeze,
@@ -148,8 +162,8 @@ pub struct TabSession {
     choosing: Cell<bool>,
     /// 网页打开的同步对话框（`alert`/`confirm`/`prompt`）。
     dialogs: dialog::DialogState,
-    /// 已转给页面、它还没有来读剪贴板的粘贴按键数，和最近一次的时间。
-    pastes: Cell<(u32, Option<Instant>)>,
+    /// 粘贴按键的目标帧、尚未消费的次数与最后一次按键时间。
+    pastes: Cell<(u64, u32, Option<Instant>)>,
     /// The page says it has work a person would miss (media playing).
     keep_alive: bool,
     pinned: bool,
@@ -221,6 +235,7 @@ impl TabInit {
     ) -> TabSession {
         let visible = self.visible;
         let mut session = TabSession::new_discarded(self);
+        session.adopt_window_opening(&opening);
         session.start_color = workspace.current().color;
         session.set_motion_on_next_load(workspace.reduce_motion);
         #[cfg(feature = "devtools")]
@@ -270,8 +285,23 @@ impl TabSession {
     /// first shown via [`Self::set_visible(true)`], preserving its URL and fallback title.
     pub fn new_discarded(init: TabInit) -> Self {
         let history = History::new(InternalPage::canonical_url(init.url));
+        let cookies = init.cookies.for_tab();
+        let window_id = cookies.windows().allocate_window();
+        let close_requested = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&close_requested);
+        let wake_close = Arc::clone(&init.wake);
+        cookies.windows().register_close_hook(
+            window_id,
+            Arc::new(move || {
+                flag.store(true, Ordering::Release);
+                wake_close();
+            }),
+        );
         Self {
             id: init.id,
+            window_id,
+            opener_window: None,
+            close_requested,
             #[cfg(feature = "devtools")]
             console: std::sync::Weak::new(),
             generation: 0,
@@ -292,13 +322,16 @@ impl TabSession {
             reduce_motion: false,
             visible: false,
             measurer: init.measurer,
-            cookies: init.cookies.for_tab(),
+            cookies,
             remote_fonts: init.remote_fonts,
             wake: init.wake,
             renderer: None,
+            #[cfg(feature = "renderer-process")]
+            frames: std::cell::RefCell::default(),
             live_videos: Arc::new(Mutex::new(None)),
             last_live_video_rev: 0,
             discarded: true,
+            crashed: false,
             waiting: None,
             freeze: BackgroundFreeze::default(),
             typed: Cell::new(false),
@@ -355,8 +388,32 @@ impl TabSession {
         if self.generation != 0 || !self.discarded {
             return false;
         }
+        self.cookies.windows().close_window(self.window_id);
         self.cookies = profile.clone().for_tab();
+        self.window_id = self.cookies.windows().allocate_window();
+        self.register_window_close_hook();
         true
+    }
+
+    fn adopt_window_opening(&mut self, opening: &Opening) {
+        if let Some(handle) = opening.window_handle {
+            self.cookies.windows().close_window(self.window_id);
+            self.window_id = handle;
+            self.opener_window = opening.opener_window;
+            self.register_window_close_hook();
+        }
+    }
+
+    fn register_window_close_hook(&self) {
+        let flag = Arc::clone(&self.close_requested);
+        let wake = Arc::clone(&self.wake);
+        self.cookies.windows().register_close_hook(
+            self.window_id,
+            Arc::new(move || {
+                flag.store(true, Ordering::Release);
+                wake();
+            }),
+        );
     }
 
     /// 固定标签的跨源链接以浮层预览，导航与休眠恢复后继续沿用该策略。
@@ -603,6 +660,8 @@ impl TabSession {
                 epoch: self.freeze.epoch,
             });
         }
+        #[cfg(feature = "renderer-process")]
+        self.frames.borrow_mut().set_visible(visible);
         self.sync_zoom();
     }
 
@@ -612,12 +671,15 @@ impl TabSession {
         self.viewport_tail = None;
         self.dialogs.reset();
         self.unregister_extension_tab();
+        #[cfg(feature = "renderer-process")]
+        self.frames.borrow_mut().clear();
         self.renderer = None;
         self.live_videos = Arc::new(Mutex::new(None));
         self.last_live_video_rev = 0;
         self.freeze.reset();
         self.loading = false;
         self.dom_ready = false;
+        self.crashed = false;
     }
 
     /// Returns whether the active tab has a direct UI-thread video frame channel.
@@ -670,8 +732,22 @@ impl TabSession {
         self.discarded
     }
 
+    /// Whether this tab is currently showing the local Sad Tab crash-recovery page.
+    pub fn is_crashed(&self) -> bool {
+        self.crashed
+    }
+
+    /// Whether this tab is currently marked visible by the host window.
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
     /// Whether the tab currently reports active audible media keeping it alive in the background.
     pub fn is_keep_alive(&self) -> bool {
+        #[cfg(feature = "renderer-process")]
+        if self.frames.borrow().keep_alive() {
+            return true;
+        }
         self.keep_alive
     }
 
@@ -684,21 +760,74 @@ impl TabSession {
         let _ = self.send_input(PageInput::ColorScheme { dark });
     }
 
-    /// Sends one [`PageInput`] to the active isolate and returns its job serial number.
+    /// 用于配对按下与松开事件。子帧重新导航时也会更换编号。
+    pub fn keyboard_target(&self) -> (u64, u64, u64) {
+        #[cfg(feature = "renderer-process")]
+        let frame = self.frames.borrow().keyboard_frame();
+        #[cfg(not(feature = "renderer-process"))]
+        let frame = 0;
+        (self.id, self.generation(), frame)
+    }
+
+    /// Returns the root serial to wait for, or zero if no root acknowledgement is due.
     pub fn send_input(&self, input: PageInput) -> u64 {
-        let Some(renderer) = &self.renderer else {
-            return 0;
-        };
-        if matches!(input, PageInput::Text(_) | PageInput::Composition(_)) {
+        self.dispatch_input(input).unwrap_or(0)
+    }
+
+    /// 成功发给子帧时返回 Some(0)，子帧的序号不能用来等待根文档的回执。
+    pub fn dispatch_input(&self, input: PageInput) -> Option<u64> {
+        self.renderer.as_ref()?;
+        let typed = matches!(input, PageInput::Text(_) | PageInput::Composition(_));
+        let paste =
+            matches!(&input, PageInput::Key { down: true, key } if verve_dom::is_paste_key(key));
+        #[cfg(feature = "renderer-process")]
+        let (frame, input) = self.frames.borrow_mut().route_input(input);
+        #[cfg(not(feature = "renderer-process"))]
+        let frame = 0;
+        let serial = self.send_to_frame(frame, input);
+        if serial == 0 {
+            return None;
+        }
+        if typed {
             self.typed.set(true);
         }
-        if let PageInput::Key { down: true, key } = &input
-            && verve_dom::is_paste_key(key)
-        {
-            let waiting = self.pastes.get().0.saturating_add(1);
-            self.pastes.set((waiting, Some(Instant::now())));
+        if paste {
+            let (target, waiting, pressed) = self.pastes.get();
+            let waiting = if target == frame && pressed.is_some_and(|at| at.elapsed() < PASTE_WAIT)
+            {
+                waiting.saturating_add(1)
+            } else {
+                1
+            };
+            self.pastes.set((frame, waiting, Some(Instant::now())));
         }
-        renderer.send(Job::Input(input))
+        Some(if frame == 0 { serial } else { 0 })
+    }
+
+    fn send_to_frame(&self, frame: u64, input: PageInput) -> u64 {
+        if frame == 0 {
+            return self
+                .renderer
+                .as_ref()
+                .map_or(0, |renderer| renderer.send(Job::Input(input)));
+        }
+        #[cfg(feature = "renderer-process")]
+        return self.frames.borrow().send_input(frame, input);
+        #[cfg(not(feature = "renderer-process"))]
+        0
+    }
+
+    fn ask_clipboard(&self, frame: u64, call: u64, actions: &mut Vec<TabAction>) {
+        let (target, waiting, pressed) = self.pastes.get();
+        if frame == target && waiting > 0 && pressed.is_some_and(|at| at.elapsed() < PASTE_WAIT) {
+            self.pastes.set((frame, waiting - 1, pressed));
+            actions.push(TabAction::ReadClipboard(ClipboardCall {
+                call,
+                frame,
+                tab: self.id,
+                generation: self.generation(),
+            }));
+        }
     }
 
     /// 把剪贴板内容交给来读它的页面。期间换了文档就作废，另一个页面不该收到它。
@@ -706,10 +835,13 @@ impl TabSession {
         if asked.tab == self.id && asked.generation == self.generation() {
             let data = super::clipboard::fitting(data);
             self.typed.set(true);
-            self.send_input(PageInput::ClipboardContents {
-                call: asked.call,
-                data,
-            });
+            self.send_to_frame(
+                asked.frame,
+                PageInput::ClipboardContents {
+                    call: asked.call,
+                    data,
+                },
+            );
         }
     }
 
@@ -832,6 +964,11 @@ impl TabSession {
 
     /// Drains the newest view and any queued page events from the active isolate.
     pub fn poll(&mut self) -> (Option<PageView>, Vec<TabAction>) {
+        if self.close_requested.swap(false, Ordering::AcqRel) {
+            return (None, vec![TabAction::CloseRequested]);
+        }
+        #[cfg(feature = "renderer-process")]
+        let (mut root_remote_frames, mut root_frame_events) = (None, Vec::new());
         let (mut view, events, incoming_dialog, dead) = match &mut self.renderer {
             None => return (None, Vec::new()),
             Some(Renderer::Local(isolate)) => {
@@ -845,14 +982,18 @@ impl TabSession {
             }
             #[cfg(feature = "renderer-process")]
             Some(Renderer::Process(process)) => match process.poll() {
-                Some(polled) => (
-                    polled.frame,
-                    polled.events,
-                    polled
-                        .dialog
-                        .map(|(ticket, req)| dialog::IncomingDialog::Process(ticket, req)),
-                    false,
-                ),
+                Some(polled) => {
+                    root_remote_frames = polled.remote_frames;
+                    root_frame_events = polled.frame_events;
+                    (
+                        polled.frame,
+                        polled.events,
+                        polled
+                            .dialog
+                            .map(|(ticket, req)| dialog::IncomingDialog::Process(ticket, req)),
+                        false,
+                    )
+                }
                 None => {
                     // 退出优先于排队的导航或重载，不能为已被结束的标签重启进程。
                     self.close();
@@ -876,6 +1017,98 @@ impl TabSession {
         }
         if let Some(incoming) = incoming_dialog {
             self.receive_dialog(incoming, &mut actions);
+        }
+        #[cfg(feature = "renderer-process")]
+        if self.generation == generation
+            && matches!(self.renderer, Some(Renderer::Process(_)))
+            && let Some(settings) = super::process::settings()
+        {
+            let mut oopif_dirty = false;
+            let previous_keep_alive = self.is_keep_alive();
+            let mut oopif_top_nav = None;
+            if let Some(overlays) = root_remote_frames {
+                oopif_dirty |= self.frames.borrow_mut().update_geometries(
+                    0,
+                    overlays,
+                    self.viewport.2,
+                    self.visible,
+                );
+            }
+            let root_url = self.url().to_owned();
+            let spawn_ctx = frames::SpawnContext {
+                settings,
+                tab_id: self.id,
+                window_id: self.window_id,
+                root_url: &root_url,
+                generation: self.generation,
+                scale: self.viewport.2,
+                zoom: self.zoom,
+                dark: self.dark,
+                visible: self.visible,
+                remote_fonts: self.remote_fonts,
+                reduce_motion: self.reduce_motion,
+                start_color: self.start_color,
+                measurer: &self.measurer,
+                cookies: &self.cookies,
+                wake: &self.wake,
+                #[cfg(feature = "devtools")]
+                console: &self.console,
+            };
+            let root_send = |cmd: super::process::HostToFrame| {
+                if let Some(Renderer::Process(process)) = &self.renderer {
+                    process.send_frame_command(cmd);
+                }
+            };
+            if !root_frame_events.is_empty() {
+                oopif_dirty |= self.frames.borrow_mut().handle_frame_events(
+                    0,
+                    root_frame_events,
+                    &spawn_ctx,
+                    &root_send,
+                    &mut oopif_top_nav,
+                );
+            }
+            let polled_frames = self.frames.borrow_mut().poll_all(&spawn_ctx, &root_send);
+            self.dialogs.prune_subframe(self.frames.get_mut());
+            meta_dirty |= previous_keep_alive != self.is_keep_alive();
+            oopif_dirty |= polled_frames.composite_dirty;
+            if let Some(top) = polled_frames.top_nav {
+                oopif_top_nav = Some(top);
+            }
+            for (frame, child_event) in polled_frames.events {
+                match child_event {
+                    TabEvent::ReadClipboard { call } => {
+                        self.ask_clipboard(frame, call, &mut actions)
+                    }
+                    TabEvent::ChooseFiles(request) => {
+                        actions.extend(self.ask_files(frame, request).map(TabAction::ChooseFiles));
+                    }
+                    event => {
+                        meta_dirty |= self.apply_event(
+                            event,
+                            &mut actions,
+                            &mut pending_nav,
+                            &mut pending_reload,
+                        );
+                    }
+                }
+            }
+            for (frame_tok, ticket, req) in polled_frames.dialogs {
+                self.receive_dialog(
+                    dialog::IncomingDialog::Subframe(frame_tok, ticket, req),
+                    &mut actions,
+                );
+            }
+            if let Some((url, user_activated)) = oopif_top_nav
+                && pending_nav.is_none()
+            {
+                let mut opening = Opening::default();
+                opening.source.user_activated = user_activated;
+                pending_nav = Some((url, false, opening));
+            }
+            if view.is_some() || oopif_dirty {
+                view = self.frames.get_mut().compose(view);
+            }
         }
         if self.generation != generation {
             // 导航变成下载后已回到原页面，这一帧属于被放弃的文档。
@@ -951,6 +1184,18 @@ impl TabSession {
         pending_reload: &mut Option<RequestSource>,
     ) -> bool {
         match event {
+            // 崩溃恢复页只用来展示静态说明与“Reload”按钮，绝不能覆盖原地址、标题或写入历史记录。
+            TabEvent::LoadStarted
+            | TabEvent::Committed { .. }
+            | TabEvent::InPageUrl { .. }
+            | TabEvent::DomContentLoaded
+            | TabEvent::LoadFinished
+            | TabEvent::LoadFailed { .. }
+            | TabEvent::TitleChanged(_)
+                if self.crashed =>
+            {
+                return false;
+            }
             // 防止网页通过重定向、同文档变更或错误地址写入原生路由，
             // 否则后退、刷新或恢复工作区时会把它当成宿主发起的导航。
             TabEvent::Committed { ref url }
@@ -1013,8 +1258,16 @@ impl TabSession {
                 if self.url() == START_URL && url.trim_end_matches('/') == "verve://command" {
                     actions.push(TabAction::CommandBar);
                 } else if is_allowed_navigation(&url)
-                    && let Some(opening) = opening.reported()
+                    && let Some(mut opening) = opening.reported()
                 {
+                    if let Some(handle) = opening.window_handle {
+                        if self.cookies.windows().claim_child(self.window_id, handle) {
+                            opening.opener_window = Some(self.window_id);
+                        } else {
+                            opening.window_handle = None;
+                            opening.opener_window = None;
+                        }
+                    }
                     actions.push(TabAction::OpenTab { url, opening });
                 }
                 return false;
@@ -1044,21 +1297,11 @@ impl TabSession {
                 return false;
             }
             TabEvent::ReadClipboard { call } => {
-                // 页面进程不可信：只有刚收到过粘贴按键，才把剪贴板交给它。
-                let (waiting, pressed) = self.pastes.get();
-                let recent = pressed.is_some_and(|at| at.elapsed() < PASTE_WAIT);
-                if waiting > 0 && recent {
-                    self.pastes.set((waiting - 1, pressed));
-                    actions.push(TabAction::ReadClipboard(ClipboardCall {
-                        call,
-                        tab: self.id,
-                        generation: self.generation(),
-                    }));
-                }
+                self.ask_clipboard(0, call, actions);
                 return false;
             }
             TabEvent::ChooseFiles(request) => {
-                actions.extend(self.ask_files(request).map(TabAction::ChooseFiles));
+                actions.extend(self.ask_files(0, request).map(TabAction::ChooseFiles));
                 return false;
             }
             TabEvent::ZoomDelta { zoom_in } => {
@@ -1094,8 +1337,11 @@ impl TabSession {
         self.viewport_tail = None;
         self.committed = false;
         self.dom_ready = false;
+        #[cfg(feature = "renderer-process")]
+        self.frames.borrow_mut().clear();
         self.renderer = None;
         self.discarded = false;
+        self.crashed = false;
         self.waiting = None;
         self.freeze = BackgroundFreeze::default();
         self.typed.set(false);
@@ -1107,6 +1353,55 @@ impl TabSession {
         self.auto_download = false;
         self.live_videos = Arc::default();
         self.last_live_video_rev = 0;
+    }
+
+    /// 渲染子进程异常退出时展示本地静态恢复页（Sad Tab），不触碰用户 Profile Cookie/存储，
+    /// 保留原有地址和前进/后退历史；点击页面中的 Reload 或触发宿主刷新即可重新启动全新渲染进程。
+    #[cfg(feature = "renderer-process")]
+    pub fn show_crashed_page(&mut self) {
+        self.pastes.take();
+        self.previous = None;
+        self.unregister_extension_tab();
+        self.reset_document();
+        self.crashed = true;
+        self.loading = false;
+        let crashed_url = self.url().to_owned();
+        let config = PageConfig {
+            viewport: (self.viewport.0, self.viewport.1),
+            scale: self.viewport.2,
+            dark: self.dark,
+            visible: self.visible,
+            measurer: Arc::clone(&self.measurer),
+            // 崩溃恢复页使用空白临时 Profile，绝不把站点状态暴露给本地恢复文档。
+            cookies: BrowserCookies::new(),
+            remote_fonts: false,
+            frame_waker: Some(Arc::clone(&self.wake)),
+            live_videos: Some(Arc::clone(&self.live_videos)),
+        };
+        let wake = Arc::clone(&self.wake);
+        let options = IsolateOptions {
+            name: format!("browser-tab-{}-crashed-g{}", self.id, self.generation),
+            stack_size: TAB_STACK_SIZE,
+            idle: Duration::from_millis(250),
+        };
+        let create = move || {
+            #[cfg(windows)]
+            {
+                WebPageGuest::new_with_media(config, super::process::deferred())
+            }
+            #[cfg(not(windows))]
+            {
+                WebPageGuest::new(config)
+            }
+        };
+        if let Ok(isolate) = Isolate::spawn(options, create, move || wake()) {
+            let poker = isolate.poker();
+            let _ = isolate.send(move |guest, _| {
+                guest.attach_waker(poker);
+                guest.load_crashed_page(&crashed_url);
+            });
+            self.renderer = Some(Renderer::Local(Arc::new(Mutex::new(isolate))));
+        }
     }
 
     fn spawn_and_load(&mut self, url: String, grant_media: bool, opening: Opening) {
@@ -1144,6 +1439,8 @@ impl TabSession {
         let wake = Arc::clone(&self.wake);
         let load = Load {
             tab_id: self.id,
+            window_id: self.window_id,
+            opener_window: self.opener_window,
             url,
             opening,
             grant_media: grant_media && !is_builtin,
@@ -1155,9 +1452,7 @@ impl TabSession {
             zoom: f32::from(self.zoom) / 100.,
         };
         #[cfg(feature = "renderer-process")]
-        if !is_builtin
-            && let Some(settings) = super::process::settings()
-        {
+        if !is_builtin && let Some(settings) = super::process::settings() {
             let initial_url = load.url.clone();
             let process = super::process::RendererProcess::start(
                 settings,
@@ -1216,6 +1511,8 @@ pub(super) fn is_builtin(url: &str) -> bool {
 )]
 pub(super) struct Load {
     pub(super) tab_id: u64,
+    pub(super) window_id: u64,
+    pub(super) opener_window: Option<u64>,
     pub(super) url: String,
     opening: Opening,
     grant_media: bool,
@@ -1250,6 +1547,7 @@ impl Load {
         if self.grant_media {
             guest.grant_media_activation();
         }
+        guest.bind_window_handle(self.window_id, self.opener_window);
         guest.load_url_from(&self.url, self.opening);
         if self.start_color != SpaceColor::Iris && self.url.eq_ignore_ascii_case(START_URL) {
             guest.apply_start_color(self.start_color);

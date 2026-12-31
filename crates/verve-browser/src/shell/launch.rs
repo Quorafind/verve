@@ -43,9 +43,8 @@ impl Launch {
                 self.data_dir = Some(path(rest).ok_or("--data-dir requires a directory")?);
             }
             "--load-extension" => {
-                self.extensions.push(
-                    path(rest).ok_or("--load-extension requires an extension path")?,
-                );
+                self.extensions
+                    .push(path(rest).ok_or("--load-extension requires an extension path")?);
             }
             "--external" => {
                 // 系统处理程序只传入一条 URL。拒绝其它参数，防止外部链接变成启动选项。

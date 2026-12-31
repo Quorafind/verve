@@ -151,6 +151,11 @@ fn late_response_from_a_cancelled_request_cannot_write_cookies_or_complete_a_new
         remote,
         service: Weak::new(),
         is_main_frame: false,
+        resource_type: ResourceType::Other,
+        fetch_mode: "no-cors",
+        committed_url: url.to_string(),
+        security: FrameSecurityContext::top_level(url.as_str()),
+        on_cross_origin_redirect: None,
         request_url: url.clone(),
         observed_navigations: Arc::default(),
         cookies: Some((cookies.clone(), url.clone())),
@@ -181,6 +186,8 @@ fn server() -> (Server, Receiver<Response>) {
     let server = Server {
         tab_id: 1,
         committed_url: "https://page.example.test/".into(),
+        security: FrameSecurityContext::top_level("https://page.example.test/"),
+        on_cross_origin_redirect: None,
         observed_navigations: Arc::new(Mutex::new(observed)),
         service: Some(Arc::new(NetService::new(Default::default()).unwrap())),
         proxy: None,
@@ -191,6 +198,7 @@ fn server() -> (Server, Receiver<Response>) {
         }),
         pending: Jobs::default(),
         uploads: Uploads::default(),
+        websockets: WsTable::default(),
         hints: 64,
     };
     (server, rx)
@@ -235,6 +243,8 @@ fn streamed_http_keeps_network_cookies_in_the_host_and_cancels_on_exit() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let (mut server, rx) = server();
+    // 此用例模拟同站请求，顶层站点应与实际的回环服务一致。
+    server.set_committed_url(url.as_str());
     server.cookies.store(&url, "session=parent; HttpOnly");
     let data = vec![0xfe; 640 * 1024];
     for (id, credentials) in [(1, false), (2, true)] {
@@ -608,3 +618,213 @@ fn unsolicited_main_frame_request_cannot_poison_observed_navigations() {
     assert!(!srv.is_observed_navigation("https://bank.example.test/account"));
 }
 
+#[test]
+fn host_websocket_gateway_stamps_origin_cookies_blocks_dnr_and_streams_frames() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (mut srv, rx) = server();
+    srv.set_committed_url("https://app.example.test/chat");
+
+    let http_target = Url::parse(&format!("http://{addr}/ws")).unwrap();
+    srv.cookies
+        .store(&http_target, "sid=secret-http-only; HttpOnly; Path=/");
+
+    // Install a DNR rule blocking ws://blocked-ws.example.test/.
+    let files = std::collections::BTreeMap::from([
+        (
+            "manifest.json".into(),
+            br#"{
+                "manifest_version": 3,
+                "name": "WS Blocker",
+                "version": "1.0.0",
+                "permissions": ["declarativeNetRequest"],
+                "declarative_net_request": {
+                    "rule_resources": [{ "id": "ws1", "enabled": true, "path": "rules.json" }]
+                }
+            }"#
+            .to_vec(),
+        ),
+        (
+            "rules.json".into(),
+            br#"[{
+                "id": 1,
+                "priority": 1,
+                "action": { "type": "block" },
+                "condition": {
+                    "urlFilter": "||blocked-ws.example.test^",
+                    "resourceTypes": ["websocket"]
+                }
+            }]"#
+            .to_vec(),
+        ),
+    ]);
+    srv.cookies
+        .extensions()
+        .manager()
+        .install_in_memory(None, files)
+        .unwrap();
+
+    // 1. DNR blocks websocket URL on the host before any socket opens.
+    srv.receive(Request::WsOpen(super::super::websocket::WsHop {
+        id: 1,
+        url: "ws://blocked-ws.example.test/stream".into(),
+        protocols: Vec::new(),
+    }))
+    .unwrap();
+    assert!(matches!(rx.recv_timeout(WAIT), Ok(Response::WsFail(1))));
+
+    // 2. Allowed WebSocket upgrades through host: Origin + HttpOnly Cookie sent, Set-Cookie stored
+    // on host, raw duplex bytes relayed cleanly.
+    let server_thread = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut lines = Vec::new();
+        let mut ws_key = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some(v) = trimmed
+                .split_once(':')
+                .filter(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key"))
+                .map(|(_, v)| v.trim().to_owned())
+            {
+                ws_key = v;
+            }
+            lines.push(trimmed);
+        }
+        // Compute RFC 6455 accept key via SHA-1 (reuse tungstenite via verve's derive logic).
+        let mut hasher = sha1_accept(&ws_key);
+        write!(
+            socket,
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {hasher}\r\nSec-WebSocket-Protocol: chat\r\nSet-Cookie: ws_resp=ok; HttpOnly; Path=/\r\n\r\nPING"
+        )
+        .unwrap();
+        hasher.clear();
+        let mut buf = [0u8; 4];
+        reader.read_exact(&mut buf).unwrap();
+        (lines, buf)
+    });
+
+    srv.receive(Request::WsOpen(super::super::websocket::WsHop {
+        id: 2,
+        url: format!("ws://{addr}/ws"),
+        protocols: vec!["chat".into()],
+    }))
+    .unwrap();
+    assert!(matches!(
+        rx.recv_timeout(WAIT),
+        Ok(Response::WsOpen(2, ref proto)) if proto == "chat"
+    ));
+    assert!(matches!(
+        rx.recv_timeout(WAIT),
+        Ok(Response::WsData(2, ref data)) if data == b"PING"
+    ));
+    assert!(srv.cookies.header(&http_target).contains("ws_resp=ok"));
+
+    srv.receive(Request::WsWrite(2, b"PONG".to_vec())).unwrap();
+    srv.receive(Request::WsClose(2)).unwrap();
+
+    let (req_lines, got_bytes) = server_thread.join().unwrap();
+    assert_eq!(&got_bytes, b"PONG");
+    assert!(
+        req_lines
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case("origin: https://app.example.test")),
+        "missing host-stamped Origin: {req_lines:?}"
+    );
+    assert!(
+        req_lines
+            .iter()
+            .any(|l| l.to_ascii_lowercase().starts_with("cookie:")
+                && l.contains("sid=secret-http-only")),
+        "missing host HttpOnly Cookie: {req_lines:?}"
+    );
+}
+
+fn sha1_accept(key: &str) -> String {
+    // Minimal RFC 6455 Sec-WebSocket-Accept helper for test server without extra dev-deps.
+    const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let mut msg = key.as_bytes().to_vec();
+    msg.extend_from_slice(GUID);
+    let bit_len = (msg.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut digest = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(28);
+    for chunk in digest.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(B64[((n >> 18) & 63) as usize] as char);
+        out.push(B64[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}

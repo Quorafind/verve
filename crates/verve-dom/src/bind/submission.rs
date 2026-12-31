@@ -146,6 +146,9 @@ fn go(
             let activated = source.user_activated;
             crate::load::frame_go_from(context, iframe, url, form, activated, body);
         }
+        Place::RemoteTop => {
+            super::window::navigate_remote_top(context, &url, source.user_activated);
+        }
         Place::Window if !may_leave(context, form, &url, source.user_activated) => {}
         Place::Window => match body {
             None => super::window::navigate_window(context, &url, false, source)?,

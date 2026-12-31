@@ -15,7 +15,7 @@ use super::storage::{
     Cursor, Index, Mode, Stored, Undo, entries_for, record, remember, restore_value, store_value,
     with_store,
 };
-use super::{data_error, dom_error, hidden_number, hidden_text, idb, with_proto};
+use super::{DbKey, data_error, dom_error, hidden_number, hidden_text, idb, with_proto};
 use crate::native::{arg, arg_text, hidden, js_text, text_of};
 
 // ─── Object stores and indexes ──────────────────────────────────────────────────────────────
@@ -82,7 +82,7 @@ fn target_of(
     this: &JsValue,
     context: &mut Context,
     writes: bool,
-) -> JsResult<(u32, String, String, Option<String>)> {
+) -> JsResult<(u32, DbKey, String, Option<String>)> {
     let tx = tx_of(this, context)?;
     let store = hidden_text(this, "__store", context)
         .ok_or_else(|| JsNativeError::typ().with_message("Illegal invocation"))?;
@@ -195,7 +195,7 @@ fn put(
 }
 
 /// How a store or index answers a ranged read (`getAll`, `getAllKeys`, `count`…).
-type Reader = fn(&mut Context, &str, &str, Vec<(Key, Key)>, Option<usize>) -> JsResult<JsValue>;
+type Reader = fn(&mut Context, &DbKey, &str, Vec<(Key, Key)>, Option<usize>) -> JsResult<JsValue>;
 
 /// One read: the request answered with what `read` made of the entries in range.
 fn read(

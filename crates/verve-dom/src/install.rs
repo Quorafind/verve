@@ -62,6 +62,12 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
         s.schemes = schemes::Schemes::new(&options.standard_schemes, &options.secure_schemes);
         s.framing_allowed = options.framing_allowed.clone();
         s.universal_access = !options.web_security;
+        let frame_sandbox = options
+            .remote_frame
+            .as_ref()
+            .map_or(crate::SandboxFlags::NONE, |ctx| ctx.sandbox);
+        s.inherited_sandbox = options.sandbox_flags.restrict(frame_sandbox);
+        s.remote_frame = options.remote_frame.take();
         s.load.loader = options.loader.take().map(Rc::from);
         s.cookies = options.cookies.take().map(Rc::from);
         s.permissions = options.permissions.take().map(Rc::from);

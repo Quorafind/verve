@@ -19,6 +19,14 @@ use crate::canvas::image::pixmap_of;
 use crate::canvas::store::CanvasId;
 use crate::dom::NodeId;
 
+/// Callback writing straight-alpha BGRA8 pixels for a dirty GPU `<canvas>` directly into a
+/// platform shared surface (e.g. macOS `IOSurface`) without allocating an intermediate `Vec<u8>`.
+pub type DirectGpuSurfaceWriter =
+    Arc<dyn Fn(NodeId, u32, u32, &mut dyn FnMut(&mut [u8], usize) -> bool) -> bool + Send + Sync>;
+
+/// Callback notifying the host that a direct GPU `<canvas>` surface was detached or destroyed.
+pub type DirectGpuSurfaceRemover = Arc<dyn Fn(NodeId) + Send + Sync>;
+
 /// Committed offscreen frame metadata owned by a GPU-backed `<canvas>`.
 pub struct GpuCanvasEntry {
     pub owner: CanvasOwner,
@@ -26,6 +34,7 @@ pub struct GpuCanvasEntry {
     pub height: u32,
     pub generation: u64,
     pub frame: Option<CanvasFrame>,
+    pub direct_surface: bool,
     pub tainted: bool,
 }
 
@@ -37,6 +46,7 @@ impl GpuCanvasEntry {
             height,
             generation: 0,
             frame: None,
+            direct_surface: false,
             tainted: false,
         }
     }
@@ -45,6 +55,7 @@ impl GpuCanvasEntry {
     pub fn publish_pixels(&mut self, width: u32, height: u32, pixels: Vec<u8>) -> Option<NodeId> {
         self.width = width;
         self.height = height;
+        self.direct_surface = false;
         self.generation += 1;
         self.frame = Some(CanvasFrame {
             width,
@@ -58,9 +69,39 @@ impl GpuCanvasEntry {
         }
     }
 
+    /// Marks this canvas as backed by an active out-of-band direct GPU surface (no CPU pixel copy
+    /// kept in `CanvasFrame`). Only returns a repaint node on first entry or dimension change so
+    /// 60 fps animations bypass `DisplayList` rebuilds and tile re-rasterization.
+    pub fn publish_direct_surface(&mut self, width: u32, height: u32) -> Option<NodeId> {
+        let geometry_changed = !self.direct_surface
+            || self.width != width
+            || self.height != height
+            || self.frame.is_none();
+        self.width = width;
+        self.height = height;
+        self.direct_surface = true;
+        if geometry_changed {
+            self.generation += 1;
+            self.frame = Some(CanvasFrame {
+                width,
+                height,
+                generation: self.generation,
+                pixels: Arc::from([]),
+            });
+            match self.owner {
+                CanvasOwner::Element(node) => Some(node),
+                CanvasOwner::Offscreen => None,
+            }
+        } else {
+            None
+        }
+    }
+
     /// Exports the latest committed pixels (or a blank surface of the current size) as a `Pixmap`.
     pub fn to_pixmap(&self) -> Option<Pixmap> {
-        if let Some(frame) = &self.frame {
+        if let Some(frame) = &self.frame
+            && !frame.pixels.is_empty()
+        {
             return pixmap_of(frame.width, frame.height, frame.pixels.to_vec());
         }
         Pixmap::new(self.width, self.height)
@@ -86,10 +127,22 @@ pub struct GpuStore {
     pub webgl: HashMap<CanvasId, WebGlContext>,
     /// Lookup table for `WebGLUniformLocation` handles.
     pub uniform_locs: HashMap<u32, UniformLocRecord>,
+    direct_writer: Option<DirectGpuSurfaceWriter>,
+    direct_remover: Option<DirectGpuSurfaceRemover>,
     next_loc_id: u32,
 }
 
 impl GpuStore {
+    /// Installs optional out-of-band direct GPU surface export callbacks (e.g. macOS `IOSurface`
+    /// zero-copy host compositing).
+    pub fn set_direct_surface_hooks(
+        &mut self,
+        writer: Option<DirectGpuSurfaceWriter>,
+        remover: Option<DirectGpuSurfaceRemover>,
+    ) {
+        self.direct_writer = writer;
+        self.direct_remover = remover;
+    }
     /// Registers a new WebGPU canvas entry under `id`.
     pub fn register_webgpu(&mut self, id: CanvasId, owner: CanvasOwner, width: u32, height: u32) {
         self.entries
@@ -146,50 +199,105 @@ impl GpuStore {
 
     /// Reads the latest pixels of GPU canvas `id` as a `Pixmap`, flushing dirty GPU draws first.
     pub fn export_pixmap(&mut self, id: CanvasId) -> Option<(Option<Pixmap>, bool)> {
+        let needs_force = self.entries.get(&id).is_some_and(|e| {
+            e.direct_surface && e.frame.as_ref().is_none_or(|f| f.pixels.is_empty())
+        });
         if !self.entries.contains_key(&id) {
             return None;
         }
-        if let Ok(Some((w, h, pixels))) = self.webgpu.readback_canvas(id, false)
+        if let Ok(Some((w, h, pixels))) = self.webgpu.readback_canvas(id, needs_force)
             && let Some(entry) = self.entries.get_mut(&id)
         {
+            if needs_force {
+                return Some((pixmap_of(w, h, pixels), entry.tainted));
+            }
             entry.publish_pixels(w, h, pixels);
         }
         if let Some(gl) = self.webgl.get_mut(&id)
-            && let Ok(Some((w, h, pixels))) = gl.readback(false)
+            && let Ok(Some((w, h, pixels))) = gl.readback(needs_force)
             && let Some(entry) = self.entries.get_mut(&id)
         {
+            if needs_force {
+                return Some((pixmap_of(w, h, pixels), entry.tainted));
+            }
             entry.publish_pixels(w, h, pixels);
         }
         let entry = self.entries.get(&id)?;
         Some((entry.to_pixmap(), entry.tainted))
     }
 
-    /// Commits every dirty GPU canvas that is currently connected to the DOM into a fresh
-    /// `CanvasFrame`, dropping stale frames for disconnected elements to avoid duplicating
-    /// offscreen pixel buffers.
+    /// Commits every dirty GPU canvas that is currently connected to the DOM into either an
+    /// out-of-band direct GPU surface (zero CPU `CanvasFrame` copy) or a `CanvasFrame`, dropping
+    /// stale frames for disconnected elements.
     pub fn commit(&mut self, connected: impl Fn(NodeId) -> bool) -> Vec<NodeId> {
         let mut repaints = Vec::new();
-        for (id, w, h, pixels) in self.webgpu.commit_dirty_canvases() {
-            if let Some(entry) = self.entries.get_mut(&id) {
-                match entry.owner {
-                    CanvasOwner::Element(node) if connected(node) => {
-                        if let Some(node) = entry.publish_pixels(w, h, pixels) {
+        let writer = self.direct_writer.clone();
+        let remover = self.direct_remover.clone();
+        for (id, w, h) in self.webgpu.dirty_canvas_sizes() {
+            let Some(entry) = self.entries.get_mut(&id) else {
+                continue;
+            };
+            match entry.owner {
+                CanvasOwner::Element(node) if connected(node) => {
+                    if let Some(ref direct) = writer
+                        && direct(node, w, h, &mut |dst, stride| {
+                            self.webgpu
+                                .readback_canvas_into_bgra_strided(id, dst, stride)
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        })
+                    {
+                        if let Some(node) = entry.publish_direct_surface(w, h) {
                             repaints.push(node);
                         }
+                    } else if let Ok(Some((rw, rh, pixels))) =
+                        self.webgpu.readback_canvas(id, false)
+                        && let Some(node) = entry.publish_pixels(rw, rh, pixels)
+                    {
+                        repaints.push(node);
                     }
-                    CanvasOwner::Element(_) => {
-                        entry.frame = None;
-                    }
-                    CanvasOwner::Offscreen => {}
                 }
+                CanvasOwner::Element(node) => {
+                    if entry.direct_surface
+                        && let Some(ref rem) = remover
+                    {
+                        rem(node);
+                        entry.direct_surface = false;
+                    }
+                    entry.frame = None;
+                }
+                CanvasOwner::Offscreen => {}
             }
         }
         for (&id, gl) in &mut self.webgl {
             let Some(entry) = self.entries.get_mut(&id) else {
                 continue;
             };
-            if !matches!(entry.owner, CanvasOwner::Element(n) if connected(n)) {
+            let CanvasOwner::Element(node) = entry.owner else {
+                continue;
+            };
+            if !connected(node) {
+                if entry.direct_surface
+                    && let Some(ref rem) = remover
+                {
+                    rem(node);
+                    entry.direct_surface = false;
+                }
                 entry.frame = None;
+                continue;
+            }
+            if let (Some(direct), Some((w, h))) = (&writer, gl.dirty_size())
+                && direct(node, w, h, &mut |dst, stride| {
+                    gl.readback_into_bgra_strided(dst, stride)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                })
+            {
+                if let Some(node) = entry.publish_direct_surface(w, h) {
+                    repaints.push(node);
+                }
                 continue;
             }
             let t = super::webgl::trace::start();
@@ -258,7 +366,13 @@ impl GpuStore {
 
     /// Drops GPU resources owned by canvas `id`.
     pub fn forget(&mut self, id: CanvasId) {
-        self.entries.remove(&id);
+        if let Some(entry) = self.entries.remove(&id)
+            && entry.direct_surface
+            && let CanvasOwner::Element(node) = entry.owner
+            && let Some(ref remover) = self.direct_remover
+        {
+            remover(node);
+        }
         self.webgpu.forget_canvas(id);
         self.webgl.remove(&id);
         self.uniform_locs.retain(|_, rec| rec.canvas_id != id);

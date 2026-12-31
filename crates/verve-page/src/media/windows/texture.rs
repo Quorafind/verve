@@ -118,6 +118,23 @@ impl Slot {
     }
 }
 
+enum Backing {
+    Local {
+        gpu: Arc<SharedD3d11Media>,
+        slot: Arc<Slot>,
+        disabled: Arc<AtomicBool>,
+    },
+    Imported {
+        texture: OwnedHandle,
+        ready: OwnedHandle,
+        release: OwnedHandle,
+        ready_value: u64,
+        read: AtomicU64,
+        on_disable: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_drop: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
+    },
+}
+
 /// 强引用固定同一帧的内容。软件读取和窗口导入都借用该租约，不接管原始句柄。
 pub struct SharedVideoFrame {
     pub seq: u64,
@@ -125,10 +142,18 @@ pub struct SharedVideoFrame {
     pub height: u32,
     pub bt601: bool,
     format: VideoOutput,
-    gpu: Arc<SharedD3d11Media>,
-    slot: Arc<Slot>,
-    disabled: Arc<AtomicBool>,
+    backing: Backing,
     snapshot: OnceLock<Option<Arc<VideoFrame>>>,
+}
+
+impl Drop for SharedVideoFrame {
+    fn drop(&mut self) {
+        if let Backing::Imported { on_drop, .. } = &self.backing
+            && let Some(cb) = on_drop.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            cb();
+        }
+    }
 }
 
 impl std::fmt::Debug for SharedVideoFrame {
@@ -142,17 +167,64 @@ impl std::fmt::Debug for SharedVideoFrame {
 }
 
 impl SharedVideoFrame {
+    /// Wraps cross-process DXGI NT shared handles duplicated into the host process so Rune D3D12
+    /// and GPUI D3D11 present them identically to in-process frames with zero CPU copies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_imported_handles(
+        seq: u64,
+        width: u32,
+        height: u32,
+        bt601: bool,
+        format: VideoOutput,
+        texture: OwnedHandle,
+        ready: OwnedHandle,
+        release: OwnedHandle,
+        ready_value: u64,
+        on_disable: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            seq,
+            width,
+            height,
+            bt601,
+            format,
+            backing: Backing::Imported {
+                texture,
+                ready,
+                release,
+                ready_value,
+                read: AtomicU64::new(0),
+                on_disable,
+                on_drop: Mutex::new(on_drop),
+            },
+            snapshot: OnceLock::new(),
+        })
+    }
+
     pub fn texture_handle(&self) -> BorrowedHandle<'_> {
-        self.slot.handle.as_handle()
+        match &self.backing {
+            Backing::Local { slot, .. } => slot.handle.as_handle(),
+            Backing::Imported { texture, .. } => texture.as_handle(),
+        }
     }
     pub fn ready_handle(&self) -> BorrowedHandle<'_> {
-        self.slot.ready.handle.as_handle()
+        match &self.backing {
+            Backing::Local { slot, .. } => slot.ready.handle.as_handle(),
+            Backing::Imported { ready, .. } => ready.as_handle(),
+        }
     }
     pub fn release_handle(&self) -> BorrowedHandle<'_> {
-        self.slot.release.handle.as_handle()
+        match &self.backing {
+            Backing::Local { slot, .. } => slot.release.handle.as_handle(),
+            Backing::Imported { release, .. } => release.as_handle(),
+        }
     }
     pub fn ready_value(&self) -> u64 {
-        self.slot.write
+        match &self.backing {
+            Backing::Local { slot, .. } => slot.write,
+            Backing::Imported { ready_value, .. } => *ready_value,
+        }
     }
     pub fn is_nv12(&self) -> bool {
         self.format == VideoOutput::Nv12
@@ -163,29 +235,44 @@ impl SharedVideoFrame {
 
     /// D3D11 窗口对同一帧可以绘制多次，每一次都必须排入新的完成信号。
     pub fn reserve_release(&self) -> u64 {
-        self.slot.read.fetch_add(1, Ordering::AcqRel) + 1
+        match &self.backing {
+            Backing::Local { slot, .. } => slot.read.fetch_add(1, Ordering::AcqRel) + 1,
+            Backing::Imported { read, .. } => read.fetch_add(1, Ordering::AcqRel) + 1,
+        }
     }
 
     /// Rune 的解码平面接口在本次绘制完成后以写入值通知释放。
     pub fn track_decoded<T: Send + Sync + 'static>(&self, planes: Weak<T>) {
-        *self.slot.planes.lock().unwrap_or_else(|e| e.into_inner()) = Some(planes);
-        self.slot.read.store(self.slot.write, Ordering::Release);
+        if let Backing::Local { slot, .. } = &self.backing {
+            *slot.planes.lock().unwrap_or_else(|e| e.into_inner()) = Some(planes);
+            slot.read.store(slot.write, Ordering::Release);
+        }
     }
 
     pub fn disable(&self) {
-        self.disabled.store(true, Ordering::Release);
+        match &self.backing {
+            Backing::Local { disabled, .. } => disabled.store(true, Ordering::Release),
+            Backing::Imported { on_disable, .. } => {
+                if let Some(cb) = on_disable {
+                    cb();
+                }
+            }
+        }
     }
 
     /// 只在截图、软件合成或设备降级时回读。不得持有视频通道的写锁。
     pub fn cpu(&self) -> Option<&Arc<VideoFrame>> {
+        let Backing::Local { gpu, slot, .. } = &self.backing else {
+            return None;
+        };
         self.snapshot
             .get_or_init(|| {
                 if trace() {
                     eprintln!("[video-texture] readback seq={}", self.seq);
                 }
                 frame::readback(
-                    &self.gpu,
-                    &self.slot.texture,
+                    gpu,
+                    &slot.texture,
                     (self.width, self.height),
                     self.format,
                     self.bt601,
@@ -269,10 +356,12 @@ impl Pool {
             width,
             height,
             format,
-            gpu: gpu.clone(),
             bt601: self.bt601,
-            slot,
-            disabled: self.disabled.clone(),
+            backing: Backing::Local {
+                gpu: gpu.clone(),
+                slot,
+                disabled: self.disabled.clone(),
+            },
             snapshot: OnceLock::new(),
         })))
     }

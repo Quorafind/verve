@@ -312,6 +312,31 @@ impl WebGlContext {
         self.flush_pending_with_readback()
     }
 
+    /// Returns `(width, height)` if the default framebuffer has un-committed draws or is dirty.
+    pub fn dirty_size(&self) -> Option<(u32, u32)> {
+        let pending_default = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| !p.is_fbo && !p.is_empty());
+        if (!self.surface.is_dirty() && !pending_default) || !self.surface.has_valid_size() {
+            return None;
+        }
+        Some((self.surface.width(), self.surface.height()))
+    }
+
+    /// Flushes pending draws and writes straight-alpha BGRA8 pixels directly into `dst` (with row
+    /// stride `dst_stride`, e.g. a locked cross-process shared surface) with zero `Vec` allocation.
+    pub fn readback_into_bgra_strided(
+        &mut self,
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) -> Result<Option<(u32, u32)>, GpuError> {
+        if self.dirty_size().is_none() {
+            return Ok(None);
+        }
+        self.flush_pending_with_readback_into_bgra(dst, dst_stride)
+    }
+
     // ─── Buffers ────────────────────────────────────────────────────────────────────────────
 
     pub fn create_buffer(&mut self) -> u32 {

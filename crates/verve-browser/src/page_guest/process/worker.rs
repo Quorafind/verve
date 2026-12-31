@@ -1,17 +1,19 @@
 //! 子进程入口。输入管道随父进程而关闭，即使 JS 卡住也能结束进程。
 //! 文档线程执行脚本和布局，主线程按宿主发放的单帧额度栅格化。
 mod extensions;
+mod frames;
 #[cfg(windows)]
 pub(super) mod media;
+mod surfaces;
 
 use std::collections::HashMap;
 use std::io::{self, BufReader};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 
 use verve::isolate::{Health, Isolate};
-use verve_page::PageInput;
+use verve_page::{FrameCredit, PageInput};
 use verve_webview::screenshot::GlyphRaster;
 
 use super::super::{PageConfig, TabEvent, WebPageGuest, job::Job, sandbox_runtime};
@@ -188,57 +190,14 @@ struct Presentation {
     zoom: Zoom,
 }
 
-/// 只有绘制线程取帧，只有输入线程归还额度。两者共用一个状态，
-/// 避免回执落在检查额度与登记等待之间，导致帧槽无人再读。
-struct FrameCredit(AtomicU8);
-
-impl FrameCredit {
-    const READY: u8 = 0;
-    const BUSY: u8 = 1;
-    const DEFERRED: u8 = 2;
-
-    fn new() -> Self {
-        Self(AtomicU8::new(Self::READY))
-    }
-
-    fn take<T>(&self, visible: bool, take_view: impl FnOnce() -> Option<T>) -> Option<T> {
-        if !visible {
-            // 冻结时丢弃帧槽，取消等待但不能提前归还旧帧的额度。
-            drop(take_view());
-            let _ = self.0.compare_exchange(
-                Self::DEFERRED,
-                Self::BUSY,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            return None;
-        }
-        // 回执先到就直接读帧槽，否则由回执唤醒。等待期间由 Isolate 合并快照。
-        let state = self.0.compare_exchange(
-            Self::BUSY,
-            Self::DEFERRED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        if state != Err(Self::READY) {
-            return None;
-        }
-        let view = take_view()?;
-        self.0.store(Self::BUSY, Ordering::Release);
-        Some(view)
-    }
-
-    fn consumed(&self) -> bool {
-        self.0.swap(Self::READY, Ordering::AcqRel) == Self::DEFERRED
-    }
-}
-
 struct Control {
     page: Mutex<Isolate<WebPageGuest>>,
     wake: verve::Waker,
     calls: Arc<Calls>,
     dialogs: Arc<Dialogs>,
     ext_calls: Arc<extensions::ExtensionCalls>,
+    surfaces: Arc<surfaces::LiveSurfaceManager>,
+    frames: Arc<frames::RemoteFrameClient>,
     profile: Arc<profile::Client>,
     net: Arc<network::Client>,
     diagnostics: Arc<AtomicBool>,
@@ -255,7 +214,7 @@ impl Control {
         loop {
             match wire::read::<ToPage>(&mut reader)? {
                 ToPage::Start(_) => return Err(invalid("duplicate renderer start")),
-                ToPage::Profile(0, rules) => self.profile.receive(rules)?,
+                ToPage::Profile(0, update) => self.handle_profile_push(update)?,
                 ToPage::Profile(ticket, value) => self.calls.answer(ticket, value)?,
                 ToPage::Dialog(ticket, answer) => self.dialogs.answer(ticket, answer)?,
                 ToPage::Extension(0, raw) => {
@@ -270,6 +229,8 @@ impl Control {
                     }
                 }
                 ToPage::Extension(ticket, raw) => self.ext_calls.answer(ticket, raw)?,
+                ToPage::LiveSurface(ctrl) => self.surfaces.handle_control(ctrl),
+                ToPage::Frame(cmd) => self.handle_frame_command(cmd),
                 ToPage::Network(response) => self.net.receive(response),
                 ToPage::Diagnostics => self.diagnostics.store(true, Ordering::Release),
                 ToPage::Capture(token) => {
@@ -357,11 +318,9 @@ impl Control {
                             }
                             Job::Input(
                                 PageInput::Pointer { target, .. } | PageInput::Wheel { target, .. },
-                            ) => {
+                            ) if *target != Some(guest.document.dom().document) => {
                                 // UI 只持有裁剪过的投影。真实命中要尊重完整布局的变换与滚动。
-                                if *target != Some(guest.document.dom().document) {
-                                    *target = None;
-                                }
+                                *target = None;
                             }
                             _ => {}
                         }
@@ -392,12 +351,100 @@ impl Control {
         }
     }
 
+    fn handle_frame_command(&self, cmd: wire::HostToFrame) {
+        let page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
+        match cmd {
+            wire::HostToFrame::DeliverMessage {
+                source,
+                source_origin,
+                target_origin,
+                payload,
+            } => {
+                let origin = verve::origin::OriginValue::parse(&source_origin)
+                    .unwrap_or_else(verve::origin::OriginValue::new_opaque);
+                page.send(move |guest, _| {
+                    guest.dispatch_remote_frame_message(
+                        source,
+                        &origin,
+                        target_origin.as_deref(),
+                        &payload,
+                    );
+                });
+            }
+            wire::HostToFrame::MarkLoaded { owner_node } => {
+                page.send(move |guest, _| {
+                    guest.notify_remote_frame_loaded(owner_node);
+                });
+            }
+            wire::HostToFrame::MarkClosed { frame_id } => {
+                page.send(move |guest, _| {
+                    guest.mark_remote_frame_closed(frame_id);
+                });
+            }
+        }
+    }
+
+    fn handle_profile_push(&self, update: profile::Response) -> io::Result<()> {
+        match update {
+            profile::Response::StorageEvent { origin, delta, url } => {
+                if let Some(origin) = verve::origin::OriginValue::parse(&origin) {
+                    let page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
+                    page.send(move |guest, _| {
+                        guest.dispatch_storage_event(&origin, &delta, &url);
+                    });
+                }
+                Ok(())
+            }
+            profile::Response::Broadcast {
+                origin,
+                name,
+                payload,
+            } => {
+                if let Some(origin) = verve::origin::OriginValue::parse(&origin) {
+                    let page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
+                    page.send(move |guest, _| {
+                        guest.deliver_broadcast(origin, &name, &payload);
+                    });
+                }
+                Ok(())
+            }
+            profile::Response::WindowMessage {
+                source,
+                source_origin,
+                target_origin,
+                payload,
+            } => {
+                if let Some(origin) = verve::origin::OriginValue::parse(&source_origin) {
+                    let page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
+                    page.send(move |guest, _| {
+                        guest.dispatch_remote_window_message(
+                            source,
+                            &origin,
+                            target_origin.as_deref(),
+                            &payload,
+                        );
+                    });
+                }
+                Ok(())
+            }
+            profile::Response::WindowClosed(id) => {
+                let page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
+                page.send(move |guest, _| {
+                    guest.mark_remote_window_closed(id);
+                });
+                Ok(())
+            }
+            other => self.profile.receive(other),
+        }
+    }
+
     fn present(
         &self,
         signal: mpsc::Receiver<()>,
         glyphs: Option<&dyn GlyphRaster>,
         mut inspector: Option<Inspector>,
         rgba_tiles: bool,
+        mut frame_shm: Option<verve_page::shm::ShmChild>,
     ) -> io::Result<()> {
         let mut encoder = Encoder::default();
         if rgba_tiles {
@@ -441,7 +488,12 @@ impl Control {
                     emit(ToHost::Observed(inspector.observe(view, timings)?))?;
                 } else {
                     encoder.set_zoom(display.zoom);
-                    let frame = encoder.encode(view, glyphs, display.dark)?;
+                    encoder.set_direct_nodes(self.surfaces.active_nodes());
+                    encoder.set_remote_frames(self.frames.active_children());
+                    let mut frame = encoder.encode(view, glyphs, display.dark)?;
+                    if let Some(shm) = &mut frame_shm {
+                        frame.externalize_to_shm(shm);
+                    }
                     emit(ToHost::Frame(frame.into_packet()))?;
                 }
             }
@@ -457,7 +509,10 @@ fn make_guest(
     network: Option<Arc<network::Client>>,
     dialogs: Arc<Dialogs>,
     ext_calls: Arc<extensions::ExtensionCalls>,
+    surfaces: Arc<surfaces::LiveSurfaceManager>,
+    frames: Arc<frames::RemoteFrameClient>,
     initial_extensions: Option<crate::extensions::InitialExtensions>,
+    remote_frame: Option<verve_dom::RemoteFrameContext>,
     lookup_proxy: bool,
     #[cfg(feature = "devtools")] diagnostics: Arc<AtomicBool>,
 ) -> WebPageGuest {
@@ -469,10 +524,7 @@ fn make_guest(
             .then(crate::proxy::detect)
             .flatten(),
     );
-    if lookup_proxy && shared {
-        // 共享 HTTP 已在宿主选路。仅在本地套接字（如 WebSocket）首次需要时探测。
-        runtime.set_proxy_detector(crate::proxy::detect);
-    }
+    // 共享网络启用时，HTTP 与 WebSocket 全部经宿主代理与选路，渲染进程不再探测系统代理或直连网络。
     // 当存在已启用的 DNR 扩展规则时，将拦截评估交由宿主 `net/renderer/intercept.rs` 统一仲裁，
     // 以便扩展的本地 surrogate 重定向优先于内置 Protection 拦截生效。
     let defer_filter_to_host = shared
@@ -482,6 +534,8 @@ fn make_guest(
     if !defer_filter_to_host {
         runtime.set_request_filter(Some(profile.clone()));
     }
+    runtime.set_broadcast_relay(Some(profile.clone()));
+    runtime.set_idb_backend(Some(profile.clone()));
     let cookies: Box<dyn verve_dom::CookieBackend> = if shared {
         // HTTP Cookie 由宿主按请求附加，只有 document.cookie 可走脚本接口。
         Box::new((*profile).clone())
@@ -507,7 +561,12 @@ fn make_guest(
             });
         }
     })));
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "media"))]
+    let media = {
+        let mgr = Arc::clone(&surfaces);
+        media::deferred_with_live(Arc::new(move |live| mgr.attach_windows_live(live)))
+    };
+    #[cfg(all(windows, not(feature = "media")))]
     let media = media::deferred();
     #[cfg(not(windows))]
     let media = verve_page::default_media_backend();
@@ -541,10 +600,14 @@ fn make_guest(
         ext_loader,
         Some(remote_ext_apis),
         initial_extensions,
+        remote_frame,
     );
     guest
         .document
         .set_dialog_handler(move |request| dialogs.ask(request));
+    guest.document.set_window_bridge(Some(profile));
+    guest.document.set_remote_frame_bridge(Some(frames));
+    surfaces.install_gpu_canvas_hooks(&mut guest.document);
     guest.lifecycle.release_hidden_early = true;
     guest
 }
@@ -554,6 +617,28 @@ pub(super) fn run(
     generation: u64,
     fonts: impl FnOnce() -> Result<super::Fonts, String>,
 ) -> io::Result<()> {
+    run_inner(Some((id, generation)), None, fonts)
+}
+
+/// 备用渲染进程入口：在等待宿主认领之前预热 JS Realm 快照与系统字体，认领后再加载具体站点并启用内核沙箱。
+pub(super) fn run_spare(fonts: impl FnOnce() -> Result<super::Fonts, String>) -> io::Result<()> {
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = verve::boa_engine::set_background_jit_worker_limit(std::num::NonZeroUsize::MIN);
+    }
+    let _ = verve::warm_realm_snapshot();
+    crate::locations::initialize(None)?;
+    let preloaded = fonts().map_err(io::Error::other)?;
+    run_inner(None, Some(preloaded), || {
+        Err("spare renderer fonts already initialized".into())
+    })
+}
+
+fn run_inner(
+    expected_identity: Option<(u64, u64)>,
+    preloaded_fonts: Option<super::Fonts>,
+    fonts: impl FnOnce() -> Result<super::Fonts, String>,
+) -> io::Result<()> {
     #[cfg(windows)]
     let mut reader = BufReader::with_capacity(PIPE_READ_CAPACITY, input_pipe()?);
     #[cfg(not(windows))]
@@ -561,7 +646,10 @@ pub(super) fn run(
     let ToPage::Start(start) = wire::read::<ToPage>(&mut reader)? else {
         return Err(invalid("expected renderer startup"));
     };
-    if (start.load.tab_id, start.generation) != (id, generation) {
+    let (id, generation) = (start.load.tab_id, start.generation);
+    if let Some(expected) = expected_identity
+        && (id, generation) != expected
+    {
         return Err(invalid("renderer identity mismatch"));
     }
     // 每份文档独占进程。限制单个进程的 T2 后台编译并发，避免每个标签
@@ -580,6 +668,7 @@ pub(super) fn run(
         mode,
         viewport,
         remote_fonts,
+        network,
         timings,
         ..
     } = *start;
@@ -590,14 +679,18 @@ pub(super) fn run(
         )),
         _ => None,
     };
-    crate::locations::initialize(None)?;
+    if preloaded_fonts.is_none() {
+        crate::locations::initialize(None)?;
+    }
     if timings {
         verve::timing::enable(|_| {});
         if inspector.is_some() {
             verve::timing::set_tick(crate::shell::frame::sample_startup);
         }
     }
-    let (measurer, glyphs) = if (mode == Mode::Headless || inspector.is_some()) && !remote_fonts {
+    let (measurer, glyphs) = if let Some((measurer, glyphs)) = preloaded_fonts {
+        (measurer, Some(glyphs))
+    } else if (mode == Mode::Headless || inspector.is_some()) && !remote_fonts {
         let measurer: Arc<dyn verve_layout::TextMeasurer> =
             Arc::new(verve_layout::HeadlessMeasurer);
         (measurer, None)
@@ -605,9 +698,14 @@ pub(super) fn run(
         let (measurer, glyphs) = fonts().map_err(io::Error::other)?;
         (measurer, Some(glyphs))
     };
+    // 在启用内核态 OS 沙箱前映射宿主提供的帧共享内存，随后关闭句柄；映射在沙箱内持续可用。
+    let frame_shm = verve_page::shm::open_renderer_frame_shm(
+        start.frame_shm.as_ref(),
+        &format!("verve renderer {id}/{generation}"),
+    );
     // 字体加载完成后立即启用统一内核态 OS 沙箱（macOS Seatbelt / Linux Landlock+seccomp-bpf / Windows 低完整性令牌），失败时 fail-closed。
-    // 注：在 WebSocket 尚未迁入宿主网络代理前保留 outbound network，后续可直接收紧为 false。
-    if let Err(err) = verve_page::memory::harden_page_renderer_sandbox(true) {
+    // 启用宿主共享网络（含 WebSocket 代理）时彻底禁止渲染子进程内核级外连网络（allow_outbound_network = false）。
+    if let Err(err) = verve_page::memory::harden_page_renderer_sandbox(!network) {
         eprintln!("verve renderer {id}/{generation} OS sandbox failed: {err}");
         return Err(err);
     }
@@ -636,7 +734,13 @@ pub(super) fn run(
                 };
             std::process::exit(status);
         })?;
-    control.present(signal, glyphs.as_deref(), inspector, mode == Mode::Rune)
+    control.present(
+        signal,
+        glyphs.as_deref(),
+        inspector,
+        mode == Mode::Rune,
+        frame_shm,
+    )
 }
 
 impl Control {
@@ -658,6 +762,7 @@ impl Control {
             diagnostics,
             generation,
             initial_extensions,
+            remote_frame,
             ..
         } = start;
         let initial_ext = if initial_extensions.0.is_empty() {
@@ -702,9 +807,13 @@ impl Control {
         let wake: verve::Waker = Arc::new(move || {
             let _ = tx.try_send(());
         });
+        let surfaces = surfaces::LiveSurfaceManager::new(Arc::clone(&wake));
+        let frames = frames::RemoteFrameClient::new(Arc::clone(&wake));
         let client = Arc::clone(&profile);
         let dialog_client = Arc::clone(&dialogs);
         let ext_client = Arc::clone(&ext_calls);
+        let surface_mgr = Arc::clone(&surfaces);
+        let frame_mgr = Arc::clone(&frames);
         let transport = network.then(|| Arc::clone(&net));
         #[cfg(feature = "devtools")]
         let diag = Arc::clone(&diagnostics);
@@ -718,7 +827,10 @@ impl Control {
                     transport,
                     dialog_client,
                     ext_client,
+                    surface_mgr,
+                    frame_mgr,
                     initial_ext,
+                    remote_frame,
                     lookup_proxy,
                     #[cfg(feature = "devtools")]
                     diag,
@@ -738,6 +850,8 @@ impl Control {
             calls,
             dialogs,
             ext_calls,
+            surfaces,
+            frames,
             profile,
             net,
             diagnostics,

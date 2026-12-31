@@ -106,6 +106,50 @@ impl WebGlContext {
         Ok(Some((w, h, pixels)))
     }
 
+    pub(crate) fn flush_pending_with_readback_into_bgra(
+        &mut self,
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) -> Result<Option<(u32, u32)>, GpuError> {
+        let pending = self.pending.take().filter(|p| !p.is_empty());
+        let Some(gpu) = self.ensure_gpu() else {
+            return Err(GpuError::internal("GPU device unavailable"));
+        };
+        if pending.is_some()
+            && let Some(backend) = self.backend.as_mut()
+        {
+            backend.uniform_pool.upload_and_reset(&gpu.queue);
+        }
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("webgl-frame-direct-readback"),
+            });
+        if let Some(p) = &pending {
+            self.encode_pending_pass(&mut encoder, p);
+        }
+        let ticket = self
+            .surface
+            .encode_readback_copy(&gpu.device, &mut encoder)?;
+        if pending.is_none() && ticket.is_none() {
+            return Ok(None);
+        }
+        gpu.queue.submit(Some(encoder.finish()));
+        let Some(ticket) = ticket else {
+            return Ok(None);
+        };
+        let size = (ticket.width, ticket.height);
+        self.surface.finish_readback_into_bgra_strided(
+            &gpu.device,
+            ticket,
+            false,
+            dst,
+            dst_stride,
+        )?;
+        self.surface.clear_dirty();
+        Ok(Some(size))
+    }
+
     fn encode_pending_pass(&mut self, encoder: &mut wgpu::CommandEncoder, pending: &PendingPass) {
         let Some(targets) = self.resolve_draw_targets_for(pending.target_fbo) else {
             return;

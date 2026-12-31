@@ -58,7 +58,7 @@ impl TabSession {
         !self.visible
             && self.renderer.is_some()
             && !matches!(self.freeze.manual, ManualFreeze::Pending { .. })
-            && (self.freeze.frozen || (!self.loading && !self.keep_alive))
+            && (self.freeze.frozen || (!self.loading && !self.is_keep_alive()))
     }
 
     /// Requests a manual freeze or resume. The renderer can decline; until it answers, the
@@ -114,7 +114,7 @@ impl TabSession {
             && !self.discarded
             && self.renderer.is_some()
             && !self.typed.get()
-            && !self.keep_alive
+            && !self.is_keep_alive()
     }
 
     /// Whether a duplicate background tab sharing the exact URL of a newer/active tab can be
@@ -149,6 +149,9 @@ impl TabSession {
     }
 
     fn discard_unchecked(&mut self) -> bool {
+        self.dialogs.reset();
+        #[cfg(feature = "renderer-process")]
+        self.frames.get_mut().clear();
         self.viewport_tail = None;
         self.previous = None;
         self.visit = VisitKind::Restore;
@@ -158,6 +161,7 @@ impl TabSession {
         self.live_videos = Arc::new(Mutex::new(None));
         self.last_live_video_rev = 0;
         self.discarded = true;
+        self.crashed = false;
         self.freeze.reset();
         self.loading = false;
         true

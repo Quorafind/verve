@@ -354,6 +354,9 @@ pub(crate) struct Painter<'a> {
     // 局部刷新时顶层字形和圆角组按整帧计算，在贴回画布时才平移。
     #[cfg(feature = "renderer-process")]
     patch_origin: (i32, i32),
+    /// 跨进程直通且被上层 HTML 遮挡的视频/GPU 画布节点集合：绘制时在对应区域清除为透明挖孔。
+    #[cfg(feature = "renderer-process")]
+    pub(super) video_holes: Option<&'a std::collections::HashSet<NodeId>>,
 }
 
 impl<'a> Painter<'a> {
@@ -391,6 +394,8 @@ impl<'a> Painter<'a> {
             glyphs: None,
             #[cfg(feature = "renderer-process")]
             patch_origin: (0, 0),
+            #[cfg(feature = "renderer-process")]
+            video_holes: None,
         }
     }
 
@@ -1249,6 +1254,23 @@ impl<'a> Painter<'a> {
         (node, alpha): (NodeId, f32),
         mask: Option<&Mask>,
     ) {
+        #[cfg(feature = "renderer-process")]
+        if self.video_holes.is_some_and(|holes| holes.contains(&node)) {
+            if let Some(shown) = visible.intersection(&bounds)
+                && let Some(path) = rounded(shown, radii)
+            {
+                let mut paint = Paint {
+                    blend_mode: SkiaBlendMode::Clear,
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                paint.set_color_rgba8(0, 0, 0, 0);
+                let xf = self.current_transform();
+                self.picture
+                    .fill_path(&path, &paint, FillRule::Winding, xf, mask);
+            }
+            return;
+        }
         let Some(pixmap) = self.video_pixmap(node) else {
             return;
         };

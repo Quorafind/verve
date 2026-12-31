@@ -359,6 +359,17 @@ impl WebPageGuest {
                         opening: source.into(),
                     });
                 }
+                Request::OpenLinked { url, handle, .. } => {
+                    self.pending_events.push(TabEvent::OpenTab {
+                        url,
+                        opening: Opening {
+                            source,
+                            body: None,
+                            window_handle: Some(handle),
+                            opener_window: None,
+                        },
+                    });
+                }
                 Request::Submit { body, .. } if body.bytes.len() > MAX_FORM => {
                     self.pending_events
                         .push(TabEvent::FormProblem(FORM_TOO_LARGE.to_owned()));
@@ -367,6 +378,8 @@ impl WebPageGuest {
                     let opening = Opening {
                         source,
                         body: Some(body),
+                        window_handle: None,
+                        opener_window: None,
                     };
                     self.pending_events.push(match window {
                         Some(_) => TabEvent::OpenTab { url, opening },

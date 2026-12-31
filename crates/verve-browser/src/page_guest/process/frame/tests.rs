@@ -834,3 +834,372 @@ fn a_zoomed_page_reaches_the_window_in_window_coordinates() {
     broken.zoom = Some(zoom(0.));
     assert!(decoder.decode(broken).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn shm_frame_roundtrip_shrinks_wire_payload_and_fails_closed_without_host_mapping() {
+    use verve_page::shm::{ShmChild, ShmHost};
+
+    let (mut shm_host, desc) = ShmHost::create(4 * 1024 * 1024).unwrap();
+    let mut shm_child = ShmChild::open(&desc).unwrap();
+    shm_host.unlink();
+
+    let grid = Grid::new((520., 270.), 1.).unwrap();
+    let mut data = vec![255u8; 520 * 270 * 4];
+    for (i, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px[0] = (i % 197) as u8;
+        px[1] = (i % 251) as u8;
+        px[2] = ((i / 13) % 239) as u8;
+    }
+
+    for rgba in [false, true] {
+        let mut encoder = Encoder::default();
+        let mut decoder = Decoder::default();
+        if rgba {
+            encoder.use_rgba_tiles();
+            decoder.use_rgba_tiles();
+        }
+        let mut frame = encoder.encode(page(), Some(&Glyphs), false).unwrap();
+        let mut stamps = Fingerprints::default();
+        stamps.rgba = rgba;
+        frame.tiles = stamps.diff_region(grid, &data, true, damage::Region::full(grid));
+        let inline_len = postcard::to_allocvec(&frame).unwrap().len();
+        let written = frame.externalize_to_shm(&mut shm_child);
+        assert!(written >= data.len());
+        let packet_bytes = postcard::to_allocvec(&frame.into_packet()).unwrap();
+        assert!(
+            packet_bytes.len() * 10 < inline_len,
+            "SHM wire packet ({}) should be dramatically smaller than inline ({})",
+            packet_bytes.len(),
+            inline_len
+        );
+
+        // Missing host SHM mapping must fail closed instead of panicking or accepting invalid tiles.
+        let packet_no_shm: FramePacket = postcard::from_bytes(&packet_bytes).unwrap();
+        assert!(Decoder::default().receive(packet_no_shm).is_err());
+
+        // Decoding with host SHM materializes exact pixel data for both BGRA and RGBA paths.
+        let packet: FramePacket = postcard::from_bytes(&packet_bytes).unwrap();
+        let view = decoder.receive_with_shm(packet, Some(&shm_host)).unwrap();
+        let rendered = render_with(
+            &view.display_list.unwrap(),
+            &view.images,
+            (520, 270),
+            None,
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(rendered.data(), &data[..]);
+    }
+}
+
+#[test]
+fn projected_scrollers_enable_safe_root_prediction_and_disable_on_fixed_headers() {
+    let scrollable_page = |fixed_header: bool| -> PageView {
+        const STACK: usize = 16 << 20;
+        std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || {
+                verve::set_thread_stack(STACK);
+                let mut runtime = verve::Runtime::new();
+                let document = verve_dom::install(
+                    &mut runtime,
+                    verve_dom::Options {
+                        viewport: (520., 270.),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let header = if fixed_header {
+                    r#"<div style="position:fixed;top:0;left:0;width:520px;height:40px;background:blue"></div>"#
+                } else {
+                    ""
+                };
+                runtime
+                    .eval(&format!(
+                        r#"document.body.style.margin = '0';
+                           document.body.innerHTML = '{header}' +
+                             '<div style="height:1200px;background:white">' +
+                             '<a href="/top" style="display:block;height:40px">link</a>' +
+                             '</div>';"#
+                    ))
+                    .unwrap();
+                let update = document.update();
+                let mut layout = LayoutEngine::new(Arc::new(HeadlessMeasurer));
+                layout.update(&update.snapshot, &update.changes);
+                PageView {
+                    applied: 1,
+                    wants_frame: false,
+                    gliding: vec![],
+                    ime_rect: None,
+                    drop_effect: None,
+                    open_select: None,
+                    update: Some(update),
+                    display_list: Some(layout.ensure_display_list()),
+                    images: Arc::default(),
+                    videos: Arc::default(),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+
+    // Plain scrolling page: root scroller is projected and predictable (not in sticky_scrolls).
+    let mut encoder = Encoder::default();
+    let mut decoder = Decoder::default();
+    let frame = encoder
+        .encode(scrollable_page(false), Some(&Glyphs), false)
+        .unwrap();
+    let view = decoder.decode(wire(&frame)).unwrap();
+    let list = view.display_list.unwrap();
+    let root = list.root.expect("projected root scroller");
+    assert!(!list.sticky_scrolls.contains(&root));
+    assert_eq!(
+        list.wheel(100., 100., [0., 80.], &|_| None),
+        Some((root, [0., 80.]))
+    );
+    // Predicting root scroll shifts projected hitboxes by delta without shifting steady state.
+    let steady_y = list.resolved_hitboxes(&|_| None)[0].bounds.y;
+    let pred_y = list.resolved_hitboxes(&|n| (n == root).then_some([0., 80.]))[0]
+        .bounds
+        .y;
+    assert!((steady_y - pred_y - 80.).abs() < 0.01);
+
+    // Page with position:fixed header: scrollers still project, but root is marked sticky_scrolls.
+    let mut fixed_encoder = Encoder::default();
+    let mut fixed_decoder = Decoder::default();
+    let fixed_frame = fixed_encoder
+        .encode(scrollable_page(true), Some(&Glyphs), false)
+        .unwrap();
+    let fixed_view = fixed_decoder.decode(wire(&fixed_frame)).unwrap();
+    let fixed_list = fixed_view.display_list.unwrap();
+    let fixed_root = fixed_list.root.expect("fixed page root scroller");
+    assert!(fixed_list.sticky_scrolls.contains(&fixed_root));
+    assert_eq!(
+        fixed_list.wheel(100., 100., [0., 80.], &|_| None),
+        Some((fixed_root, [0., 80.]))
+    );
+}
+
+#[test]
+fn remote_slot_preserves_rounding_and_disjoint_border_opacity() {
+    use verve_webview::plan::{Command, Shape};
+    let window = Rect::new(0., 0., 320., 240.);
+    let bounds = Rect::new(2., 2., 100., 50.);
+    let cmd = |shape| Command { shape, clip: None };
+    let video = || {
+        cmd(Shape::Video {
+            bounds,
+            visible: bounds,
+            node: 7,
+            radii: [0.; 4],
+            alpha: 1.,
+        })
+    };
+    let extract = |commands: &mut Vec<_>| {
+        Overlays::extract(
+            commands,
+            &HashSet::new(),
+            &HashSet::from([7]),
+            window,
+            None,
+            None,
+        )
+        .remote_frames
+        .unwrap()
+        .0
+    };
+    let mut rounded = vec![
+        cmd(Shape::RoundedClipBegin {
+            bounds,
+            radii: [8.; 4],
+        }),
+        video(),
+        cmd(Shape::RoundedClipEnd),
+    ];
+    let slots = extract(&mut rounded);
+    assert_eq!(slots[0].radii, [8.; 4]);
+    assert!(rounded.is_empty());
+
+    let opacity = |width| {
+        vec![
+            cmd(Shape::OpacityBegin(0.5)),
+            cmd(Shape::Border {
+                bounds: Rect::new(0., 0., 104., 54.),
+                widths: [width; 4],
+                radii: [0.; 4],
+                color: [1.; 4],
+                dashed: false,
+            }),
+            video(),
+            cmd(Shape::OpacityEnd),
+        ]
+    };
+    let mut separate = opacity(2.);
+    assert_eq!(extract(&mut separate)[0].alpha, 0.5);
+    assert_eq!(separate.len(), 3);
+    assert!(matches!(separate[1].shape, Shape::Border { .. }));
+    let mut overlapping = opacity(4.);
+    assert!(extract(&mut overlapping).is_empty());
+    assert_eq!(overlapping.len(), 4);
+}
+
+#[test]
+fn direct_overlay_skips_tile_raster_and_underlay_punches_transparent_hole() {
+    use verve_layout::{BoxItem, ObjectFit, canvas_key};
+    use verve_page::media::VideoFrame;
+
+    let video_node: NodeId = 42;
+    let video_rect = Rect::new(20., 20., 80., 60.);
+    let badge_rect = Rect::new(40., 30., 30., 20.);
+    let solid_box = |node: NodeId, bounds: Rect, color: [f32; 4]| {
+        PaintItem::Box(Box::new(BoxItem::solid(node, bounds, [0.; 4], color)))
+    };
+    let videos = Arc::new(VideoFrameTable::new(HashMap::from([(
+        video_node,
+        Arc::new(VideoFrame {
+            seq: 1,
+            width: 2,
+            height: 2,
+            // Pure blue in BGRA8: [B=255, G=0, R=0, A=255].
+            pixels: Arc::new(vec![
+                255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+            ]),
+        }),
+    )])));
+    let make_view = |applied: u64, revision: u64, with_badge: bool, with_update: bool| {
+        let mut items = vec![
+            solid_box(1, Rect::new(0., 0., 160., 120.), [1., 0., 0., 1.]),
+            PaintItem::Video {
+                node: video_node,
+                bounds: video_rect,
+                clip: video_rect,
+                fit: ObjectFit::Fill,
+            },
+        ];
+        if with_badge {
+            items.push(solid_box(2, badge_rect, [0., 1., 0., 1.]));
+        }
+        PageView {
+            applied,
+            wants_frame: false,
+            gliding: vec![],
+            ime_rect: None,
+            drop_effect: None,
+            open_select: None,
+            update: with_update.then(|| Update {
+                snapshot: HostSnapshot::resized(&page().update.unwrap().snapshot, (160., 120.), 1.),
+                changes: Default::default(),
+            }),
+            display_list: Some(Arc::new(DisplayList {
+                revision,
+                items: items.into(),
+                ..Default::default()
+            })),
+            images: Arc::default(),
+            videos: Arc::clone(&videos),
+        }
+    };
+
+    let mut encoder = Encoder::default();
+    encoder.use_rgba_tiles();
+    encoder.set_direct_nodes(HashSet::from([video_node]));
+    let mut decoder = Decoder::default();
+    decoder.use_rgba_tiles();
+
+    // Case 1: unoccluded direct surface -> overlay emitted AFTER tiles, tiles stay pure red.
+    let f1 = encoder
+        .encode(make_view(1, 1, false, true), Some(&Glyphs), false)
+        .unwrap();
+    let v1 = decoder.decode(wire(&f1)).unwrap();
+    let list1 = v1.display_list.unwrap();
+    let video_pos1 = list1
+        .items
+        .iter()
+        .position(|i| matches!(i, PaintItem::Video { node, .. } if *node == video_node))
+        .expect("overlay video item");
+    let tile_pos1 = list1
+        .items
+        .iter()
+        .position(|i| matches!(i, PaintItem::Box(_) | PaintItem::Image { .. }))
+        .expect("tile item");
+    assert!(
+        video_pos1 > tile_pos1,
+        "unoccluded surface must sit above tiles"
+    );
+    assert!(
+        v1.images.rgba_tile(canvas_key(0, 0)).is_none(),
+        "pure red tile compacts to solid box"
+    );
+
+    // Case 2: HTML green badge overlaps video -> underlay emitted BEFORE tiles + transparent hole.
+    let f2 = encoder
+        .encode(make_view(2, 2, true, false), Some(&Glyphs), false)
+        .unwrap();
+    let v2 = decoder.decode(wire(&f2)).unwrap();
+    let list2 = v2.display_list.unwrap();
+    let video_pos2 = list2
+        .items
+        .iter()
+        .position(|i| matches!(i, PaintItem::Video { node, .. } if *node == video_node))
+        .expect("underlay video item");
+    let tile_pos2 = list2
+        .items
+        .iter()
+        .position(|i| matches!(i, PaintItem::Image { .. }))
+        .expect("raster tile with hole");
+    assert!(
+        video_pos2 < tile_pos2,
+        "occluded surface must sit below tiles"
+    );
+    let (w, _h, tile_rgba) = v2
+        .images
+        .rgba_tile(canvas_key(0, 0))
+        .expect("rgba tile pixels");
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * w as usize + x) * 4;
+        [
+            tile_rgba[i],
+            tile_rgba[i + 1],
+            tile_rgba[i + 2],
+            tile_rgba[i + 3],
+        ]
+    };
+    assert_eq!(px(5, 5), [255, 0, 0, 255], "red background outside video");
+    assert_eq!(
+        px(25, 25),
+        [0, 0, 0, 0],
+        "transparent hole over underlay video"
+    );
+    assert_eq!(
+        px(50, 40),
+        [0, 255, 0, 255],
+        "green HTML badge preserved on top of hole"
+    );
+
+    // Case 3: direct surface disabled -> falls back cleanly to CPU tile rasterization (blue video).
+    encoder.set_direct_nodes(HashSet::new());
+    let f3 = encoder
+        .encode(make_view(3, 2, true, false), Some(&Glyphs), false)
+        .unwrap();
+    let v3 = decoder.decode(wire(&f3)).unwrap();
+    let list3 = v3.display_list.unwrap();
+    assert!(
+        !list3
+            .items
+            .iter()
+            .any(|i| matches!(i, PaintItem::Video { node, .. } if *node == video_node)),
+        "disabled direct node must not emit projected video overlay"
+    );
+    let (w3, _h3, tile3) = v3
+        .images
+        .rgba_tile(canvas_key(0, 0))
+        .expect("fallback tile pixels");
+    let i = (25 * w3 as usize + 25) * 4;
+    assert_eq!(
+        [tile3[i], tile3[i + 1], tile3[i + 2], tile3[i + 3]],
+        [0, 0, 255, 255],
+        "CPU fallback video pixels rasterized into tile"
+    );
+}

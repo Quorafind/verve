@@ -15,11 +15,7 @@ struct PageFilter {
     dnr: DnrEngine,
 }
 
-pub(super) fn install(
-    runtime: &mut verve::Runtime,
-    protection: Protection,
-    dnr: DnrEngine,
-) {
+pub(super) fn install(runtime: &mut verve::Runtime, protection: Protection, dnr: DnrEngine) {
     runtime.set_request_filter(Some(Arc::new(PageFilter {
         site: PageSite::default(),
         initiator: None,

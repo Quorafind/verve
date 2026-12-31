@@ -56,6 +56,41 @@ impl Start {
         })
     }
 
+    pub(super) fn sandbox_paths(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let mut ro = Vec::new();
+        let app_root = if self.packaged {
+            self.app
+                .parent()
+                .map_or_else(|| self.app.clone(), PathBuf::from)
+        } else {
+            self.app.clone()
+        };
+        ro.push(app_root);
+        if !self.resources.as_os_str().is_empty() && !ro.contains(&self.resources) {
+            ro.push(self.resources.clone());
+        }
+        for preload in &self.preloads {
+            let dir = preload
+                .parent()
+                .map_or_else(|| preload.clone(), PathBuf::from);
+            if !dir.as_os_str().is_empty() && !ro.contains(&dir) {
+                ro.push(dir);
+            }
+        }
+        let mut rw = Vec::new();
+        if let Some(dir) = &self.code_cache
+            && !rw.contains(dir)
+        {
+            rw.push(dir.clone());
+        }
+        if let Some(dir) = &self.user_data
+            && !rw.contains(dir)
+        {
+            rw.push(dir.clone());
+        }
+        (ro, rw)
+    }
+
     pub(super) fn open(self) -> io::Result<Arc<Hub>> {
         if !verve::set_default_languages(&self.languages) {
             return Err(io::Error::other("invalid page languages"));

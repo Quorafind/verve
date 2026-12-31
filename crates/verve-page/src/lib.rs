@@ -16,6 +16,9 @@ pub mod languages;
 pub mod layout;
 pub mod media;
 pub mod memory;
+pub use memory::FrameCredit;
+pub use verve_sandbox::shm;
+pub use verve_sandbox::surface;
 
 pub use context_menu::{ContextMenuParams, context_menu_params};
 pub use find::{Find, FindReport, FindRequest, FindStep};

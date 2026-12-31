@@ -13,6 +13,11 @@ use super::intercept::{
     RequestDecision, ResponseIntercept, intercept_request, intercept_response_head,
     try_serve_web_accessible_extension,
 };
+use super::security::{
+    FrameSecurityContext, check_response_security, cross_origin_redirect_target,
+    stamp_sec_fetch_headers,
+};
+use super::websocket::WsTable;
 use super::{Headers, Hop, MAX_BODY, MAX_HEAD, MAX_REQUESTS, Request, Response};
 use crate::cookies::BrowserCookies;
 use crate::net::{Partition, cache_of, next_host_request, route_of, shared_service};
@@ -122,6 +127,8 @@ impl Uploads {
 pub(crate) struct Server {
     tab_id: u64,
     committed_url: String,
+    security: FrameSecurityContext,
+    on_cross_origin_redirect: Option<Arc<dyn Fn(Url) + Send + Sync>>,
     observed_navigations: Arc<Mutex<HashSet<String>>>,
     service: Option<Arc<NetService>>,
     proxy: Option<verve::ProxyEnv>,
@@ -130,13 +137,37 @@ pub(crate) struct Server {
     send: SendResponse,
     pending: Jobs,
     uploads: Uploads,
+    websockets: WsTable,
     hints: u8,
 }
 
 impl Server {
+    #[cfg(test)]
     pub(crate) fn new(
         tab_id: u64,
         committed_url: String,
+        partition: Partition,
+        cookies: BrowserCookies,
+        send: SendResponse,
+    ) -> Self {
+        let security = FrameSecurityContext::top_level(&committed_url);
+        Self::new_with_security(
+            tab_id,
+            committed_url,
+            security,
+            None,
+            partition,
+            cookies,
+            send,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_security(
+        tab_id: u64,
+        committed_url: String,
+        security: FrameSecurityContext,
+        on_cross_origin_redirect: Option<Arc<dyn Fn(Url) + Send + Sync>>,
         partition: Partition,
         cookies: BrowserCookies,
         send: SendResponse,
@@ -148,6 +179,8 @@ impl Server {
         Self {
             tab_id,
             committed_url,
+            security,
+            on_cross_origin_redirect,
             observed_navigations: Arc::new(Mutex::new(observed)),
             service: shared_service(),
             proxy: crate::proxy::detect(),
@@ -156,6 +189,7 @@ impl Server {
             send,
             pending: Jobs::default(),
             uploads: Uploads::default(),
+            websockets: WsTable::default(),
             hints: 64,
         }
     }
@@ -163,6 +197,7 @@ impl Server {
     pub(crate) fn set_committed_url(&mut self, url: &str) {
         self.committed_url.clear();
         self.committed_url.push_str(url);
+        self.security.update_top_level(url);
         if let Some(norm) = normalize_nav_url(url) {
             self.observed_navigations
                 .lock()
@@ -277,8 +312,27 @@ impl Server {
                     service.preconnect(&url, route_of(route), credentials);
                 }
             }
+            other => self.receive_ws(service, other)?,
         }
         Ok(())
+    }
+
+    fn receive_ws(&self, service: &Arc<NetService>, request: Request) -> io::Result<()> {
+        match request {
+            Request::WsOpen(hop) => self.websockets.open(
+                service,
+                self.tab_id,
+                &self.committed_url,
+                self.proxy.as_ref(),
+                &self.cookies,
+                &self.send,
+                hop,
+            ),
+            Request::WsWrite(id, bytes) => self.websockets.write(service, &self.send, id, bytes),
+            Request::WsClose(id) => self.websockets.close(service, id),
+            Request::WsCancel(id) => self.websockets.cancel(service, id),
+            _ => Ok(()),
+        }
     }
 
     fn start(&self, service: &Arc<NetService>, mut hop: Hop) -> io::Result<()> {
@@ -304,14 +358,10 @@ impl Server {
         let Some(route) = preconnect_route(&url, self.proxy.as_ref()) else {
             return reject("ERR_PROXY_INVALID_CONFIG");
         };
-        // 请求里的 Cookie 不可信。只有宿主按当前 Profile 和本跳 URL 选择网络 Cookie。
-        self.apply_host_cookies(&mut hop, &url);
-        let Some(size) = hop.size() else {
-            return reject("ENOBUFS");
+        let (fetch_mode, size) = match self.prepare_hop(&mut hop, &url) {
+            Ok(pair) => pair,
+            Err(code) => return reject(code),
         };
-        if !valid_head(&hop) {
-            return reject("ERR_INVALID_HTTP_TOKEN");
-        }
         // 2. 宿主权威网络拦截：Protection + DNR (Block/Allow/Redirect/ModifyHeaders) + chrome.webRequest。
         let intercept = match intercept_request(
             self.tab_id,
@@ -344,6 +394,8 @@ impl Server {
             remote,
             service,
             authorized_main_frame,
+            hop.resource_type,
+            fetch_mode,
             &url,
             hop.credentials,
             intercept,
@@ -364,12 +416,32 @@ impl Server {
         Ok(())
     }
 
+    fn prepare_hop(&self, hop: &mut Hop, url: &Url) -> Result<(&'static str, usize), &'static str> {
+        // 请求里的 Cookie 与 Sec-Fetch-* 不可信：宿主按当前 Profile、SameSite 上下文与真实 Frame 层次权威签发。
+        self.apply_host_cookies(hop, url);
+        let fetch_mode = stamp_sec_fetch_headers(
+            &mut hop.headers,
+            &self.committed_url,
+            url,
+            hop.resource_type,
+            &self.security,
+        );
+        let size = hop.size().ok_or("ENOBUFS")?;
+        if !valid_head(hop) {
+            return Err("ERR_INVALID_HTTP_TOKEN");
+        }
+        Ok((fetch_mode, size))
+    }
+
     fn apply_host_cookies(&self, hop: &mut Hop, url: &Url) {
         hop.headers.retain(|(name, _)| {
             !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("cookie2")
         });
         if hop.credentials {
-            let cookie = self.cookies.header(url);
+            let ctx = self
+                .security
+                .same_site_context(url, &hop.method, hop.resource_type);
+            let cookie = self.cookies.pairs_for_context(url, false, ctx);
             if !cookie.is_empty() {
                 hop.headers.push(("Cookie".into(), cookie));
             }
@@ -383,6 +455,8 @@ impl Server {
         remote: u64,
         service: &Arc<NetService>,
         is_main_frame: bool,
+        resource_type: ResourceType,
+        fetch_mode: &'static str,
         url: &Url,
         credentials: bool,
         intercept: ResponseIntercept,
@@ -392,9 +466,15 @@ impl Server {
             remote,
             service: Arc::downgrade(service),
             is_main_frame,
+            resource_type,
+            fetch_mode,
+            committed_url: self.committed_url.clone(),
+            security: self.security.clone(),
+            on_cross_origin_redirect: self.on_cross_origin_redirect.clone(),
             request_url: url.clone(),
             observed_navigations: Arc::clone(&self.observed_navigations),
-            cookies: credentials.then(|| (self.cookies.clone(), url.clone())),
+            cookies: (credentials && self.security.sandbox.allows_same_origin())
+                .then(|| (self.cookies.clone(), url.clone())),
             intercept: Some(intercept),
             pending: self.pending.clone(),
             send: self.send.clone(),
@@ -442,6 +522,7 @@ impl Drop for Server {
             for job in pending.jobs.into_values() {
                 service.cancel(job.remote);
             }
+            self.websockets.cancel_all(service);
         }
     }
 }
@@ -524,6 +605,11 @@ struct Relay {
     remote: u64,
     service: Weak<NetService>,
     is_main_frame: bool,
+    resource_type: ResourceType,
+    fetch_mode: &'static str,
+    committed_url: String,
+    security: FrameSecurityContext,
+    on_cross_origin_redirect: Option<Arc<dyn Fn(Url) + Send + Sync>>,
     request_url: Url,
     observed_navigations: Arc<Mutex<HashSet<String>>>,
     cookies: Option<(BrowserCookies, Url)>,
@@ -620,6 +706,36 @@ impl Sink for Relay {
                 }
                 Ok(None) => {}
             }
+        }
+        // 宿主侧权威响应安全检查（X-Frame-Options / CSP frame-ancestors / CORP）：
+        // 拦截时立即终止上游流，绝不把被拒绝的响应体送入不可信渲染进程。
+        if check_response_security(
+            status,
+            &headers,
+            &self.request_url,
+            &self.committed_url,
+            self.resource_type,
+            self.fetch_mode,
+            &self.security,
+        )
+        .is_err()
+        {
+            if self.claim_and_cancel() {
+                (self.send)(rejected(self.id, "ERR_BLOCKED_BY_RESPONSE"));
+            }
+            return;
+        }
+        // OOPIF 主帧发生跨源 3xx 重定向时通知宿主执行进程切换，避免旧源进程接收新源文档。
+        if self.security.is_subframe
+            && self.is_main_frame
+            && let Some(on_swap) = &self.on_cross_origin_redirect
+            && let Some(target) = cross_origin_redirect_target(status, &headers, &self.request_url)
+        {
+            if self.claim_and_cancel() {
+                (self.send)(rejected(self.id, "ERR_ABORTED"));
+            }
+            on_swap(target);
+            return;
         }
         if self.is_main_frame
             && matches!(status, 301 | 302 | 303 | 307 | 308)

@@ -1229,31 +1229,31 @@ impl Painter<'_> {
             return;
         }
         let bounds = fit_rect(picture.fit, picture.natural, content, picture.position);
+        // 圆角按边框盒缩放后再扣除边框和内边距。object-fit 可以改变图片大小，
+        // 但裁剪始终以内容盒为准，不影响已画的边框或随后的兄弟元素。
+        let inner = if radii == [0.; 4] {
+            [0.; 4]
+        } else {
+            let border = self.laid.border[index];
+            let padding = self.laid.padding[index];
+            let inset = |side: usize| border[side] + padding[side];
+            let y = radii_y.unwrap_or(radii);
+            // PushClip 每角只有一个半径，与滚动区域一样取内缘两轴的较小值。
+            std::array::from_fn(|i| {
+                let dx = inset([3, 1, 1, 3][i]);
+                let dy = inset([0, 0, 2, 2][i]);
+                (radii[i] - dx).min(y[i] - dy).max(0.)
+            })
+        };
+        let rounded = inner != [0.; 4];
+        if rounded {
+            self.items.push(PaintItem::PushClip {
+                bounds: content,
+                radii: inner,
+            });
+        }
         match picture.kind {
             crate::replaced::ReplacedKind::Picture(image) => {
-                // 圆角按边框盒缩放后再扣除边框和内边距。object-fit 可以改变图片大小，
-                // 但裁剪始终以内容盒为准，不影响已画的边框或随后的兄弟元素。
-                let inner = if radii == [0.; 4] {
-                    [0.; 4]
-                } else {
-                    let border = self.laid.border[index];
-                    let padding = self.laid.padding[index];
-                    let inset = |side: usize| border[side] + padding[side];
-                    let y = radii_y.unwrap_or(radii);
-                    // PushClip 每角只有一个半径，与滚动区域一样取内缘两轴的较小值。
-                    std::array::from_fn(|i| {
-                        let dx = inset([3, 1, 1, 3][i]);
-                        let dy = inset([0, 0, 2, 2][i]);
-                        (radii[i] - dx).min(y[i] - dy).max(0.)
-                    })
-                };
-                let rounded = inner != [0.; 4];
-                if rounded {
-                    self.items.push(PaintItem::PushClip {
-                        bounds: content,
-                        radii: inner,
-                    });
-                }
                 self.items.push(PaintItem::Image {
                     node: node.node,
                     bounds,
@@ -1262,9 +1262,6 @@ impl Painter<'_> {
                     fit: picture.fit,
                     frame: 0,
                 });
-                if rounded {
-                    self.items.push(PaintItem::PopClip);
-                }
             }
             crate::replaced::ReplacedKind::Video => self.items.push(PaintItem::Video {
                 node: node.node,
@@ -1272,6 +1269,9 @@ impl Painter<'_> {
                 clip: content,
                 fit: picture.fit,
             }),
+        }
+        if rounded {
+            self.items.push(PaintItem::PopClip);
         }
     }
 

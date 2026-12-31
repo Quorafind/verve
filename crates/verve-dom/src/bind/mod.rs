@@ -41,6 +41,7 @@ pub mod permissions;
 pub mod platform;
 pub mod range;
 pub mod range_rects;
+pub mod remote_window;
 pub mod reveal;
 pub mod slot;
 pub(crate) mod submission;

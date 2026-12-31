@@ -2,7 +2,9 @@
 //! 只传一跳 HTTP 请求，Profile、连接池、代理路由和 HTTP Cookie 都由宿主决定。
 
 mod intercept;
+pub(crate) mod security;
 mod server;
+mod websocket;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,10 +14,12 @@ use url::Url;
 use verve::browser_net::ResourceType;
 use verve::transport::{
     CacheMode, ConnectionHint, Transport, TransportReply, TransportRequest, TransportRoute,
+    WsOpenRequest, WsReply,
 };
 
 pub(crate) use server::Server;
 use verve_net::RequestClass;
+use websocket::{MAX_WEBSOCKETS, MAX_WS_PROTOCOLS, MAX_WS_WRITE_PIECE, WsHop};
 
 const MAX_REQUESTS: usize = 512;
 /// 页面能读到的单个文件最大 256 MB，另留出表单字段的余量。
@@ -138,6 +142,10 @@ pub(crate) enum Request {
         origin: String,
         credentials: bool,
     },
+    WsOpen(WsHop),
+    WsWrite(u64, #[serde(with = "serde_bytes")] Vec<u8>),
+    WsClose(u64),
+    WsCancel(u64),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -146,11 +154,16 @@ pub(crate) enum Response {
     Chunk(u64, #[serde(with = "serde_bytes")] Vec<u8>),
     End(u64),
     Fail(u64, String, String),
+    WsOpen(u64, String),
+    WsData(u64, #[serde(with = "serde_bytes")] Vec<u8>),
+    WsClosed(u64),
+    WsFail(u64),
 }
 
 pub(crate) struct Client {
     send: Arc<dyn Fn(Request) + Send + Sync>,
     pending: Mutex<HashMap<u64, TransportReply>>,
+    websockets: Mutex<HashMap<u64, WsReply>>,
 }
 
 impl Client {
@@ -158,6 +171,7 @@ impl Client {
         Arc::new(Self {
             send,
             pending: Mutex::default(),
+            websockets: Mutex::default(),
         })
     }
 
@@ -204,6 +218,37 @@ impl Client {
                     reply.fail(&code, message);
                 }
             }
+            other => self.receive_ws(other),
+        }
+    }
+
+    fn receive_ws(&self, response: Response) {
+        let mut websockets = self
+            .websockets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match response {
+            Response::WsOpen(id, protocol) => {
+                if let Some(reply) = websockets.get(&id) {
+                    reply.open(protocol);
+                }
+            }
+            Response::WsData(id, data) => {
+                if let Some(reply) = websockets.get(&id) {
+                    reply.data(data);
+                }
+            }
+            Response::WsClosed(id) => {
+                if let Some(reply) = websockets.remove(&id) {
+                    reply.closed();
+                }
+            }
+            Response::WsFail(id) => {
+                if let Some(reply) = websockets.remove(&id) {
+                    reply.fail();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -290,4 +335,68 @@ impl Transport for Client {
         }
     }
 
+    fn supports_websocket(&self) -> bool {
+        true
+    }
+
+    fn ws_open(&self, request: WsOpenRequest, reply: WsReply) {
+        let url: String = request.url.into();
+        let fits = url.len() <= MAX_HEAD && request.protocols.len() <= MAX_WS_PROTOCOLS;
+        let mut websockets = self
+            .websockets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !fits || websockets.len() >= MAX_WEBSOCKETS {
+            drop(websockets);
+            reply.fail();
+            return;
+        }
+        websockets.insert(request.id, reply);
+        drop(websockets);
+        (self.send)(Request::WsOpen(WsHop {
+            id: request.id,
+            url,
+            protocols: request.protocols,
+        }));
+    }
+
+    fn ws_write(&self, id: u64, bytes: Vec<u8>) {
+        if !self
+            .websockets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&id)
+        {
+            return;
+        }
+        if bytes.len() <= MAX_WS_WRITE_PIECE {
+            (self.send)(Request::WsWrite(id, bytes));
+        } else {
+            for piece in bytes.chunks(MAX_WS_WRITE_PIECE) {
+                (self.send)(Request::WsWrite(id, piece.to_vec()));
+            }
+        }
+    }
+
+    fn ws_close(&self, id: u64) {
+        if self
+            .websockets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&id)
+        {
+            (self.send)(Request::WsClose(id));
+        }
+    }
+
+    fn ws_cancel(&self, id: u64) {
+        let reply = self
+            .websockets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        if reply.is_some() {
+            (self.send)(Request::WsCancel(id));
+        }
+    }
 }

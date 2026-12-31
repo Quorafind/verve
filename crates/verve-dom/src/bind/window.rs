@@ -35,6 +35,8 @@ pub(crate) enum Place {
     /// The page's own window.
     Window,
     Frame(NodeId),
+    /// The top-level browser tab window, requested from inside an out-of-process iframe.
+    RemoteTop,
     /// A window of its own, by its name; empty for a new one.
     Elsewhere(String),
 }
@@ -53,9 +55,21 @@ pub(crate) fn place_of(state: &crate::state::State, from: NodeId, target: Option
     match target.to_ascii_lowercase().as_str() {
         "" | "_self" => frame(own),
         "_parent" => {
+            if own.is_none()
+                && let Some(ctx) = &state.remote_frame
+                && ctx.parent_frame == ctx.top_frame
+            {
+                return Place::RemoteTop;
+            }
             frame(own.and_then(|host| state.dom.iframe_host(state.dom.node_document(host))))
         }
-        "_top" => Place::Window,
+        "_top" => {
+            if state.remote_frame.is_some() {
+                Place::RemoteTop
+            } else {
+                Place::Window
+            }
+        }
         "_blank" => Place::Elsewhere(String::new()),
         _ => match state.frame_named(target) {
             Some(iframe) => Place::Frame(iframe),
@@ -111,6 +125,19 @@ pub(super) fn may_leave(context: &Context, from: NodeId, url: &url::Url, activat
 /// Asks the embedder to open `url` in the window `name`: a link with a `target` is a
 /// `window.open` and must reach the embedder's say, not load into this window.
 pub(super) fn open_window(context: &Context, url: &str, name: String, source: RequestSource) {
+    let caller_doc = super::frames::window_document(context);
+    if shared(context)
+        .borrow()
+        .sandboxed(caller_doc, "allow-popups")
+    {
+        verve::console_line(
+            context,
+            verve::Level::Error,
+            "Blocked opening a new window because the frame is sandboxed and lacks 'allow-popups'."
+                .to_owned(),
+        );
+        return;
+    }
     let open = crate::Request::Open {
         url: url.to_owned(),
         name,
@@ -120,6 +147,44 @@ pub(super) fn open_window(context: &Context, url: &str, name: String, source: Re
         .borrow_mut()
         .requests
         .push_from(open, source);
+}
+
+/// Validates and forwards a top-level navigation requested from inside an out-of-process iframe
+/// (`target="_top"` or `window.top.location = ...`). Always re-validated by the host as well.
+pub(super) fn navigate_remote_top(context: &mut Context, url: &url::Url, activated: bool) {
+    if !refuse(context, url) {
+        return;
+    }
+    let (allowed, bridge, origin) = {
+        let state = shared(context);
+        let state = state.borrow();
+        let doc = super::frames::window_document(context);
+        let sandbox = state.inherited_sandbox;
+        let allowed = if sandbox.is_active() {
+            sandbox.allows_top_navigation(activated)
+                && !state.sandboxed(doc, "allow-top-navigation")
+                || (activated && !state.sandboxed(doc, "allow-top-navigation-by-user-activation"))
+        } else {
+            // Cross-origin frame navigating top requires user activation (HTML "allowed to navigate").
+            activated
+        };
+        (
+            allowed,
+            state.frame_bridge.clone(),
+            state.document_origin(doc),
+        )
+    };
+    if !allowed {
+        let said = format!(
+            "Unsafe attempt to navigate top frame to '{url}' from cross-origin iframe '{origin}': \
+             missing user activation or sandbox permission."
+        );
+        verve::console_line(context, verve::Level::Error, said);
+        return;
+    }
+    if let Some(bridge) = bridge {
+        bridge.navigate_top(url.to_string(), activated);
+    }
 }
 
 /// What a page's own navigation to an address it may not go to comes to: Chromium throws
@@ -534,11 +599,12 @@ fn access_storage(context: &Context, which: u32, op: StorageOperation) -> Storag
         let doc = super::frames::window_document(context);
         let mut state = state.borrow_mut();
         let origin = state.document_origin_value(doc);
+        let url = state.document_url(doc);
         match state
             .storage
             .as_ref()
             .expect("installed storage")
-            .access(origin, which != 0, op)
+            .access_with_url(origin, which != 0, url.as_str(), op)
         {
             Ok(reply) => return reply,
             Err(op) => op,
@@ -1090,17 +1156,14 @@ const WINDOW_FUNCTIONS: &[Method] = &[
         };
         if resolved.scheme() != "javascript" {
             let url = resolved.to_string();
-            let open = crate::Request::Open {
-                url,
-                name,
-                features,
-            };
-            let source = script_source(cx);
-            shared(cx).borrow_mut().requests.push_from(open, source);
+            return super::remote_window::open_window(cx, url, name, features);
         }
         Ok(JsValue::null())
     }),
-    ("close", 0, |_, _, _| Ok(JsValue::undefined())),
+    ("close", 0, |_, _, cx| {
+        super::remote_window::close_self(cx);
+        Ok(JsValue::undefined())
+    }),
     ("stop", 0, |_, _, cx| {
         // Of the loading it stops, the window's requests under way.
         let document = super::frames::window_document(cx);
@@ -1312,11 +1375,35 @@ fn install_window_global(context: &mut Context) -> JsResult<()> {
     let global = context.global_object();
     global.set_prototype_in(Some(window), context.heap_mut());
     super::named::install(context)?;
-    for name in ["window", "self", "top", "parent", "frames"] {
+    let remote_ctx = shared(context).borrow().remote_frame.clone();
+    let parent_val: JsValue = match &remote_ctx {
+        Some(ctx) => super::window_proxy::proxy(
+            context,
+            super::window_proxy::Browsing::Remote(ctx.parent_frame),
+        )
+        .into(),
+        None => global.clone().into(),
+    };
+    let top_val: JsValue = match &remote_ctx {
+        Some(ctx) => super::window_proxy::proxy(
+            context,
+            super::window_proxy::Browsing::Remote(ctx.top_frame),
+        )
+        .into(),
+        None => global.clone().into(),
+    };
+    let initial_name = remote_ctx.as_ref().map_or("", |ctx| ctx.name.as_str());
+    for (name, value) in [
+        ("window", JsValue::from(global.clone())),
+        ("self", JsValue::from(global.clone())),
+        ("frames", JsValue::from(global.clone())),
+        ("top", top_val),
+        ("parent", parent_val),
+    ] {
         global.define_property_or_throw(
             JsString::from(name),
             PropertyDescriptor::builder()
-                .value(global.clone())
+                .value(value)
                 .writable(true)
                 .enumerable(true)
                 .configurable(true),
@@ -1328,7 +1415,7 @@ fn install_window_global(context: &mut Context) -> JsResult<()> {
         ("frameElement", JsValue::null()),
         ("closed", false.into()),
         ("crossOriginIsolated", false.into()),
-        ("name", js_text("")),
+        ("name", js_text(initial_name)),
         ("status", js_text("")),
         ("event", JsValue::undefined()),
     ] {

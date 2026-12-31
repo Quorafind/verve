@@ -96,11 +96,6 @@ fn palette_css(background: u32, accent: u32) -> String {
 }
 
 pub fn render(url: &str, code: i32, description: &str) -> String {
-    const MARK: &str = include_str!("../../../assets/verve-icons/verve-line-mark.svg");
-    let light = palette_css(0xffffff, 0x4b5563);
-    let dark = palette_css(0x242730, 0xc2cbdb);
-    let safe_url = escape_html(url);
-    let safe_desc = escape_html(description);
     let Problem { summary, advice } = Problem::of(code);
     // 地址本身打不开时，重试没有意义。
     let retry = if matches!(code, DISALLOWED_SCHEME | -302 | -300) {
@@ -108,6 +103,27 @@ pub fn render(url: &str, code: i32, description: &str) -> String {
     } else {
         r#"<button autofocus onclick="location.reload()">Try again</button>"#
     };
+    let detail = format!("{} ({code})", escape_html(description));
+    render_shell(summary, url, advice, retry, &detail)
+}
+
+/// 渲染子进程异常退出时的恢复页（Sad Tab），保留地址与导航历史并提供单键重启按钮。
+#[cfg(feature = "renderer-process")]
+pub fn render_crashed(url: &str) -> String {
+    render_shell(
+        "This tab stopped unexpectedly",
+        url,
+        "The page's process ended unexpectedly. Reload to start a fresh process while keeping your history.",
+        r#"<button autofocus onclick="location.reload()">Reload</button>"#,
+        "RENDERER_PROCESS_EXITED",
+    )
+}
+
+fn render_shell(summary: &str, url: &str, advice: &str, action_html: &str, detail: &str) -> String {
+    const MARK: &str = include_str!("../../../assets/verve-icons/verve-line-mark.svg");
+    let light = palette_css(0xffffff, 0x4b5563);
+    let dark = palette_css(0x242730, 0xc2cbdb);
+    let safe_url = escape_html(url);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -170,8 +186,8 @@ pub fn render(url: &str, code: i32, description: &str) -> String {
     <h1><span aria-hidden="true">{MARK}</span><span>{summary}</span></h1>
     <p class="address">{safe_url}</p>
     <p>{advice}</p>
-    {retry}
-    <p class="detail">{safe_desc} ({code})</p>
+    {action_html}
+    <p class="detail">{detail}</p>
   </div>
 </body>
 </html>"#
@@ -211,5 +227,16 @@ mod tests {
             Problem::of_node_code("CERT_HAS_EXPIRED").summary,
             "The server's certificate has the wrong dates"
         );
+    }
+
+    #[cfg(feature = "renderer-process")]
+    #[test]
+    fn crashed_page_escapes_url_and_offers_reload_button() {
+        let html = render_crashed("https://example.test/app?q=<script>");
+        assert!(html.contains("This tab stopped unexpectedly"));
+        assert!(html.contains("https://example.test/app?q=&lt;script&gt;"));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains(r#"onclick="location.reload()">Reload</button>"#));
+        assert!(html.contains("RENDERER_PROCESS_EXITED"));
     }
 }

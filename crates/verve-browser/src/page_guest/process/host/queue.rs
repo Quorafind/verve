@@ -248,6 +248,15 @@ impl Queue {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn try_next(&self) -> Option<ToPage> {
+        let bytes = self.state.lock().unwrap().pop()?;
+        let mut input = bytes.as_ref();
+        let packet = wire::read(&mut input).unwrap();
+        assert!(input.is_empty());
+        Some(packet)
+    }
+
     pub(super) fn next(&self) -> Option<Bytes> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while !state.closed {
@@ -303,11 +312,7 @@ mod tests {
 
     fn pop(queue: &Queue) -> ToPage {
         // 直接检查是否可写，回归时无需等待一个永远不会来的回执。
-        let bytes = queue.state.lock().unwrap().pop().expect("ready packet");
-        let mut input = bytes.as_ref();
-        let packet = wire::read(&mut input).unwrap();
-        assert!(input.is_empty());
-        packet
+        queue.try_next().expect("ready packet")
     }
 
     #[test]
