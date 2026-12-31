@@ -27,7 +27,9 @@ use crate::ipc::{
     ContextMenuClickInfo, ExtensionMessage, PortPacket, TabSnapshot, WebRequestBlockingResponse,
     WebRequestDetails,
 };
-use crate::sandbox::os::{ChildSandboxGuard, OsSandbox, PlatformOsSandbox, extension_os_policy};
+use crate::sandbox::os::{
+    ChildSandboxGuard, OsSandbox, PlatformOsSandbox, extension_os_policy_with_limit,
+};
 use crate::sandbox::{ApiPermission, SandboxError};
 
 struct ProcessState {
@@ -67,7 +69,11 @@ impl ExtensionWorkerProcess {
         ext: Arc<ExtensionContext>,
         install_reason: Option<&str>,
     ) -> Result<Self, SandboxError> {
-        let os_sandbox = PlatformOsSandbox::new(extension_os_policy(&ext.id, false));
+        let os_sandbox = PlatformOsSandbox::new(extension_os_policy_with_limit(
+            &ext.id,
+            false,
+            ext.policy.quota.max_extension_memory_bytes,
+        ));
         let mut cmd = Command::new(executable);
         cmd.args(prefix_args);
         if prefix_args.is_empty() {
@@ -150,6 +156,46 @@ impl ExtensionWorkerProcess {
     /// OS process ID of the isolated extension worker subprocess.
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Queries the live OS physical/committed memory footprint in bytes of this worker process
+    /// (macOS `ri_phys_footprint`, Linux `/proc/<pid>/statm` RSS, Windows Job committed bytes).
+    pub fn memory_bytes(&self) -> Option<u64> {
+        if self.state.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        self.state
+            .sandbox_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|guard| guard.memory_bytes(self.pid))
+    }
+
+    /// Requests synchronous GC compaction and free-pool trimming inside the worker subprocess,
+    /// returning `(js_heap_bytes, process_rss_bytes)`.
+    pub fn compact_memory(&self, aggressive: bool) -> Result<(u64, Option<u64>), SandboxError> {
+        let reply = self.request(
+            HostToWorker::CompactMemory { aggressive },
+            Duration::from_secs(3),
+        )?;
+        match reply {
+            WorkerCommandReply::MemoryStats {
+                js_heap_bytes,
+                process_rss_bytes,
+            } => Ok((js_heap_bytes, process_rss_bytes)),
+            _ => Err(SandboxError::ExecutionFailed(
+                "Unexpected worker compact_memory reply.".into(),
+            )),
+        }
+    }
+
+    /// Sends a non-blocking GC compaction hint to the worker subprocess.
+    pub fn notify_compact_memory(&self, aggressive: bool) {
+        self.state
+            .send_frame(&HostFrame::Notify(HostToWorkerNotify::CompactMemory {
+                aggressive,
+            }));
     }
 
     /// Evaluates JS synchronously inside the worker subprocess with timeout enforcement.

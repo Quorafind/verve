@@ -6,9 +6,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use flate2::Compression;
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -96,12 +101,79 @@ pub struct StorageChangedEvent {
 /// Listener invoked when an extension's storage mutates.
 pub type StorageChangeListener = Arc<dyn Fn(StorageChangedEvent) + Send + Sync>;
 
+const COMPRESS_VALUE_THRESHOLD: usize = 1024;
+
+#[derive(Clone)]
+enum StoredValue {
+    Inline {
+        value: Value,
+        serialized_len: usize,
+    },
+    Compressed {
+        deflated: Box<[u8]>,
+        serialized_len: usize,
+    },
+}
+
+impl StoredValue {
+    fn from_value(value: Value) -> Self {
+        let json = serde_json::to_vec(&value).unwrap_or_default();
+        let serialized_len = json.len();
+        if serialized_len >= COMPRESS_VALUE_THRESHOLD {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+            if enc.write_all(&json).is_ok()
+                && let Ok(out) = enc.finish()
+                && out.len() + 32 < serialized_len
+            {
+                return Self::Compressed {
+                    deflated: out.into_boxed_slice(),
+                    serialized_len,
+                };
+            }
+        }
+        Self::Inline {
+            value,
+            serialized_len,
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        match self {
+            Self::Inline { value, .. } => value.clone(),
+            Self::Compressed { deflated, .. } => {
+                let mut dec = DeflateDecoder::new(deflated.as_ref());
+                let mut raw = Vec::new();
+                if dec.read_to_end(&mut raw).is_ok() {
+                    serde_json::from_slice(&raw).unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                }
+            }
+        }
+    }
+
+    fn serialized_len(&self) -> usize {
+        match self {
+            Self::Inline { serialized_len, .. } | Self::Compressed { serialized_len, .. } => {
+                *serialized_len
+            }
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Inline { value, .. } => size_of::<Self>() + json_value_heap_bytes(value),
+            Self::Compressed { deflated, .. } => size_of::<Self>() + deflated.len(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ExtensionBucket {
-    local: BTreeMap<String, Value>,
-    sync: BTreeMap<String, Value>,
-    session: BTreeMap<String, Value>,
-    managed: BTreeMap<String, Value>,
+    local: BTreeMap<String, StoredValue>,
+    sync: BTreeMap<String, StoredValue>,
+    session: BTreeMap<String, StoredValue>,
+    managed: BTreeMap<String, StoredValue>,
     session_access: StorageAccessLevel,
 }
 
@@ -112,6 +184,7 @@ pub struct ExtensionStorage {
     buckets: Arc<Mutex<BTreeMap<ExtensionId, ExtensionBucket>>>,
     listeners: Arc<Mutex<Vec<StorageChangeListener>>>,
     remote: Option<Arc<dyn RemoteStorageClient>>,
+    hard_cap_bytes: Arc<AtomicU64>,
 }
 
 impl Default for ExtensionStorage {
@@ -128,6 +201,7 @@ impl ExtensionStorage {
             buckets: Arc::default(),
             listeners: Arc::default(),
             remote: None,
+            hard_cap_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -138,6 +212,7 @@ impl ExtensionStorage {
             buckets: Arc::default(),
             listeners: Arc::default(),
             remote: None,
+            hard_cap_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -148,7 +223,24 @@ impl ExtensionStorage {
             buckets: Arc::default(),
             listeners: Arc::default(),
             remote: Some(client),
+            hard_cap_bytes: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Configures a hard per-extension host RAM ceiling (`0` disables the cap) enforced even when
+    /// an extension declares `unlimitedStorage`.
+    pub fn set_hard_memory_cap(&self, cap_bytes: u64) {
+        self.hard_cap_bytes.store(cap_bytes, Ordering::Relaxed);
+    }
+
+    /// Estimates resident host heap bytes currently held in memory across all storage areas for
+    /// `extension_id` without triggering disk loads.
+    pub fn estimated_bytes_for_extension(&self, extension_id: &ExtensionId) -> usize {
+        let buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(bucket) = buckets.get(extension_id) else {
+            return 0;
+        };
+        bucket_resident_bytes(bucket)
     }
 
     /// Executes a [`StorageOp`] against either the remote IPC proxy or the local authoritative
@@ -212,7 +304,10 @@ impl ExtensionStorage {
     pub fn set_managed(&self, extension_id: &ExtensionId, items: BTreeMap<String, Value>) {
         let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         let bucket = self.ensure_loaded(&mut buckets, extension_id);
-        bucket.managed = items;
+        bucket.managed = items
+            .into_iter()
+            .map(|(k, v)| (k, StoredValue::from_value(v)))
+            .collect();
     }
 
     /// Sets session storage access level (`TRUSTED_CONTEXTS` vs `TRUSTED_AND_UNTRUSTED_CONTEXTS`).
@@ -244,12 +339,12 @@ impl ExtensionStorage {
         let bucket = self.ensure_loaded(&mut buckets, extension_id);
         let map = area_map(bucket, area);
         match keys {
-            None => map.clone(),
+            None => map.iter().map(|(k, v)| (k.clone(), v.to_value())).collect(),
             Some(requested) => {
                 let mut out = BTreeMap::new();
                 for (key, default_val) in requested {
                     if let Some(found) = map.get(key) {
-                        out.insert(key.clone(), found.clone());
+                        out.insert(key.clone(), found.to_value());
                     } else if let Some(def) = default_val {
                         out.insert(key.clone(), def.clone());
                     }
@@ -270,10 +365,10 @@ impl ExtensionStorage {
         let bucket = self.ensure_loaded(&mut buckets, extension_id);
         let map = area_map(bucket, area);
         match keys {
-            None => map.iter().map(|(k, v)| item_bytes(k, v)).sum(),
+            None => map.iter().map(|(k, v)| k.len() + v.serialized_len()).sum(),
             Some(list) => list
                 .iter()
-                .filter_map(|k| map.get(k).map(|v| item_bytes(k, v)))
+                .filter_map(|k| map.get(k).map(|v| k.len() + v.serialized_len()))
                 .sum(),
         }
     }
@@ -292,11 +387,14 @@ impl ExtensionStorage {
         let event = {
             let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
             let bucket = self.ensure_loaded(&mut buckets, extension_id);
+            let total_serialized_before = bucket_serialized_bytes(bucket);
             let map = area_map_mut(bucket, area);
+            let current_area_serialized = map_serialized_bytes(map);
             let mut candidate = map.clone();
             let mut changes = BTreeMap::new();
             for (k, v) in items {
-                let old = candidate.insert(k.clone(), v.clone());
+                let stored = StoredValue::from_value(v.clone());
+                let old = candidate.insert(k.clone(), stored).map(|sv| sv.to_value());
                 if old.as_ref() != Some(&v) {
                     changes.insert(
                         k,
@@ -308,6 +406,15 @@ impl ExtensionStorage {
                 }
             }
             enforce_quota(area, &candidate, unlimited_storage)?;
+            let hard_cap = self.hard_cap_bytes.load(Ordering::Relaxed);
+            if hard_cap > 0 {
+                let candidate_serialized = map_serialized_bytes(&candidate);
+                let other_serialized =
+                    total_serialized_before.saturating_sub(current_area_serialized);
+                if (other_serialized + candidate_serialized) as u64 > hard_cap {
+                    return Err("Extension host storage memory cap exceeded.".to_owned());
+                }
+            }
             *map = candidate;
             self.persist_area(extension_id, area, map)?;
             (!changes.is_empty()).then(|| StorageChangedEvent {
@@ -342,7 +449,7 @@ impl ExtensionStorage {
                     changes.insert(
                         k.clone(),
                         StorageChange {
-                            old_value: Some(old),
+                            old_value: Some(old.to_value()),
                             new_value: None,
                         },
                     );
@@ -381,7 +488,7 @@ impl ExtensionStorage {
                 changes.insert(
                     k,
                     StorageChange {
-                        old_value: Some(old),
+                        old_value: Some(old.to_value()),
                         new_value: None,
                     },
                 );
@@ -432,7 +539,7 @@ impl ExtensionStorage {
         &self,
         extension_id: &ExtensionId,
         area: StorageAreaKind,
-        map: &BTreeMap<String, Value>,
+        map: &BTreeMap<String, StoredValue>,
     ) -> Result<(), String> {
         if !matches!(area, StorageAreaKind::Local | StorageAreaKind::Sync) {
             return Ok(());
@@ -444,7 +551,8 @@ impl ExtensionStorage {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let file = dir.join(format!("{}.json", area.as_str()));
         let tmp = dir.join(format!("{}.{}.tmp", area.as_str(), std::process::id()));
-        let data = serde_json::to_vec(map).map_err(|e| e.to_string())?;
+        let plain: BTreeMap<&String, Value> = map.iter().map(|(k, v)| (k, v.to_value())).collect();
+        let data = serde_json::to_vec(&plain).map_err(|e| e.to_string())?;
         fs::write(&tmp, &data).map_err(|e| e.to_string())?;
         fs::rename(&tmp, &file).map_err(|e| {
             let _ = fs::remove_file(&tmp);
@@ -464,7 +572,7 @@ impl ExtensionStorage {
     }
 }
 
-fn area_map(bucket: &ExtensionBucket, area: StorageAreaKind) -> &BTreeMap<String, Value> {
+fn area_map(bucket: &ExtensionBucket, area: StorageAreaKind) -> &BTreeMap<String, StoredValue> {
     match area {
         StorageAreaKind::Local => &bucket.local,
         StorageAreaKind::Sync => &bucket.sync,
@@ -476,7 +584,7 @@ fn area_map(bucket: &ExtensionBucket, area: StorageAreaKind) -> &BTreeMap<String
 fn area_map_mut(
     bucket: &mut ExtensionBucket,
     area: StorageAreaKind,
-) -> &mut BTreeMap<String, Value> {
+) -> &mut BTreeMap<String, StoredValue> {
     match area {
         StorageAreaKind::Local => &mut bucket.local,
         StorageAreaKind::Sync => &mut bucket.sync,
@@ -485,13 +593,47 @@ fn area_map_mut(
     }
 }
 
-fn item_bytes(key: &str, value: &Value) -> usize {
-    key.len() + serde_json::to_string(value).map_or(0, |s| s.len())
+fn map_resident_bytes(map: &BTreeMap<String, StoredValue>) -> usize {
+    map.iter()
+        .map(|(k, v)| size_of::<String>() + k.len() + v.resident_bytes())
+        .sum()
+}
+
+fn map_serialized_bytes(map: &BTreeMap<String, StoredValue>) -> usize {
+    map.iter().map(|(k, v)| k.len() + v.serialized_len()).sum()
+}
+
+fn bucket_resident_bytes(bucket: &ExtensionBucket) -> usize {
+    map_resident_bytes(&bucket.local)
+        + map_resident_bytes(&bucket.sync)
+        + map_resident_bytes(&bucket.session)
+        + map_resident_bytes(&bucket.managed)
+}
+
+fn bucket_serialized_bytes(bucket: &ExtensionBucket) -> usize {
+    map_serialized_bytes(&bucket.local)
+        + map_serialized_bytes(&bucket.sync)
+        + map_serialized_bytes(&bucket.session)
+        + map_serialized_bytes(&bucket.managed)
+}
+
+fn json_value_heap_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        Value::String(s) => s.len(),
+        Value::Array(arr) => {
+            arr.len() * size_of::<Value>() + arr.iter().map(json_value_heap_bytes).sum::<usize>()
+        }
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| size_of::<(String, Value)>() + k.len() + json_value_heap_bytes(v))
+            .sum(),
+    }
 }
 
 fn enforce_quota(
     area: StorageAreaKind,
-    map: &BTreeMap<String, Value>,
+    map: &BTreeMap<String, StoredValue>,
     unlimited: bool,
 ) -> Result<(), String> {
     match area {
@@ -499,7 +641,7 @@ fn enforce_quota(
             if unlimited {
                 return Ok(());
             }
-            let total: usize = map.iter().map(|(k, v)| item_bytes(k, v)).sum();
+            let total = map_serialized_bytes(map);
             if total > LOCAL_QUOTA_BYTES {
                 return Err("QUOTA_BYTES quota exceeded".to_owned());
             }
@@ -510,7 +652,7 @@ fn enforce_quota(
             }
             let mut total = 0usize;
             for (k, v) in map {
-                let sz = item_bytes(k, v);
+                let sz = k.len() + v.serialized_len();
                 if sz > SYNC_QUOTA_BYTES_PER_ITEM {
                     return Err("QUOTA_BYTES_PER_ITEM quota exceeded".to_owned());
                 }
@@ -521,7 +663,7 @@ fn enforce_quota(
             }
         }
         StorageAreaKind::Session => {
-            let total: usize = map.iter().map(|(k, v)| item_bytes(k, v)).sum();
+            let total = map_serialized_bytes(map);
             if total > SESSION_QUOTA_BYTES {
                 return Err("QUOTA_BYTES quota exceeded".to_owned());
             }
@@ -531,9 +673,14 @@ fn enforce_quota(
     Ok(())
 }
 
-fn load_json_map(path: &Path) -> BTreeMap<String, Value> {
+fn load_json_map(path: &Path) -> BTreeMap<String, StoredValue> {
     fs::read_to_string(path)
         .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+        .and_then(|text| serde_json::from_str::<BTreeMap<String, Value>>(&text).ok())
+        .map(|raw| {
+            raw.into_iter()
+                .map(|(k, v)| (k, StoredValue::from_value(v)))
+                .collect()
+        })
         .unwrap_or_default()
 }

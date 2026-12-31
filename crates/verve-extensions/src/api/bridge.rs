@@ -4,13 +4,13 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use boa_heap::Trace;
 use serde_json::Value;
 use verve::boa_engine::heap::HeapObj;
-use verve::boa_engine::object::builtins::{JsArray, JsPromise};
+use verve::boa_engine::object::builtins::{JsArray, JsFunction, JsPromise};
 use verve::boa_engine::property::{PropertyDescriptor, PropertyKey};
 use verve::boa_engine::{Context, JsData, JsObject, JsResult, JsString, JsValue, js_string};
 use verve::native::{self, arg, closure, function, js_text, text_of, type_error};
@@ -464,40 +464,53 @@ pub fn dispatch_event(context: &mut Context, event_name: &str, args: &[JsValue])
     results
 }
 
-/// Dispatches `chrome.runtime.onMessage` with Chrome's `(message, sender, sendResponse)` protocol.
-/// Supports synchronous `sendResponse(...)`, returning `true` for async `sendResponse(...)`, and
-/// returning a Promise (MV3/WebExtension `browser.runtime.onMessage` style).
-pub fn dispatch_runtime_message(
+type ReplySlot = Arc<Mutex<Option<mpsc::SyncSender<Result<Value, String>>>>>;
+
+/// Dispatches `chrome.runtime.onMessage` with Chrome's `(message, sender, sendResponse)` protocol
+/// and delivers the final response asynchronously via `tx`.
+///
+/// Supports synchronous `sendResponse(...)`, returning `true` for deferred `sendResponse(...)`
+/// (e.g. after `fetch()` or `setTimeout`), and returning a `Promise` (MV3/WebExtension style).
+pub fn dispatch_runtime_message_async(
     context: &mut Context,
     message: &ExtensionMessage,
-) -> Result<Value, String> {
+    tx: mpsc::SyncSender<Result<Value, String>>,
+) {
     let listeners = event_listeners(context, "runtime.onMessage");
     if listeners.is_empty() {
-        return Err("No runtime.onMessage listener registered.".to_owned());
+        let _ = tx.send(Err("No runtime.onMessage listener registered.".to_owned()));
+        return;
     }
-    let js_msg = json_to_js(&message.payload, context).map_err(|e| e.to_string())?;
+    let js_msg = match json_to_js(&message.payload, context) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tx.send(Err(e.to_string()));
+            return;
+        }
+    };
     let sender_json = serde_json::to_value(&message.sender).unwrap_or(Value::Null);
-    let js_sender = json_to_js(&sender_json, context).map_err(|e| e.to_string())?;
-
-    let reply_slot: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-    let send_response = {
-        let slot = Arc::clone(&reply_slot);
-        closure(
-            context,
-            "sendResponse",
-            1,
-            |_, args, slot: &Capture<Arc<Mutex<Option<Value>>>>, cx| {
-                let val = js_to_json(&arg(args, 0), cx)?;
-                let mut guard = slot.0.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.is_none() {
-                    *guard = Some(val);
-                }
-                Ok(JsValue::undefined())
-            },
-            Capture(slot),
-        )
+    let js_sender = match json_to_js(&sender_json, context) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tx.send(Err(e.to_string()));
+            return;
+        }
     };
 
+    let sender_slot: ReplySlot = Arc::new(Mutex::new(Some(tx)));
+    let send_response = closure(
+        context,
+        "sendResponse",
+        1,
+        |_, args, slot: &Capture<ReplySlot>, cx| {
+            let val = js_to_json(&arg(args, 0), cx)?;
+            deliver_reply(&slot.0, Ok(val));
+            Ok(JsValue::undefined())
+        },
+        Capture(Arc::clone(&sender_slot)),
+    );
+
+    let mut waiting_async = false;
     for listener in listeners {
         let ret = listener.call(
             &JsValue::undefined(),
@@ -509,31 +522,99 @@ pub fn dispatch_runtime_message(
             context,
         );
         let _ = context.run_jobs();
-        if let Some(reply) = reply_slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            return Ok(reply);
-        }
-        if let Ok(val) = ret
-            && let Some(obj) = val.as_object()
-            && let Ok(promise) = JsPromise::from_object(obj)
+        if sender_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
         {
-            let _ = context.run_jobs();
-            match promise.state() {
-                verve::boa_engine::builtins::promise::PromiseState::Fulfilled(v) => {
-                    return js_to_json(&v, context).map_err(|e| e.to_string());
+            return;
+        }
+        if let Ok(val) = ret {
+            if val.as_boolean() == Some(true) {
+                waiting_async = true;
+                continue;
+            }
+            if let Some(obj) = val.as_object()
+                && let Ok(promise) = JsPromise::from_object(obj)
+            {
+                if resolve_promise_reply(&promise, &sender_slot, context) {
+                    return;
                 }
-                verve::boa_engine::builtins::promise::PromiseState::Rejected(err) => {
-                    let msg = text_of(&err, context).unwrap_or_else(|_| "Promise rejected".into());
-                    return Err(msg);
-                }
-                verve::boa_engine::builtins::promise::PromiseState::Pending => {}
+                waiting_async = true;
             }
         }
     }
-    Ok(reply_slot
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .unwrap_or(Value::Null))
+    if !waiting_async {
+        deliver_reply(&sender_slot, Ok(Value::Null));
+    }
+}
+
+fn deliver_reply(slot: &ReplySlot, res: Result<Value, String>) {
+    if let Some(ch) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = ch.send(res);
+    }
+}
+
+/// Resolves an already-settled listener `Promise` immediately (returning `true`), or hooks
+/// `.then(onFulfilled, onRejected)` for a pending `Promise` (returning `false`).
+fn resolve_promise_reply(promise: &JsPromise, slot: &ReplySlot, context: &mut Context) -> bool {
+    let _ = context.run_jobs();
+    match promise.state() {
+        verve::boa_engine::builtins::promise::PromiseState::Fulfilled(v) => {
+            deliver_reply(slot, js_to_json(&v, context).map_err(|e| e.to_string()));
+            true
+        }
+        verve::boa_engine::builtins::promise::PromiseState::Rejected(err) => {
+            let msg = text_of(&err, context).unwrap_or_else(|_| "Promise rejected".into());
+            deliver_reply(slot, Err(msg));
+            true
+        }
+        verve::boa_engine::builtins::promise::PromiseState::Pending => {
+            let on_ok = closure(
+                context,
+                "onMessageFulfilled",
+                1,
+                |_, args, s: &Capture<ReplySlot>, cx| {
+                    deliver_reply(
+                        &s.0,
+                        js_to_json(&arg(args, 0), cx).map_err(|e| e.to_string()),
+                    );
+                    Ok(JsValue::undefined())
+                },
+                Capture(Arc::clone(slot)),
+            );
+            let on_err = closure(
+                context,
+                "onMessageRejected",
+                1,
+                |_, args, s: &Capture<ReplySlot>, cx| {
+                    let msg =
+                        text_of(&arg(args, 0), cx).unwrap_or_else(|_| "Promise rejected".into());
+                    deliver_reply(&s.0, Err(msg));
+                    Ok(JsValue::undefined())
+                },
+                Capture(Arc::clone(slot)),
+            );
+            let _ = promise.then(
+                Some(JsFunction::from_object_unchecked(on_ok)),
+                Some(JsFunction::from_object_unchecked(on_err)),
+                context,
+            );
+            false
+        }
+    }
+}
+
+/// Dispatches `chrome.runtime.onMessage` synchronously (used in content scripts where no
+/// separate event-loop pump is active).
+pub fn dispatch_runtime_message(
+    context: &mut Context,
+    message: &ExtensionMessage,
+) -> Result<Value, String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    dispatch_runtime_message_async(context, message, tx);
+    let _ = context.run_jobs();
+    rx.try_recv().unwrap_or(Ok(Value::Null))
 }
 
 /// Builds a Chrome `Port` JS object (`name`, `sender`, `postMessage`, `disconnect`, `onMessage`,

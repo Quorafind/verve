@@ -37,8 +37,10 @@ pub use background::BackgroundEvent;
 pub use capability::{ApiPermission, CapabilityGate};
 pub use csp::ExtensionCsp;
 pub use os::{
-    ChildSandboxGuard, NoopOsSandbox, OsSandbox, OsSandboxError, OsSandboxPolicy, OsSandboxReport,
-    PlatformOsSandbox, SandboxProfile, extension_os_policy,
+    ChildSandboxGuard, DEFAULT_EXTENSION_MEMORY_LIMIT_BYTES, NoopOsSandbox, OsSandbox,
+    OsSandboxError, OsSandboxPolicy, OsSandboxReport, PlatformOsSandbox, SandboxProfile,
+    current_process_memory_bytes, extension_os_policy, extension_os_policy_with_limit,
+    process_memory_bytes,
 };
 pub use vfs::{ExtensionVfs, RemoteVfsClient, ServedResource};
 pub use worker_process::{
@@ -82,14 +84,35 @@ pub struct ResourceQuota {
     pub max_message_bytes: usize,
     /// Maximum concurrently registered alarms per extension.
     pub max_alarms: usize,
+    /// Hard per-extension memory ceiling in bytes across worker RSS/JS heap + host DNR + storage.
+    #[serde(default = "default_max_extension_memory_bytes")]
+    pub max_extension_memory_bytes: u64,
+    /// Percentage (1..=99) of `max_extension_memory_bytes` that triggers proactive GC compaction.
+    #[serde(default = "default_compact_threshold_percent")]
+    pub compact_threshold_percent: u8,
+    /// Inactivity window after which MV3 service workers suspend to 0 worker RAM (`ZERO` disables).
+    #[serde(default = "default_idle_suspend_after")]
+    pub idle_suspend_after: Duration,
+}
+
+fn default_max_extension_memory_bytes() -> u64 {
+    DEFAULT_EXTENSION_MEMORY_LIMIT_BYTES
+}
+
+fn default_compact_threshold_percent() -> u8 {
+    70
+}
+
+fn default_idle_suspend_after() -> Duration {
+    Duration::from_secs(30)
 }
 
 impl Default for ResourceQuota {
     fn default() -> Self {
         Self {
-            initial_heap_bytes: 6 * 1024 * 1024,
-            heap_growth_percent: 130,
-            external_heap_bytes: 4 * 1024 * 1024,
+            initial_heap_bytes: 2 * 1024 * 1024,
+            heap_growth_percent: 120,
+            external_heap_bytes: 2 * 1024 * 1024,
             jit_max_live_bytes: 4 * 1024 * 1024,
             jit_max_total_bytes: 16 * 1024 * 1024,
             jit_max_compiled_funcs: 4_000,
@@ -97,6 +120,9 @@ impl Default for ResourceQuota {
             max_vfs_file_bytes: 16 * 1024 * 1024,
             max_message_bytes: 4 * 1024 * 1024,
             max_alarms: 500,
+            max_extension_memory_bytes: DEFAULT_EXTENSION_MEMORY_LIMIT_BYTES,
+            compact_threshold_percent: default_compact_threshold_percent(),
+            idle_suspend_after: default_idle_suspend_after(),
         }
     }
 }
@@ -122,7 +148,8 @@ impl SandboxPolicy {
     ) -> Result<Self, String> {
         let capabilities = CapabilityGate::from_manifest(extension_id.clone(), manifest);
         let csp = ExtensionCsp::from_manifest(manifest, context_kind)?;
-        let os_policy = extension_os_policy(&extension_id, false);
+        let os_policy =
+            extension_os_policy_with_limit(&extension_id, false, quota.max_extension_memory_bytes);
         Ok(Self {
             extension_id,
             context_kind,

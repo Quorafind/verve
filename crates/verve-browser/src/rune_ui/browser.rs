@@ -195,6 +195,8 @@ pub(super) struct Browser {
     pub sidebar_hover: bool,
     pub hover_due: Option<f64>,
     pub swipe: verve_browser::shell::panes::Swipe,
+    pub startup_extensions: Vec<PathBuf>,
+    pub ext_memory_due: Instant,
 }
 
 impl Browser {
@@ -268,6 +270,8 @@ impl Browser {
             sidebar_hover: false,
             hover_due: None,
             swipe: Default::default(),
+            startup_extensions: Vec::new(),
+            ext_memory_due: Instant::now() + Duration::from_secs(5),
         };
         if let Some(root) = root {
             browser.load_workspace(&root);
@@ -295,6 +299,24 @@ impl Browser {
             self.toast(format!("Background notifications unavailable · {e}"));
         }
         self.use_profile(self.workspace.current().profile);
+        for ext_path in std::mem::take(&mut self.startup_extensions) {
+            self.cookies.extensions().bind_cookies(&self.cookies);
+            match self.cookies.extensions().install_from_path(&ext_path) {
+                Ok(summary) => {
+                    eprintln!(
+                        "verve-browser-rune: loaded extension '{}' ({}) v{}",
+                        summary.name, summary.id, summary.version
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "verve-browser-rune: failed to load extension {}: {err}",
+                        ext_path.display()
+                    );
+                    self.toast(format!("Extension load failed · {err}"));
+                }
+            }
+        }
         if !self.is_little() {
             for tab in std::mem::take(&mut self.restored) {
                 self.push_saved(tab);

@@ -11,7 +11,7 @@
 //!   `action.onClicked`, `contextMenus.onClicked`, `webRequest.*`).
 
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -22,8 +22,8 @@ use verve::boa_engine::{JsError, Source};
 use verve::isolate::{Guest, Health, InterruptHandle, Isolate, Options as IsolateOptions, Outbox};
 
 use crate::api::bridge::{
-    ExtensionContext, dispatch_event, dispatch_port_packet, dispatch_runtime_message, js_to_json,
-    json_to_js,
+    ExtensionContext, dispatch_event, dispatch_port_packet, dispatch_runtime_message_async,
+    js_to_json, json_to_js,
 };
 use crate::api::install_chrome_api;
 use crate::id::ExtensionId;
@@ -51,12 +51,14 @@ struct BackgroundGuest {
     dom: Option<verve_dom::Document>,
     ext: Arc<ExtensionContext>,
     events: Arc<Mutex<Vec<BackgroundEvent>>>,
+    live_heap_bytes: Arc<AtomicU64>,
 }
 
 impl BackgroundGuest {
     fn new(
         ext: Arc<ExtensionContext>,
         transport: Option<Arc<dyn verve::transport::Transport>>,
+        live_heap_bytes: Arc<AtomicU64>,
     ) -> Self {
         let mut runtime = build_sandboxed_runtime(&ext.policy, ext.vfs.clone(), transport);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -120,12 +122,60 @@ impl BackgroundGuest {
                     "Failed to install Chrome APIs: {err}"
                 )));
         }
-        Self {
+        let mut guest = Self {
             runtime,
             #[cfg(feature = "dom")]
             dom,
             ext,
             events,
+            live_heap_bytes,
+        };
+        guest.sync_heap_bytes();
+        guest
+    }
+
+    fn sync_heap_bytes(&mut self) -> u64 {
+        let stats = self.runtime.context().heap().stats();
+        let bytes = stats
+            .live_bytes
+            .saturating_add(stats.perm_bytes)
+            .saturating_add(boa_heap::thread_external_bytes()) as u64;
+        self.live_heap_bytes.store(bytes, Ordering::Relaxed);
+        bytes
+    }
+
+    /// Runs full GC + drains free Immix blocks back to the OS allocator; when `aggressive` is
+    /// true, also flushes JIT code, inline caches, and feedback vectors while keeping JS state.
+    fn compact_memory(&mut self, aggressive: bool) -> (u64, u64) {
+        let before = self.sync_heap_bytes();
+        self.runtime.trim_idle_memory();
+        if aggressive {
+            self.runtime.release_idle_caches();
+            self.runtime.trim_idle_memory();
+        }
+        let after = self.sync_heap_bytes();
+        (before, after)
+    }
+
+    /// Proactively trims the JS heap when live bytes approach the configured per-extension cap.
+    fn enforce_heap_pressure(&mut self) {
+        let limit = self.ext.policy.quota.max_extension_memory_bytes;
+        if limit == 0 {
+            return;
+        }
+        let live = self.sync_heap_bytes();
+        let pct = u64::from(
+            self.ext
+                .policy
+                .quota
+                .compact_threshold_percent
+                .clamp(10, 99),
+        );
+        let soft = limit.saturating_mul(pct) / 100;
+        if live >= limit {
+            self.compact_memory(true);
+        } else if live >= soft {
+            self.compact_memory(false);
         }
     }
 
@@ -148,6 +198,7 @@ impl BackgroundGuest {
                 SandboxError::ExecutionFailed(format!("{label}: {}", verve::describe(cx, &err)))
             })?;
         self.runtime.run_due();
+        self.enforce_heap_pressure();
         js_to_json(&val, self.runtime.context())
             .map_err(|e| SandboxError::ExecutionFailed(e.to_string()))
     }
@@ -163,6 +214,7 @@ impl BackgroundGuest {
             .load_esm(Path::new(&entry_url), source)
             .map_err(|err| SandboxError::ExecutionFailed(format!("{rel_path}: {err}")))?;
         self.runtime.run_due();
+        self.enforce_heap_pressure();
         if let PromiseState::Rejected(reason) = promise.state() {
             let cx = self.runtime.context();
             let desc = verve::describe(cx, &JsError::from_opaque(reason));
@@ -271,6 +323,7 @@ impl Guest for BackgroundGuest {
         }
         self.runtime.run_due();
         self.fire_due_alarms();
+        self.enforce_heap_pressure();
     }
 
     fn next_due(&self) -> Option<Duration> {
@@ -327,6 +380,7 @@ impl Guest for BackgroundGuest {
 pub struct BackgroundIsolate {
     ext: Arc<ExtensionContext>,
     isolate: Mutex<Isolate<BackgroundGuest>>,
+    live_heap_bytes: Arc<AtomicU64>,
     terminated: bool,
 }
 
@@ -345,11 +399,13 @@ impl BackgroundIsolate {
             idle: Duration::from_millis(250),
         };
         let ext_for_thread = Arc::clone(&ext);
+        let live_heap_bytes = Arc::new(AtomicU64::new(0));
+        let heap_for_thread = Arc::clone(&live_heap_bytes);
         let reason = install_reason.map(str::to_owned);
         let isolate = Isolate::spawn(
             options,
             move || {
-                let mut guest = BackgroundGuest::new(ext_for_thread, transport);
+                let mut guest = BackgroundGuest::new(ext_for_thread, transport, heap_for_thread);
                 guest.boot_manifest_scripts();
                 if let Some(reason_str) = reason {
                     let details = serde_json::json!({ "reason": reason_str });
@@ -358,6 +414,7 @@ impl BackgroundIsolate {
                         dispatch_event(cx, "runtime.onInstalled", &[js_details]);
                     }
                 }
+                guest.sync_heap_bytes();
                 guest
             },
             || {},
@@ -372,8 +429,46 @@ impl BackgroundIsolate {
         Ok(Self {
             ext,
             isolate: Mutex::new(isolate),
+            live_heap_bytes,
             terminated: false,
         })
+    }
+
+    /// Returns the most recently sampled live JS GC heap + external off-heap size in bytes.
+    /// Synchronizes once on the first query if the isolate is still finishing initial boot.
+    pub fn heap_live_bytes(&self) -> u64 {
+        let cached = self.live_heap_bytes.load(Ordering::Relaxed);
+        if cached > 0 || self.terminated || !self.is_alive() {
+            return cached;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.isolate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(move |guest, _| {
+                let _ = tx.send(guest.sync_heap_bytes());
+            });
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| self.live_heap_bytes.load(Ordering::Relaxed))
+    }
+
+    /// Forces full GC compaction and allocator pool trimming on the background isolate thread,
+    /// returning `(before_heap_bytes, after_heap_bytes)`.
+    pub fn compact_memory(&self, aggressive: bool) -> Result<(u64, u64), SandboxError> {
+        if self.terminated || !self.is_alive() {
+            return Err(SandboxError::Terminated(
+                "Background isolate is not running.".to_owned(),
+            ));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.isolate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(move |guest, _| {
+                let _ = tx.send(guest.compact_memory(aggressive));
+            });
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| SandboxError::QuotaExceeded("GC compaction timed out.".to_owned()))
     }
 
     /// Evaluates JS synchronously with watchdog timeout enforcement.
@@ -427,8 +522,8 @@ impl BackgroundIsolate {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .send(move |guest, _| {
-                let res = dispatch_runtime_message(guest.runtime.context(), &message);
-                let _ = tx.send(res);
+                dispatch_runtime_message_async(guest.runtime.context(), &message, tx);
+                guest.runtime.run_due();
             });
         match rx.recv_timeout(timeout) {
             Ok(res) => res,

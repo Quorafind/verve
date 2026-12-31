@@ -35,6 +35,28 @@ pub enum PackageFormat {
     Crx3,
 }
 
+impl PackageFormat {
+    /// Persisted registry string representation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unpacked => "unpacked",
+            Self::Zip => "zip",
+            Self::Crx2 => "crx2",
+            Self::Crx3 => "crx3",
+        }
+    }
+
+    /// Parses a persisted registry format tag, defaulting unknown values to `Unpacked`.
+    pub fn from_tag(s: &str) -> Self {
+        match s {
+            "zip" => Self::Zip,
+            "crx2" => Self::Crx2,
+            "crx3" => Self::Crx3,
+            _ => Self::Unpacked,
+        }
+    }
+}
+
 /// Result of loading or unpacking an extension package on disk.
 #[derive(Clone, Debug)]
 pub struct LoadedPackage {
@@ -42,6 +64,20 @@ pub struct LoadedPackage {
     pub manifest: Manifest,
     pub root: PathBuf,
     pub format: PackageFormat,
+}
+
+/// Creates an isolated ephemeral staging directory for packed `.zip`/`.crx` extensions loaded
+/// inside an in-memory profile (e.g. `--in-memory` or `--snap` CLI sessions).
+pub fn ephemeral_package_root() -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!(
+        "verve-ext-mem-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create temp extension dir: {e}"))?;
+    Ok(dir)
 }
 
 /// Inspects `source` (directory, `.zip`, or `.crx`), validates its manifest, and either loads it

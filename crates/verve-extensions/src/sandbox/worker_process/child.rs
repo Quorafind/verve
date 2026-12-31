@@ -27,7 +27,9 @@ use crate::ipc::{
 };
 use crate::manifest::Manifest;
 use crate::sandbox::background::BackgroundIsolate;
-use crate::sandbox::os::{OsSandbox, PlatformOsSandbox, extension_os_policy};
+use crate::sandbox::os::{
+    OsSandbox, PlatformOsSandbox, current_process_memory_bytes, extension_os_policy,
+};
 use crate::sandbox::vfs::{ExtensionVfs, RemoteVfsClient};
 use crate::sandbox::{SandboxContextKind, SandboxError, SandboxMetrics, SandboxPolicy};
 use crate::storage::{ExtensionStorage, RemoteStorageClient, StorageAccessLevel, StorageAreaKind};
@@ -63,6 +65,8 @@ pub fn worker_entry_from_args() -> Option<ExitCode> {
 /// Hardens the current process with `verve-sandbox` (`ExtensionWorker`, zero host FS writes,
 /// zero direct network) and drives the extension worker event loop over stdin/stdout pipes.
 pub fn run_extension_worker(expected_id: ExtensionId) -> io::Result<()> {
+    #[cfg(unix)]
+    verve_sandbox::memory::prime_memory_monitor();
     let os_policy = extension_os_policy(&expected_id, false);
     PlatformOsSandbox::new(os_policy)
         .harden_current_process()
@@ -191,6 +195,9 @@ fn apply_notify(iso: &BackgroundIsolate, notify: HostToWorkerNotify) {
         HostToWorkerNotify::ContextMenuClicked { info, tab } => {
             iso.emit_context_menu_clicked(info, tab);
         }
+        HostToWorkerNotify::CompactMemory { aggressive } => {
+            let _ = iso.compact_memory(aggressive);
+        }
         HostToWorkerNotify::Shutdown => {}
     }
 }
@@ -212,6 +219,15 @@ fn execute_command(iso: &BackgroundIsolate, cmd: HostToWorker) -> WorkerCommandR
             blocking,
         } => {
             WorkerCommandReply::WebRequest(iso.dispatch_web_request(&event_name, details, blocking))
+        }
+        HostToWorker::CompactMemory { aggressive } => {
+            let js_heap_bytes = iso
+                .compact_memory(aggressive)
+                .map_or_else(|_| iso.heap_live_bytes(), |(_, after)| after);
+            WorkerCommandReply::MemoryStats {
+                js_heap_bytes,
+                process_rss_bytes: current_process_memory_bytes(),
+            }
         }
     }
 }

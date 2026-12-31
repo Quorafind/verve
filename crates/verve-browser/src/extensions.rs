@@ -45,6 +45,8 @@ pub struct InitialExtensions {
     pub url: String,
     pub bundles: Vec<ContentScriptBundle>,
     pub extension_page: Option<ExtensionPageStart>,
+    #[serde(default)]
+    pub has_active_dnr: bool,
 }
 
 /// Pending browser-UI command requested by an extension (e.g. `chrome.tabs.create`).
@@ -505,8 +507,12 @@ impl BrowserExtensions {
     /// Builds the pre-matched [`InitialExtensions`] payload sent in `ToPage::Start` before the
     /// renderer begins parsing HTML.
     pub fn initial_for_url(&self, raw_url: &str) -> InitialExtensions {
+        let has_active_dnr = !self.is_empty() && self.dnr().compiled_rule_count() > 0;
         let Ok(parsed) = Url::parse(raw_url) else {
-            return InitialExtensions::default();
+            return InitialExtensions {
+                has_active_dnr,
+                ..Default::default()
+            };
         };
         if parsed.scheme() == "chrome-extension" {
             let page = parsed
@@ -532,6 +538,7 @@ impl BrowserExtensions {
                 url: raw_url.to_owned(),
                 bundles: Vec::new(),
                 extension_page: page,
+                has_active_dnr,
             };
         }
         if self.is_empty() {
@@ -546,6 +553,7 @@ impl BrowserExtensions {
             url: raw_url.to_owned(),
             bundles,
             extension_page: None,
+            has_active_dnr,
         }
     }
 

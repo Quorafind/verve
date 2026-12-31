@@ -605,7 +605,7 @@ impl WebPageGuest {
             self.show_error_page(url, DISALLOWED_SCHEME, "ERR_DISALLOWED_URL_SCHEME");
             return;
         }
-        if crate::url_bar::is_extension_url(url) && !self.extensions.is_enabled_extension_url(url) {
+        if crate::url_bar::is_extension_url(url) && !self.allows_extension_url(url) {
             self.show_error_page(url, -6, "ERR_FILE_NOT_FOUND");
             return;
         }

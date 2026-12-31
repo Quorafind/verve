@@ -90,34 +90,30 @@ pub(super) fn intercept_request(
         .as_ref()
         .map(PageSite::from_url)
         .unwrap_or_default();
-    if cookies.protection.blocks(&site, url, resource_type) {
-        return RequestDecision::Block;
-    }
     let extensions = cookies.extensions();
-    if extensions.is_empty() {
-        return RequestDecision::Continue(ResponseIntercept {
-            dnr_headers: Vec::new(),
-            web_request: None,
-        });
-    }
     let mut dnr_resp_headers = Vec::new();
-    if let Some(decision) = extensions.dnr().evaluate_with_method(
-        url,
-        method,
-        initiator_url.as_ref(),
-        resource_type,
-        tab_id as i64,
-    ) {
+    if !extensions.is_empty()
+        && let Some(decision) = extensions.dnr().evaluate_with_method(
+            url,
+            method,
+            initiator_url.as_ref(),
+            resource_type,
+            tab_id as i64,
+        )
+    {
         match decision {
             DnrDecision::Block { .. } => return RequestDecision::Block,
             DnrDecision::Redirect { target, .. } => {
                 // Serve authorized `chrome-extension://` surrogate redirects (e.g. uBO Lite
                 // `web_accessible_resources/*.js`) directly so `<script>` / `fetch()` avoid
-                // cross-scheme 307 redirect restrictions.
+                // cross-scheme 307 redirects and preserve site compatibility with zero egress.
                 if let Some(served) =
                     try_serve_web_accessible_extension(&target, committed_url, cookies)
                 {
                     return served;
+                }
+                if cookies.protection.blocks(&site, url, resource_type) {
+                    return RequestDecision::Block;
                 }
                 return RequestDecision::Redirect(target);
             }
@@ -130,6 +126,15 @@ pub(super) fn intercept_request(
             }
             DnrDecision::Allow => {}
         }
+    }
+    if cookies.protection.blocks(&site, url, resource_type) {
+        return RequestDecision::Block;
+    }
+    if extensions.is_empty() {
+        return RequestDecision::Continue(ResponseIntercept {
+            dnr_headers: Vec::new(),
+            web_request: None,
+        });
     }
 
     let mgr = extensions.manager();

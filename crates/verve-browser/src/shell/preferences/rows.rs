@@ -541,10 +541,15 @@ fn extension_rows(rules: &Rules, extensions: &[verve_extensions::ExtensionSummar
             verve_extensions::ManifestVersion::V2 => "MV2",
             verve_extensions::ManifestVersion::V3 => "MV3",
         };
+        let mem = format_extension_memory(ext);
         let detail = if ext.description.is_empty() {
-            format!("v{} · {mv} · {} permissions", ext.version, ext.permissions.len())
+            format!(
+                "v{} · {mv} · {mem} · {} permissions",
+                ext.version,
+                ext.permissions.len()
+            )
         } else {
-            format!("v{} · {mv} · {}", ext.version, ext.description)
+            format!("v{} · {mv} · {mem} · {}", ext.version, ext.description)
         };
         rows.push(
             Row::new(Icon::Layers, &ext.name, detail)
@@ -569,4 +574,35 @@ fn extension_rows(rules: &Rules, extensions: &[verve_extensions::ExtensionSummar
         ));
     }
     rows
+}
+
+fn format_extension_memory(ext: &verve_extensions::ExtensionSummary) -> String {
+    let used = format_mb(ext.memory_bytes);
+    let cap = if ext.memory_limit_bytes > 0 {
+        format!(" / {}", format_mb(ext.memory_limit_bytes))
+    } else {
+        String::new()
+    };
+    if ext.worker_suspended && ext.has_background && ext.enabled {
+        format!("Idle · {used}{cap}")
+    } else {
+        format!("{used}{cap}")
+    }
+}
+
+fn format_mb(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes >= 1024 * 1024 {
+        let mib = bytes as f64 / MIB;
+        if (mib - mib.round()).abs() < 0.05 {
+            format!("{} MB", mib.round() as u64)
+        } else {
+            format!("{mib:.1} MB")
+        }
+    } else if bytes >= 1024 {
+        format!("{} KB", (bytes as f64 / KIB).round() as u64)
+    } else {
+        format!("{bytes} B")
+    }
 }

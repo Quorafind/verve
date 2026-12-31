@@ -19,6 +19,8 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(unix)]
+pub mod memory;
+#[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 pub mod windows;
@@ -29,6 +31,9 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 
 use serde::{Deserialize, Serialize};
+
+/// Default per-extension physical/committed memory ceiling (64 MiB).
+pub const DEFAULT_EXTENSION_MEMORY_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Role preset selecting a conservative baseline OS sandbox policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -120,8 +125,23 @@ impl OsSandboxPolicy {
         }
     }
 
-    /// Conservative baseline policy for a Chrome extension worker or extension page process.
+    /// Conservative baseline policy for a Chrome extension worker or extension page process,
+    /// enforcing [`DEFAULT_EXTENSION_MEMORY_LIMIT_BYTES`] (64 MiB).
     pub fn for_extension_worker(label: impl Into<String>, allow_outbound_network: bool) -> Self {
+        Self::for_extension_worker_with_limit(
+            label,
+            allow_outbound_network,
+            DEFAULT_EXTENSION_MEMORY_LIMIT_BYTES,
+        )
+    }
+
+    /// Conservative baseline policy for a Chrome extension worker with an explicit per-extension
+    /// memory ceiling in bytes.
+    pub fn for_extension_worker_with_limit(
+        label: impl Into<String>,
+        allow_outbound_network: bool,
+        max_memory_bytes: u64,
+    ) -> Self {
         Self {
             profile: SandboxProfile::ExtensionWorker,
             label: label.into(),
@@ -130,7 +150,7 @@ impl OsSandboxPolicy {
             read_only_paths: Vec::new(),
             writable_paths: Vec::new(),
             max_open_files: Some(256),
-            max_memory_bytes: Some(512 * 1024 * 1024),
+            max_memory_bytes: Some(max_memory_bytes),
             max_processes: Some(1),
             deny_core_dumps: true,
             scrub_dangerous_env: true,
@@ -233,7 +253,62 @@ impl OsSandboxPolicy {
 #[derive(Debug, Default)]
 pub struct ChildSandboxGuard {
     #[cfg(windows)]
-    _job: Option<std::os::windows::io::OwnedHandle>,
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl ChildSandboxGuard {
+    /// Samples live OS physical/committed memory usage in bytes for the attached child process.
+    ///
+    /// - **Windows**: queries the attached Win32 Job Object's exact committed memory.
+    /// - **macOS**: queries `proc_pid_rusage(pid, RUSAGE_INFO_V4)` (`ri_phys_footprint`).
+    /// - **Linux**: queries resident set size from `/proc/<pid>/statm`.
+    pub fn memory_bytes(&self, pid: u32) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            if let Some(job) = self.job.as_ref()
+                && let Some(bytes) = windows::query_job_memory_usage(job.as_raw_handle())
+            {
+                return Some(bytes as u64);
+            }
+            let _ = pid;
+            None
+        }
+        #[cfg(unix)]
+        {
+            memory::process_memory_usage(pid).map(|b| b as u64)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = pid;
+            None
+        }
+    }
+}
+
+/// Queries live OS physical memory usage in bytes for an arbitrary process ID when supported.
+pub fn process_memory_bytes(pid: u32) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        memory::process_memory_usage(pid).map(|b| b as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Queries live OS physical memory usage in bytes for the current process when supported.
+pub fn current_process_memory_bytes() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        memory::current_memory_usage().map(|b| b as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 /// Summary of OS sandbox constraints enforced by [`OsSandbox`].
@@ -368,7 +443,7 @@ impl OsSandbox for PlatformOsSandbox {
         #[cfg(windows)]
         {
             let job = windows::attach_child_job_owned(&self.policy, child)?;
-            Ok(ChildSandboxGuard { _job: Some(job) })
+            Ok(ChildSandboxGuard { job: Some(job) })
         }
         #[cfg(not(windows))]
         {

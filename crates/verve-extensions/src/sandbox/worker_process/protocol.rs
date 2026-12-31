@@ -59,6 +59,9 @@ pub enum HostToWorker {
         details: WebRequestDetails,
         blocking: bool,
     },
+    CompactMemory {
+        aggressive: bool,
+    },
 }
 
 /// Fire-and-forget host -> worker notifications.
@@ -74,6 +77,9 @@ pub enum HostToWorkerNotify {
     ContextMenuClicked {
         info: ContextMenuClickInfo,
         tab: Option<TabSnapshot>,
+    },
+    CompactMemory {
+        aggressive: bool,
     },
     Shutdown,
 }
@@ -92,6 +98,10 @@ pub enum WorkerCommandReply {
     Eval(Result<Value, String>),
     Message(Result<Value, String>),
     WebRequest(WebRequestBlockingResponse),
+    MemoryStats {
+        js_heap_bytes: u64,
+        process_rss_bytes: Option<u64>,
+    },
 }
 
 /// Synchronous worker -> host RPCs executed against the host's authoritative control plane.

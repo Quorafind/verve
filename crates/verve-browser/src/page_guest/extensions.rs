@@ -25,6 +25,28 @@ pub(super) struct RemoteExtensionApis {
 }
 
 impl WebPageGuest {
+    /// Returns whether `raw_url` targets an extension authorized for this page guest (either
+    /// locally installed in-process or pre-authorized by the host via `ExtensionPageStart`).
+    pub(super) fn allows_extension_url(&self, raw_url: &str) -> bool {
+        if self.extensions.is_enabled_extension_url(raw_url) {
+            return true;
+        }
+        let Some(page) = self
+            .preloaded_extensions
+            .as_ref()
+            .and_then(|p| p.extension_page.as_ref())
+        else {
+            return false;
+        };
+        let Ok(parsed) = Url::parse(raw_url) else {
+            return false;
+        };
+        parsed.scheme() == "chrome-extension"
+            && parsed
+                .host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case(page.extension_id.as_str()))
+    }
+
     /// Installs full extension APIs when the committed document is a `chrome-extension://` page,
     /// or schedules matching content scripts (and immediately runs `document_start`) for web pages.
     pub(super) fn prepare_extensions_for_url(&mut self, raw_url: &str) {

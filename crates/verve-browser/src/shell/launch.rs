@@ -13,6 +13,8 @@ pub struct Launch {
     pub little: bool,
     pub in_memory: bool,
     pub data_dir: Option<PathBuf>,
+    /// 启动时自动加载的 Chrome 兼容扩展路径（解压目录、`.zip` 或 `.crx`）。
+    pub extensions: Vec<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,6 +41,11 @@ impl Launch {
             "--in-memory" => self.in_memory = true,
             "--data-dir" => {
                 self.data_dir = Some(path(rest).ok_or("--data-dir requires a directory")?);
+            }
+            "--load-extension" => {
+                self.extensions.push(
+                    path(rest).ok_or("--load-extension requires an extension path")?,
+                );
             }
             "--external" => {
                 // 系统处理程序只传入一条 URL。拒绝其它参数，防止外部链接变成启动选项。

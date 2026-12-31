@@ -40,9 +40,12 @@ pub(crate) fn apply_rlimits(
             rlim_cur: 0,
             rlim_max: 0,
         };
+        // `RLIMIT_AS` constrains virtual address space (shared libs, thread stacks, JIT arenas)
+        // rather than physical RSS, so scale it conservatively above the physical memory budget.
+        let virtual_ceiling = max_mem.saturating_mul(4).max(256 * 1024 * 1024);
         // SAFETY: `current` is a valid writable `rlimit` struct.
         if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut current) } == 0 {
-            let capped = (max_mem as libc::rlim_t).min(current.rlim_max);
+            let capped = (virtual_ceiling as libc::rlim_t).min(current.rlim_max);
             let next = libc::rlimit {
                 rlim_cur: capped,
                 rlim_max: current.rlim_max,

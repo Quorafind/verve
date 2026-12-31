@@ -62,6 +62,7 @@ Usage: verve-browser-rune [URL | --demo] [--dark] [--cpu] [Rune options]
   --demo            Open the built-in offline interaction sample
   --in-memory       Start a temporary workspace
   --data-dir DIR    Use a specific workspace directory
+  --load-extension  Load a Chrome extension folder, .zip, or .crx at startup
   --little          Open a compact window
   --external URL    Open a single HTTP(S) link in a compact window
   --dark            Treat the system as dark when Appearance is set to System
@@ -238,6 +239,7 @@ fn run() -> Result<(), String> {
     } else {
         Browser::new(url, options.dark, root)?
     };
+    browser.startup_extensions = options.launch.extensions;
     if let Some(error) = locations::startup_error() {
         browser.toast(error);
     }

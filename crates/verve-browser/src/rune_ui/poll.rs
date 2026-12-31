@@ -60,6 +60,7 @@ impl Browser {
         changed |= self.poll_background(tx);
         changed |= self.poll_storage(tx, updates.metadata);
         changed |= self.poll_settings(tx);
+        self.poll_extensions_memory();
         changed |= self.poll_journal();
         changed |= self.pump_boosts();
         changed |= self.poll_dialog(tx);
@@ -97,6 +98,20 @@ impl Browser {
             changed |= self.capture.poll(self.window_ready(), tx);
         }
         changed
+    }
+
+    fn poll_extensions_memory(&mut self) {
+        let now = Instant::now();
+        if now < self.ext_memory_due {
+            return;
+        }
+        self.ext_memory_due = now + std::time::Duration::from_secs(5);
+        for cookies in std::iter::once(&self.cookies).chain(self.profiles.values()) {
+            let exts = cookies.extensions();
+            if !exts.is_empty() {
+                let _ = exts.manager().enforce_memory_limits();
+            }
+        }
     }
 
     fn poll_pages(&mut self, tx: &mut Tx) -> PageUpdates {

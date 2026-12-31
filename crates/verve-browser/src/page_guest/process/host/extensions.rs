@@ -76,7 +76,10 @@ impl HostExtensionBridge {
                 guard.insert(id.clone());
             }
         }
-        let encoded = if initial.bundles.is_empty() && initial.extension_page.is_none() {
+        let encoded = if initial.bundles.is_empty()
+            && initial.extension_page.is_none()
+            && !initial.has_active_dnr
+        {
             BoundedExtBytes::default()
         } else {
             BoundedExtBytes(encode_bounded_ipc(&initial).unwrap_or_default())

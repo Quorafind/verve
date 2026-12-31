@@ -7,13 +7,19 @@
 mod matcher;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
 use std::sync::{Arc, RwLock};
 
+use flate2::Compression;
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
 use serde::{Deserialize, Serialize};
 use url::Url;
 use verve::browser_net::{RequestFilter, ResourceType};
 
-use self::matcher::{CompiledRule, DnrIndex, compile_regex, validate_condition};
+use self::matcher::{
+    DnrIndex, DnrIndexBuilder, compile_regex, estimate_raw_rule_bytes, validate_condition,
+};
 use crate::id::ExtensionId;
 use crate::sandbox::ExtensionVfs;
 
@@ -251,19 +257,28 @@ impl StaticRulesetSpec {
         }
     }
 
-    /// Creates a lazy-loaded static ruleset entry parsed from `vfs` only when enabled.
+    /// Creates a VFS-backed static ruleset entry parsed on demand when enabled, releasing its raw
+    /// JSON AST immediately after compiling into the compact [`DnrIndex`].
     pub fn lazy(id: String, enabled: bool, path: String, vfs: ExtensionVfs) -> Self {
         Self {
             id,
             enabled,
-            source: StaticRulesetSource::Lazy { path, vfs },
+            source: StaticRulesetSource::VfsBacked {
+                path,
+                vfs,
+                rule_count: None,
+            },
         }
     }
 }
 
 enum StaticRulesetSource {
     Loaded(Vec<DnrRule>),
-    Lazy { path: String, vfs: ExtensionVfs },
+    VfsBacked {
+        path: String,
+        vfs: ExtensionVfs,
+        rule_count: Option<usize>,
+    },
 }
 
 struct StaticRulesetEntry {
@@ -272,23 +287,106 @@ struct StaticRulesetEntry {
 }
 
 impl StaticRulesetEntry {
-    fn ensure_loaded(&mut self) -> Result<&[DnrRule], String> {
-        if let StaticRulesetSource::Lazy { path, vfs } = &self.source {
-            let text = vfs.read_utf8(path).map_err(|e| e.to_string())?;
-            let rules = parse_ruleset_json(&text)?;
-            self.source = StaticRulesetSource::Loaded(rules);
-        }
-        match &self.source {
-            StaticRulesetSource::Loaded(rules) => Ok(rules.as_slice()),
-            StaticRulesetSource::Lazy { .. } => Ok(&[]),
+    fn compile_into(
+        &mut self,
+        builder: &mut DnrIndexBuilder,
+        ext_idx: u16,
+        ruleset_idx: u16,
+    ) -> Result<(), String> {
+        match &mut self.source {
+            StaticRulesetSource::Loaded(rules) => {
+                for rule in rules.iter() {
+                    builder.push_rule(ext_idx, ruleset_idx, rule);
+                }
+                Ok(())
+            }
+            StaticRulesetSource::VfsBacked {
+                path,
+                vfs,
+                rule_count,
+            } => {
+                let text = vfs.read_utf8(path).map_err(|e| e.to_string())?;
+                let rules = parse_ruleset_json(&text)?;
+                *rule_count = Some(rules.len());
+                for rule in &rules {
+                    builder.push_rule(ext_idx, ruleset_idx, rule);
+                }
+                // `rules` AST is dropped immediately here; only the compact CSR index stays in RAM!
+                Ok(())
+            }
         }
     }
 
-    fn loaded_rules(&self) -> &[DnrRule] {
+    fn rule_count(&self) -> usize {
         match &self.source {
-            StaticRulesetSource::Loaded(rules) => rules.as_slice(),
-            StaticRulesetSource::Lazy { .. } => &[],
+            StaticRulesetSource::Loaded(rules) => rules.len(),
+            StaticRulesetSource::VfsBacked { rule_count, .. } => rule_count.unwrap_or(0),
         }
+    }
+
+    fn resident_ast_bytes(&self) -> usize {
+        match &self.source {
+            StaticRulesetSource::Loaded(rules) => rules.iter().map(estimate_raw_rule_bytes).sum(),
+            StaticRulesetSource::VfsBacked { path, .. } => path.len(),
+        }
+    }
+}
+
+/// Deflate-compressed cold store for dynamic/session DNR rules so idle rules consume ~8x-10x
+/// less host RAM while remaining lossless for `getDynamicRules` / `getSessionRules`.
+#[derive(Default)]
+struct CompressedRuleStore {
+    deflated: Box<[u8]>,
+    count: usize,
+}
+
+impl CompressedRuleStore {
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.deflated.len()
+    }
+
+    fn decode_map(&self) -> BTreeMap<u32, DnrRule> {
+        if self.deflated.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut decoder = DeflateDecoder::new(self.deflated.as_ref());
+        let mut raw = Vec::new();
+        if decoder.read_to_end(&mut raw).is_err() {
+            return BTreeMap::new();
+        }
+        let rules: Vec<DnrRule> = serde_json::from_slice(&raw).unwrap_or_default();
+        rules.into_iter().map(|r| (r.id, r)).collect()
+    }
+
+    fn decode_vec(&self) -> Vec<DnrRule> {
+        if self.deflated.is_empty() {
+            return Vec::new();
+        }
+        let mut decoder = DeflateDecoder::new(self.deflated.as_ref());
+        let mut raw = Vec::new();
+        if decoder.read_to_end(&mut raw).is_err() {
+            return Vec::new();
+        }
+        serde_json::from_slice(&raw).unwrap_or_default()
+    }
+
+    fn replace_from_map(&mut self, map: &BTreeMap<u32, DnrRule>) -> Result<(), String> {
+        self.count = map.len();
+        if map.is_empty() {
+            self.deflated = Box::new([]);
+            return Ok(());
+        }
+        let list: Vec<&DnrRule> = map.values().collect();
+        let json = serde_json::to_vec(&list).map_err(|e| e.to_string())?;
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&json).map_err(|e| e.to_string())?;
+        let out = enc.finish().map_err(|e| e.to_string())?;
+        self.deflated = out.into_boxed_slice();
+        Ok(())
     }
 }
 
@@ -296,8 +394,8 @@ impl StaticRulesetEntry {
 struct ExtensionRulesets {
     enabled: bool,
     static_sets: BTreeMap<String, StaticRulesetEntry>,
-    dynamic_rules: BTreeMap<u32, DnrRule>,
-    session_rules: BTreeMap<u32, DnrRule>,
+    dynamic_rules: CompressedRuleStore,
+    session_rules: CompressedRuleStore,
     matched: Vec<MatchedRuleInfo>,
 }
 
@@ -377,13 +475,18 @@ impl DnrEngine {
         specs: Vec<StaticRulesetSpec>,
     ) -> Result<(), String> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.by_ext.entry(extension_id).or_default();
+        let entry = guard.by_ext.entry(extension_id.clone()).or_default();
+        let mut prev_sets = std::mem::take(&mut entry.static_sets);
+        let prev_enabled = entry.enabled;
         entry.enabled = enabled;
-        entry.static_sets.clear();
         for spec in specs {
             if let StaticRulesetSource::Loaded(ref rules) = spec.source {
                 for r in rules {
-                    validate_rule(r)?;
+                    if let Err(err) = validate_rule(r) {
+                        entry.enabled = prev_enabled;
+                        entry.static_sets = prev_sets;
+                        return Err(err);
+                    }
                 }
             }
             entry.static_sets.insert(
@@ -394,7 +497,14 @@ impl DnrEngine {
                 },
             );
         }
-        rebuild_index(&mut guard);
+        if let Err(err) = rebuild_index(&mut guard) {
+            if let Some(e) = guard.by_ext.get_mut(&extension_id) {
+                e.enabled = prev_enabled;
+                std::mem::swap(&mut e.static_sets, &mut prev_sets);
+            }
+            let _ = rebuild_index(&mut guard);
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -403,14 +513,7 @@ impl DnrEngine {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.by_ext.get_mut(extension_id) {
             entry.enabled = enabled;
-            if enabled {
-                for set in entry.static_sets.values_mut() {
-                    if set.enabled {
-                        let _ = set.ensure_loaded();
-                    }
-                }
-            }
-            rebuild_index(&mut guard);
+            let _ = rebuild_index(&mut guard);
         }
     }
 
@@ -418,7 +521,7 @@ impl DnrEngine {
     pub fn unregister_extension(&self, extension_id: &ExtensionId) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if guard.by_ext.remove(extension_id).is_some() {
-            rebuild_index(&mut guard);
+            let _ = rebuild_index(&mut guard);
         }
     }
 
@@ -470,7 +573,7 @@ impl DnrEngine {
         } else {
             MAX_DYNAMIC_RULES
         };
-        let mut next = bucket.clone();
+        let mut next = bucket.decode_map();
         for id in remove_ids {
             next.remove(id);
         }
@@ -480,8 +583,8 @@ impl DnrEngine {
         if next.len() > limit {
             return Err(format!("Rule limit of {limit} exceeded."));
         }
-        *bucket = next;
-        rebuild_index(&mut guard);
+        bucket.replace_from_map(&next)?;
+        rebuild_index(&mut guard)?;
         Ok(())
     }
 
@@ -494,7 +597,7 @@ impl DnrEngine {
         guard
             .by_ext
             .get(extension_id)
-            .map(|e| e.dynamic_rules.values().cloned().collect())
+            .map(|e| e.dynamic_rules.decode_vec())
             .unwrap_or_default()
     }
 
@@ -507,7 +610,7 @@ impl DnrEngine {
         guard
             .by_ext
             .get(extension_id)
-            .map(|e| e.session_rules.values().cloned().collect())
+            .map(|e| e.session_rules.decode_vec())
             .unwrap_or_default()
     }
 
@@ -534,10 +637,9 @@ impl DnrEngine {
             let Some(set) = entry.static_sets.get_mut(id) else {
                 return Err(format!("Unknown static ruleset '{id}'."));
             };
-            set.ensure_loaded()?;
             set.enabled = true;
         }
-        rebuild_index(&mut guard);
+        rebuild_index(&mut guard)?;
         Ok(())
     }
 
@@ -569,7 +671,7 @@ impl DnrEngine {
             .filter(|e| e.enabled)
             .flat_map(|e| e.static_sets.values())
             .filter(|s| s.enabled)
-            .map(|s| s.loaded_rules().len())
+            .map(StaticRulesetEntry::rule_count)
             .sum();
         let own_used: usize = guard
             .by_ext
@@ -578,7 +680,7 @@ impl DnrEngine {
                 e.static_sets
                     .values()
                     .filter(|s| s.enabled)
-                    .map(|s| s.loaded_rules().len())
+                    .map(StaticRulesetEntry::rule_count)
                     .sum()
             })
             .unwrap_or(0);
@@ -595,6 +697,54 @@ impl DnrEngine {
             .index
             .rules
             .len()
+    }
+
+    /// Returns the number of unique interned domains stored across the active DNR index.
+    pub fn unique_domain_count(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .index
+            .unique_domain_count()
+    }
+
+    /// Estimates resident host heap bytes attributable to `extension_id`'s DNR rules (both the
+    /// compressed CSR index and any dynamic/session/matched rule metadata).
+    pub fn estimated_bytes_for_extension(&self, extension_id: &ExtensionId) -> usize {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let compiled = guard.index.estimated_bytes_for_extension(extension_id);
+        let resident = guard.by_ext.get(extension_id).map_or(0, |e| {
+            let static_ast: usize = e
+                .static_sets
+                .values()
+                .map(StaticRulesetEntry::resident_ast_bytes)
+                .sum();
+            let dyn_bytes = e.dynamic_rules.resident_bytes();
+            let sess_bytes = e.session_rules.resident_bytes();
+            let matched = e.matched.len() * (size_of::<MatchedRuleInfo>() + 16);
+            static_ast + dyn_bytes + sess_bytes + matched
+        });
+        compiled + resident
+    }
+
+    /// Estimates total resident host heap bytes across all extensions in this [`DnrEngine`].
+    pub fn total_estimated_bytes(&self) -> usize {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let compiled = guard.index.total_estimated_bytes();
+        let resident: usize = guard
+            .by_ext
+            .values()
+            .map(|e| {
+                e.static_sets
+                    .values()
+                    .map(StaticRulesetEntry::resident_ast_bytes)
+                    .sum::<usize>()
+                    + e.dynamic_rules.resident_bytes()
+                    + e.session_rules.resident_bytes()
+                    + e.matched.len() * (size_of::<MatchedRuleInfo>() + 16)
+            })
+            .sum();
+        compiled + resident
     }
 
     /// Returns recorded matched rules for `extension_id`.
@@ -717,39 +867,34 @@ fn validate_rule(rule: &DnrRule) -> Result<(), String> {
     Ok(())
 }
 
-fn rebuild_index(state: &mut DnrState) {
-    let mut compiled = Vec::new();
-    for (ext_id, sets) in &state.by_ext {
+fn rebuild_index(state: &mut DnrState) -> Result<(), String> {
+    let mut builder = DnrIndexBuilder::default();
+    let dyn_ruleset = builder.intern_ruleset("_dynamic");
+    let sess_ruleset = builder.intern_ruleset("_session");
+    for (ext_id, sets) in &mut state.by_ext {
         if !sets.enabled {
             continue;
         }
-        for (set_id, set) in &sets.static_sets {
+        let ext_idx = builder.intern_extension(ext_id);
+        for (set_id, set) in &mut sets.static_sets {
             if set.enabled {
-                for rule in set.loaded_rules() {
-                    compiled.push(CompiledRule::compile(
-                        ext_id.clone(),
-                        set_id.clone(),
-                        rule.clone(),
-                    ));
-                }
+                let rs_idx = builder.intern_ruleset(set_id);
+                set.compile_into(&mut builder, ext_idx, rs_idx)?;
             }
         }
-        for rule in sets.dynamic_rules.values() {
-            compiled.push(CompiledRule::compile(
-                ext_id.clone(),
-                "_dynamic".to_owned(),
-                rule.clone(),
-            ));
+        if !sets.dynamic_rules.is_empty() {
+            for rule in sets.dynamic_rules.decode_vec() {
+                builder.push_rule(ext_idx, dyn_ruleset, &rule);
+            }
         }
-        for rule in sets.session_rules.values() {
-            compiled.push(CompiledRule::compile(
-                ext_id.clone(),
-                "_session".to_owned(),
-                rule.clone(),
-            ));
+        if !sets.session_rules.is_empty() {
+            for rule in sets.session_rules.decode_vec() {
+                builder.push_rule(ext_idx, sess_ruleset, &rule);
+            }
         }
     }
-    state.index = Arc::new(DnrIndex::build(compiled));
+    state.index = Arc::new(builder.build());
+    Ok(())
 }
 
 /// Validates a set of static rulesets serialized as JSON strings.

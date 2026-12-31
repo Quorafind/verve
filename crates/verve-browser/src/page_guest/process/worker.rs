@@ -251,6 +251,7 @@ impl Control {
     fn read(&self, mut reader: impl io::BufRead) -> io::Result<()> {
         let trace = std::env::var_os("VERVE_TRACE_RECLAIM").is_some();
         let mut first_eval = false;
+        let mut expected_serial: u64 = 1;
         loop {
             match wire::read::<ToPage>(&mut reader)? {
                 ToPage::Start(_) => return Err(invalid("duplicate renderer start")),
@@ -308,9 +309,11 @@ impl Control {
                         None
                     };
                     let page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
-                    if page.last_sent() != serial {
+                    if serial != expected_serial {
                         return Err(invalid("out-of-order renderer job"));
                     }
+                    expected_serial += 1;
+                    let next_applied = page.last_sent() + 1;
                     if matches!(job, Job::Zoom(factor) if !Zoom::valid(factor)) {
                         return Err(invalid("invalid page zoom"));
                     }
@@ -336,7 +339,7 @@ impl Control {
                                     display.lock().unwrap_or_else(PoisonError::into_inner);
                                 state.zoom.factor = *factor;
                                 // 按旧比例排好的画面不能用新比例换算，等页面重新布局。
-                                state.generation_start = serial + 1;
+                                state.generation_start = next_applied;
                                 job = Job::Input(state.zoom.input());
                             }
                             Job::Input(PageInput::ColorScheme { dark }) => {
@@ -348,7 +351,7 @@ impl Control {
                                     display.lock().unwrap_or_else(PoisonError::into_inner);
                                 if state.visible != *visible {
                                     state.visible = *visible;
-                                    state.generation_start = serial + 1;
+                                    state.generation_start = next_applied;
                                     wake();
                                 }
                             }
@@ -470,7 +473,15 @@ fn make_guest(
         // 共享 HTTP 已在宿主选路。仅在本地套接字（如 WebSocket）首次需要时探测。
         runtime.set_proxy_detector(crate::proxy::detect);
     }
-    runtime.set_request_filter(Some(profile.clone()));
+    // 当存在已启用的 DNR 扩展规则时，将拦截评估交由宿主 `net/renderer/intercept.rs` 统一仲裁，
+    // 以便扩展的本地 surrogate 重定向优先于内置 Protection 拦截生效。
+    let defer_filter_to_host = shared
+        && initial_extensions
+            .as_ref()
+            .is_some_and(|init| init.has_active_dnr);
+    if !defer_filter_to_host {
+        runtime.set_request_filter(Some(profile.clone()));
+    }
     let cookies: Box<dyn verve_dom::CookieBackend> = if shared {
         // HTTP Cookie 由宿主按请求附加，只有 document.cookie 可走脚本接口。
         Box::new((*profile).clone())

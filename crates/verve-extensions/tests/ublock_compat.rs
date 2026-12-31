@@ -315,6 +315,36 @@ fn verify_real_ubol(ubol_zip: &Path, tmp: &Path) {
 
     verify_real_ubol_dnr(&mgr, &summary.id);
     verify_real_ubol_runtime_and_content_scripts(&mgr, &summary.id);
+
+    // Verify compressed DNR footprint & MV3 idle suspension on real uBlock Origin Lite!
+    let active_mem = mgr.memory_snapshot(&summary.id).unwrap();
+    println!(
+        "[uBOLite memory] active: total={:.2} MiB (worker={:.2} MiB, dnr={:.2} MiB across {} unique domains, storage={:.2} MiB), cap={:.0} MiB",
+        active_mem.total_bytes as f64 / (1024.0 * 1024.0),
+        active_mem.worker_rss_bytes as f64 / (1024.0 * 1024.0),
+        active_mem.host_dnr_bytes as f64 / (1024.0 * 1024.0),
+        mgr.dnr().unique_domain_count(),
+        active_mem.host_storage_bytes as f64 / (1024.0 * 1024.0),
+        active_mem.limit_bytes as f64 / (1024.0 * 1024.0),
+    );
+    assert!(
+        active_mem.host_dnr_bytes < 12 * 1024 * 1024,
+        "expected uBOLite compressed DNR index < 12 MiB for 20k rules & 127k domains, got {} bytes",
+        active_mem.host_dnr_bytes
+    );
+
+    let suspended = mgr.suspend_idle_workers(Duration::ZERO);
+    assert!(!suspended.is_empty());
+    let idle_mem = mgr.memory_snapshot(&summary.id).unwrap();
+    assert!(idle_mem.worker_suspended);
+    assert_eq!(idle_mem.worker_rss_bytes, 0);
+    println!(
+        "[uBOLite memory] idle-suspended: total={:.2} MiB (worker=0 MiB, dnr={:.2} MiB)",
+        idle_mem.total_bytes as f64 / (1024.0 * 1024.0),
+        idle_mem.host_dnr_bytes as f64 / (1024.0 * 1024.0),
+    );
+    // Even while suspended at 0 worker RAM, uBOLite DNR still blocks ads and strips fbclid!
+    verify_real_ubol_dnr(&mgr, &summary.id);
 }
 
 fn verify_real_ubol_dnr(mgr: &ExtensionManager, id: &ExtensionId) {

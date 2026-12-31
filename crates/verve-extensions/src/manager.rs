@@ -17,7 +17,7 @@ use url::Url;
 use verve::browser_net::ResourceType;
 
 use crate::api::bridge::{ActionStore, ExtensionContext, MessageRouter};
-use crate::dnr::{DnrDecision, DnrEngine, StaticRulesetSpec, parse_ruleset_json};
+use crate::dnr::{DnrDecision, DnrEngine, StaticRulesetSpec};
 use crate::host::{ExtensionHost, InMemoryExtensionHost};
 use crate::i18n::I18nCatalog;
 use crate::id::ExtensionId;
@@ -28,6 +28,7 @@ use crate::ipc::{
 };
 use crate::manifest::{Manifest, ManifestVersion};
 use crate::match_pattern::MatchPattern;
+use crate::memory::{ExtensionMemoryState, build_content_bundle, build_extension_summary};
 use crate::package::{LoadedPackage, PackageFormat, load_package};
 use crate::sandbox::background::{BackgroundEvent, BackgroundIsolate};
 use crate::sandbox::worker_process::ExtensionWorkerProcess;
@@ -51,6 +52,12 @@ pub struct ExtensionSummary {
     pub has_background: bool,
     pub has_popup: bool,
     pub options_url: Option<String>,
+    #[serde(default)]
+    pub memory_bytes: u64,
+    #[serde(default)]
+    pub memory_limit_bytes: u64,
+    #[serde(default)]
+    pub worker_suspended: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -67,12 +74,39 @@ struct PersistedRegistry {
     extensions: Vec<PersistedEntry>,
 }
 
-enum BackgroundRuntime {
+pub(crate) enum BackgroundRuntime {
     InProcess(BackgroundIsolate),
     OutOfProcess(ExtensionWorkerProcess),
 }
 
 impl BackgroundRuntime {
+    pub(crate) fn is_out_of_process(&self) -> bool {
+        matches!(self, Self::OutOfProcess(_))
+    }
+
+    pub(crate) fn worker_memory_bytes(&self) -> (u64, u64) {
+        match self {
+            Self::InProcess(iso) => {
+                let h = iso.heap_live_bytes();
+                (h, h)
+            }
+            Self::OutOfProcess(proc) => (proc.memory_bytes().unwrap_or(0), 0),
+        }
+    }
+
+    pub(crate) fn compact_memory(
+        &self,
+        aggressive: bool,
+    ) -> Result<(u64, Option<u64>), SandboxError> {
+        match self {
+            Self::InProcess(iso) => {
+                let (_, after) = iso.compact_memory(aggressive)?;
+                Ok((after, None))
+            }
+            Self::OutOfProcess(proc) => proc.compact_memory(aggressive),
+        }
+    }
+
     fn pid(&self) -> Option<u32> {
         match self {
             Self::InProcess(_) => None,
@@ -160,7 +194,7 @@ impl BackgroundRuntime {
         }
     }
 
-    fn terminate(&mut self) {
+    pub(crate) fn terminate(&mut self) {
         match self {
             Self::InProcess(iso) => iso.terminate(),
             Self::OutOfProcess(proc) => proc.terminate(),
@@ -168,13 +202,14 @@ impl BackgroundRuntime {
     }
 }
 
-struct ManagedExtension {
-    id: ExtensionId,
-    root: PathBuf,
-    format: PackageFormat,
-    enabled: bool,
-    context: Arc<ExtensionContext>,
-    background: Option<BackgroundRuntime>,
+pub(crate) struct ManagedExtension {
+    pub(crate) id: ExtensionId,
+    pub(crate) root: PathBuf,
+    pub(crate) format: PackageFormat,
+    pub(crate) enabled: bool,
+    pub(crate) context: Arc<ExtensionContext>,
+    pub(crate) background: Option<BackgroundRuntime>,
+    pub(crate) memory: ExtensionMemoryState,
 }
 
 struct RegistrationSpec {
@@ -196,15 +231,15 @@ struct PortRoute {
     tab_id: Option<u64>,
 }
 
-struct ManagerInner {
+pub(crate) struct ManagerInner {
     profile_dir: Option<PathBuf>,
-    quota: ResourceQuota,
+    pub(crate) quota: ResourceQuota,
     host: Arc<dyn ExtensionHost>,
-    storage: ExtensionStorage,
-    dnr: DnrEngine,
+    pub(crate) storage: ExtensionStorage,
+    pub(crate) dnr: DnrEngine,
     transport: Option<Arc<dyn verve::transport::Transport>>,
     worker_executable: RwLock<Option<(PathBuf, Vec<String>)>>,
-    extensions: RwLock<BTreeMap<ExtensionId, ManagedExtension>>,
+    pub(crate) extensions: RwLock<BTreeMap<ExtensionId, ManagedExtension>>,
     ports: Mutex<HashMap<u64, PortRoute>>,
     tab_port_sink: RwLock<Option<TabPortSink>>,
     next_request_id: AtomicU64,
@@ -214,7 +249,7 @@ struct ManagerInner {
 /// Top-level extension subsystem handle (cheaply cloneable via `Arc`).
 #[derive(Clone)]
 pub struct ExtensionManager {
-    inner: Arc<ManagerInner>,
+    pub(crate) inner: Arc<ManagerInner>,
 }
 
 struct ManagerRouter {
@@ -356,6 +391,7 @@ impl ExtensionManager {
             Some(dir) => ExtensionStorage::persistent(dir.join("extensions").join("storage")),
             None => ExtensionStorage::in_memory(),
         };
+        storage.set_hard_memory_cap(quota.max_extension_memory_bytes);
         let inner = Arc::new(ManagerInner {
             profile_dir,
             quota,
@@ -430,7 +466,7 @@ impl ExtensionManager {
         map.get(id)?.background.as_ref()?.pid()
     }
 
-    fn spawn_background(
+    pub(crate) fn spawn_background(
         &self,
         context: Arc<ExtensionContext>,
         reason: Option<&str>,
@@ -507,7 +543,7 @@ impl ExtensionManager {
                         }
                     },
                     root: entry.root,
-                    format: parse_format(&entry.format),
+                    format: PackageFormat::from_tag(&entry.format),
                 },
                 entry.enabled,
                 None,
@@ -522,11 +558,11 @@ impl ExtensionManager {
 
     /// Installs and starts an extension from an unpacked directory, `.zip`, or `.crx` package.
     pub fn install_from_path(&self, source: &Path) -> Result<ExtensionSummary, String> {
-        let install_base = self
-            .inner
-            .profile_dir
-            .as_ref()
-            .map(|dir| dir.join("extensions").join("packages"));
+        let install_base = match &self.inner.profile_dir {
+            Some(dir) => Some(dir.join("extensions").join("packages")),
+            None if source.is_file() => Some(crate::package::ephemeral_package_root()?),
+            None => None,
+        };
         let loaded = load_package(source, install_base.as_deref())?;
         self.install_from_loaded(loaded, true, Some("install"), true)
     }
@@ -634,22 +670,33 @@ impl ExtensionManager {
         } else {
             None
         };
-        let summary = summarize_extension(&id, &manifest, &context.i18n, enabled);
+        let memory = ExtensionMemoryState::new(
+            self.inner.quota.max_extension_memory_bytes,
+            background.is_some(),
+        );
+        let managed = ManagedExtension {
+            id: id.clone(),
+            root,
+            format,
+            enabled,
+            context,
+            background,
+            memory,
+        };
+        let snap = self.snapshot_for(&managed);
+        let summary = build_extension_summary(
+            &id,
+            &manifest,
+            &managed.context.i18n,
+            enabled,
+            Some(&snap),
+            self.inner.quota.max_extension_memory_bytes,
+        );
         self.inner
             .extensions
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                id,
-                ManagedExtension {
-                    id: summary.id.clone(),
-                    root,
-                    format,
-                    enabled,
-                    context,
-                    background,
-                },
-            );
+            .insert(id, managed);
         if persist {
             self.save_registry()?;
         }
@@ -665,18 +712,12 @@ impl ExtensionManager {
     ) -> Result<(), String> {
         let mut specs = Vec::with_capacity(manifest.dnr_rulesets.len());
         for res in &manifest.dnr_rulesets {
-            if enabled && res.enabled {
-                let text = vfs.read_utf8(&res.path).map_err(|e| e.to_string())?;
-                let rules = parse_ruleset_json(&text)?;
-                specs.push(StaticRulesetSpec::loaded(res.id.clone(), true, rules));
-            } else {
-                specs.push(StaticRulesetSpec::lazy(
-                    res.id.clone(),
-                    res.enabled,
-                    res.path.clone(),
-                    vfs.clone(),
-                ));
-            }
+            specs.push(StaticRulesetSpec::lazy(
+                res.id.clone(),
+                res.enabled,
+                res.path.clone(),
+                vfs.clone(),
+            ));
         }
         self.inner
             .dnr
@@ -731,7 +772,17 @@ impl ExtensionManager {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         map.values()
-            .map(|e| summarize_extension(&e.id, &e.context.manifest, &e.context.i18n, e.enabled))
+            .map(|e| {
+                let snap = self.snapshot_for(e);
+                build_extension_summary(
+                    &e.id,
+                    &e.context.manifest,
+                    &e.context.i18n,
+                    e.enabled,
+                    Some(&snap),
+                    self.inner.quota.max_extension_memory_bytes,
+                )
+            })
             .collect()
     }
 
@@ -754,9 +805,13 @@ impl ExtensionManager {
             if enabled {
                 if ext.context.manifest.background.is_some() {
                     ext.background = Some(self.spawn_background(Arc::clone(&ext.context), None)?);
+                    ext.memory.worker_suspended = false;
+                    ext.memory.touch();
                 }
             } else if let Some(mut bg) = ext.background.take() {
                 bg.terminate();
+                ext.memory.worker_suspended = true;
+                ext.memory.record_js_heap(0);
             }
         }
         self.save_registry()
@@ -777,6 +832,8 @@ impl ExtensionManager {
         }
         if ext.enabled && ext.context.manifest.background.is_some() {
             ext.background = Some(self.spawn_background(Arc::clone(&ext.context), Some("update"))?);
+            ext.memory.worker_suspended = false;
+            ext.memory.touch();
         }
         Ok(())
     }
@@ -831,6 +888,8 @@ impl ExtensionManager {
         label: &str,
         source: &str,
     ) -> Result<Value, SandboxError> {
+        self.ensure_background_awake(id)
+            .map_err(SandboxError::Terminated)?;
         let map = self
             .inner
             .extensions
@@ -928,7 +987,7 @@ impl ExtensionManager {
                 if !rule.matches_url(url) {
                     continue;
                 }
-                if let Some(bundle) = build_bundle(
+                if let Some(bundle) = build_content_bundle(
                     &ext.context,
                     rule.run_at,
                     rule.world,
@@ -957,7 +1016,7 @@ impl ExtensionManager {
                     .any(|p| MatchPattern::parse(p).is_ok_and(|mp| mp.matches(url)));
                 if matched
                     && !excluded
-                    && let Some(bundle) = build_bundle(
+                    && let Some(bundle) = build_content_bundle(
                         &ext.context,
                         dyn_rule.run_at,
                         dyn_rule.world,
@@ -995,6 +1054,7 @@ impl ExtensionManager {
                     tab_id: Some(tab_id),
                 },
             );
+        self.ensure_background_awake(extension_id)?;
         let exts = self
             .inner
             .extensions
@@ -1041,6 +1101,7 @@ impl ExtensionManager {
         let Some(route) = route else {
             return Ok(());
         };
+        let _ = self.ensure_background_awake(&route.extension_id);
         let exts = self
             .inner
             .extensions
@@ -1062,6 +1123,7 @@ impl ExtensionManager {
         sender: MessageSender,
         payload: Value,
     ) -> Result<Value, String> {
+        self.ensure_background_awake(target)?;
         let map = self
             .inner
             .extensions
@@ -1156,6 +1218,7 @@ impl ExtensionManager {
 
     /// Grants `activeTab` on `tab` and fires `chrome.action.onClicked` for `id`.
     pub fn trigger_action_click(&self, id: &ExtensionId, tab: TabSnapshot) {
+        let _ = self.ensure_background_awake(id);
         let map = self
             .inner
             .extensions
@@ -1184,6 +1247,7 @@ impl ExtensionManager {
         info: ContextMenuClickInfo,
         tab: Option<TabSnapshot>,
     ) {
+        let _ = self.ensure_background_awake(id);
         let map = self
             .inner
             .extensions
@@ -1378,7 +1442,7 @@ impl ExtensionManager {
                     id: e.id.clone(),
                     root: e.root.clone(),
                     enabled: e.enabled,
-                    format: format_name(e.format).to_owned(),
+                    format: e.format.as_str().to_owned(),
                 })
                 .collect()
         };
@@ -1394,96 +1458,5 @@ impl ExtensionManager {
             let _ = fs::remove_file(&tmp);
             e.to_string()
         })
-    }
-}
-
-fn build_bundle(
-    ctx: &ExtensionContext,
-    run_at: crate::manifest::RunAt,
-    world: crate::manifest::ExecutionWorld,
-    css_paths: &[String],
-    js_paths: &[String],
-    permissions: &[String],
-    ui_locale: &str,
-) -> Option<ContentScriptBundle> {
-    let mut css = Vec::with_capacity(css_paths.len());
-    for path in css_paths {
-        if let Ok(text) = ctx.vfs.read_utf8(path) {
-            css.push((path.clone(), text));
-        }
-    }
-    let mut js = Vec::with_capacity(js_paths.len());
-    for path in js_paths {
-        if let Ok(text) = ctx.vfs.read_utf8(path) {
-            js.push((path.clone(), text));
-        }
-    }
-    if css.is_empty() && js.is_empty() {
-        return None;
-    }
-    Some(ContentScriptBundle {
-        extension_id: ctx.id.clone(),
-        manifest_raw: ctx.manifest.raw.clone(),
-        permissions: permissions.to_vec(),
-        run_at,
-        world,
-        css,
-        js,
-        ui_locale: ui_locale.to_owned(),
-        i18n_messages: ctx.i18n.resolved_messages(),
-    })
-}
-
-fn summarize_extension(
-    id: &ExtensionId,
-    manifest: &Manifest,
-    i18n: &I18nCatalog,
-    enabled: bool,
-) -> ExtensionSummary {
-    let name = i18n.localize_manifest_text(&manifest.name);
-    let description = manifest
-        .description
-        .as_deref()
-        .map(|d| i18n.localize_manifest_text(d))
-        .unwrap_or_default();
-    ExtensionSummary {
-        id: id.clone(),
-        name,
-        version: manifest.version.clone(),
-        description,
-        manifest_version: manifest.manifest_version,
-        enabled,
-        permissions: manifest.permissions.iter().cloned().collect(),
-        host_permissions: manifest
-            .host_permissions
-            .patterns()
-            .iter()
-            .map(|p| p.as_str().to_owned())
-            .collect(),
-        has_background: manifest.background.is_some(),
-        has_popup: manifest
-            .action
-            .as_ref()
-            .and_then(|a| a.default_popup.as_ref())
-            .is_some(),
-        options_url: manifest.options_ui.as_ref().map(|o| id.url_for(&o.page)),
-    }
-}
-
-fn format_name(fmt: PackageFormat) -> &'static str {
-    match fmt {
-        PackageFormat::Unpacked => "unpacked",
-        PackageFormat::Zip => "zip",
-        PackageFormat::Crx2 => "crx2",
-        PackageFormat::Crx3 => "crx3",
-    }
-}
-
-fn parse_format(s: &str) -> PackageFormat {
-    match s {
-        "zip" => PackageFormat::Zip,
-        "crx2" => PackageFormat::Crx2,
-        "crx3" => PackageFormat::Crx3,
-        _ => PackageFormat::Unpacked,
     }
 }

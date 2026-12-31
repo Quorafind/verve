@@ -159,6 +159,58 @@ fn out_of_process_extension_worker_and_ipc_content_scripts_work_end_to_end() {
     ));
 
     verify_detached_ipc_content_script(&mgr, &id);
+    verify_out_of_process_memory_accounting_and_hard_cap(&mgr, &id);
+}
+
+fn verify_out_of_process_memory_accounting_and_hard_cap(mgr: &ExtensionManager, id: &ExtensionId) {
+    // 1. Live OS physical memory query on the running `--verve-extension` subprocess.
+    let snap = mgr.memory_snapshot(id).unwrap();
+    assert!(snap.out_of_process);
+    assert!(!snap.worker_suspended);
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    assert!(
+        snap.worker_rss_bytes > 0,
+        "expected live OS RSS > 0 for worker process, got {snap:?}"
+    );
+
+    // 2. Synchronous remote GC compaction over IPC returns live JS heap bytes.
+    let compacted = mgr.compact_extension(id, true).unwrap();
+    assert_eq!(compacted.js_compactions, 1);
+    assert!(compacted.js_heap_bytes > 0);
+
+    // 3. MV3 idle suspension kills the worker subprocess -> 0 worker RSS, then wakes cleanly!
+    let suspended = mgr.suspend_idle_workers(std::time::Duration::ZERO);
+    assert!(!suspended.is_empty());
+    let idle = mgr.memory_snapshot(id).unwrap();
+    assert!(idle.worker_suspended);
+    assert_eq!(idle.worker_rss_bytes, 0);
+    assert!(mgr.background_pid(id).is_none());
+
+    let reply = mgr
+        .route_runtime_message(
+            id,
+            MessageSender {
+                id: Some(id.as_str().to_owned()),
+                ..Default::default()
+            },
+            json!({ "ping": "wake-subprocess" }),
+        )
+        .unwrap();
+    assert_eq!(reply["pong"], json!("wake-subprocess"));
+    assert!(mgr.background_pid(id).is_some());
+
+    // 4. Setting a hard cap below the worker's live OS footprint terminates the worker cleanly.
+    mgr.set_extension_memory_limit(id, 1024).unwrap();
+    let actions = mgr.enforce_memory_limits();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        verve_extensions::MemoryEnforcementAction::TerminatedOom { extension_id, .. }
+            if extension_id == id
+    )));
+    let after_oom = mgr.memory_snapshot(id).unwrap();
+    assert!(after_oom.worker_suspended);
+    assert_eq!(after_oom.worker_rss_bytes, 0);
+    assert_eq!(after_oom.oom_terminations, 1);
 }
 
 fn verify_detached_ipc_content_script(mgr: &ExtensionManager, id: &ExtensionId) {

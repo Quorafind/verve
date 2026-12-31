@@ -12,6 +12,7 @@ pub mod ipc;
 pub mod manager;
 pub mod manifest;
 pub mod match_pattern;
+pub mod memory;
 pub mod package;
 pub mod sandbox;
 pub mod storage;
@@ -35,6 +36,9 @@ pub use ipc::{
 pub use manager::{ExtensionManager, ExtensionSummary};
 pub use manifest::{ExecutionWorld, Manifest, ManifestVersion, RunAt};
 pub use match_pattern::{MatchPattern, MatchPatternSet};
+pub use memory::{
+    ExtensionMemorySnapshot, MemoryEnforcementAction, MemoryPressureLevel, classify_pressure,
+};
 pub use package::{LoadedPackage, PackageFormat, build_stored_zip, load_package};
 #[cfg(feature = "dom")]
 pub use sandbox::world::{ContentScriptHost, IsolatedWorldSandbox};
