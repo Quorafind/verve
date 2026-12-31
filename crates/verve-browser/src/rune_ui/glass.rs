@@ -39,18 +39,7 @@ pub(super) fn desktop(
     layout: WindowLayout,
 ) -> El {
     let accessible = !cx.system_reduced_transparency() && !cx.system_increased_contrast();
-    #[cfg(target_os = "macos")]
-    let (root, native) = if accessible && s.gpu.get() {
-        // NSVisualEffectView 替换元素填色，空间色层因此独立放在其上。
-        (
-            root.fill(Color::srgb(surface.start))
-                .system_material(rune::SystemMaterial::Sidebar),
-            true,
-        )
-    } else {
-        (root, false)
-    };
-    #[cfg(not(target_os = "macos"))]
+    // 仅在系统已经激活整窗背景时混入桌面。macOS 只保留空间渐变和颗粒。
     let native = cx.window_backdrop().is_active() && (!cfg!(windows) || s.window_active);
     let mut root = root.child(tint(surface, accessible && native));
     if accessible && surface.grain_opacity > 0. {

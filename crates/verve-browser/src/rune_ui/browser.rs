@@ -150,8 +150,8 @@ pub(super) struct Browser {
     /// 当前是否显示为深色。视图最先得知系统外观，第一帧就按它绘制。
     pub dark: Cell<bool>,
     pub system_dark: Cell<bool>,
-    /// 只有交互窗口跟随系统。截图和脚本的结果不随运行它的机器变化。
-    pub follows_system: bool,
+    /// 交互窗口跟随系统外观和屏幕刷新。截图和脚本使用工具指定的环境。
+    pub interactive: bool,
     /// 已经通知给网页的外观。
     pub pages_dark: bool,
     /// 原生窗口使用的外观。
@@ -231,7 +231,7 @@ impl Browser {
             next_tab_id: 1,
             dark: Cell::new(dark),
             system_dark: Cell::new(dark),
-            follows_system: false,
+            interactive: false,
             pages_dark: dark,
             native_appearance: Appearance::System,
             #[cfg(feature = "devtools")]

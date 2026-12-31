@@ -124,7 +124,11 @@ mod tests {
             assert!(b.key_down(
                 &KeyEvent {
                     key: Key::Command('v'),
-                    mods: Mods::CTRL | Mods::CMD
+                    mods: if cfg!(target_os = "macos") {
+                        Mods::LOGO | Mods::CMD
+                    } else {
+                        Mods::CTRL | Mods::CMD
+                    }
                 },
                 tx
             ));

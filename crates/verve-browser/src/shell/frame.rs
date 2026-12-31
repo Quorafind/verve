@@ -228,8 +228,13 @@ pub struct FrameScheduler {
     wants_frame: bool,
     queued: bool,
     in_flight: Option<(u64, Instant)>,
-    next_tick: Option<Instant>,
+    next_tick: Option<NextTick>,
     pending_interaction: Option<u64>,
+}
+
+enum NextTick {
+    At(Instant),
+    AfterFrame(u64),
 }
 
 impl FrameScheduler {
@@ -295,12 +300,25 @@ impl FrameScheduler {
 
     /// 定时宿主专用。页面回执会唤醒宿主，额外计时器只负责节流和超时恢复。
     pub fn tick(&mut self, tab: &TabSession) -> Option<Duration> {
-        self.tick_at(Instant::now(), || {
+        self.tick_at(Instant::now(), None, || {
             tab.send_input(PageInput::Frame { now: 0. })
         })
     }
 
-    fn tick_at(&mut self, now: Instant, submit: impl FnOnce() -> u64) -> Option<Duration> {
+    /// 由显示刷新驱动的宿主可能在同一帧内多次轮询。帧号 0 表示在帧外收到唤醒。
+    /// 返回零延迟时由宿主安排下一个显示帧。
+    pub fn tick_on_frame(&mut self, tab: &TabSession, frame: u64) -> Option<Duration> {
+        self.tick_at(Instant::now(), Some(frame), || {
+            tab.send_input(PageInput::Frame { now: 0. })
+        })
+    }
+
+    fn tick_at(
+        &mut self,
+        now: Instant,
+        frame: Option<u64>,
+        submit: impl FnOnce() -> u64,
+    ) -> Option<Duration> {
         if !self.wants_frame {
             return None;
         }
@@ -310,12 +328,20 @@ impl FrameScheduler {
                 return Some(remaining);
             }
         }
-        if let Some(next) = self.next_tick.filter(|next| *next > now) {
-            return Some(next - now);
+        match (&self.next_tick, frame) {
+            (_, Some(0)) => return Some(Duration::ZERO),
+            (Some(NextTick::At(next)), None) if *next > now => return Some(*next - now),
+            (Some(NextTick::AfterFrame(last)), Some(id)) if *last == id => {
+                return Some(Duration::ZERO);
+            }
+            _ => {}
         }
         if self.request(now) {
             self.send(now, submit);
-            self.next_tick = Some(now + INTERVAL);
+            self.next_tick = Some(match frame {
+                Some(id) => NextTick::AfterFrame(id),
+                None => NextTick::At(now + INTERVAL),
+            });
         }
         Some(if self.in_flight.is_some() {
             STALL
@@ -364,23 +390,53 @@ mod tests {
     }
 
     #[test]
+    fn display_frames_accept_fast_refresh_but_never_queue_two_callbacks() {
+        let t = Instant::now();
+        let step = Duration::from_secs_f64(1. / 120.);
+        let mut frames = FrameScheduler::default();
+        frames.acknowledge(true, 0);
+        assert_eq!(
+            frames.tick_at(t, Some(0), || panic!()),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(frames.tick_at(t, Some(1), || 1), Some(STALL));
+        frames.acknowledge(true, 1);
+        assert_eq!(
+            frames.tick_at(t, Some(0), || panic!()),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            frames.tick_at(t, Some(1), || panic!()),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(frames.tick_at(t + step, Some(2), || 2), Some(STALL));
+        assert_eq!(
+            frames.tick_at(t + step * 2, Some(3), || panic!()),
+            Some(STALL - step)
+        );
+        assert_eq!(frames.tick_at(t + step + STALL, Some(4), || 3), Some(STALL));
+        frames.acknowledge(false, 3);
+        assert_eq!(frames.tick_at(t + step + STALL, Some(5), || panic!()), None);
+    }
+
+    #[test]
     fn timed_host_throttles_recovers_and_resets_on_navigation() {
         let t = Instant::now();
         let mut frames = FrameScheduler::default();
-        assert_eq!(frames.tick_at(t, || 1), None);
+        assert_eq!(frames.tick_at(t, None, || 1), None);
         frames.acknowledge(true, 0);
-        assert_eq!(frames.tick_at(t, || 1), Some(STALL));
+        assert_eq!(frames.tick_at(t, None, || 1), Some(STALL));
         assert_eq!(
-            frames.tick_at(t + INTERVAL, || panic!()),
+            frames.tick_at(t + INTERVAL, None, || panic!()),
             Some(STALL - INTERVAL)
         );
-        assert_eq!(frames.tick_at(t + STALL, || 2), Some(STALL));
+        assert_eq!(frames.tick_at(t + STALL, None, || 2), Some(STALL));
         frames.acknowledge(true, 2);
-        assert_eq!(frames.tick_at(t + STALL, || panic!()), Some(INTERVAL));
+        assert_eq!(frames.tick_at(t + STALL, None, || panic!()), Some(INTERVAL));
         frames.document_changed();
-        assert_eq!(frames.tick_at(t + STALL, || panic!()), None);
+        assert_eq!(frames.tick_at(t + STALL, None, || panic!()), None);
         frames.acknowledge(true, 0);
-        assert_eq!(frames.tick_at(t + STALL, || 0), Some(INTERVAL));
+        assert_eq!(frames.tick_at(t + STALL, None, || 0), Some(INTERVAL));
         assert!(frames.in_flight.is_none());
     }
 

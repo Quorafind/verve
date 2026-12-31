@@ -4,6 +4,20 @@ All notable changes to **Verve** (`verve` CLI, Verve `electron` runtime, and `ve
 
 ---
 
+## [Unreleased]
+
+### English
+
+- **Rune on macOS** keeps the window opaque so the desktop no longer shows through. Page animations follow the display refresh rate, avoiding skipped frames on high-refresh displays.
+- **Switching tabs in Rune** shows the new page at full opacity from its first frame, without blending it with the previous page.
+
+### 简体中文
+
+- **macOS 上的 Rune** 改用不透明窗口，避免透出桌面。网页动画跟随屏幕刷新，减少高刷新率屏幕上的掉帧。
+- **Rune 切换标签页**时，新网页从第一帧起就完整显示，不再和上一页叠在一起淡入淡出。
+
+---
+
 ## [browser v0.2.4] — 2026-12-31
 
 ### English

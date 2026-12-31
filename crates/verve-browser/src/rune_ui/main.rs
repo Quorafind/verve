@@ -252,7 +252,7 @@ fn run() -> Result<(), String> {
         browser.toast(error);
     }
     browser.cpu_only = options.cpu;
-    browser.follows_system = options.rune.is_empty();
+    browser.interactive = options.rune.is_empty();
     browser.capture = capture;
     // Rune 默认快速退出。正常析构才能等待后台数据写入和字体线程结束。
     rune::orderly_exit();
@@ -296,24 +296,15 @@ fn browser_app(browser: Browser) -> rune::App<Browser> {
         .on_close(Browser::window_closed);
     if cpu_only {
         app = app.cpu_first(CpuFirst::Only);
-    } else if !little {
-        // 主窗口才向系统申请桌面材质。CPU 启动或合成器拒绝时，视图绘制不透明色层。
+    }
+    // macOS 保持 NSWindow 和 Metal 表面不透明，切换页面和调整大小时也不露出桌面。
+    #[cfg(any(windows, target_os = "linux"))]
+    if !cpu_only && !little {
         #[cfg(windows)]
-        {
-            app = app
-                .transparent(true)
-                .window_backdrop(rune::WindowBackdrop::Acrylic);
-        }
+        let backdrop = rune::WindowBackdrop::Acrylic;
         #[cfg(target_os = "linux")]
-        {
-            app = app
-                .transparent(true)
-                .window_backdrop(rune::WindowBackdrop::Blur);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            app = app.transparent(true);
-        }
+        let backdrop = rune::WindowBackdrop::Blur;
+        app = app.transparent(true).window_backdrop(backdrop);
     }
     #[cfg(target_os = "macos")]
     let app = app.on_open_url(Browser::open_system_url);
@@ -351,6 +342,17 @@ mod tests {
         Options::parse(args.iter().map(|s| s.to_string()))
             .unwrap()
             .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_window_keeps_an_opaque_surface_on_cpu_and_metal() {
+        for cpu_only in [false, true] {
+            let mut browser = Browser::new(None, false, None).unwrap();
+            browser.cpu_only = cpu_only;
+            let app = browser_app(browser);
+            assert!(!app.window_options.transparent);
+        }
     }
 
     #[test]

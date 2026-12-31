@@ -210,7 +210,7 @@ impl Browser {
             Err(err) => return self.toast(err),
         };
         child.cpu_only = self.cpu_only;
-        child.follows_system = self.follows_system;
+        child.interactive = self.interactive;
         if !little && let Some(root) = &root {
             let loaded = child.load_workspace(root);
             if child.workspace_file.is_none() {

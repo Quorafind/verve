@@ -141,6 +141,9 @@ pub(super) fn pages(
         }
         let mut pane = col()
             .key(format!("pane-{}", tab.meta.id))
+            // 切页时旧文档已卸载，不应再与新页面交叉淡化。页内动效仍由网页控制。
+            .transition(rune::Transition::none())
+            .mount_whole()
             .size(width, content.1)
             .min_w(0.)
             .clip_rounded(0.);
@@ -243,4 +246,26 @@ fn drop_preview(width: f32, height: f32, left: bool, t: Theme) -> El {
         );
     }
     preview
+}
+
+#[test]
+fn switching_tabs_presents_the_new_viewport_at_full_opacity() {
+    let mut browser = Browser::new(None, false, None).unwrap();
+    browser.push_deferred("about:blank".into(), Tier::Today);
+    browser.push_deferred("about:blank".into(), Tier::Today);
+    let mut rt = rune::Runtime::new(
+        browser,
+        view::window,
+        (900., 600.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    for index in [1, 0] {
+        rt.update(|b, tx| {
+            tx.animated();
+            b.activate(index);
+        });
+        rt.frame(1. / 75.);
+        assert_eq!(rt.presented("page-input").unwrap().1, 1.);
+    }
 }

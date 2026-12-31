@@ -13,7 +13,7 @@ impl Browser {
 
     /// 视图每次绘制前调用，返回后 `dark` 即为本帧的外观。
     pub fn follow_appearance(&self, system: bool) {
-        if self.follows_system {
+        if self.interactive {
             self.system_dark.set(system);
         }
         let dark = self.workspace.appearance.is_dark(self.system_dark.get());
@@ -55,9 +55,9 @@ mod tests {
     use rune::{Env, Runtime};
     use verve_browser::workspace::Tier;
 
-    fn window(follows: bool) -> Runtime<Browser> {
+    fn window(interactive: bool) -> Runtime<Browser> {
         let mut browser = Browser::new(None, false, None).expect("test browser");
-        browser.follows_system = follows;
+        browser.interactive = interactive;
         browser.push_deferred("verve://settings".into(), Tier::Today);
         let size = browser.window_size;
         let mut rt = Runtime::new(
@@ -68,6 +68,19 @@ mod tests {
         );
         rt.frame(0.);
         rt
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn switching_to_gpu_keeps_an_opaque_background_without_desktop_material() {
+        let mut rt = window(true);
+        for kind in [rune::RendererKind::Cpu, rune::RendererKind::Gpu] {
+            rt.set_renderer_kind(kind);
+            rt.frame(1. / 60.);
+            assert_eq!(rt.state.gpu.get(), kind.is_gpu());
+            assert!(rt.system_materials().is_empty());
+            assert_eq!(rt.clear_color()[3], 1.);
+        }
     }
 
     #[test]

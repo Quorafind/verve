@@ -136,8 +136,16 @@ impl Browser {
                     tab.surface.open_select = None;
                 }
             }
-            if visible && let Some(delay) = tab.frames.tick(&tab.session) {
-                tx.wake_after(delay);
+            if visible {
+                // macOS 的 Rune 已由显示链路驱动。再等 16 ms 会错过高刷屏的下一帧。
+                let delay = if cfg!(target_os = "macos") && self.interactive {
+                    tab.frames.tick_on_frame(&tab.session, tx.frame_id())
+                } else {
+                    tab.frames.tick(&tab.session)
+                };
+                if let Some(delay) = delay {
+                    tx.wake_after(delay);
+                }
             }
             for action in actions {
                 match action {
