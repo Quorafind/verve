@@ -99,7 +99,13 @@ jobs:
         run: /usr/sbin/softwareupdate --install-rosetta --agree-to-license || true
       - name: Build verve-browser (Rune and JIT)
         shell: bash
-        run: cargo build --locked --release -p verve-browser --bin verve-browser --features rune,jit --target ${{ matrix.target }}
+        run: |
+          options=()
+          # 限制 Linux ARM64 托管机的编译并发和链接峰值，保留其他目标的 fat LTO。
+          if [[ "${{ matrix.target }}" == aarch64-unknown-linux-gnu ]]; then
+            options=(--jobs 2 --config 'profile.release.lto="thin"')
+          fi
+          cargo build --locked --release -p verve-browser --bin verve-browser --features rune,jit --target ${{ matrix.target }} "${options[@]}"
       # Build and smoke test without credentials. Release signing runs on a fresh Mac.
       - name: Bundle Verve Browser.app (macOS)
         if: matrix.platform == 'darwin'
