@@ -811,6 +811,14 @@ impl WebGpuEngine {
             .canvases
             .get_mut(&ctx_id)
             .ok_or_else(|| GpuError::validation("Invalid GPUCanvasContext"))?;
+        // 同格式切换设备也要释放旧设备的纹理与导出管线。
+        if canvas
+            .config
+            .as_ref()
+            .is_some_and(|c| c.device != device_id)
+        {
+            canvas.surface.unconfigure();
+        }
         canvas.surface.configure(format, usage, alpha_mode);
         canvas.config = Some(CanvasConfig {
             device: device_id,
@@ -942,6 +950,20 @@ impl WebGpuEngine {
             })
             .map(|(&id, c)| (id, c.surface.width(), c.surface.height()))
             .collect()
+    }
+
+    /// 导出已经提交的画布内容，无法共享时保留脏位供软件读回。
+    #[cfg(windows)]
+    pub fn export_canvas_dxgi(
+        &mut self,
+        id: CanvasContextId,
+    ) -> Option<std::sync::Arc<crate::dxgi::CanvasTexture>> {
+        let canvas = self.canvases.get_mut(&id)?;
+        let device = self.devices.get(&canvas.config.as_ref()?.device)?;
+        if device.destroyed {
+            return None;
+        }
+        canvas.surface.export_dxgi(&device.device, &device.queue)
     }
 
     /// Reads a dirty `GPUCanvasContext` directly into a strided straight-alpha BGRA8 destination

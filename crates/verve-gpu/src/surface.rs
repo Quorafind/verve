@@ -34,6 +34,8 @@ pub struct OffscreenSurface {
     staging: Option<wgpu::Buffer>,
     staging_bytes: u64,
     dirty: bool,
+    #[cfg(windows)]
+    export: Option<Box<crate::dxgi::Pool>>,
 }
 
 impl OffscreenSurface {
@@ -56,6 +58,8 @@ impl OffscreenSurface {
             staging: None,
             staging_bytes: 0,
             dirty: false,
+            #[cfg(windows)]
+            export: None,
         }
     }
 
@@ -100,9 +104,7 @@ impl OffscreenSurface {
             self.format = format;
             self.usage = full_usage;
             self.alpha = alpha;
-            self.texture = None;
-            self.staging = None;
-            self.staging_bytes = 0;
+            self.unconfigure();
             self.dirty = true;
         }
     }
@@ -113,6 +115,10 @@ impl OffscreenSurface {
             self.width = width;
             self.height = height;
             self.texture = None;
+            #[cfg(windows)]
+            {
+                self.export = None;
+            }
             self.dirty = true;
         }
     }
@@ -120,6 +126,10 @@ impl OffscreenSurface {
     /// Drops the GPU texture and staging buffer immediately.
     pub fn unconfigure(&mut self) {
         self.texture = None;
+        #[cfg(windows)]
+        {
+            self.export = None;
+        }
         self.release_staging();
         self.dirty = false;
     }
@@ -160,6 +170,10 @@ impl OffscreenSurface {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.format,
+                // Windows 合成器按像素读取画布，JS 可见的使用标志仍取自原始配置。
+                #[cfg(windows)]
+                usage: self.usage | wgpu::TextureUsages::TEXTURE_BINDING,
+                #[cfg(not(windows))]
                 usage: self.usage,
                 view_formats: &[],
             });
@@ -171,6 +185,25 @@ impl OffscreenSurface {
     /// Borrows the backing texture if allocated.
     pub fn texture(&self) -> Option<&wgpu::Texture> {
         self.texture.as_ref()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn export_dxgi(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<std::sync::Arc<crate::dxgi::CanvasTexture>> {
+        if !self.dirty || u64::from(self.width) * u64::from(self.height) > 64 * 1024 * 1024 {
+            return None;
+        }
+        let src = self.texture.as_ref()?;
+        if self.export.is_none() {
+            self.export = Some(Box::new(crate::dxgi::Pool::new(device, src, self.alpha)?));
+        }
+        // 失败时保留脏位，允许同一帧回到原有软件读回路径。
+        let frame = self.export.as_mut()?.publish(device, queue)?;
+        self.clear_dirty();
+        Some(frame)
     }
 }
 
