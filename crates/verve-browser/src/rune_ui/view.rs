@@ -212,16 +212,15 @@ fn desktop(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
             .child(sidebar_layout::grip(t, Dock::Left));
     }
     let (w, h) = layout.content_size(cx.window_size());
-    let (width, height) = (w + 2., h + 2.);
-    let frame = col()
-        .key("page-frame")
-        .size(width, height)
-        .padding(1.)
-        .radius(FRAME_RADIUS)
-        .border(1., Color::srgb(t.border))
-        .fill(Color::srgb(t.page))
-        .shadow(2., 6., Color::BLACK.alpha(0.07))
-        .child(panes::pages(s, t, cx.window_size(), (w, h), cx.env().scale));
+    let console_open = s.console_open();
+    let width = w + 2.;
+    let frame = page_frame(
+        t,
+        width,
+        h,
+        console_open,
+        panes::pages(s, t, cx.window_size(), (w, h), cx.env().scale),
+    );
     // 系统按钮占用的空间只需留一次，侧栏若覆盖了整段按钮区，中间的顶栏不再重复留白。
     let leading = (insets.leading - layout.sidebar.unwrap_or_default()).max(0.);
     let trailing = (insets.trailing - layout.right_sidebar.unwrap_or_default()).max(0.);
@@ -251,13 +250,22 @@ fn desktop(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
         }
         content = content.child(top);
     }
-    content = content.child(frame);
     #[cfg(feature = "devtools")]
     let content = if let Some(panel) = super::console::panel(s) {
-        content.child(panel)
+        content.child(
+            col()
+                .key("page-console-stack")
+                .size(width, h + 2. + s.console_height())
+                .radius(FRAME_RADIUS)
+                .shadow(2., 6., Color::BLACK.alpha(0.07))
+                .child(frame)
+                .child(panel),
+        )
     } else {
-        content
+        content.child(frame)
     };
+    #[cfg(not(feature = "devtools"))]
+    let content = content.child(frame);
     root = root.child(content);
     if let Some(right) = layout.right_sidebar {
         root = root
@@ -265,6 +273,31 @@ fn desktop(s: &Browser, cx: &mut Cx<Browser>, t: Theme) -> El {
             .child(panels.side(Dock::Right, right, insets.trailing));
     }
     root.children(address)
+}
+
+fn page_frame(t: Theme, width: f32, page_height: f32, console_open: bool, pages: El) -> El {
+    if console_open {
+        col()
+            .key("page-frame")
+            .size(width, page_height + 1.)
+            .pt(1.)
+            .pl(1.)
+            .pr(1.)
+            .corners([FRAME_RADIUS, FRAME_RADIUS, 0., 0.])
+            .border_sides([1., 1., 0., 1.], Color::srgb(t.border))
+            .fill(Color::srgb(t.page))
+            .child(pages)
+    } else {
+        col()
+            .key("page-frame")
+            .size(width, page_height + 2.)
+            .padding(1.)
+            .radius(FRAME_RADIUS)
+            .border(1., Color::srgb(t.border))
+            .fill(Color::srgb(t.page))
+            .shadow(2., 6., Color::BLACK.alpha(0.07))
+            .child(pages)
+    }
 }
 
 pub(super) fn page(s: &Browser, index: usize, t: Theme, radius: f32) -> El {

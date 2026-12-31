@@ -106,10 +106,17 @@ pub(super) fn pages(
 ) -> El {
     let scope = s.model();
     let split = scope.split_active();
+    let viewport_corners = if s.fullscreen {
+        [0.; 4]
+    } else if s.console_open() {
+        [CONTENT_RADIUS, CONTENT_RADIUS, 0., 0.]
+    } else {
+        [CONTENT_RADIUS; 4]
+    };
     let mut viewport = row()
         .key("browser-viewport")
         .size(content.0, content.1)
-        .clip_rounded(if s.fullscreen { 0. } else { CONTENT_RADIUS })
+        .clip_corners(viewport_corners)
         .fill(Color::srgb(t.page));
     let sizes = scope.pane_viewports(window, content, scale);
     for (slot, (index, (width, height))) in sizes.into_iter().enumerate() {
@@ -126,7 +133,7 @@ pub(super) fn pages(
             .size(width, content.1)
             .min_w(0.)
             .clip_rounded(0.);
-        let page = view::page(s, index, t, 0.).clip_corners(scope.page_corners(index));
+        let page = view::page(s, index, t, 0.).clip_corners(s.page_corners(index));
         pane = pane.child(el().key("pane-content").size(width, height).child(page));
         if split && index == s.active {
             // 焦点标记不参与高度分配，网页顶端仍可点击。

@@ -34,7 +34,7 @@ mod view;
 
 pub(super) fn panel(s: &Browser) -> Option<El> {
     let height = s.console_height();
-    (height > 0.).then(|| view::panel(s, height))
+    (height > 0.).then(|| view::panel(s, height + 1.))
 }
 
 // 与本地日志同寿命。收件时即使活动页已改变，结果仍属于提交时的页面。

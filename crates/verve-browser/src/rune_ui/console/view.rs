@@ -6,6 +6,7 @@ use verve_browser::{
     shell::{
         console::{ConsoleFilter, ConsoleTab, LogStyle},
         icons::ChromeIcon as Icon,
+        layout::FRAME_RADIUS,
     },
 };
 
@@ -553,10 +554,9 @@ pub(super) fn panel(s: &Browser, height: f32) -> El {
     let mut root = col()
         .key("devtools-panel")
         .size(width, height)
-        .clip_rounded(9.)
-        .radius(9.)
+        .clip_corners([0., 0., FRAME_RADIUS, FRAME_RADIUS])
+        .corners([0., 0., FRAME_RADIUS, FRAME_RADIUS])
         .border(1., Color::srgb(BORDER))
-        .shadow(3., 14., Color::BLACK.alpha(0.32))
         .fill(Color::srgb(BG))
         .child(resize_handle())
         .child(header(s, c, width))

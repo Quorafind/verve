@@ -23,7 +23,7 @@ use verve_browser::shell::surface::SoftwareSurface;
 use verve_browser::shell::switcher::Switcher;
 use verve_browser::shell::tabs::{TabInfo, TabMeta, Tabs};
 use verve_browser::timeline::{TimelineWorker, Visit};
-use verve_browser::workspace::{Pin, SavedTab, Workspace, WorkspaceFile};
+use verve_browser::workspace::{Pin, SavedTab, Tier, Workspace, WorkspaceFile};
 use verve_page::{CompositionEvent, PageInput};
 
 use super::{
@@ -521,6 +521,31 @@ impl Browser {
         }
     }
 
+    pub(super) fn console_open(&self) -> bool {
+        #[cfg(feature = "devtools")]
+        {
+            self.console_height() > 0.
+        }
+        #[cfg(not(feature = "devtools"))]
+        {
+            false
+        }
+    }
+
+    pub(super) fn page_corners(&self, index: usize) -> [f32; 4] {
+        let mut corners = self.model().page_corners(index);
+        if self.console_open()
+            && self
+                .tabs
+                .get(index)
+                .is_some_and(|tab| !matches!(tab.meta.tier, Tier::Peek { .. }))
+        {
+            corners[2] = 0.;
+            corners[3] = 0.;
+        }
+        corners
+    }
+
     pub fn resize(&mut self, id: u64, [x, y, w, h]: [f32; 4], tx: &mut Tx) {
         if w < 1. || h < 1. {
             return;
@@ -535,7 +560,7 @@ impl Browser {
                 self.dismiss_popups();
             }
         }
-        let corners = self.model().page_corners(i);
+        let corners = self.page_corners(i);
         let tab = &mut self.tabs[i];
         tab.origin = [x, y];
         tab.surface.set_window_origin(tab.origin);
