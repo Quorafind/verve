@@ -26,8 +26,9 @@ Verve 的 Chrome 扩展兼容与隔离体系由公共 OS 沙箱层 [`crates/verv
 
 ## Manifest、打包与 Chrome API 兼容范围
 
-- **Manifest & 包格式**：支持 Manifest V3（Service Worker、`action`、`scripting`、`declarative_net_request`、`host_permissions`、`web_accessible_resources`、`content_security_policy`、`options_ui`、`sandbox.pages`）与常用 MV2 兼容字段；支持解压目录、`.zip`、`.crx`（CRX2 / CRX3 及防 Zip Slip 解压）以及 32 位 `a`–`p` 扩展 ID 派生。
-- **JS API 命名空间**（MV3 回调 + Promise 双形态、`chrome.runtime.lastError`、`globalThis.browser` 别名）：`runtime`、`extension`、`storage`（本地与跨进程 IPC 代理）、`tabs`、`scripting`、`action`（+ `browserAction`/`pageAction`）、`declarativeNetRequest`、`permissions`、`alarms`、`i18n`、`cookies`、`contextMenus`、`webRequest`。
+- **Manifest & 包格式**：支持 Manifest V3（Service Worker 含 `"type": "module"` 原生 ES 模块加载与相对 `fetch()`、`action`、`scripting`、`declarative_net_request` 懒加载静态规则集与域名/发起源索引、`UrlTransform` 参数剥离、`host_permissions`、`web_accessible_resources`、`content_security_policy`、`options_ui`、`sandbox.pages`）与常用 MV2 兼容字段（含带真实 DOM + VFS Loader 的 `background.page`）；支持解压目录、`.zip`（含单层根目录自动解包）、`.crx`（CRX2 / CRX3 及防 Zip Slip 解压）以及 32 位 `a`–`p` 扩展 ID 派生。
+- **JS API 命名空间**（MV3 回调 + Promise 双形态、`chrome.runtime.lastError`、`globalThis.browser` 别名）：`runtime`、`extension`、`storage`（`local`/`sync`/`session`/`managed`、`getKeys` 与跨进程 IPC 代理）、`tabs`、`scripting`、`action`（+ `browserAction`/`pageAction`）、`declarativeNetRequest`、`permissions`、`alarms`、`i18n`、`cookies`、`contextMenus`、`webRequest`、`commands`、`windows`、`webNavigation`、`privacy`。
+- **真实扩展验证**：已直接加载官方未修改的 **uBlock Origin Lite（MV3 `2026.1228.1533` `.zip`）**（0 启动报错、20,198 条实时 DNR 规则、广告替身重定向与 `fbclid` 参数剥离、`popupPanelData` 通信及 4 套动态内容脚本网页注入）与 **uBlock Origin（MV2 `1.78.2` `.zip` / `.crx`）**（0 启动报错、`µBlock`/`vAPI`/`webRequest.onBeforeRequest` 正常注册）。
 
 ## 验证命令
 

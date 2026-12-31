@@ -673,11 +673,13 @@ fn normalize_options(
 }
 
 fn validate_rel_path(path: &str, field: &str) -> Result<(), String> {
-    if path.is_empty()
-        || path.contains('\0')
-        || path.contains('\\')
-        || path.contains("..")
-        || path.starts_with('/')
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.split('/').any(|seg| seg == "..")
     {
         return Err(format!("Unsafe relative path '{path}' in '{field}'."));
     }

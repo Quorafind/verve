@@ -111,7 +111,14 @@ fn load_archive(source: &Path, install_base: &Path) -> Result<LoadedPackage, Str
         let _ = fs::remove_dir_all(&stage);
         return Err(err);
     }
-    let manifest_text = match fs::read_to_string(stage.join("manifest.json")) {
+    let pkg_root = match resolve_extracted_root(&stage) {
+        Ok(root) => root,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(err);
+        }
+    };
+    let manifest_text = match fs::read_to_string(pkg_root.join("manifest.json")) {
         Ok(t) => t,
         Err(e) => {
             let _ = fs::remove_dir_all(&stage);
@@ -143,7 +150,11 @@ fn load_archive(source: &Path, install_base: &Path) -> Result<LoadedPackage, Str
         let _ = fs::remove_dir_all(&final_dir);
     }
     fs::create_dir_all(install_base).map_err(|e| e.to_string())?;
-    fs::rename(&stage, &final_dir).map_err(|e| {
+    let rename_res = fs::rename(&pkg_root, &final_dir);
+    if pkg_root != stage {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    rename_res.map_err(|e| {
         let _ = fs::remove_dir_all(&stage);
         format!("Failed to finalize extension install: {e}")
     })?;
@@ -153,6 +164,31 @@ fn load_archive(source: &Path, install_base: &Path) -> Result<LoadedPackage, Str
         root: final_dir,
         format,
     })
+}
+
+/// Resolves the root directory containing `manifest.json` inside an extracted archive,
+/// automatically unwrapping a single top-level wrapper folder (such as `uBlock0.chromium/`).
+fn resolve_extracted_root(stage: &Path) -> Result<PathBuf, String> {
+    if stage.join("manifest.json").is_file() {
+        return Ok(stage.to_path_buf());
+    }
+    let entries = fs::read_dir(stage).map_err(|e| format!("Cannot read extracted archive: {e}"))?;
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "__MACOSX" || name_str.starts_with('.') {
+            continue;
+        }
+        candidates.push(entry.path());
+    }
+    if candidates.len() == 1
+        && candidates[0].is_dir()
+        && candidates[0].join("manifest.json").is_file()
+    {
+        return Ok(candidates.remove(0));
+    }
+    Err("Package missing manifest.json at archive root.".to_owned())
 }
 
 /// Parses CRX2/CRX3 framing (if present) and returns `(format, optional_id, zip_payload)`.

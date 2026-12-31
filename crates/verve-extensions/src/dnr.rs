@@ -1,23 +1,36 @@
 //! `chrome.declarativeNetRequest` (DNR) rule evaluation engine and Verve `RequestFilter` bridge.
 //!
-//! Supports static rulesets loaded from `manifest.json`, persistent dynamic rules, session-scoped
-//! rules, priority resolution (`allow` > `block` > `redirect` > `upgradeScheme` > `modifyHeaders`
-//! at equal priority), and URL filter + regex + domain + resource-type matching.
+//! Supports lazy-loaded static rulesets from `manifest.json`, persistent dynamic rules,
+//! session-scoped rules, priority resolution (`allow` > `block` > `redirect` > `upgradeScheme` >
+//! `modifyHeaders` at equal priority), `UrlTransform` redirects, and domain-indexed evaluation.
+
+mod matcher;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use url::Url;
 use verve::browser_net::{RequestFilter, ResourceType};
 
+use self::matcher::{CompiledRule, DnrIndex, compile_regex, validate_condition};
 use crate::id::ExtensionId;
+use crate::sandbox::ExtensionVfs;
 
 /// Maximum dynamic rules per extension (matches Chromium MV3 limit).
 pub const MAX_DYNAMIC_RULES: usize = 30_000;
 /// Maximum session rules per extension (matches Chromium MV3 limit).
 pub const MAX_SESSION_RULES: usize = 5_000;
+/// Maximum enabled static rulesets per extension (matches Chromium MV3 limit).
+pub const MAX_ENABLED_STATIC_RULESETS: usize = 50;
+/// Maximum declared static rulesets per extension (matches Chromium MV3 limit).
+pub const MAX_STATIC_RULESETS: usize = 100;
+/// Guaranteed minimum static rule budget per extension (matches Chromium MV3 limit).
+pub const GUARANTEED_MINIMUM_STATIC_RULES: usize = 30_000;
+/// Maximum regex rules per extension (matches Chromium MV3 limit).
+pub const MAX_REGEX_RULES: usize = 1_000;
+/// Global static rule budget across extensions.
+const GLOBAL_STATIC_RULE_BUDGET: usize = 330_000;
 
 /// DNR rule action type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,19 +58,65 @@ pub enum HeaderOperation {
 pub struct ModifyHeaderInfo {
     pub header: String,
     pub operation: HeaderOperation,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+}
+
+/// Key/value replacement entry inside [`QueryTransform`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryKeyValue {
+    pub key: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_only: Option<bool>,
+}
+
+/// Query parameter transformation inside [`UrlTransform`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryTransform {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_or_replace_params: Vec<QueryKeyValue>,
+}
+
+/// URL component transformation inside a `redirect` DNR rule (`action.redirect.transform`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UrlTransform {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_transform: Option<QueryTransform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
 }
 
 /// Redirect target description.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RedirectTarget {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<UrlTransform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regex_substitution: Option<String>,
 }
 
@@ -67,11 +126,11 @@ pub struct RedirectTarget {
 pub struct DnrAction {
     #[serde(rename = "type")]
     pub kind: DnrActionType,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect: Option<RedirectTarget>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub request_headers: Vec<ModifyHeaderInfo>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub response_headers: Vec<ModifyHeaderInfo>,
 }
 
@@ -83,29 +142,52 @@ pub enum DomainType {
     ThirdParty,
 }
 
+/// Header matching condition (`condition.responseHeaders` / `excludedResponseHeaders`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeaderCondition {
+    pub header: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_values: Vec<String>,
+}
+
 /// Condition evaluated against each outgoing request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DnrCondition {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url_filter: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regex_filter: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_url_filter_case_sensitive: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initiator_domains: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_initiator_domains: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub request_domains: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_request_domains: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resource_types: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_resource_types: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_request_methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tab_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_tab_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_headers: Vec<HeaderCondition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_response_headers: Vec<HeaderCondition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_type: Option<DomainType>,
 }
 
@@ -152,32 +234,71 @@ pub struct MatchedRuleInfo {
     pub time_stamp: u64,
 }
 
-#[derive(Clone, Debug)]
-struct CompiledRule {
-    extension_id: ExtensionId,
-    ruleset_id: String,
-    rule: DnrRule,
-    regex: Option<Regex>,
+/// Registration entry for one static ruleset (pre-parsed or lazy-loaded from [`ExtensionVfs`]).
+pub struct StaticRulesetSpec {
+    id: String,
+    enabled: bool,
+    source: StaticRulesetSource,
 }
 
+impl StaticRulesetSpec {
+    /// Creates an eagerly loaded static ruleset entry.
+    pub fn loaded(id: String, enabled: bool, rules: Vec<DnrRule>) -> Self {
+        Self {
+            id,
+            enabled,
+            source: StaticRulesetSource::Loaded(rules),
+        }
+    }
+
+    /// Creates a lazy-loaded static ruleset entry parsed from `vfs` only when enabled.
+    pub fn lazy(id: String, enabled: bool, path: String, vfs: ExtensionVfs) -> Self {
+        Self {
+            id,
+            enabled,
+            source: StaticRulesetSource::Lazy { path, vfs },
+        }
+    }
+}
+
+enum StaticRulesetSource {
+    Loaded(Vec<DnrRule>),
+    Lazy { path: String, vfs: ExtensionVfs },
+}
+
+struct StaticRulesetEntry {
+    enabled: bool,
+    source: StaticRulesetSource,
+}
+
+impl StaticRulesetEntry {
+    fn ensure_loaded(&mut self) -> Result<&[DnrRule], String> {
+        if let StaticRulesetSource::Lazy { path, vfs } = &self.source {
+            let text = vfs.read_utf8(path).map_err(|e| e.to_string())?;
+            let rules = parse_ruleset_json(&text)?;
+            self.source = StaticRulesetSource::Loaded(rules);
+        }
+        match &self.source {
+            StaticRulesetSource::Loaded(rules) => Ok(rules.as_slice()),
+            StaticRulesetSource::Lazy { .. } => Ok(&[]),
+        }
+    }
+
+    fn loaded_rules(&self) -> &[DnrRule] {
+        match &self.source {
+            StaticRulesetSource::Loaded(rules) => rules.as_slice(),
+            StaticRulesetSource::Lazy { .. } => &[],
+        }
+    }
+}
+
+#[derive(Default)]
 struct ExtensionRulesets {
     enabled: bool,
-    static_sets: BTreeMap<String, (bool, Vec<DnrRule>)>,
+    static_sets: BTreeMap<String, StaticRulesetEntry>,
     dynamic_rules: BTreeMap<u32, DnrRule>,
     session_rules: BTreeMap<u32, DnrRule>,
     matched: Vec<MatchedRuleInfo>,
-}
-
-impl Default for ExtensionRulesets {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            static_sets: BTreeMap::new(),
-            dynamic_rules: BTreeMap::new(),
-            session_rules: BTreeMap::new(),
-            matched: Vec::new(),
-        }
-    }
 }
 
 /// Remote IPC client allowing an out-of-process extension worker to mutate/query the host's
@@ -217,7 +338,7 @@ pub struct DnrEngine {
 #[derive(Default)]
 struct DnrState {
     by_ext: BTreeMap<ExtensionId, ExtensionRulesets>,
-    compiled: Vec<CompiledRule>,
+    index: Arc<DnrIndex>,
 }
 
 impl DnrEngine {
@@ -234,24 +355,46 @@ impl DnrEngine {
         }
     }
 
-    /// Registers an extension's static rulesets loaded from its manifest.
+    /// Registers an extension's pre-parsed static rulesets loaded from its manifest.
     pub fn register_extension(
         &self,
         extension_id: ExtensionId,
         enabled: bool,
         static_sets: Vec<(String, bool, Vec<DnrRule>)>,
     ) -> Result<(), String> {
+        let specs = static_sets
+            .into_iter()
+            .map(|(id, on, rules)| StaticRulesetSpec::loaded(id, on, rules))
+            .collect();
+        self.register_extension_specs(extension_id, enabled, specs)
+    }
+
+    /// Registers an extension's static rulesets, supporting lazy loading for disabled rulesets.
+    pub fn register_extension_specs(
+        &self,
+        extension_id: ExtensionId,
+        enabled: bool,
+        specs: Vec<StaticRulesetSpec>,
+    ) -> Result<(), String> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let entry = guard.by_ext.entry(extension_id).or_default();
         entry.enabled = enabled;
         entry.static_sets.clear();
-        for (id, set_enabled, rules) in static_sets {
-            for r in &rules {
-                validate_rule(r)?;
+        for spec in specs {
+            if let StaticRulesetSource::Loaded(ref rules) = spec.source {
+                for r in rules {
+                    validate_rule(r)?;
+                }
             }
-            entry.static_sets.insert(id, (set_enabled, rules));
+            entry.static_sets.insert(
+                spec.id,
+                StaticRulesetEntry {
+                    enabled: spec.enabled,
+                    source: spec.source,
+                },
+            );
         }
-        rebuild_compiled(&mut guard);
+        rebuild_index(&mut guard);
         Ok(())
     }
 
@@ -260,7 +403,14 @@ impl DnrEngine {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.by_ext.get_mut(extension_id) {
             entry.enabled = enabled;
-            rebuild_compiled(&mut guard);
+            if enabled {
+                for set in entry.static_sets.values_mut() {
+                    if set.enabled {
+                        let _ = set.ensure_loaded();
+                    }
+                }
+            }
+            rebuild_index(&mut guard);
         }
     }
 
@@ -268,7 +418,7 @@ impl DnrEngine {
     pub fn unregister_extension(&self, extension_id: &ExtensionId) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if guard.by_ext.remove(extension_id).is_some() {
-            rebuild_compiled(&mut guard);
+            rebuild_index(&mut guard);
         }
     }
 
@@ -331,7 +481,7 @@ impl DnrEngine {
             return Err(format!("Rule limit of {limit} exceeded."));
         }
         *bucket = next;
-        rebuild_compiled(&mut guard);
+        rebuild_index(&mut guard);
         Ok(())
     }
 
@@ -361,7 +511,8 @@ impl DnrEngine {
             .unwrap_or_default()
     }
 
-    /// Enables/disables static rulesets by ID (`updateEnabledRulesets`).
+    /// Enables/disables static rulesets by ID (`updateEnabledRulesets`), lazily parsing newly
+    /// enabled rulesets from the extension VFS on first activation.
     pub fn update_enabled_rulesets(
         &self,
         extension_id: &ExtensionId,
@@ -374,18 +525,19 @@ impl DnrEngine {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let entry = guard.by_ext.entry(extension_id.clone()).or_default();
         for id in disable_ids {
-            let Some((flag, _)) = entry.static_sets.get_mut(id) else {
+            let Some(set) = entry.static_sets.get_mut(id) else {
                 return Err(format!("Unknown static ruleset '{id}'."));
             };
-            *flag = false;
+            set.enabled = false;
         }
         for id in enable_ids {
-            let Some((flag, _)) = entry.static_sets.get_mut(id) else {
+            let Some(set) = entry.static_sets.get_mut(id) else {
                 return Err(format!("Unknown static ruleset '{id}'."));
             };
-            *flag = true;
+            set.ensure_loaded()?;
+            set.enabled = true;
         }
-        rebuild_compiled(&mut guard);
+        rebuild_index(&mut guard);
         Ok(())
     }
 
@@ -401,11 +553,48 @@ impl DnrEngine {
             .map(|e| {
                 e.static_sets
                     .iter()
-                    .filter(|(_, (on, _))| *on)
+                    .filter(|(_, set)| set.enabled)
                     .map(|(id, _)| id.clone())
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Returns remaining static rule budget for `extension_id` (`getAvailableStaticRuleCount`).
+    pub fn available_static_rule_count(&self, extension_id: &ExtensionId) -> usize {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let used: usize = guard
+            .by_ext
+            .values()
+            .filter(|e| e.enabled)
+            .flat_map(|e| e.static_sets.values())
+            .filter(|s| s.enabled)
+            .map(|s| s.loaded_rules().len())
+            .sum();
+        let own_used: usize = guard
+            .by_ext
+            .get(extension_id)
+            .map(|e| {
+                e.static_sets
+                    .values()
+                    .filter(|s| s.enabled)
+                    .map(|s| s.loaded_rules().len())
+                    .sum()
+            })
+            .unwrap_or(0);
+        let global_left = GLOBAL_STATIC_RULE_BUDGET.saturating_sub(used);
+        let own_guaranteed_left = GUARANTEED_MINIMUM_STATIC_RULES.saturating_sub(own_used);
+        global_left.max(own_guaranteed_left)
+    }
+
+    /// Returns total currently compiled active rules across all enabled extensions.
+    pub fn compiled_rule_count(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .index
+            .rules
+            .len()
     }
 
     /// Returns recorded matched rules for `extension_id`.
@@ -431,7 +620,7 @@ impl DnrEngine {
             .map_err(|e| format!("Invalid regex: {e}"))
     }
 
-    /// Evaluates all enabled rules against a request and returns the highest-priority decision.
+    /// Evaluates all enabled rules against a GET request and returns the highest-priority decision.
     pub fn evaluate(
         &self,
         url: &Url,
@@ -439,85 +628,30 @@ impl DnrEngine {
         resource_type: ResourceType,
         tab_id: i64,
     ) -> Option<DnrDecision> {
-        let compiled = {
+        self.evaluate_with_method(url, "GET", initiator, resource_type, tab_id)
+    }
+
+    /// Evaluates all enabled rules against an HTTP request with explicit `method`.
+    pub fn evaluate_with_method(
+        &self,
+        url: &Url,
+        method: &str,
+        initiator: Option<&Url>,
+        resource_type: ResourceType,
+        tab_id: i64,
+    ) -> Option<DnrDecision> {
+        let index = {
             let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            if guard.compiled.is_empty() {
+            if guard.index.is_empty() {
                 return None;
             }
-            guard.compiled.clone()
+            Arc::clone(&guard.index)
         };
-        let mut req_headers = Vec::new();
-        let mut resp_headers = Vec::new();
-        let mut winner: Option<(&CompiledRule, DnrDecision)> = None;
-        for entry in &compiled {
-            if !rule_matches(entry, url, initiator, resource_type) {
-                continue;
-            }
-            match entry.rule.action.kind {
-                DnrActionType::Allow | DnrActionType::AllowAllRequests => {
-                    winner = Some((entry, DnrDecision::Allow));
-                    break;
-                }
-                DnrActionType::Block => {
-                    winner = Some((
-                        entry,
-                        DnrDecision::Block {
-                            extension_id: entry.extension_id.clone(),
-                            rule_id: entry.rule.id,
-                        },
-                    ));
-                    break;
-                }
-                DnrActionType::Redirect => {
-                    if let Some(target) = resolve_redirect(entry, url) {
-                        winner = Some((
-                            entry,
-                            DnrDecision::Redirect {
-                                extension_id: entry.extension_id.clone(),
-                                rule_id: entry.rule.id,
-                                target,
-                            },
-                        ));
-                        break;
-                    }
-                }
-                DnrActionType::UpgradeScheme => {
-                    if url.scheme() == "http" {
-                        let mut upgraded = url.clone();
-                        let _ = upgraded.set_scheme("https");
-                        winner = Some((
-                            entry,
-                            DnrDecision::Redirect {
-                                extension_id: entry.extension_id.clone(),
-                                rule_id: entry.rule.id,
-                                target: upgraded.to_string(),
-                            },
-                        ));
-                        break;
-                    }
-                }
-                DnrActionType::ModifyHeaders => {
-                    req_headers.extend(entry.rule.action.request_headers.iter().cloned());
-                    resp_headers.extend(entry.rule.action.response_headers.iter().cloned());
-                }
-            }
+        let outcome = index.evaluate(url, method, initiator, resource_type, tab_id)?;
+        if let Some((ext_id, rule_id, ruleset_id)) = outcome.matched {
+            self.record_match(&ext_id, rule_id, &ruleset_id, tab_id);
         }
-        if let Some((entry, decision)) = winner {
-            self.record_match(
-                &entry.extension_id,
-                entry.rule.id,
-                &entry.ruleset_id,
-                tab_id,
-            );
-            return Some(decision);
-        }
-        if !req_headers.is_empty() || !resp_headers.is_empty() {
-            return Some(DnrDecision::ModifyHeaders {
-                request_headers: req_headers,
-                response_headers: resp_headers,
-            });
-        }
-        None
+        Some(outcome.decision)
     }
 
     fn record_match(&self, ext_id: &ExtensionId, rule_id: u32, ruleset_id: &str, tab_id: i64) {
@@ -575,9 +709,7 @@ fn validate_rule(rule: &DnrRule) -> Result<(), String> {
     if rule.priority == 0 {
         return Err("DNR rule priority must be >= 1.".to_owned());
     }
-    if rule.condition.url_filter.is_some() && rule.condition.regex_filter.is_some() {
-        return Err("DNR rule cannot specify both urlFilter and regexFilter.".to_owned());
-    }
+    validate_condition(&rule.condition)?;
     if let Some(ref rx) = rule.condition.regex_filter {
         let cs = rule.condition.is_url_filter_case_sensitive.unwrap_or(true);
         DnrEngine::is_regex_supported(rx, cs)?;
@@ -585,261 +717,39 @@ fn validate_rule(rule: &DnrRule) -> Result<(), String> {
     Ok(())
 }
 
-fn compile_regex(pattern: &str, case_sensitive: bool) -> Result<Regex, regex::Error> {
-    regex::RegexBuilder::new(pattern)
-        .case_insensitive(!case_sensitive)
-        .size_limit(1 << 20)
-        .build()
-}
-
-fn action_rank(kind: DnrActionType) -> u8 {
-    match kind {
-        DnrActionType::Allow | DnrActionType::AllowAllRequests => 4,
-        DnrActionType::Block => 3,
-        DnrActionType::Redirect | DnrActionType::UpgradeScheme => 2,
-        DnrActionType::ModifyHeaders => 1,
-    }
-}
-
-fn rebuild_compiled(state: &mut DnrState) {
+fn rebuild_index(state: &mut DnrState) {
     let mut compiled = Vec::new();
     for (ext_id, sets) in &state.by_ext {
         if !sets.enabled {
             continue;
         }
-        let mut push_rules = |ruleset_id: &str, rules: &[DnrRule]| {
-            for rule in rules {
-                let regex = rule.condition.regex_filter.as_deref().and_then(|pat| {
-                    let cs = rule.condition.is_url_filter_case_sensitive.unwrap_or(true);
-                    compile_regex(pat, cs).ok()
-                });
-                compiled.push(CompiledRule {
-                    extension_id: ext_id.clone(),
-                    ruleset_id: ruleset_id.to_owned(),
-                    rule: rule.clone(),
-                    regex,
-                });
-            }
-        };
-        for (set_id, (on, rules)) in &sets.static_sets {
-            if *on {
-                push_rules(set_id, rules);
-            }
-        }
-        let dyn_vec: Vec<DnrRule> = sets.dynamic_rules.values().cloned().collect();
-        push_rules("_dynamic", &dyn_vec);
-        let sess_vec: Vec<DnrRule> = sets.session_rules.values().cloned().collect();
-        push_rules("_session", &sess_vec);
-    }
-    compiled.sort_by(|a, b| {
-        b.rule
-            .priority
-            .cmp(&a.rule.priority)
-            .then_with(|| action_rank(b.rule.action.kind).cmp(&action_rank(a.rule.action.kind)))
-            .then_with(|| a.rule.id.cmp(&b.rule.id))
-    });
-    state.compiled = compiled;
-}
-
-fn dnr_resource_name(kind: ResourceType) -> &'static str {
-    match kind {
-        ResourceType::MainFrame => "main_frame",
-        ResourceType::SubFrame => "sub_frame",
-        ResourceType::Stylesheet => "stylesheet",
-        ResourceType::Script => "script",
-        ResourceType::Image => "image",
-        ResourceType::Font => "font",
-        ResourceType::Object => "object",
-        ResourceType::Xhr => "xmlhttprequest",
-        ResourceType::Ping => "ping",
-        ResourceType::CspReport => "csp_report",
-        ResourceType::Media => "media",
-        ResourceType::WebSocket => "websocket",
-        ResourceType::Other => "other",
-    }
-}
-
-fn host_matches_any(host: &str, domains: &[String]) -> bool {
-    let lower = host.to_ascii_lowercase();
-    domains.iter().any(|d| {
-        let d = d.to_ascii_lowercase();
-        lower == d
-            || (lower.len() > d.len()
-                && lower.ends_with(&d)
-                && lower.as_bytes()[lower.len() - d.len() - 1] == b'.')
-    })
-}
-
-fn rule_matches(
-    entry: &CompiledRule,
-    url: &Url,
-    initiator: Option<&Url>,
-    resource_type: ResourceType,
-) -> bool {
-    let c = &entry.rule.condition;
-    let rname = dnr_resource_name(resource_type);
-    if !c.resource_types.is_empty() && !c.resource_types.iter().any(|t| t == rname) {
-        return false;
-    }
-    if c.excluded_resource_types.iter().any(|t| t == rname) {
-        return false;
-    }
-    let req_host = url.host_str().unwrap_or("");
-    if !c.request_domains.is_empty() && !host_matches_any(req_host, &c.request_domains) {
-        return false;
-    }
-    if host_matches_any(req_host, &c.excluded_request_domains) {
-        return false;
-    }
-    let init_host = initiator.and_then(Url::host_str).unwrap_or("");
-    if !c.initiator_domains.is_empty() && !host_matches_any(init_host, &c.initiator_domains) {
-        return false;
-    }
-    if !init_host.is_empty() && host_matches_any(init_host, &c.excluded_initiator_domains) {
-        return false;
-    }
-    if let Some(dtype) = c.domain_type {
-        let same = !init_host.is_empty()
-            && (req_host.eq_ignore_ascii_case(init_host)
-                || host_matches_any(req_host, &[init_host.to_owned()])
-                || host_matches_any(init_host, &[req_host.to_owned()]));
-        match dtype {
-            DomainType::FirstParty if !same => return false,
-            DomainType::ThirdParty if same => return false,
-            _ => {}
-        }
-    }
-    if let Some(ref rx) = entry.regex {
-        return rx.is_match(url.as_str());
-    }
-    if let Some(ref filter) = c.url_filter {
-        let cs = c.is_url_filter_case_sensitive.unwrap_or(false);
-        return url_filter_matches(filter, url.as_str(), cs);
-    }
-    true
-}
-
-/// Evaluates Chromium DNR `urlFilter` syntax (`||` domain anchor, `|` start/end anchor, `^`
-/// separator, `*` wildcard).
-fn url_filter_matches(filter: &str, url: &str, case_sensitive: bool) -> bool {
-    let (f_owned, u_owned);
-    let (f, u) = if case_sensitive {
-        (filter, url)
-    } else {
-        f_owned = filter.to_ascii_lowercase();
-        u_owned = url.to_ascii_lowercase();
-        (f_owned.as_str(), u_owned.as_str())
-    };
-    let (domain_anchor, f) = match f.strip_prefix("||") {
-        Some(rest) => (true, rest),
-        None => (false, f),
-    };
-    let (start_anchor, f) = if !domain_anchor {
-        match f.strip_prefix('|') {
-            Some(rest) => (true, rest),
-            None => (false, f),
-        }
-    } else {
-        (false, f)
-    };
-    let (end_anchor, f) = match f.strip_suffix('|') {
-        Some(rest) => (true, rest),
-        None => (false, f),
-    };
-    let parts: Vec<&str> = f.split('*').filter(|p| !p.is_empty()).collect();
-    if parts.is_empty() {
-        return true;
-    }
-    if start_anchor {
-        return match_anchored_parts(&parts, u, end_anchor);
-    }
-    if domain_anchor {
-        let Some((_, after_scheme)) = u.split_once("://") else {
-            return false;
-        };
-        let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
-        let mut offset = 0usize;
-        while offset <= authority_end {
-            if match_anchored_parts(&parts, &after_scheme[offset..], end_anchor) {
-                return true;
-            }
-            match after_scheme[offset..authority_end].find('.') {
-                Some(dot) => offset += dot + 1,
-                None => break,
-            }
-        }
-        return false;
-    }
-    match_floating_parts(&parts, u, end_anchor)
-}
-
-fn is_separator(ch: char) -> bool {
-    !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '%'))
-}
-
-fn segment_matches_at(pattern: &str, text: &str) -> Option<usize> {
-    let mut t_iter = text.char_indices().peekable();
-    for pc in pattern.chars() {
-        if pc == '^' {
-            match t_iter.peek() {
-                None => continue,
-                Some(&(_, tc)) if is_separator(tc) => {
-                    t_iter.next();
+        for (set_id, set) in &sets.static_sets {
+            if set.enabled {
+                for rule in set.loaded_rules() {
+                    compiled.push(CompiledRule::compile(
+                        ext_id.clone(),
+                        set_id.clone(),
+                        rule.clone(),
+                    ));
                 }
-                _ => return None,
-            }
-        } else {
-            let (_, tc) = t_iter.next()?;
-            if pc != tc {
-                return None;
             }
         }
-    }
-    Some(t_iter.peek().map_or(text.len(), |&(idx, _)| idx))
-}
-
-fn match_anchored_parts(parts: &[&str], text: &str, end_anchor: bool) -> bool {
-    let Some(consumed) = segment_matches_at(parts[0], text) else {
-        return false;
-    };
-    if parts.len() == 1 {
-        return !end_anchor || consumed == text.len();
-    }
-    match_floating_parts(&parts[1..], &text[consumed..], end_anchor)
-}
-
-fn match_floating_parts(parts: &[&str], mut text: &str, end_anchor: bool) -> bool {
-    for (idx, part) in parts.iter().enumerate() {
-        let is_last = idx + 1 == parts.len();
-        let mut found = None;
-        for (byte_pos, _) in text.char_indices() {
-            if let Some(len) = segment_matches_at(part, &text[byte_pos..])
-                && (!is_last || !end_anchor || byte_pos + len == text.len())
-            {
-                found = Some(byte_pos + len);
-                break;
-            }
+        for rule in sets.dynamic_rules.values() {
+            compiled.push(CompiledRule::compile(
+                ext_id.clone(),
+                "_dynamic".to_owned(),
+                rule.clone(),
+            ));
         }
-        let Some(next) = found else {
-            return false;
-        };
-        text = &text[next..];
+        for rule in sets.session_rules.values() {
+            compiled.push(CompiledRule::compile(
+                ext_id.clone(),
+                "_session".to_owned(),
+                rule.clone(),
+            ));
+        }
     }
-    true
-}
-
-fn resolve_redirect(entry: &CompiledRule, url: &Url) -> Option<String> {
-    let target = entry.rule.action.redirect.as_ref()?;
-    if let Some(ref direct) = target.url {
-        return Some(direct.clone());
-    }
-    if let Some(ref ext_path) = target.extension_path {
-        return Some(entry.extension_id.url_for(ext_path));
-    }
-    if let (Some(rx), Some(sub)) = (&entry.regex, &target.regex_substitution) {
-        return Some(rx.replace(url.as_str(), sub.as_str()).into_owned());
-    }
-    None
+    state.index = Arc::new(DnrIndex::build(compiled));
 }
 
 /// Validates a set of static rulesets serialized as JSON strings.

@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::id::ExtensionId;
 use crate::manifest::Manifest;
 
+pub use background::BackgroundEvent;
 pub use capability::{ApiPermission, CapabilityGate};
 pub use csp::ExtensionCsp;
 pub use os::{

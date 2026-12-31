@@ -7,7 +7,10 @@ use verve::boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
 use verve::native::{self, arg};
 
 use crate::api::bridge::{current_ext, finish_call, js_to_json, json_to_js, take_callback};
-use crate::dnr::{DnrEngine, DnrRule, MAX_DYNAMIC_RULES, MAX_SESSION_RULES};
+use crate::dnr::{
+    DnrEngine, DnrRule, GUARANTEED_MINIMUM_STATIC_RULES, MAX_DYNAMIC_RULES,
+    MAX_ENABLED_STATIC_RULESETS, MAX_REGEX_RULES, MAX_SESSION_RULES, MAX_STATIC_RULESETS,
+};
 use crate::sandbox::ApiPermission;
 
 /// Builds the `chrome.declarativeNetRequest` namespace object.
@@ -23,19 +26,39 @@ pub fn build(context: &mut Context) -> JsResult<JsObject> {
             ("getSessionRules", 1, dnr_get_session),
             ("updateEnabledRulesets", 1, dnr_update_rulesets),
             ("getEnabledRulesets", 0, dnr_get_rulesets),
+            ("getAvailableStaticRuleCount", 0, dnr_available_static_count),
+            ("setExtensionActionOptions", 1, dnr_set_action_options),
             ("getMatchedRules", 1, dnr_get_matched),
             ("isRegexSupported", 1, dnr_is_regex_supported),
         ],
     )?;
+    for (name, val) in [
+        ("MAX_NUMBER_OF_DYNAMIC_RULES", MAX_DYNAMIC_RULES as i64),
+        ("MAX_NUMBER_OF_SESSION_RULES", MAX_SESSION_RULES as i64),
+        (
+            "MAX_NUMBER_OF_ENABLED_STATIC_RULESETS",
+            MAX_ENABLED_STATIC_RULESETS as i64,
+        ),
+        ("MAX_NUMBER_OF_STATIC_RULESETS", MAX_STATIC_RULESETS as i64),
+        (
+            "GUARANTEED_MINIMUM_STATIC_RULES",
+            GUARANTEED_MINIMUM_STATIC_RULES as i64,
+        ),
+        ("MAX_NUMBER_OF_REGEX_RULES", MAX_REGEX_RULES as i64),
+        ("MAX_NUMBER_OF_UNSAFE_DYNAMIC_RULES", 5_000),
+        ("MAX_NUMBER_OF_UNSAFE_SESSION_RULES", 5_000),
+    ] {
+        obj.set(js_string!(name), JsValue::from(val), false, context)?;
+    }
     obj.set(
-        js_string!("MAX_NUMBER_OF_DYNAMIC_RULES"),
-        JsValue::from(MAX_DYNAMIC_RULES as i64),
+        js_string!("DYNAMIC_RULESET_ID"),
+        verve::native::js_text("_dynamic"),
         false,
         context,
     )?;
     obj.set(
-        js_string!("MAX_NUMBER_OF_SESSION_RULES"),
-        JsValue::from(MAX_SESSION_RULES as i64),
+        js_string!("SESSION_RULESET_ID"),
+        verve::native::js_text("_session"),
         false,
         context,
     )?;
@@ -101,11 +124,28 @@ fn dnr_update_bucket(args: &[JsValue], session: bool, context: &mut Context) -> 
     finish_call(context, cb, outcome)
 }
 
+fn filter_rule_ids(rest: &[JsValue], context: &mut Context) -> Result<Option<Vec<u32>>, String> {
+    let first = arg(rest, 0);
+    if first.is_null_or_undefined() {
+        return Ok(None);
+    }
+    let json = js_to_json(&first, context).map_err(|e| e.to_string())?;
+    Ok(json.get("ruleIds").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+            .collect()
+    }))
+}
+
 fn dnr_get_dynamic(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let ext = current_ext(context)?;
-    let (_, cb) = take_callback(args);
+    let (rest, cb) = take_callback(args);
     let outcome = require_dnr(&ext).and_then(|()| {
-        let rules = ext.dnr.dynamic_rules(&ext.id);
+        let ids = filter_rule_ids(rest, context)?;
+        let mut rules = ext.dnr.dynamic_rules(&ext.id);
+        if let Some(allowed) = ids {
+            rules.retain(|r| allowed.contains(&r.id));
+        }
         let val = serde_json::to_value(&rules).map_err(|e| e.to_string())?;
         json_to_js(&val, context).map_err(|e| e.to_string())
     });
@@ -114,12 +154,41 @@ fn dnr_get_dynamic(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
 
 fn dnr_get_session(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let ext = current_ext(context)?;
-    let (_, cb) = take_callback(args);
+    let (rest, cb) = take_callback(args);
     let outcome = require_dnr(&ext).and_then(|()| {
-        let rules = ext.dnr.session_rules(&ext.id);
+        let ids = filter_rule_ids(rest, context)?;
+        let mut rules = ext.dnr.session_rules(&ext.id);
+        if let Some(allowed) = ids {
+            rules.retain(|r| allowed.contains(&r.id));
+        }
         let val = serde_json::to_value(&rules).map_err(|e| e.to_string())?;
         json_to_js(&val, context).map_err(|e| e.to_string())
     });
+    finish_call(context, cb, outcome)
+}
+
+fn dnr_available_static_count(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let ext = current_ext(context)?;
+    let (_, cb) = take_callback(args);
+    let outcome = require_dnr(&ext).map(|()| {
+        let avail = ext.dnr.available_static_rule_count(&ext.id);
+        JsValue::from(avail as i64)
+    });
+    finish_call(context, cb, outcome)
+}
+
+fn dnr_set_action_options(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let ext = current_ext(context)?;
+    let (_, cb) = take_callback(args);
+    let outcome = require_dnr(&ext).map(|()| JsValue::undefined());
     finish_call(context, cb, outcome)
 }
 

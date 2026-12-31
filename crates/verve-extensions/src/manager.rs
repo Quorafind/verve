@@ -17,7 +17,7 @@ use url::Url;
 use verve::browser_net::ResourceType;
 
 use crate::api::bridge::{ActionStore, ExtensionContext, MessageRouter};
-use crate::dnr::{DnrDecision, DnrEngine, parse_ruleset_json};
+use crate::dnr::{DnrDecision, DnrEngine, StaticRulesetSpec, parse_ruleset_json};
 use crate::host::{ExtensionHost, InMemoryExtensionHost};
 use crate::i18n::I18nCatalog;
 use crate::id::ExtensionId;
@@ -29,7 +29,7 @@ use crate::ipc::{
 use crate::manifest::{Manifest, ManifestVersion};
 use crate::match_pattern::MatchPattern;
 use crate::package::{LoadedPackage, PackageFormat, load_package};
-use crate::sandbox::background::BackgroundIsolate;
+use crate::sandbox::background::{BackgroundEvent, BackgroundIsolate};
 use crate::sandbox::worker_process::ExtensionWorkerProcess;
 use crate::sandbox::{
     ExtensionSandbox, ExtensionVfs, ResourceQuota, SandboxContextKind, SandboxError,
@@ -96,6 +96,13 @@ impl BackgroundRuntime {
         match self {
             Self::InProcess(iso) => iso.deliver_message(msg),
             Self::OutOfProcess(proc) => proc.deliver_message(msg),
+        }
+    }
+
+    fn take_events(&self) -> Vec<BackgroundEvent> {
+        match self {
+            Self::InProcess(iso) => iso.take_events(),
+            Self::OutOfProcess(_) => Vec::new(),
         }
     }
 
@@ -656,15 +663,24 @@ impl ExtensionManager {
         vfs: &ExtensionVfs,
         enabled: bool,
     ) -> Result<(), String> {
-        let mut static_dnr = Vec::new();
+        let mut specs = Vec::with_capacity(manifest.dnr_rulesets.len());
         for res in &manifest.dnr_rulesets {
-            let text = vfs.read_utf8(&res.path).map_err(|e| e.to_string())?;
-            let rules = parse_ruleset_json(&text)?;
-            static_dnr.push((res.id.clone(), res.enabled, rules));
+            if enabled && res.enabled {
+                let text = vfs.read_utf8(&res.path).map_err(|e| e.to_string())?;
+                let rules = parse_ruleset_json(&text)?;
+                specs.push(StaticRulesetSpec::loaded(res.id.clone(), true, rules));
+            } else {
+                specs.push(StaticRulesetSpec::lazy(
+                    res.id.clone(),
+                    res.enabled,
+                    res.path.clone(),
+                    vfs.clone(),
+                ));
+            }
         }
         self.inner
             .dnr
-            .register_extension(id.clone(), enabled, static_dnr)?;
+            .register_extension_specs(id.clone(), enabled, specs)?;
         Ok(())
     }
 
@@ -830,6 +846,19 @@ impl ExtensionManager {
         })?;
         let timeout = ext.context.policy.quota.max_turn_duration;
         bg.eval_with_timeout(label, source, timeout)
+    }
+
+    /// Drains buffered console/error events from `id`'s in-process background isolate.
+    pub fn background_events(&self, id: &ExtensionId) -> Vec<BackgroundEvent> {
+        let map = self
+            .inner
+            .extensions
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(id)
+            .and_then(|ext| ext.background.as_ref())
+            .map(BackgroundRuntime::take_events)
+            .unwrap_or_default()
     }
 
     /// Returns a metrics snapshot for `id`.

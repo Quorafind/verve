@@ -8,6 +8,7 @@
 pub mod action;
 pub mod alarms;
 pub mod bridge;
+pub mod compat;
 pub mod context_menus;
 pub mod cookies;
 pub mod dnr;
@@ -144,5 +145,6 @@ fn install_privileged_apis(
             context,
         )?;
     }
+    compat::install_all(context, chrome)?;
     Ok(())
 }

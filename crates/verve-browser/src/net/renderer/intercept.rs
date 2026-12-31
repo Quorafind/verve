@@ -101,14 +101,26 @@ pub(super) fn intercept_request(
         });
     }
     let mut dnr_resp_headers = Vec::new();
-    if let Some(decision) =
-        extensions
-            .dnr()
-            .evaluate(url, initiator_url.as_ref(), resource_type, tab_id as i64)
-    {
+    if let Some(decision) = extensions.dnr().evaluate_with_method(
+        url,
+        method,
+        initiator_url.as_ref(),
+        resource_type,
+        tab_id as i64,
+    ) {
         match decision {
             DnrDecision::Block { .. } => return RequestDecision::Block,
-            DnrDecision::Redirect { target, .. } => return RequestDecision::Redirect(target),
+            DnrDecision::Redirect { target, .. } => {
+                // Serve authorized `chrome-extension://` surrogate redirects (e.g. uBO Lite
+                // `web_accessible_resources/*.js`) directly so `<script>` / `fetch()` avoid
+                // cross-scheme 307 redirect restrictions.
+                if let Some(served) =
+                    try_serve_web_accessible_extension(&target, committed_url, cookies)
+                {
+                    return served;
+                }
+                return RequestDecision::Redirect(target);
+            }
             DnrDecision::ModifyHeaders {
                 request_headers,
                 response_headers,

@@ -95,11 +95,19 @@ fn build_area(
         |_, args, area: &Capture<StorageAreaKind>, cx| storage_bytes_in_use(args, area.0, cx),
         Capture(area),
     );
+    let keys_fn = closure(
+        context,
+        "getKeys",
+        0,
+        |_, args, area: &Capture<StorageAreaKind>, cx| storage_get_keys(args, area.0, cx),
+        Capture(area),
+    );
     obj.set(js_string!("get"), get_fn, false, context)?;
     obj.set(js_string!("set"), set_fn, false, context)?;
     obj.set(js_string!("remove"), remove_fn, false, context)?;
     obj.set(js_string!("clear"), clear_fn, false, context)?;
     obj.set(js_string!("getBytesInUse"), bytes_fn, false, context)?;
+    obj.set(js_string!("getKeys"), keys_fn, false, context)?;
 
     if area == StorageAreaKind::Session && !is_content_script {
         let access_fn = native::function(context, "setAccessLevel", 1, storage_set_access_level);
@@ -140,6 +148,18 @@ fn set_area_quotas(context: &mut Context, obj: &JsObject, area: StorageAreaKind)
             obj.set(
                 js_string!("MAX_ITEMS"),
                 JsValue::from(SYNC_MAX_ITEMS as i64),
+                false,
+                context,
+            )?;
+            obj.set(
+                js_string!("MAX_WRITE_OPERATIONS_PER_HOUR"),
+                JsValue::from(1_800),
+                false,
+                context,
+            )?;
+            obj.set(
+                js_string!("MAX_WRITE_OPERATIONS_PER_MINUTE"),
+                JsValue::from(120),
                 false,
                 context,
             )?;
@@ -295,6 +315,36 @@ fn storage_bytes_in_use(
             _ => 0,
         };
         Ok(JsValue::from(bytes as i64))
+    });
+    finish_call(context, cb, outcome)
+}
+
+fn storage_get_keys(
+    args: &[JsValue],
+    area: StorageAreaKind,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let ext = current_ext(context)?;
+    let (_, cb) = take_callback(args);
+    let outcome = ext.require_api(ApiPermission::Storage).and_then(|()| {
+        let unlimited = ext
+            .policy
+            .capabilities
+            .has_api(&ApiPermission::UnlimitedStorage);
+        let reply = ext.storage.execute_op(
+            &ext.id,
+            area,
+            StorageOp::Get(None),
+            unlimited,
+            ext.is_content_script,
+        )?;
+        match reply {
+            StorageReply::Items(items) => {
+                let keys: Vec<Value> = items.into_keys().map(Value::String).collect();
+                json_to_js(&Value::Array(keys), context).map_err(|e| e.to_string())
+            }
+            _ => Err("Unexpected storage response.".to_owned()),
+        }
     });
     finish_call(context, cb, outcome)
 }

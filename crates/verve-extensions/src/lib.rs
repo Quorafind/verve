@@ -39,8 +39,8 @@ pub use package::{LoadedPackage, PackageFormat, build_stored_zip, load_package};
 #[cfg(feature = "dom")]
 pub use sandbox::world::{ContentScriptHost, IsolatedWorldSandbox};
 pub use sandbox::{
-    ApiPermission, CapabilityGate, ChildSandboxGuard, EXTENSION_WORKER_ROLE, ExtensionCsp,
-    ExtensionSandbox, ExtensionVfs, ExtensionWorkerProcess, NoopOsSandbox, OsSandbox,
+    ApiPermission, BackgroundEvent, CapabilityGate, ChildSandboxGuard, EXTENSION_WORKER_ROLE,
+    ExtensionCsp, ExtensionSandbox, ExtensionVfs, ExtensionWorkerProcess, NoopOsSandbox, OsSandbox,
     OsSandboxError, OsSandboxPolicy, OsSandboxReport, PlatformOsSandbox, RemoteVfsClient,
     ResourceQuota, SandboxContextKind, SandboxError, SandboxMetrics, SandboxMetricsSnapshot,
     SandboxPolicy, SandboxProfile, ServedResource, WorkerRpcReply, WorkerToHost,

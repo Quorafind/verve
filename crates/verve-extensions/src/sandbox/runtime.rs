@@ -64,14 +64,90 @@ pub fn build_sandboxed_runtime(
     })));
     runtime.set_browser_net(Some(Rc::new(ExtensionBrowserNet {
         policy: policy.clone(),
-        vfs,
+        vfs: vfs.clone(),
     })));
     runtime.set_web_modules(true);
+    install_vfs_module_source(&mut runtime, &policy.extension_id, vfs);
     strip_node_globals(runtime.context());
+    install_worker_scope_globals(runtime.context(), &policy.extension_id);
     if !policy.csp.allows_eval() {
         enforce_csp_no_eval(runtime.context());
     }
     runtime
+}
+
+/// Hooks `verve`'s native ES module loader directly onto `vfs` so `"type": "module"` background
+/// service workers and `<script type="module">` background pages resolve static `import` and
+/// dynamic `import()` strictly within `chrome-extension://<own_id>/...`.
+pub(crate) fn install_vfs_module_source(
+    runtime: &mut Runtime,
+    extension_id: &crate::id::ExtensionId,
+    vfs: ExtensionVfs,
+) {
+    let own_host = extension_id.as_str().to_owned();
+    runtime.set_dynamic_module_fetcher(None);
+    runtime.set_module_source(Some(Rc::new(move |url: &Url| {
+        if url.scheme() != "chrome-extension" {
+            return None;
+        }
+        let host = url.host_str()?;
+        if !host.eq_ignore_ascii_case(&own_host) {
+            return None;
+        }
+        let rel = url.path().trim_start_matches('/');
+        vfs.read_utf8(rel).ok().map(Rc::from)
+    })));
+}
+
+/// Installs minimal `ServiceWorkerGlobalScope` web globals (`self`, `location`, relative-URL
+/// `fetch()`, and event listener stubs) needed by real MV3 service workers such as uBlock Origin
+/// Lite before any extension script executes.
+pub(crate) fn install_worker_scope_globals(
+    context: &mut Context,
+    extension_id: &crate::id::ExtensionId,
+) {
+    let base_url = extension_id.url_for("");
+    let escaped = serde_json::to_string(&base_url).unwrap_or_else(|_| "\"\"".to_owned());
+    let bootstrap = format!(
+        r#"(function(baseUrl) {{
+            if (typeof globalThis.self === 'undefined') {{
+                globalThis.self = globalThis;
+            }}
+            if (typeof globalThis.ServiceWorkerGlobalScope === 'undefined') {{
+                globalThis.ServiceWorkerGlobalScope = function ServiceWorkerGlobalScope() {{}};
+            }}
+            if (typeof globalThis.location === 'undefined') {{
+                try {{
+                    globalThis.location = new URL(baseUrl);
+                }} catch (_) {{}}
+            }}
+            if (typeof globalThis.fetch === 'function') {{
+                const nativeFetch = globalThis.fetch;
+                globalThis.fetch = function(input, init) {{
+                    if (typeof input === 'string' && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input)) {{
+                        try {{
+                            input = new URL(input, baseUrl).href;
+                        }} catch (_) {{}}
+                    }}
+                    return nativeFetch.call(globalThis, input, init);
+                }};
+            }}
+            if (typeof globalThis.addEventListener !== 'function') {{
+                const listeners = new Map();
+                globalThis.addEventListener = function(type, fn) {{
+                    if (typeof fn !== 'function') return;
+                    let list = listeners.get(type);
+                    if (!list) {{ list = new Set(); listeners.set(type, list); }}
+                    list.add(fn);
+                }};
+                globalThis.removeEventListener = function(type, fn) {{
+                    const list = listeners.get(type);
+                    if (list) list.delete(fn);
+                }};
+            }}
+        }})({escaped});"#
+    );
+    let _ = context.eval(verve::boa_engine::Source::from_bytes(bootstrap.as_bytes()));
 }
 
 /// Removes every Node global from the active realm (when compiled with `node-host` or similar).

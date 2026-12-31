@@ -10,13 +10,15 @@
 //!   events (`onInstalled`, `onStartup`, `onSuspend`, `tabs.*`, `storage.onChanged`,
 //!   `action.onClicked`, `contextMenus.onClicked`, `webRequest.*`).
 
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use verve::Runtime;
-use verve::boa_engine::Source;
+use verve::boa_engine::builtins::promise::PromiseState;
+use verve::boa_engine::{JsError, Source};
 use verve::isolate::{Guest, Health, InterruptHandle, Isolate, Options as IsolateOptions, Outbox};
 
 use crate::api::bridge::{
@@ -31,6 +33,8 @@ use crate::ipc::{
 };
 use crate::manifest::BackgroundConfig;
 use crate::sandbox::runtime::build_sandboxed_runtime;
+#[cfg(feature = "dom")]
+use crate::sandbox::runtime::{install_vfs_module_source, install_worker_scope_globals};
 use crate::sandbox::{ExtensionSandbox, SandboxError, SandboxMetrics, SandboxPolicy};
 use crate::storage::StorageChangedEvent;
 
@@ -43,8 +47,10 @@ pub enum BackgroundEvent {
 
 struct BackgroundGuest {
     runtime: Runtime,
+    #[cfg(feature = "dom")]
+    dom: Option<verve_dom::Document>,
     ext: Arc<ExtensionContext>,
-    events: Vec<BackgroundEvent>,
+    events: Arc<Mutex<Vec<BackgroundEvent>>>,
 }
 
 impl BackgroundGuest {
@@ -53,17 +59,81 @@ impl BackgroundGuest {
         transport: Option<Arc<dyn verve::transport::Transport>>,
     ) -> Self {
         let mut runtime = build_sandboxed_runtime(&ext.policy, ext.vfs.clone(), transport);
-        let mut events = Vec::new();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        runtime.set_console_sink(Some(Box::new(move |level, text, pos| {
+            let level = format!("{level:?}").to_ascii_lowercase();
+            let message = match pos {
+                Some(p) => format!("{text} ({}:{}:{})", p.file, p.line, p.column),
+                None => text.to_owned(),
+            };
+            sink_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(BackgroundEvent::Console { level, message });
+        })));
+        // MV2 `background.page` (e.g. classic uBlock Origin `background.html`) expects a real DOM
+        // environment (`window`, `document`, `Element`, `DOMParser`, `XMLHttpRequest`, etc.) with
+        // a VFS-backed `chrome-extension://` loader for `fetch()` and `XMLHttpRequest`.
+        #[cfg(feature = "dom")]
+        let dom = if let Some(BackgroundConfig::Page { page, .. }) = &ext.manifest.background {
+            let page_url = ext.id.url_for(page);
+            let options = verve_dom::Options {
+                url: page_url.clone(),
+                loader: Some(Box::new(BackgroundVfsLoader {
+                    extension_id: ext.id.clone(),
+                    vfs: ext.vfs.clone(),
+                    capabilities: ext.policy.capabilities.clone(),
+                })),
+                ..Default::default()
+            };
+            match verve_dom::install(&mut runtime, options) {
+                Ok(doc) => {
+                    doc.load_html(
+                        &mut runtime,
+                        &page_url,
+                        "<!doctype html><html><head></head><body></body></html>",
+                    );
+                    // Re-attach VFS ES module loader and relative-fetch resolver after DOM install.
+                    install_vfs_module_source(&mut runtime, &ext.id, ext.vfs.clone());
+                    install_worker_scope_globals(runtime.context(), &ext.id);
+                    Some(doc)
+                }
+                Err(err) => {
+                    events
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(BackgroundEvent::Error(format!(
+                            "Failed to install background page DOM: {err}"
+                        )));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if let Err(err) = install_chrome_api(runtime.context(), Arc::clone(&ext)) {
-            events.push(BackgroundEvent::Error(format!(
-                "Failed to install Chrome APIs: {err}"
-            )));
+            events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(BackgroundEvent::Error(format!(
+                    "Failed to install Chrome APIs: {err}"
+                )));
         }
         Self {
             runtime,
+            #[cfg(feature = "dom")]
+            dom,
             ext,
             events,
         }
+    }
+
+    fn push_error(&self, msg: String) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(BackgroundEvent::Error(msg));
     }
 
     fn eval_script(&mut self, label: &str, source: &str) -> Result<Value, SandboxError> {
@@ -82,27 +152,78 @@ impl BackgroundGuest {
             .map_err(|e| SandboxError::ExecutionFailed(e.to_string()))
     }
 
+    fn eval_module(&mut self, rel_path: &str, source: &str) -> Result<(), SandboxError> {
+        self.ext
+            .metrics
+            .scripts_evaluated
+            .fetch_add(1, Ordering::Relaxed);
+        let entry_url = self.ext.id.url_for(rel_path);
+        let promise = self
+            .runtime
+            .load_esm(Path::new(&entry_url), source)
+            .map_err(|err| SandboxError::ExecutionFailed(format!("{rel_path}: {err}")))?;
+        self.runtime.run_due();
+        if let PromiseState::Rejected(reason) = promise.state() {
+            let cx = self.runtime.context();
+            let desc = verve::describe(cx, &JsError::from_opaque(reason));
+            return Err(SandboxError::ExecutionFailed(format!("{rel_path}: {desc}")));
+        }
+        Ok(())
+    }
+
     fn boot_manifest_scripts(&mut self) {
         let Some(bg) = self.ext.manifest.background.clone() else {
             return;
         };
-        let scripts = match bg {
-            BackgroundConfig::ServiceWorker { path, .. } => vec![path],
-            BackgroundConfig::Scripts { scripts, .. } => scripts,
+        let is_page = matches!(bg, BackgroundConfig::Page { .. });
+        let scripts: Vec<(String, bool)> = match bg {
+            BackgroundConfig::ServiceWorker { path, is_module } => vec![(path, is_module)],
+            BackgroundConfig::Scripts { scripts, .. } => {
+                scripts.into_iter().map(|p| (p, false)).collect()
+            }
             BackgroundConfig::Page { page, .. } => extract_page_scripts(&self.ext.vfs, &page),
         };
-        for path in scripts {
+        for (path, is_module) in scripts {
             match self.ext.vfs.read_utf8(&path) {
                 Ok(source) => {
-                    if let Err(err) = self.eval_script(&path, &source) {
-                        self.events.push(BackgroundEvent::Error(err.to_string()));
+                    if is_page && !is_module {
+                        self.set_current_script_src(Some(&self.ext.id.url_for(&path)));
+                    }
+                    let res = if is_module {
+                        self.eval_module(&path, &source)
+                    } else {
+                        self.eval_script(&path, &source).map(|_| ())
+                    };
+                    if is_page && !is_module {
+                        self.set_current_script_src(None);
+                    }
+                    if let Err(err) = res {
+                        self.push_error(err.to_string());
                     }
                 }
                 Err(err) => {
-                    self.events.push(BackgroundEvent::Error(err.to_string()));
+                    self.push_error(err.to_string());
                 }
             }
         }
+    }
+
+    fn set_current_script_src(&mut self, src: Option<&str>) {
+        let code = match src {
+            Some(url) => {
+                let escaped = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_owned());
+                format!(
+                    "if (typeof document !== 'undefined') {{ Object.defineProperty(document, 'currentScript', {{ value: {{ src: {escaped} }}, configurable: true }}); }}"
+                )
+            }
+            None => {
+                "if (typeof document !== 'undefined') { Object.defineProperty(document, 'currentScript', { value: null, configurable: true }); }".to_owned()
+            }
+        };
+        let _ = self
+            .runtime
+            .context()
+            .eval(Source::from_bytes(code.as_bytes()));
     }
 
     fn fire_due_alarms(&mut self) {
@@ -144,6 +265,10 @@ impl Guest for BackgroundGuest {
     type Event = BackgroundEvent;
 
     fn tick(&mut self) {
+        #[cfg(feature = "dom")]
+        if let Some(doc) = &self.dom {
+            doc.pump_loads(&mut self.runtime);
+        }
         self.runtime.run_due();
         self.fire_due_alarms();
     }
@@ -174,7 +299,13 @@ impl Guest for BackgroundGuest {
     }
 
     fn drain(&mut self, out: &mut Outbox<Self::Event>) {
-        for ev in self.events.drain(..) {
+        let drained: Vec<BackgroundEvent> = self
+            .events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for ev in drained {
             out.push(ev);
         }
     }
@@ -503,8 +634,51 @@ impl Drop for BackgroundIsolate {
     }
 }
 
-/// Extracts `<script src="...">` relative paths from a legacy MV2 `background.page` HTML file.
-fn extract_page_scripts(vfs: &crate::sandbox::ExtensionVfs, page: &str) -> Vec<String> {
+#[cfg(feature = "dom")]
+struct BackgroundVfsLoader {
+    extension_id: ExtensionId,
+    vfs: crate::sandbox::ExtensionVfs,
+    capabilities: crate::sandbox::CapabilityGate,
+}
+
+#[cfg(feature = "dom")]
+impl verve_dom::Loader for BackgroundVfsLoader {
+    fn handles(&self, scheme: &str) -> bool {
+        scheme == "chrome-extension"
+    }
+
+    fn fetch(&self, request: verve_dom::LoadRequest, done: Box<dyn FnOnce(verve_dom::LoadResult)>) {
+        let result = match self.vfs.serve_url(
+            &request.url,
+            None,
+            Some(&self.extension_id),
+            &self.capabilities,
+        ) {
+            Ok(served) => verve_dom::LoadResult {
+                status: served.status,
+                url: request.url,
+                mime: Some(served.mime.to_owned()),
+                headers: vec![("content-type".to_owned(), served.mime.to_owned())],
+                body: Ok(served.bytes),
+            },
+            Err(_) => verve_dom::LoadResult {
+                status: 404,
+                url: request.url,
+                mime: None,
+                headers: Vec::new(),
+                body: Err(verve_dom::LoadError {
+                    code: -6,
+                    description: "ERR_FILE_NOT_FOUND".to_owned(),
+                }),
+            },
+        };
+        done(result);
+    }
+}
+
+/// Extracts `(src, is_module)` pairs from `<script src="...">` tags in a legacy MV2
+/// `background.page` HTML file.
+fn extract_page_scripts(vfs: &crate::sandbox::ExtensionVfs, page: &str) -> Vec<(String, bool)> {
     let Ok(html) = vfs.read_utf8(page) else {
         return Vec::new();
     };
@@ -520,7 +694,9 @@ fn extract_page_scripts(vfs: &crate::sandbox::ExtensionVfs, page: &str) -> Vec<S
         if let Some(src) = extract_attr(tag, "src") {
             let trimmed = src.trim().trim_start_matches('/');
             if !trimmed.is_empty() && !trimmed.contains("://") {
-                out.push(trimmed.to_owned());
+                let is_module = extract_attr(tag, "type")
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("module"));
+                out.push((trimmed.to_owned(), is_module));
             }
         }
         pos = start + end_rel + 1;
