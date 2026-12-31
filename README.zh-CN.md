@@ -30,6 +30,16 @@ verve-browser --check verve://start --web-fonts --screenshot start.png
 
 **Browser 0.2.3** 在支持的 Windows 设备上通过 GPU 共享纹理合成顶层网页的视频和 WebGL、WebGPU 画布。设备或页面效果不支持时，浏览器会回退到网页图块渲染。**Electron 39.2.0-verve.8** 修复了在 macOS 上打开窗口时可能发生的崩溃。详见[更新日志](CHANGELOG.md)。
 
+### 在 Rune 中使用 Chrome 扩展（插件）
+
+**Browser 0.2.3** 的 [Windows x64 Rune 版](https://github.com/Quorafind/verve/releases/download/browser-v0.2.3/verve-browser-rune-v0.2.3-win32-x64.zip) 新增了对部分 **Chrome Manifest V2 和 V3 扩展**的支持。解压 Rune 后，在其目录下打开 PowerShell，用 `--load-extension` 指定扩展目录、ZIP 或 CRX 文件的路径。
+
+```powershell
+.\verve-browser-rune.exe --load-extension ".\my-extension.zip"
+```
+
+不同扩展的兼容程度有所差异。现有测试覆盖 [Dark Reader 动态深色主题](crates/verve-extensions/tests/darkreader_compat.rs)、[uBlock Origin Lite 过滤规则和 uBlock Origin 后台启动](crates/verve-extensions/tests/ublock_compat.rs)。更多细节见[扩展兼容范围](docs/browser-extensions.md)。
+
 ## 从源码构建
 
 浏览器（GPUI 与 Rune 前端）和 Electron 发布流程均使用 Rust 1.99.1。Linux 用户需先安装 [CI 使用的系统开发库](.github/workflows/browser-release.yml)。在仓库根目录运行以下命令。
@@ -257,7 +267,7 @@ docs/                      用户指南、兼容矩阵、JIT 与架构文档
 ## 已知限制（v0.2.1 / v39.2.0-verve.5 / browser v0.2.0）
 
 - **JIT v2 的 AArch64 后端**：T1/T2 原生代码生成目前覆盖 `x86_64`；`aarch64` 构建会自动安全运行在 T0 解释器模式。
-- **Chromium 专有特性**：WebRTC、`printToPDF`、`desktopCapturer`、Chrome 扩展、`<webview>`、Widevine/DRM 以及 Chrome DevTools 协议不在支持范围内（`WebGL 1/2` 与 `WebGPU` 已在 `verve-browser` 默认启用，亦可通过 `verve-dom` 的 `gpu` feature 按需开启；性能剖析请用 `VERVE_TRACE_STARTUP` 与 `VERVE_JS_PROFILE`，见 [docs/electron/perf.md](docs/electron/perf.md)）。
+- **Chromium 专有特性**：WebRTC、`printToPDF`、`desktopCapturer`、`<webview>`、Widevine/DRM 以及 Chrome DevTools 协议不在支持范围内（`WebGL 1/2` 与 `WebGPU` 已在 `verve-browser` 默认启用，亦可通过 `verve-dom` 的 `gpu` feature 按需开启；性能剖析请用 `VERVE_TRACE_STARTUP` 与 `VERVE_JS_PROFILE`，见 [docs/electron/perf.md](docs/electron/perf.md)）。
 - **带密码私钥 PEM / `.pfx` 证书包**：`node:crypto` 与 WebCrypto 已支持对称（AES/HMAC/PBKDF2/HKDF/scrypt）与非对称（RSA、ECDSA/ECDH P-256/P-384、Ed25519、X25519、X.509 证书公钥提取）全套算法；加密私钥口令（passphrase）与 `.pfx` 容器暂未支持。
 
 完整真实应用兼容性记录见 [docs/electron/compat.md](docs/electron/compat.md)。

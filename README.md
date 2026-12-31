@@ -30,6 +30,16 @@ To try the engine without installing anything, [edit HTML, CSS, and JavaScript i
 
 **Browser 0.2.3** uses shared GPU textures on supported Windows devices to composite video and WebGL and WebGPU canvases in top-level pages. It falls back to page tiles when the device or visual effects require it. **Electron 39.2.0-verve.8** fixes a crash that could occur when opening a window on macOS. See the [changelog](CHANGELOG.md).
 
+### Chrome extensions in Rune
+
+**Browser 0.2.3** adds support for compatible **Chrome Manifest V2 and V3 extensions** in the [Windows x64 Rune build](https://github.com/Quorafind/verve/releases/download/browser-v0.2.3/verve-browser-rune-v0.2.3-win32-x64.zip). Start Rune with `--load-extension` and the path to an unpacked extension folder, a ZIP archive or a CRX file.
+
+```powershell
+.\verve-browser-rune.exe --load-extension ".\my-extension.zip"
+```
+
+Compatibility varies by extension. Tests cover the dynamic theme in [Dark Reader](crates/verve-extensions/tests/darkreader_compat.rs), filtering rules in [uBlock Origin Lite](crates/verve-extensions/tests/ublock_compat.rs) and background startup in [uBlock Origin](crates/verve-extensions/tests/ublock_compat.rs).
+
 ## Building from source
 
 Browser and Electron release builds use Rust 1.99.1 for GPUI and Rune frontends. On Linux, install the [system packages used by CI](.github/workflows/browser-release.yml). Run these commands from the repository root.
@@ -268,7 +278,7 @@ Measured on Windows 10 x64 (Ryzen 9 7950X, Rust 1.95, median of 5 runs; full met
 ## Known Limitations (v0.2.1 / v39.2.0-verve.5 / browser v0.2.0)
 
 - **JIT v2 AArch64 codegen**: T1/T2 native code generation currently targets `x86_64`; `aarch64` builds run safely on the T0 interpreter until AArch64 codegen lands.
-- **Chromium-only features**: WebRTC, `printToPDF`, `desktopCapturer`, Chrome extensions, `<webview>`, Widevine/DRM, and Chrome DevTools Protocol remain out of scope (`WebGL 1/2` and `WebGPU` are enabled in `verve-browser` and opt-in via `verve-dom`'s `gpu` feature; use `VERVE_TRACE_STARTUP` and `VERVE_JS_PROFILE` for profiling, see [docs/electron/perf.md](docs/electron/perf.md)).
+- **Chromium-only features**: WebRTC, `printToPDF`, `desktopCapturer`, `<webview>`, Widevine/DRM, and Chrome DevTools Protocol remain out of scope (`WebGL 1/2` and `WebGPU` are enabled in `verve-browser` and opt-in via `verve-dom`'s `gpu` feature; use `VERVE_TRACE_STARTUP` and `VERVE_JS_PROFILE` for profiling, see [docs/electron/perf.md](docs/electron/perf.md)).
 - **Encrypted private-key PEMs / PKCS#12 (`.pfx`)**: `node:crypto` & WebCrypto cover symmetric (AES/HMAC/PBKDF2/HKDF/scrypt) and asymmetric (RSA, ECDSA/ECDH P-256/P-384, Ed25519, X25519, X.509 public-key extraction) algorithms on unencrypted PEM/DER/JWK keys; passphrase-encrypted PEMs and `.pfx` containers are not yet supported.
 
 For the full real-app gap list and compatibility tracking, see [docs/electron/compat.md](docs/electron/compat.md).
