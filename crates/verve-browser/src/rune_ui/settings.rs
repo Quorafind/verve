@@ -104,6 +104,7 @@ impl Browser {
             writable: self.workspace_file.is_some(),
             locations: self.locations.as_ref(),
             rules: self.protections.get(&doc.profile),
+            extensions: self.cookies.extensions().summaries(),
             counts: self.cookies.protection().counts(),
             site: doc.site.as_deref(),
             exceptions_page: self.settings.page(doc).map_or(0, |p| p.exceptions_page),
@@ -212,6 +213,7 @@ impl Browser {
                 }
             }
             Effect::Rule(change) => self.change_rules(doc, change, tx),
+            Effect::Extension(change) => self.change_extension(doc, change, tx),
             Effect::Pick(kind) => self.choose_path(doc, kind, tx),
             Effect::Reset(kind) => self.change_location(doc, kind, None, tx),
         }

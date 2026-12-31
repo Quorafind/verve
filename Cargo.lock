@@ -9010,6 +9010,7 @@ dependencies = [
  "verve",
  "verve-browser-components",
  "verve-dom",
+ "verve-extensions",
  "verve-layout",
  "verve-net",
  "verve-page",
@@ -9083,6 +9084,27 @@ dependencies = [
  "verve-layout",
  "verve-page",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "verve-extensions"
+version = "0.2.2"
+dependencies = [
+ "base64 0.23.1",
+ "boa_engine",
+ "boa_heap",
+ "crc32fast",
+ "flate2",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "url",
+ "verve",
+ "verve-browser-components",
+ "verve-dom",
+ "verve-sandbox",
 ]
 
 [[package]]
@@ -9187,9 +9209,20 @@ dependencies = [
  "verve",
  "verve-dom",
  "verve-layout",
+ "verve-sandbox",
  "web-time",
  "windows",
  "windows-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "verve-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 

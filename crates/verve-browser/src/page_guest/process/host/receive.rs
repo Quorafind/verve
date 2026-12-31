@@ -1,8 +1,9 @@
 //! 按文档代次独占一个收件箱，所有服务和解码状态随连接一起销毁。
 use std::io::{self, BufRead};
-use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 
+use super::extensions::HostExtensionBridge;
 use super::{
     Connection, Decoder, Incoming, Mode, Observation, PageView, TabEvent, ToHost, ToPage, invalid,
     network, profile, wire,
@@ -118,12 +119,14 @@ pub(super) struct Inbox {
     partition: Partition,
     net: network::Server,
     profile: profile::Server,
+    extensions: HostExtensionBridge,
     decoder: Decoder,
     /// 尚未与下载事件配对的文件内容。
     file: Vec<u8>,
 }
 
 impl Inbox {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         _id: u64,
         pid: u32,
@@ -132,6 +135,7 @@ impl Inbox {
         partition: Partition,
         net: network::Server,
         profile: profile::Server,
+        extensions: HostExtensionBridge,
     ) -> Self {
         let mut decoder = Decoder::default();
         if mode == Mode::Rune {
@@ -146,12 +150,17 @@ impl Inbox {
             partition,
             net,
             profile,
+            extensions,
             decoder,
             file: Vec::new(),
         }
     }
 
-    pub(super) fn read(&mut self, link: &Connection, mut output: impl BufRead) -> io::Result<()> {
+    pub(super) fn read(
+        &mut self,
+        link: &Arc<Connection>,
+        mut output: impl BufRead,
+    ) -> io::Result<()> {
         while !link.stopped.load(Ordering::Acquire) {
             let message = wire::read::<ToHost>(&mut output)?;
             if link.stopped.load(Ordering::Acquire) {
@@ -206,6 +215,13 @@ impl Inbox {
                 } => {
                     self.log(link, level, message, position);
                 }
+                ToHost::Extension(ticket, raw) => {
+                    let tx = Arc::clone(link);
+                    self.extensions
+                        .receive(&self.url, ticket, raw, move |reply| {
+                            tx.send(ToPage::Extension(ticket, reply));
+                        })?;
+                }
             }
         }
         Ok(())
@@ -229,7 +245,7 @@ impl Inbox {
                     .take()
                     .ok_or_else(|| invalid("renderer file without content"))?;
             }
-            self.note_event(link, event);
+            self.note_event(link, event)?;
         }
         if file.is_some_and(|file| !file.is_empty()) {
             return Err(invalid("unclaimed renderer file"));
@@ -237,12 +253,28 @@ impl Inbox {
         link.publish(|incoming| incoming.push_events(events, bytes))
     }
 
-    fn note_event(&mut self, link: &Connection, event: &TabEvent) {
+    fn note_event(&mut self, link: &Connection, event: &TabEvent) -> io::Result<()> {
         if let TabEvent::Committed { url: next } = event {
+            // 渲染子进程不可信：Committed 地址必须落在宿主网络层观测到的 MainFrame 导航/重定向集合内。
+            if !self.net.is_observed_navigation(next) {
+                return Err(invalid("renderer reported unobserved commit url"));
+            }
+            let redirected = !same_nav_address(&self.url, next);
             self.partition.set(next);
             self.url.clone_from(next);
+            self.net.set_committed_url(next);
+            link.set_committed_url(next);
+            if redirected {
+                self.extensions.replace_allowed_for_url(next);
+            }
         } else if let TabEvent::InPageUrl { url: next } = event {
+            // 同文档 history.pushState / hash 跳转必须严格与当前已提交文档同源。
+            if !same_document_origin(&self.url, next) {
+                return Err(invalid("renderer reported cross-origin in-page url"));
+            }
             self.url.clone_from(next);
+            self.net.set_committed_url(next);
+            link.set_committed_url(next);
         }
         #[cfg(feature = "devtools")]
         if let TabEvent::LoadFailed {
@@ -259,6 +291,7 @@ impl Inbox {
                 description,
             );
         }
+        Ok(())
     }
 
     #[cfg(feature = "devtools")]
@@ -289,6 +322,39 @@ impl Inbox {
     }
 }
 
+fn same_nav_address(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(mut ua), Ok(mut ub)) => {
+            ua.set_fragment(None);
+            ub.set_fragment(None);
+            ua == ub
+        }
+        _ => false,
+    }
+}
+
+fn same_document_origin(current: &str, next: &str) -> bool {
+    if current == next {
+        return true;
+    }
+    let (Ok(cur), Ok(nxt)) = (url::Url::parse(current), url::Url::parse(next)) else {
+        return false;
+    };
+    if cur.origin().is_tuple() {
+        cur.origin() == nxt.origin()
+    } else {
+        // Non-tuple schemes (e.g. `data:`, `about:blank`) only allow same-document fragment shifts.
+        let mut cur_base = cur;
+        let mut nxt_base = nxt;
+        cur_base.set_fragment(None);
+        nxt_base.set_fragment(None);
+        cur_base == nxt_base
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::RendererProcess;
@@ -308,6 +374,8 @@ mod tests {
                 ..Default::default()
             }),
             capture: Default::default(),
+            allowed_extensions: Arc::default(),
+            committed_url: Default::default(),
             wake: Arc::new(move || {
                 count.fetch_add(1, Ordering::Relaxed);
             }),
@@ -435,5 +503,30 @@ mod tests {
         assert_eq!(state.events.len(), 1);
         assert_eq!(state.event_bytes, MAX_EVENT_BYTES - 1);
         assert!(!state.push_events(vec![TabEvent::LoadFinished], 1).unwrap());
+    }
+
+    #[test]
+    fn same_document_origin_blocks_cross_origin_in_page_urls() {
+        assert!(same_document_origin(
+            "https://example.test/a",
+            "https://example.test/b?x=1#frag"
+        ));
+        assert!(!same_document_origin(
+            "https://example.test/a",
+            "https://evil.test/a"
+        ));
+        assert!(!same_document_origin(
+            "https://example.test/a",
+            "http://example.test/a"
+        ));
+        assert!(!same_document_origin(
+            "https://example.test/a",
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html"
+        ));
+        assert!(same_document_origin("about:blank", "about:blank#top"));
+        assert!(!same_document_origin(
+            "data:text/html,hi",
+            "data:text/html,evil"
+        ));
     }
 }

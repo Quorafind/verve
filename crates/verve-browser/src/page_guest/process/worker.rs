@@ -1,5 +1,6 @@
 //! 子进程入口。输入管道随父进程而关闭，即使 JS 卡住也能结束进程。
 //! 文档线程执行脚本和布局，主线程按宿主发放的单帧额度栅格化。
+mod extensions;
 #[cfg(windows)]
 pub(super) mod media;
 
@@ -237,6 +238,7 @@ struct Control {
     wake: verve::Waker,
     calls: Arc<Calls>,
     dialogs: Arc<Dialogs>,
+    ext_calls: Arc<extensions::ExtensionCalls>,
     profile: Arc<profile::Client>,
     net: Arc<network::Client>,
     diagnostics: Arc<AtomicBool>,
@@ -255,6 +257,18 @@ impl Control {
                 ToPage::Profile(0, rules) => self.profile.receive(rules)?,
                 ToPage::Profile(ticket, value) => self.calls.answer(ticket, value)?,
                 ToPage::Dialog(ticket, answer) => self.dialogs.answer(ticket, answer)?,
+                ToPage::Extension(0, raw) => {
+                    if let Ok(cmd) = verve_extensions::decode_bounded_ipc::<
+                        verve_extensions::HostToRenderer,
+                    >(&raw.0)
+                    {
+                        let page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
+                        page.send(move |guest, _| {
+                            let _ = guest.handle_extension_command(cmd);
+                        });
+                    }
+                }
+                ToPage::Extension(ticket, raw) => self.ext_calls.answer(ticket, raw)?,
                 ToPage::Network(response) => self.net.receive(response),
                 ToPage::Diagnostics => self.diagnostics.store(true, Ordering::Release),
                 ToPage::Capture(token) => {
@@ -433,11 +447,14 @@ impl Control {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_guest(
     config: PageConfig,
     profile: Arc<profile::Client>,
     network: Option<Arc<network::Client>>,
     dialogs: Arc<Dialogs>,
+    ext_calls: Arc<extensions::ExtensionCalls>,
+    initial_extensions: Option<crate::extensions::InitialExtensions>,
     lookup_proxy: bool,
     #[cfg(feature = "devtools")] diagnostics: Arc<AtomicBool>,
 ) -> WebPageGuest {
@@ -483,13 +500,36 @@ fn make_guest(
     let media = media::deferred();
     #[cfg(not(windows))]
     let media = verve_page::default_media_backend();
-    let mut guest = WebPageGuest::install(
+    let ext_loader = initial_extensions
+        .as_ref()
+        .and_then(|init| init.extension_page.as_ref())
+        .map(|page| {
+            ext_calls.set_vfs_extension(page.extension_id.clone());
+            if !page.is_sandboxed {
+                ext_calls
+                    .set_privileged_extension(page.extension_id.clone(), page.ui_locale.clone());
+            }
+            crate::extensions::BrowserExtensions::remote_dom_loader(
+                page.extension_id.clone(),
+                Arc::clone(&ext_calls) as Arc<dyn verve_extensions::RemoteVfsClient>,
+            )
+        });
+    let remote_ext_apis = super::super::extensions::RemoteExtensionApis {
+        content: Arc::clone(&ext_calls) as Arc<dyn verve_extensions::ContentIpcClient>,
+        vfs: Arc::clone(&ext_calls) as Arc<dyn verve_extensions::RemoteVfsClient>,
+        host: Arc::clone(&ext_calls) as Arc<dyn verve_extensions::ExtensionHost>,
+        dnr: ext_calls as Arc<dyn verve_extensions::RemoteDnrClient>,
+    };
+    let mut guest = WebPageGuest::install_with_extensions(
         config,
         media,
         partition,
         runtime,
         Box::new((*profile).clone()),
         cookies,
+        ext_loader,
+        Some(remote_ext_apis),
+        initial_extensions,
     );
     guest
         .document
@@ -554,6 +594,12 @@ pub(super) fn run(
         let (measurer, glyphs) = fonts().map_err(io::Error::other)?;
         (measurer, Some(glyphs))
     };
+    // 字体加载完成后立即启用统一内核态 OS 沙箱（macOS Seatbelt / Linux Landlock+seccomp-bpf / Windows 低完整性令牌），失败时 fail-closed。
+    // 注：在 WebSocket 尚未迁入宿主网络代理前保留 outbound network，后续可直接收紧为 false。
+    if let Err(err) = verve_page::memory::harden_page_renderer_sandbox(true) {
+        eprintln!("verve renderer {id}/{generation} OS sandbox failed: {err}");
+        return Err(err);
+    }
     emit(ToHost::Ready {
         id,
         generation,
@@ -600,10 +646,20 @@ impl Control {
             rules,
             diagnostics,
             generation,
+            initial_extensions,
             ..
         } = start;
+        let initial_ext = if initial_extensions.0.is_empty() {
+            None
+        } else {
+            verve_extensions::decode_bounded_ipc::<crate::extensions::InitialExtensions>(
+                &initial_extensions.0,
+            )
+            .ok()
+        };
         let calls = Arc::<Calls>::default();
         let dialogs = Arc::<Dialogs>::default();
+        let ext_calls = Arc::<extensions::ExtensionCalls>::default();
         let caller = Arc::clone(&calls);
         let profile = profile::Client::new(
             Arc::new(move |request| caller.request(request)),
@@ -637,6 +693,7 @@ impl Control {
         });
         let client = Arc::clone(&profile);
         let dialog_client = Arc::clone(&dialogs);
+        let ext_client = Arc::clone(&ext_calls);
         let transport = network.then(|| Arc::clone(&net));
         #[cfg(feature = "devtools")]
         let diag = Arc::clone(&diagnostics);
@@ -649,6 +706,8 @@ impl Control {
                     client,
                     transport,
                     dialog_client,
+                    ext_client,
+                    initial_ext,
                     lookup_proxy,
                     #[cfg(feature = "devtools")]
                     diag,
@@ -667,6 +726,7 @@ impl Control {
             wake,
             calls,
             dialogs,
+            ext_calls,
             profile,
             net,
             diagnostics,

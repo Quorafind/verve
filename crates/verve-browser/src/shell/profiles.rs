@@ -108,6 +108,11 @@ impl Profiles<'_> {
         if let Some(Err(error)) = dir.as_deref().map(|dir| self.cookies.zooms().open(dir)) {
             warnings.push(format!("Zoom levels unavailable · {error}"));
         }
+        if let Some(dir) = dir.as_deref() {
+            warnings.extend(self.cookies.extensions().open(dir, self.cookies));
+        } else {
+            self.cookies.extensions().bind_cookies(self.cookies);
+        }
         let prefs = &self.workspace.downloads;
         if let Some(Err(error)) =
             (dir.as_deref()).map(|dir| self.downloads.open(dir, self.cookies, prefs))

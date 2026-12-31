@@ -193,6 +193,16 @@ pub fn is_allowed_navigation(url: &str) -> bool {
         || url.starts_with("http://")
         || url.starts_with("https://")
         || url.starts_with("data:")
+        || is_extension_url(url)
+}
+
+/// Returns whether `url` is a syntactically valid `chrome-extension://<32-char a-p id>/...` URL.
+pub fn is_extension_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("chrome-extension://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    host.len() == 32 && host.bytes().all(|b| (b'a'..=b'p').contains(&b))
 }
 
 /// Escapes HTML special characters for safe interpolation into built-in pages.

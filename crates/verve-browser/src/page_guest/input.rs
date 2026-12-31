@@ -241,6 +241,7 @@ impl WebPageGuest {
                     if let Some(diag) = &self.diag {
                         diag.set_url(&url);
                     }
+                    self.prepare_extensions_for_url(&url);
                     self.pending_events.push(TabEvent::Committed { url });
                 }
                 LoadEvent::InPageUrl(url) => {
@@ -248,9 +249,13 @@ impl WebPageGuest {
                     self.pending_events.push(TabEvent::InPageUrl { url });
                 }
                 LoadEvent::DomContentLoaded => {
+                    self.run_extension_stage(verve_extensions::RunAt::DocumentEnd);
                     self.pending_events.push(TabEvent::DomContentLoaded);
                 }
-                LoadEvent::Loaded => self.pending_events.push(TabEvent::LoadFinished),
+                LoadEvent::Loaded => {
+                    self.run_extension_stage(verve_extensions::RunAt::DocumentIdle);
+                    self.pending_events.push(TabEvent::LoadFinished);
+                }
                 LoadEvent::Failed {
                     code,
                     description,

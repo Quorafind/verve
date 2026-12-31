@@ -13,6 +13,7 @@ pub use files::FileChoice;
 #[cfg(all(feature = "devtools", feature = "gpui"))]
 mod control_click;
 mod dialog;
+mod extensions;
 mod files;
 mod find;
 mod freeze;
@@ -28,6 +29,8 @@ use verve::browser_net::RequestSource;
 use verve::isolate::{Isolate, Options as IsolateOptions};
 use verve_layout::TextMeasurer;
 use verve_page::{LiveVideoFrames, PageInput, PageView, VideoFrameTable};
+
+use self::extensions::ViewportTail;
 
 use self::freeze::BackgroundFreeze;
 use super::job::{Evaluation, Job, Renderer, Reply};
@@ -84,46 +87,6 @@ pub enum MenuEdit {
     Cut,
     Paste(Box<verve_dom::ClipboardData>),
     SelectAll,
-}
-
-#[derive(Default)]
-struct ViewportTail {
-    job: u64,
-    slot: Arc<Mutex<Option<Viewport>>>,
-}
-
-impl ViewportTail {
-    fn enqueue(&mut self, isolate: &Isolate<WebPageGuest>, next: Viewport) {
-        // 只覆盖队尾。输入、求值和生命周期作业都必须看到其前面的尺寸。
-        let reuse = if let Ok(mut pending) = self.slot.try_lock() {
-            if pending.is_none() {
-                *pending = Some(next);
-                true
-            } else if self.job == isolate.last_sent() {
-                *pending = Some(next);
-                return;
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        // 旧作业尚未取走尺寸或正在消费时，让它独占旧槽，发送线程不等锁。
-        if !reuse {
-            self.slot = Arc::new(Mutex::new(Some(next)));
-        }
-        let slot = Arc::clone(&self.slot);
-        self.job = isolate.send(move |guest, _| {
-            let next = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some((width, height, scale)) = next {
-                guest.apply_input(PageInput::Viewport {
-                    width,
-                    height,
-                    scale,
-                });
-            }
-        });
-    }
 }
 
 /// Real DOM loading stage reported by a [`TabSession`].
@@ -596,9 +559,10 @@ impl TabSession {
         self.viewport = next;
         match &self.renderer {
             Some(Renderer::Local(isolate)) => {
+                let guard = isolate.lock().unwrap_or_else(|e| e.into_inner());
                 self.viewport_tail
                     .get_or_insert_default()
-                    .enqueue(isolate, next);
+                    .enqueue(&guard, next);
             }
             #[cfg(feature = "renderer-process")]
             Some(Renderer::Process(process)) => {
@@ -647,6 +611,7 @@ impl TabSession {
         self.previous = None;
         self.viewport_tail = None;
         self.dialogs.reset();
+        self.unregister_extension_tab();
         self.renderer = None;
         self.live_videos = Arc::new(Mutex::new(None));
         self.last_live_video_rev = 0;
@@ -869,12 +834,15 @@ impl TabSession {
     pub fn poll(&mut self) -> (Option<PageView>, Vec<TabAction>) {
         let (mut view, events, incoming_dialog, dead) = match &mut self.renderer {
             None => return (None, Vec::new()),
-            Some(Renderer::Local(isolate)) => (
-                isolate.take_view(),
-                isolate.take_events(),
-                self.dialogs.take_local(),
-                matches!(isolate.health(), verve::isolate::Health::Dead(_)),
-            ),
+            Some(Renderer::Local(isolate)) => {
+                let guard = isolate.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.take_view(),
+                    guard.take_events(),
+                    self.dialogs.take_local(),
+                    matches!(guard.health(), verve::isolate::Health::Dead(_)),
+                )
+            }
             #[cfg(feature = "renderer-process")]
             Some(Renderer::Process(process)) => match process.poll() {
                 Some(polled) => (
@@ -938,9 +906,11 @@ impl TabSession {
             self.history.replace(url.clone());
             VisitKind::Redirect
         };
-        actions.push(self.visit_action(kind, url));
+        let redirected = kind == VisitKind::Redirect;
+        actions.push(self.visit_action(kind, url.clone()));
         // 重定向后可能换了网站。
         self.sync_zoom();
+        self.sync_extensions_on_commit(&url, redirected);
     }
 
     fn update_in_page_url(&mut self, url: String, actions: &mut Vec<TabAction>) {
@@ -1185,7 +1155,10 @@ impl TabSession {
             zoom: f32::from(self.zoom) / 100.,
         };
         #[cfg(feature = "renderer-process")]
-        if !is_builtin && let Some(settings) = super::process::settings() {
+        if !is_builtin
+            && let Some(settings) = super::process::settings()
+        {
+            let initial_url = load.url.clone();
             let process = super::process::RendererProcess::start(
                 settings,
                 self.generation,
@@ -1196,8 +1169,10 @@ impl TabSession {
                 self.console.clone(),
             );
             self.renderer = Some(Renderer::Process(process));
+            self.register_extension_tab(&initial_url);
             return;
         }
+        let initial_url = load.url.clone();
         let options = load.options(self.generation);
         let create = move || {
             // 普通站点交给子进程后，打开内置新标签页不必再在宿主启动媒体探针。
@@ -1224,7 +1199,8 @@ impl TabSession {
                 }
                 load.run(guest);
             });
-            self.renderer = Some(Renderer::Local(isolate));
+            self.renderer = Some(Renderer::Local(Arc::new(Mutex::new(isolate))));
+            self.register_extension_tab(&initial_url);
         }
     }
 }

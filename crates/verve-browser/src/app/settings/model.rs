@@ -14,6 +14,7 @@ impl BrowserWindow {
             writable: self.workspace_file.is_some(),
             locations: self.locations.as_ref(),
             rules: self.protections.get(&self.active_profile()),
+            extensions: self.cookies.extensions().summaries(),
             counts: self.cookies.protection().counts(),
             site: page.site.as_deref(),
             exceptions_page: page.exceptions_page,

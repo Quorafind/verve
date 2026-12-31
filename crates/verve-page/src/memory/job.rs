@@ -3,21 +3,17 @@
 use std::{
     fs::File,
     io::{self, IsTerminal, Read, Write},
-    os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, OwnedHandle},
     process::{Child, Command},
     ptr,
     sync::OnceLock,
 };
-use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE};
-use windows_sys::Win32::System::{
-    JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_JOB_MEMORY,
-        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_BASIC_LIMIT_INFORMATION,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        QueryInformationJobObject, SetInformationJobObject,
-    },
-    Threading::GetCurrentProcess,
+use verve_sandbox::windows::{
+    JobConfig, assign_process, attach_current_process_job, create_job as create_sandbox_job,
+    query_job_memory_usage, validate_pool_job,
 };
+use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use super::{MIB, parse_limit_or};
 
@@ -29,16 +25,6 @@ const DEFAULT: usize = 2048 * MIB;
 // 旧版只发送单字节。版本不符时在读取文档之前立即拒绝。
 const READY: u8 = 0xA8;
 const JOB_OBJECT_QUERY: u32 = 0x0004;
-
-// SDK 把该查询标为 Reserved11。结构和编号与 Microsoft hcsshim 一致：
-// https://github.com/microsoft/hcsshim/blob/main/internal/winapi/jobobject.go
-const MEMORY_USAGE_INFORMATION: i32 = 28;
-#[repr(C)]
-#[derive(Default)]
-struct MemoryUsage {
-    current: u64,
-    peak: u64,
-}
 
 // 一个渲染进程只接收一次。句柄随进程生存，不把管道中的整数视为可关闭的
 // OwnedHandle。异常输入也不会让渲染器关闭其他资源的句柄。
@@ -71,28 +57,8 @@ fn send_ready(child: &mut Child, job: &OwnedHandle) -> io::Result<()> {
 }
 
 fn observe_pool(handle: HANDLE) {
-    if handle.is_null() {
-        return;
-    }
-    let mut member = 0;
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    // SAFETY: 核验当前进程属于该 Job。由系统验证句柄，输出区与 SDK 类型一致。
-    let valid = unsafe {
-        IsProcessInJob(GetCurrentProcess(), handle, &mut member) != 0
-            && member != 0
-            && QueryInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                ptr::from_mut(&mut limits).cast(),
-                size_of_val(&limits) as u32,
-                ptr::null_mut(),
-            ) != 0
-    };
-    if valid
-        && limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0
-        && limits.JobMemoryLimit != 0
-    {
-        let _ = RENDERER_POOL.set((handle as usize, limits.JobMemoryLimit));
+    if let Some(limit) = validate_pool_job(handle) {
+        let _ = RENDERER_POOL.set((handle as usize, limit));
     }
 }
 
@@ -100,55 +66,18 @@ fn observe_pool(handle: HANDLE) {
 /// 不支持查询时不推测用量。传空句柄会查询当前进程最内层的单页 Job。
 pub(super) fn usage() -> Option<(usize, usize)> {
     let &(handle, limit) = RENDERER_POOL.get()?;
-    let mut sample = MemoryUsage::default();
-    let mut returned = 0;
-    // SAFETY: 总 Job 句柄在进程生命周期内有效，结构为两个连续的 64 位计数。
-    let success = unsafe {
-        QueryInformationJobObject(
-            handle as HANDLE,
-            MEMORY_USAGE_INFORMATION,
-            ptr::from_mut(&mut sample).cast(),
-            size_of_val(&sample) as u32,
-            &mut returned,
-        )
-    };
-    if success == 0 || returned as usize != size_of_val(&sample) {
-        return None;
-    }
-    Some((usize::try_from(sample.current).ok()?, limit))
+    let current = query_job_memory_usage(handle as HANDLE)?;
+    Some((current, limit))
 }
 
 fn create_job(bytes: usize, per_page: bool) -> io::Result<OwnedHandle> {
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
-        BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
-            LimitFlags: JOB_OBJECT_LIMIT_JOB_MEMORY,
-            ..Default::default()
-        },
-        JobMemoryLimit: bytes,
-        ..Default::default()
-    };
-    if per_page {
-        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-        limits.ProcessMemoryLimit = bytes;
-    }
-    // SAFETY: 无名、不可继承的 Job，指针和长度来自同一 SDK 结构。
-    unsafe {
-        let raw = CreateJobObjectW(ptr::null(), ptr::null());
-        if raw.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let job = OwnedHandle::from_raw_handle(raw);
-        if SetInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            ptr::from_ref(&limits).cast(),
-            size_of_val(&limits) as u32,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(job)
-    }
+    create_sandbox_job(JobConfig {
+        job_memory_bytes: Some(bytes),
+        process_memory_bytes: per_page.then_some(bytes),
+        max_active_processes: None,
+        kill_on_job_close: false,
+        restrict_ui: per_page,
+    })
 }
 
 pub(super) fn spawn(command: &mut Command) -> io::Result<Child> {
@@ -173,13 +102,7 @@ pub(super) fn spawn(command: &mut Command) -> io::Result<Child> {
 
 fn spawn_in(job: &OwnedHandle, command: &mut Command) -> io::Result<Child> {
     let mut child = command.spawn()?;
-    // SAFETY: 在调用期间持有总 Job 与子进程的有效句柄，宿主不加入。
-    let result =
-        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            send_ready(&mut child, job)
-        };
+    let result = assign_process(job, child.as_raw_handle()).and_then(|()| send_ready(&mut child, job));
     if let Err(error) = result {
         drop(child.stdin.take());
         let _ = child.kill();
@@ -214,11 +137,13 @@ pub(super) fn wait_and_limit(bytes: usize) -> io::Result<()> {
 }
 
 pub(super) fn attach_job(bytes: usize) -> io::Result<()> {
-    let job = create_job(bytes, true)?;
-    // SAFETY: 当前进程伪句柄无需关闭。未设 KILL_ON_JOB_CLOSE，成员存续时仍保留限额。
-    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let _job = attach_current_process_job(JobConfig {
+        job_memory_bytes: Some(bytes),
+        process_memory_bytes: Some(bytes),
+        max_active_processes: None,
+        kill_on_job_close: false,
+        restrict_ui: true,
+    })?;
     Ok(())
 }
 

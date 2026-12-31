@@ -1,10 +1,12 @@
 //! 浏览器进程只持有本次文档的会话、最新可见帧和私有管道。
 //! 收包线程同时负责等待与回收子进程，无轮询、无 UI 线程 wait。
+mod extensions;
 mod queue;
 mod receive;
 #[cfg(windows)]
 mod writer;
 
+use std::collections::HashSet;
 use std::io::{self, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,12 +15,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use verve_extensions::{ExtensionId, HostToRenderer, encode_bounded_ipc};
 use verve_page::PageView;
 
-use super::super::job::{Complete, Job};
+use super::super::job::{Complete, Job, Reply};
 use super::super::{PageConfig, TabEvent, tab_session::Load};
-use super::wire::{self, Start, ToHost, ToPage};
+use super::wire::{self, BoundedExtBytes, Start, ToHost, ToPage};
 use super::{Mode, Observation, ROLE, Settings, frame::Decoder, invalid};
+use crate::extensions::{TabExtensionDispatch, TabPushSink};
 use crate::{cookies::renderer as profile, net::renderer as network};
 
 type CaptureSender = mpsc::SyncSender<Vec<u8>>;
@@ -47,6 +51,8 @@ struct Connection {
     outgoing: queue::Queue,
     incoming: Mutex<Incoming>,
     capture: Mutex<Option<CaptureSender>>,
+    allowed_extensions: Arc<Mutex<HashSet<ExtensionId>>>,
+    committed_url: Mutex<String>,
     wake: verve::Waker,
     #[cfg(feature = "devtools")]
     console: Mutex<std::sync::Weak<crate::diag::LocalConsole>>,
@@ -81,6 +87,8 @@ impl RendererProcess {
                 ..Default::default()
             }),
             capture: Mutex::default(),
+            allowed_extensions: Arc::default(),
+            committed_url: Mutex::new(load.url.clone()),
             wake,
             #[cfg(feature = "devtools")]
             console: Mutex::new(console),
@@ -219,6 +227,83 @@ impl RendererProcess {
         self.link.send(ToPage::Diagnostics);
     }
 
+    /// Authorizes `id` on this `(tab_id, generation)` renderer process so content scripts or
+    /// dynamic injections for `id` may issue `ToHost::Extension` RPCs.
+    pub(in crate::page_guest) fn allow_extension(&self, id: &ExtensionId) {
+        self.link
+            .allowed_extensions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone());
+    }
+
+    /// Replaces the entire `allowed_extensions` whitelist for this renderer (used after a
+    /// server-side redirect commits a new URL so pre-redirect extensions are revoked).
+    pub(in crate::page_guest) fn replace_allowed_extensions(
+        &self,
+        ids: impl IntoIterator<Item = ExtensionId>,
+    ) {
+        let next: HashSet<ExtensionId> = ids.into_iter().collect();
+        *self
+            .link
+            .allowed_extensions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = next;
+    }
+
+    /// Returns the host-verified committed URL for this renderer process.
+    pub(in crate::page_guest) fn verified_url(&self) -> String {
+        self.link
+            .committed_url
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Builds a thread-safe [`TabExtensionDispatch`] forwarding `HostToRenderer` commands directly
+    /// to this renderer subprocess without holding any `HostState` or `TabSession` locks.
+    pub(in crate::page_guest) fn extension_dispatcher(&self) -> TabExtensionDispatch {
+        let link = Arc::clone(&self.link);
+        Arc::new(move |command| {
+            if link.stopped.load(Ordering::Acquire) {
+                return Err("Tab renderer process has exited.".to_owned());
+            }
+            link.authorize_command(&command);
+            let payload = serde_json::to_string(&command).map_err(|e| e.to_string())?;
+            let (tx, rx) = mpsc::sync_channel(1);
+            link.outgoing
+                .job(
+                    Job::Extension(payload),
+                    Some(Box::new(move |reply| {
+                        let parsed = match reply {
+                            Reply::Extension(text) => serde_json::from_str(&text)
+                                .map_err(|e| format!("Invalid extension reply: {e}")),
+                            _ => Err("Unexpected reply for extension job.".to_owned()),
+                        };
+                        let _ = tx.send(parsed);
+                    })),
+                )
+                .map_err(|e| format!("Failed to enqueue extension command: {e}"))?;
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "Extension tab command timed out.".to_owned())?
+        })
+    }
+
+    /// Builds a non-blocking [`TabPushSink`] pushing `Port` and `StorageChanged` frames directly
+    /// over `ToPage::Extension(0, ...)`.
+    pub(in crate::page_guest) fn extension_push_sink(&self) -> TabPushSink {
+        let link = Arc::clone(&self.link);
+        Arc::new(move |command| {
+            if link.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            link.authorize_command(&command);
+            if let Ok(bytes) = encode_bounded_ipc(&command) {
+                link.send(ToPage::Extension(0, BoundedExtBytes(bytes)));
+            }
+        })
+    }
+
     #[cfg(feature = "devtools")]
     pub(in crate::page_guest) fn route_console(
         &self,
@@ -291,6 +376,34 @@ impl Connection {
         }
     }
 
+    fn set_committed_url(&self, url: &str) {
+        let mut slot = self
+            .committed_url
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        slot.clear();
+        slot.push_str(url);
+    }
+
+    fn authorize_command(&self, command: &HostToRenderer) {
+        let mut allowed = self
+            .allowed_extensions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match command {
+            HostToRenderer::SetContentScripts { bundles, .. } => {
+                allowed.clear();
+                for b in bundles {
+                    allowed.insert(b.extension_id.clone());
+                }
+            }
+            HostToRenderer::ExecuteScript(inj) => {
+                allowed.insert(inj.extension_id.clone());
+            }
+            _ => {}
+        }
+    }
+
     fn launch(&self, settings: &Settings, id: u64, generation: u64) -> io::Result<Option<Pipes>> {
         if self.stopped.load(Ordering::Acquire) {
             return Ok(None);
@@ -341,8 +454,16 @@ impl Connection {
         let zoom = load.zoom;
         let partition = config.cookies.partition();
         partition.set(&url);
+        let (ext_bridge, initial_extensions) = extensions::HostExtensionBridge::prepare_start(
+            id,
+            &url,
+            config.cookies.extensions().clone(),
+            Arc::clone(&self.allowed_extensions),
+        );
         let tx = Arc::clone(self);
         let net = network::Server::new(
+            id,
+            url.clone(),
             partition.clone(),
             config.cookies.clone(),
             Arc::new(move |reply| tx.send(ToPage::Network(reply))),
@@ -371,6 +492,7 @@ impl Connection {
             mode: settings.mode,
             timings: verve::timing::enabled(),
             trace: verve_layout::trace::enabled(),
+            initial_extensions,
         };
         wire::write(&mut input, &ToPage::Start(Box::new(start)))?;
         match wire::read::<ToHost>(&mut output)? {
@@ -395,7 +517,17 @@ impl Connection {
             .name(format!("tab-{id}-writer"))
             .stack_size(2 * 1024 * 1024)
             .spawn(move || tx.write_packets(input))?;
-        receive::Inbox::new(id, pid, settings.mode, url, partition, net, profile).read(self, output)
+        receive::Inbox::new(
+            id,
+            pid,
+            settings.mode,
+            url,
+            partition,
+            net,
+            profile,
+            ext_bridge,
+        )
+        .read(self, output)
     }
 
     fn write_packets(self: Arc<Self>, mut input: ChildStdin) {

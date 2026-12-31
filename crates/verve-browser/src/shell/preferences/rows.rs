@@ -4,6 +4,7 @@ use super::{Action, Change, Experiment};
 use crate::appearance::Appearance;
 use crate::cookies::BrowserCookies;
 use crate::downloads::folder_label;
+use crate::extensions::ExtensionChange;
 use crate::locations::{Location, Locations};
 use crate::protection::{Counts, Settings as Rules};
 use crate::shell::browsing_data::Data;
@@ -86,6 +87,7 @@ pub struct Preferences<'a> {
     pub writable: bool,
     pub locations: Option<&'a Locations>,
     pub rules: Option<&'a Rules>,
+    pub extensions: Vec<verve_extensions::ExtensionSummary>,
     pub counts: Counts,
     pub site: Option<&'a str>,
     pub exceptions_page: usize,
@@ -110,7 +112,7 @@ impl Preferences<'_> {
                 if section == Section::Protection {
                     self.protection_rows(rules)
                 } else {
-                    extension_rows(rules)
+                    extension_rows(rules, &self.extensions)
                 }
             }
             Section::Storage => return self.storage_rows(),
@@ -492,7 +494,7 @@ fn location_row(paths: &Locations, kind: Location, name: &str) -> Row {
     row.button("Choose…", Action::Choose(kind))
 }
 
-fn extension_rows(rules: &Rules) -> Vec<Row> {
+fn extension_rows(rules: &Rules, extensions: &[verve_extensions::ExtensionSummary]) -> Vec<Row> {
     let import = Row::new(
         Icon::Layers,
         "Local rule packs",
@@ -524,5 +526,47 @@ fn extension_rows(rules: &Rules) -> Vec<Row> {
         "Local copies",
         "Verve checks new requests against these rules. Remove a pack and import it again to update its copy.",
     ));
+    rows.push(
+        Row::new(
+            Icon::Sparkles,
+            "Chrome extensions",
+            "Load Manifest V3 or compatible V2 extensions inside Verve's isolated extension sandbox.",
+        )
+        .highlight()
+        .button("Load unpacked…", Action::LoadUnpackedExtension)
+        .button("Load package…", Action::LoadExtensionPackage),
+    );
+    for ext in extensions {
+        let mv = match ext.manifest_version {
+            verve_extensions::ManifestVersion::V2 => "MV2",
+            verve_extensions::ManifestVersion::V3 => "MV3",
+        };
+        let detail = if ext.description.is_empty() {
+            format!("v{} · {mv} · {} permissions", ext.version, ext.permissions.len())
+        } else {
+            format!("v{} · {mv} · {}", ext.version, ext.description)
+        };
+        rows.push(
+            Row::new(Icon::Layers, &ext.name, detail)
+                .button(
+                    "Remove",
+                    Action::Extension(ExtensionChange::Remove(ext.id.clone())),
+                )
+                .toggle(
+                    ext.enabled,
+                    Some(Action::Extension(ExtensionChange::Toggle(
+                        ext.id.clone(),
+                        !ext.enabled,
+                    ))),
+                ),
+        );
+    }
+    if extensions.is_empty() {
+        rows.push(Row::new(
+            Icon::Folder,
+            "No Chrome extensions installed",
+            "Choose an unpacked folder or a .crx / .zip archive to install in this profile.",
+        ));
+    }
     rows
 }

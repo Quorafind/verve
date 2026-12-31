@@ -47,6 +47,8 @@ pub mod downloads;
 #[cfg(feature = "shell")]
 pub mod error_page;
 #[cfg(feature = "shell")]
+pub mod extensions;
+#[cfg(feature = "shell")]
 pub mod geometry;
 #[cfg(feature = "render-core")]
 pub mod headless;

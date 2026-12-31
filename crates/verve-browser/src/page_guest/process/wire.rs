@@ -10,7 +10,7 @@ use super::{frame::FramePacket, invalid};
 use crate::{cookies::renderer as profile, net::renderer as network};
 
 // 版本变动只涉及同一产物的两种角色。为后续能力单独留出版本，未知操作一律拒绝。
-const MAGIC: [u8; 4] = *b"VRP\x0c";
+const MAGIC: [u8; 4] = *b"VRP\x0d";
 pub(super) const MAX_EVENTS: usize = 4096;
 const MAX_CONTROL: usize = 40 * 1024 * 1024;
 const MAX_FRAME: usize = 80 * 1024 * 1024;
@@ -26,6 +26,50 @@ pub(super) const SHORT_OUTPUT: usize = 64;
 const CACHE_CHUNK: usize = 64 * 1024;
 const END_PACKET: usize = 8 + 2 + 10;
 pub(super) const CACHE_BATCH: usize = CACHE_CHUNK + 2 * END_PACKET + 3;
+
+/// Length-bounded byte vector for extension IPC frames (`<= MAX_EXTENSION_IPC_BYTES`), rejecting
+/// oversized postcard length prefixes before allocating.
+#[derive(Clone, Debug, Default)]
+pub(super) struct BoundedExtBytes(pub Vec<u8>);
+
+impl Serialize for BoundedExtBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.len() > verve_extensions::MAX_EXTENSION_IPC_BYTES {
+            return Err(serde::ser::Error::custom(
+                "extension IPC payload exceeds limit",
+            ));
+        }
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for BoundedExtBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BoundedExtBytes;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded extension IPC bytes")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                if v.len() > verve_extensions::MAX_EXTENSION_IPC_BYTES {
+                    return Err(E::invalid_length(v.len(), &self));
+                }
+                Ok(BoundedExtBytes(v.to_vec()))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                if v.len() > verve_extensions::MAX_EXTENSION_IPC_BYTES {
+                    return Err(E::invalid_length(v.len(), &self));
+                }
+                Ok(BoundedExtBytes(v))
+            }
+        }
+        deserializer.deserialize_byte_buf(Visitor)
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Start {
@@ -46,6 +90,8 @@ pub(super) struct Start {
     pub mode: super::Mode,
     pub timings: bool,
     pub trace: bool,
+    /// Pre-matched content scripts / extension-page init delivered before HTML parsing begins.
+    pub initial_extensions: BoundedExtBytes,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,6 +105,8 @@ pub(super) enum ToPage {
     Profile(u64, profile::Response),
     Dialog(u64, verve_dom::DialogAnswer),
     Interrupt,
+    /// Extension IPC reply (`ticket != 0`) or host-pushed notification (`ticket == 0`).
+    Extension(u64, BoundedExtBytes),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,6 +134,8 @@ pub(super) enum ToHost {
         message: String,
         position: Option<(String, u32, u32)>,
     },
+    /// Extension IPC request (`ticket != 0`) or async event (`ticket == 0`) from renderer.
+    Extension(u64, BoundedExtBytes),
 }
 
 pub(super) trait Message: Serialize + DeserializeOwned {

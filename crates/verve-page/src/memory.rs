@@ -94,10 +94,30 @@ mod job;
 /// 从宿主启动文档进程，保留 stdin 管道用于后续页面协议。
 #[cfg(feature = "renderer-process")]
 pub fn spawn_renderer(command: &mut Command) -> io::Result<Child> {
+    verve_sandbox::scrub_command_env(command);
     #[cfg(windows)]
     return job::spawn(command);
     #[cfg(not(windows))]
     command.spawn()
+}
+
+/// 在子进程启动后启用统一的内核态 OS 沙箱（macOS Seatbelt / Linux seccomp-bpf / Windows Job UI + 低完整性令牌）。
+#[cfg(feature = "renderer-process")]
+pub fn harden_renderer_sandbox(
+    policy: &verve_sandbox::OsSandboxPolicy,
+) -> io::Result<verve_sandbox::OsSandboxReport> {
+    use verve_sandbox::OsSandbox;
+    verve_sandbox::PlatformOsSandbox::new(policy.clone())
+        .harden_current_process()
+        .map_err(io::Error::from)
+}
+
+/// 使用默认 `PageRenderer` 策略收紧当前网页渲染子进程的内核态 OS 沙箱。
+#[cfg(feature = "renderer-process")]
+pub fn harden_page_renderer_sandbox(allow_outbound_network: bool) -> io::Result<()> {
+    let policy = verve_sandbox::OsSandboxPolicy::for_page_renderer(None, allow_outbound_network);
+    let _ = harden_renderer_sandbox(&policy)?;
+    Ok(())
 }
 
 const SETTING: &str = "VERVE_RENDERER_MEMORY_MIB";
@@ -145,7 +165,13 @@ pub fn limit_renderer_process() -> io::Result<()> {
     #[cfg(windows)]
     job::wait_and_limit(bytes)?;
     #[cfg(not(windows))]
-    let _ = bytes;
+    {
+        // 非 Windows 渲染子进程同样执行 rlimit（禁用核心转储、约束文件句柄上限）与
+        // Linux PR_SET_NO_NEW_PRIVS；更严格的 Seatbelt/seccomp 由具体角色在字体初始化后按策略收紧。
+        let mut policy = verve_sandbox::OsSandboxPolicy::for_page_renderer(Some(bytes as u64), true);
+        policy.enforce_kernel_sandbox = false;
+        let _ = harden_renderer_sandbox(&policy)?;
+    }
     Ok(())
 }
 

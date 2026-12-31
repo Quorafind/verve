@@ -5,6 +5,7 @@ mod rows;
 use std::path::{Path, PathBuf};
 
 use crate::appearance::Appearance;
+use crate::extensions::ExtensionChange;
 use crate::locations::Location;
 use crate::protection::{Plugin, Protection, Settings as Rules};
 use crate::shell::browsing_data::{Data, Task};
@@ -115,6 +116,9 @@ pub enum Action {
     Rule(Change),
     ExceptionsPage(usize),
     Import,
+    LoadUnpackedExtension,
+    LoadExtensionPackage,
+    Extension(ExtensionChange),
     History,
     Persistent,
     /// 先在原处显示确认按钮。
@@ -194,18 +198,22 @@ pub fn apply_rules(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pick {
     Rules,
+    UnpackedExtension,
+    ExtensionPackage,
     Downloads,
     Location(Location),
 }
 
 impl Pick {
     pub fn is_folder(self) -> bool {
-        !matches!(self, Self::Rules)
+        !matches!(self, Self::Rules | Self::ExtensionPackage)
     }
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Rules => "Import rules",
+            Self::UnpackedExtension => "Load unpacked extension",
+            Self::ExtensionPackage => "Load extension package (.crx / .zip)",
             Self::Downloads | Self::Location(_) => "Choose folder",
         }
     }
@@ -228,6 +236,7 @@ pub enum Effect {
     Command(Command),
     ExceptionsPage(usize),
     Rule(Change),
+    Extension(ExtensionChange),
     Pick(Pick),
     Reset(Location),
     Copy(Location),
@@ -293,6 +302,9 @@ impl Action {
             Self::ResetDownloads => workspace.downloads.folder = None,
             Self::ChooseDownloads => return Effect::Pick(Pick::Downloads),
             Self::Import => return Effect::Pick(Pick::Rules),
+            Self::LoadUnpackedExtension => return Effect::Pick(Pick::UnpackedExtension),
+            Self::LoadExtensionPackage => return Effect::Pick(Pick::ExtensionPackage),
+            Self::Extension(change) => return Effect::Extension(change),
             Self::Choose(kind) => return Effect::Pick(Pick::Location(kind)),
             Self::Reset(kind) => return Effect::Reset(kind),
             Self::Copy(kind) => return Effect::Copy(kind),
@@ -433,6 +445,7 @@ mod tests {
             writable: false,
             locations: None,
             rules: None,
+            extensions: Vec::new(),
             counts: Default::default(),
             site: None,
             exceptions_page: 0,

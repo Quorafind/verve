@@ -10,6 +10,8 @@ resolver = "3"
 # `verve-page`: shared page engine glue (layout/DOM bridge, async image decode, input protocol), with zero GPUI/Electron deps.
 # `verve-webview`: embeddable GPUI webview component (`DomView`, `DomElement`, `GpuiMeasurer`, `screenshot`), zero Electron deps.
 # `verve-browser-components`: shared layout and editing, without a GUI or a browser runtime.
+# `verve-sandbox`: unified cross-platform OS process sandbox (macOS Seatbelt, Linux seccomp-bpf, Windows Job/Token), zero GUI/JS deps.
+# `verve-extensions`: Chrome-compatible extension APIs and multi-layer extension sandbox, zero GUI deps.
 # `verve-browser`: standalone multi-tab sandboxed web browser, zero Electron deps.
 members = [
     "crates/verve",
@@ -20,6 +22,8 @@ members = [
     "crates/verve-page",
     "crates/verve-webview",
     "crates/verve-browser-components",
+    "crates/verve-sandbox",
+    "crates/verve-extensions",
     "crates/verve-browser",
     "crates/verve-setup",
     "crates/verve-electron",

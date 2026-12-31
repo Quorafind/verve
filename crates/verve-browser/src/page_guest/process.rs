@@ -43,7 +43,12 @@ pub(super) fn settings() -> Option<&'static Settings> {
     SETTINGS.get()
 }
 
-/// 内置页面在宿主绘制。无窗口检查对独立渲染的页面无需再建字体系统。
+/// Configured executable path for spawning isolated renderer and extension worker subprocesses.
+pub(crate) fn executable() -> Option<PathBuf> {
+    settings().map(|s| s.executable.clone())
+}
+
+/// 内置页面在宿主内运行；普通网页与 `chrome-extension://` 扩展页面均路由到独立子进程。
 pub fn renders_remotely(url: &str) -> bool {
     settings().is_some()
         && !super::tab_session::is_builtin(url)
@@ -60,6 +65,9 @@ pub fn enable(executable: PathBuf, mode: Mode) {
 /// 启动子角色要早于窗口、工作区、控制台和普通命令行参数解析。
 /// 进程列表只显示标签编号与文档代次，URL 和个人数据只经过私有管道。
 pub fn worker_entry(fonts: impl FnOnce() -> Result<Fonts, String>) -> Option<ExitCode> {
+    if let Some(code) = verve_extensions::worker_entry_from_args() {
+        return Some(code);
+    }
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(ROLE.as_ref()) {
         return None;

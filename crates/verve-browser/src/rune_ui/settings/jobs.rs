@@ -5,6 +5,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rune::{FileDialogOptions, FileDialogResult, Tx};
+use verve_browser::extensions::ExtensionChange;
 use verve_browser::locations::{Location, Locations};
 use verve_browser::shell::browsing_data::{Source, Task};
 use verve_browser::shell::preferences::{Applied, Change, Pick, apply_rules, notes};
@@ -20,6 +21,10 @@ enum Update {
     },
     Folders(Box<Locations>),
     Data(&'static str),
+    Extension {
+        invalidate: bool,
+        message: &'static str,
+    },
 }
 
 type ResultNote = Result<&'static str, String>;
@@ -55,6 +60,12 @@ impl Browser {
                         s.settings_result(doc, outcome.map_err(Into::into));
                     }
                     Pick::Rules => s.change_rules(doc, Change::Load(path), tx),
+                    Pick::UnpackedExtension => {
+                        s.change_extension(doc, ExtensionChange::LoadUnpacked(path), tx)
+                    }
+                    Pick::ExtensionPackage => {
+                        s.change_extension(doc, ExtensionChange::LoadPackage(path), tx)
+                    }
                 },
                 Ok(None) => {}
                 Err(error) => s.settings_result(doc, Err(error.to_string())),
@@ -109,6 +120,28 @@ impl Browser {
             let applied = apply_rules(change, rules, &engine, dir.as_deref())?;
             Ok(Update::Rules {
                 applied,
+                invalidate,
+                message,
+            })
+        });
+    }
+
+    pub(super) fn change_extension(
+        &mut self,
+        doc: &Document,
+        change: ExtensionChange,
+        tx: &mut Tx,
+    ) {
+        let extensions = self.cookies.extensions().clone();
+        let invalidate = matches!(
+            change,
+            ExtensionChange::LoadUnpacked(_)
+                | ExtensionChange::LoadPackage(_)
+                | ExtensionChange::Remove(_)
+        );
+        self.settings_job(doc, tx, move || {
+            let message = change.apply(&extensions)?;
+            Ok(Update::Extension {
                 invalidate,
                 message,
             })
@@ -192,6 +225,16 @@ impl Browser {
     fn finish_settings(&mut self, doc: &Document, update: Update) -> ResultNote {
         match update {
             Update::Data(message) => Ok(message),
+            Update::Extension {
+                invalidate,
+                message,
+            } => {
+                if invalidate {
+                    self.settings
+                        .invalidate(InternalPage::Extensions, Some(doc.profile));
+                }
+                Ok(message)
+            }
             Update::Folders(locations) => {
                 self.locations = Some(*locations);
                 self.settings.invalidate(InternalPage::Storage, None);

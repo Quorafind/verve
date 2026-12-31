@@ -11,6 +11,7 @@ use crate::net::renderer::{
 fn get(id: u64, url: &str) -> Hop {
     Hop {
         class: verve_net::RequestClass::Other,
+        resource_type: verve::browser_net::ResourceType::Other,
         id,
         method: "GET".into(),
         url: url.into(),
@@ -148,7 +149,12 @@ fn late_response_from_a_cancelled_request_cannot_write_cookies_or_complete_a_new
     let mut old = Box::new(Relay {
         id: 3,
         remote,
+        service: Weak::new(),
+        is_main_frame: false,
+        request_url: url.clone(),
+        observed_navigations: Arc::default(),
         cookies: Some((cookies.clone(), url.clone())),
+        intercept: None,
         pending: pending.clone(),
         send: Arc::new(|_| panic!("late response")),
     });
@@ -170,7 +176,12 @@ const WAIT: Duration = Duration::from_secs(5);
 fn server() -> (Server, Receiver<Response>) {
     let (tx, rx) = sync_channel(128);
     let cookies = BrowserCookies::new();
+    let mut observed = HashSet::new();
+    observed.insert("https://page.example.test/".to_owned());
     let server = Server {
+        tab_id: 1,
+        committed_url: "https://page.example.test/".into(),
+        observed_navigations: Arc::new(Mutex::new(observed)),
         service: Some(Arc::new(NetService::new(Default::default()).unwrap())),
         proxy: None,
         partition: cookies.partition(),
@@ -332,3 +343,268 @@ fn an_upload_beyond_the_budget_fails_alone() {
     assert!(server.receive(Request::Body(0, vec![1])).is_err());
     assert!(server.receive(Request::Body(3, Vec::new())).is_err());
 }
+
+#[test]
+fn host_gateway_enforces_dnr_redirect_modify_headers_and_web_accessible_resources() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (mut srv, rx) = server();
+    srv.set_committed_url("https://allowed-origin.test/app");
+
+    let files = std::collections::BTreeMap::from([
+        (
+            "manifest.json".into(),
+            br#"{
+                "manifest_version": 3,
+                "name": "Net Gateway Ext",
+                "version": "1.0.0",
+                "permissions": ["declarativeNetRequest"],
+                "web_accessible_resources": [{
+                    "resources": ["public.txt"],
+                    "matches": ["https://allowed-origin.test/*"]
+                }],
+                "declarative_net_request": {
+                    "rule_resources": [{
+                        "id": "r1",
+                        "enabled": true,
+                        "path": "rules.json"
+                    }]
+                }
+            }"#
+            .to_vec(),
+        ),
+        (
+            "rules.json".into(),
+            format!(
+                r#"[
+                {{
+                    "id": 1,
+                    "priority": 1,
+                    "action": {{ "type": "block" }},
+                    "condition": {{ "urlFilter": "||blocked.example.test^" }}
+                }},
+                {{
+                    "id": 2,
+                    "priority": 1,
+                    "action": {{
+                        "type": "redirect",
+                        "redirect": {{ "url": "https://redirected.example.test/ok" }}
+                    }},
+                    "condition": {{ "urlFilter": "||old.example.test/go" }}
+                }},
+                {{
+                    "id": 3,
+                    "priority": 1,
+                    "action": {{
+                        "type": "modifyHeaders",
+                        "requestHeaders": [{{ "header": "X-Verve-Ext", "operation": "set", "value": "injected" }}],
+                        "responseHeaders": [{{ "header": "X-Resp-Mod", "operation": "set", "value": "yes" }}]
+                    }},
+                    "condition": {{ "urlFilter": "http://{addr}/mod" }}
+                }}
+            ]"#
+            )
+            .into_bytes(),
+        ),
+        ("public.txt".into(), b"hello-war".to_vec()),
+        ("secret.txt".into(), b"private".to_vec()),
+    ]);
+    let summary = srv
+        .cookies
+        .extensions()
+        .manager()
+        .install_in_memory(None, files)
+        .unwrap();
+
+    // 1. DNR Block
+    srv.receive(Request::Start(get(1, "https://blocked.example.test/ad.js")))
+        .unwrap();
+    assert!(matches!(
+        rx.recv_timeout(WAIT),
+        Ok(Response::Fail(1, ref code, _)) if code == "ERR_BLOCKED_BY_CLIENT"
+    ));
+
+    // 2. DNR Redirect -> synthetic 307 + Location
+    srv.receive(Request::Start(get(2, "https://old.example.test/go")))
+        .unwrap();
+    let Response::Head(2, 307, _, redir_hdrs) = rx.recv_timeout(WAIT).unwrap() else {
+        panic!("expected 307 redirect");
+    };
+    assert!(
+        redir_hdrs
+            .iter()
+            .any(|(k, v)| k == "Location" && v == "https://redirected.example.test/ok")
+    );
+    assert!(matches!(rx.recv_timeout(WAIT), Ok(Response::End(2))));
+
+    // 3. web_accessible_resources: public allowed, private blocked!
+    srv.receive(Request::Start(get(3, &summary.id.url_for("public.txt"))))
+        .unwrap();
+    assert!(matches!(
+        rx.recv_timeout(WAIT),
+        Ok(Response::Head(3, 200, ..))
+    ));
+    let Response::Chunk(3, body) = rx.recv_timeout(WAIT).unwrap() else {
+        panic!("expected WAR chunk");
+    };
+    assert_eq!(body, b"hello-war");
+    assert!(matches!(rx.recv_timeout(WAIT), Ok(Response::End(3))));
+
+    srv.receive(Request::Start(get(4, &summary.id.url_for("secret.txt"))))
+        .unwrap();
+    assert!(matches!(
+        rx.recv_timeout(WAIT),
+        Ok(Response::Fail(4, ref code, _)) if code == "ERR_BLOCKED_BY_CLIENT"
+    ));
+
+    // 4. DNR ModifyHeaders: request header reaches upstream, response header reaches renderer!
+    let server_thread = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
+        let lines: Vec<String> = BufReader::new(socket.try_clone().unwrap())
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|l| !l.is_empty())
+            .collect();
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        )
+        .unwrap();
+        lines
+    });
+    srv.receive(Request::Start(get(5, &format!("http://{addr}/mod"))))
+        .unwrap();
+    let req_lines = server_thread.join().unwrap();
+    assert!(
+        req_lines
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case("x-verve-ext: injected")),
+        "missing modified request header: {req_lines:?}"
+    );
+    let Response::Head(5, 200, _, resp_hdrs) = rx.recv_timeout(WAIT).unwrap() else {
+        panic!("expected 200 response head");
+    };
+    assert!(
+        resp_hdrs
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-resp-mod") && v == "yes"),
+        "missing modified response header: {resp_hdrs:?}"
+    );
+}
+
+#[test]
+fn response_head_redirect_and_cancel_stop_upstream_without_leaking_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (mut srv, rx) = server();
+
+    let files = std::collections::BTreeMap::from([
+        (
+            "manifest.json".into(),
+            r#"{
+                "manifest_version": 3,
+                "name": "WebReq Response Intercept",
+                "version": "1.0.0",
+                "permissions": ["webRequest", "webRequestBlocking"],
+                "host_permissions": ["<all_urls>"],
+                "background": { "service_worker": "sw.js" }
+            }"#
+            .as_bytes()
+            .to_vec(),
+        ),
+        (
+            "sw.js".into(),
+            format!(
+                r#"
+                chrome.webRequest.onHeadersReceived.addListener((details) => {{
+                    if (details.url.endsWith("/redir")) {{
+                        return {{ redirectUrl: "https://redirect-target.example.test/final" }};
+                    }}
+                    if (details.url.endsWith("/cancel")) {{
+                        return {{ cancel: true }};
+                    }}
+                    return {{}};
+                }}, {{ urls: ["<all_urls>"] }}, ["blocking"]);
+                "#
+            )
+            .into_bytes(),
+        ),
+    ]);
+    srv.cookies
+        .extensions()
+        .manager()
+        .install_in_memory(None, files)
+        .unwrap();
+
+    // Serve two responses that both include large bodies after their HTTP headers.
+    let server_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.set_read_timeout(Some(WAIT));
+            let _ = socket.set_write_timeout(Some(WAIT));
+            let _lines: Vec<String> = BufReader::new(socket.try_clone().unwrap())
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|l| !l.is_empty())
+                .collect();
+            let body = vec![b'X'; 128 * 1024];
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(&body);
+        }
+    });
+
+    // 1. MainFrame response-head redirect from the host-authorized navigation URL:
+    // must emit Head(307) + End(10), zero body chunks, remove pending entry, and record the
+    // redirect target as an observed navigation!
+    let redir_url = format!("http://{addr}/redir");
+    srv.set_committed_url(&redir_url);
+    let mut hop = get(10, &redir_url);
+    hop.resource_type = verve::browser_net::ResourceType::MainFrame;
+    srv.receive(Request::Start(hop)).unwrap();
+    let Response::Head(10, 307, _, hdrs) = rx.recv_timeout(WAIT).unwrap() else {
+        panic!("expected synthetic 307 redirect");
+    };
+    assert!(
+        hdrs.iter()
+            .any(|(k, v)| k == "Location" && v == "https://redirect-target.example.test/final")
+    );
+    assert!(matches!(rx.recv_timeout(WAIT), Ok(Response::End(10))));
+    assert!(srv.pending.lock().unwrap().jobs.is_empty());
+    assert!(srv.is_observed_navigation("https://redirect-target.example.test/final"));
+    assert!(!srv.is_observed_navigation("https://forged.example.test/"));
+    // No body chunk must leak after the 307 End.
+    assert!(rx.recv_timeout(Duration::from_millis(80)).is_err());
+
+    // 2. Response-head cancel: must emit Fail(11, ERR_BLOCKED_BY_CLIENT) and clear pending.
+    let hop_cancel = get(11, &format!("http://{addr}/cancel"));
+    srv.receive(Request::Start(hop_cancel)).unwrap();
+    assert!(matches!(
+        rx.recv_timeout(WAIT),
+        Ok(Response::Fail(11, ref code, _)) if code == "ERR_BLOCKED_BY_CLIENT"
+    ));
+    assert!(srv.pending.lock().unwrap().jobs.is_empty());
+    assert!(rx.recv_timeout(Duration::from_millis(80)).is_err());
+
+    let _ = server_thread.join();
+}
+
+#[test]
+fn unsolicited_main_frame_request_cannot_poison_observed_navigations() {
+    let (mut srv, _rx) = server();
+    assert!(srv.is_observed_navigation("https://page.example.test/"));
+
+    // A compromised renderer claims `ResourceType::MainFrame` for an arbitrary victim origin.
+    // Even if it fires and cancels the request (or gets redirected), the host must NOT admit
+    // the unsolicited URL into `observed_navigations`.
+    let mut forged = get(20, "https://bank.example.test/account");
+    forged.resource_type = verve::browser_net::ResourceType::MainFrame;
+    srv.receive(Request::Start(forged)).unwrap();
+    srv.receive(Request::Cancel(20)).unwrap();
+    assert!(!srv.is_observed_navigation("https://bank.example.test/account"));
+}
+

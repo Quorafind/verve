@@ -78,6 +78,7 @@ pub struct BrowserCookies {
     session: Option<Areas>,
     pub(crate) protection: crate::protection::Protection,
     zooms: crate::zoom::Zooms,
+    extensions: crate::extensions::BrowserExtensions,
 }
 
 /// 辨认两个句柄是否属于同一账号，不延长账号数据的生命周期。
@@ -194,6 +195,156 @@ impl BrowserCookies {
     /// 此 Profile 各网站的缩放比例。
     pub fn zooms(&self) -> &crate::zoom::Zooms {
         &self.zooms
+    }
+
+    /// 此 Profile 的 Chrome 兼容扩展管理器与沙箱。
+    pub fn extensions(&self) -> &crate::extensions::BrowserExtensions {
+        &self.extensions
+    }
+
+    pub(crate) fn query_extension_cookies(
+        &self,
+        filter: &verve_extensions::CookieFilter,
+    ) -> Vec<verve_extensions::CookieRecord> {
+        let now = SystemTime::now();
+        let filter_url = filter.url.as_deref().and_then(|u| Url::parse(u).ok());
+        let Ok(mut entries) = self.entries.lock() else {
+            return Vec::new();
+        };
+        entries
+            .cookies
+            .retain(|c| c.expires.is_none_or(|at| at > now));
+        entries
+            .cookies
+            .iter()
+            .filter(|c| {
+                if let Some(ref name) = filter.name
+                    && c.name != *name
+                {
+                    return false;
+                }
+                if let Some(ref dom) = filter.domain
+                    && !c.domain.eq_ignore_ascii_case(dom.trim_start_matches('.'))
+                {
+                    return false;
+                }
+                if let Some(ref path) = filter.path
+                    && c.path != *path
+                {
+                    return false;
+                }
+                if let Some(sec) = filter.secure
+                    && c.secure != sec
+                {
+                    return false;
+                }
+                if let Some(ref u) = filter_url {
+                    let host = u.host_str().unwrap_or("");
+                    let ok = if c.host_only {
+                        host.eq_ignore_ascii_case(&c.domain)
+                    } else {
+                        domain_match(host, &c.domain)
+                    };
+                    if !ok || !path_match(u.path(), &c.path) {
+                        return false;
+                    }
+                    if c.secure && !secure_transport(u, host) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(stored_to_record)
+            .collect()
+    }
+
+    pub(crate) fn set_extension_cookie(
+        &self,
+        details: verve_extensions::CookieSetDetails,
+    ) -> Result<verve_extensions::CookieRecord, String> {
+        let parsed = Url::parse(&details.url).map_err(|e| format!("Invalid cookie URL: {e}"))?;
+        let host = parsed
+            .host_str()
+            .ok_or("Cookie URL must include a host.")?
+            .to_ascii_lowercase();
+        let (domain, host_only) = match details.domain {
+            Some(raw) if !raw.trim_start_matches('.').is_empty() => {
+                let d = raw.trim_start_matches('.').to_ascii_lowercase();
+                if !domain_match(&host, &d) {
+                    return Err(format!("Cookie domain '{d}' does not match host '{host}'."));
+                }
+                let is_host_only = d == host;
+                (d, is_host_only)
+            }
+            _ => (host, true),
+        };
+        let path = details.path.unwrap_or_else(|| default_path(&parsed));
+        let secure = details.secure.unwrap_or(parsed.scheme() == "https");
+        let http_only = details.http_only.unwrap_or(false);
+        let name = details.name.unwrap_or_default();
+        let value = details.value.unwrap_or_default();
+        let expires = details.expiration_date.map(|secs| {
+            if secs <= 0.0 {
+                SystemTime::UNIX_EPOCH
+            } else {
+                SystemTime::UNIX_EPOCH + Duration::from_secs_f64(secs)
+            }
+        });
+        let now = SystemTime::now();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let old = entries
+            .cookies
+            .iter()
+            .position(|c| c.name == name && c.domain == domain && c.path == path);
+        let created = match old {
+            Some(at) => entries.cookies.remove(at).created,
+            None => {
+                entries.next += 1;
+                entries.next
+            }
+        };
+        let stored = StoredCookie {
+            name,
+            value,
+            domain,
+            host_only,
+            path,
+            secure,
+            http_only,
+            expires,
+            created,
+        };
+        let record = stored_to_record(&stored);
+        if expires.is_none_or(|at| at > now) {
+            entries.cookies.push(stored);
+        }
+        self.saver.changed();
+        Ok(record)
+    }
+
+    pub(crate) fn remove_extension_cookie(
+        &self,
+        url: &str,
+        name: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        let parsed = Url::parse(url).map_err(|e| format!("Invalid cookie URL: {e}"))?;
+        let host = parsed.host_str().unwrap_or("");
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let before = entries.cookies.len();
+        entries.cookies.retain(|c| {
+            let domain_ok = if c.host_only {
+                host.eq_ignore_ascii_case(&c.domain)
+            } else {
+                domain_match(host, &c.domain)
+            };
+            !(c.name == name && domain_ok && path_match(parsed.path(), &c.path))
+        });
+        if entries.cookies.len() != before {
+            self.saver.changed();
+            Ok(Some((url.to_owned(), name.to_owned())))
+        } else {
+            Ok(None)
+        }
     }
 
     pub(crate) fn key(&self) -> ProfileKey {
@@ -343,6 +494,26 @@ impl BrowserCookies {
         if persist {
             self.saver.changed();
         }
+    }
+}
+
+fn stored_to_record(c: &StoredCookie) -> verve_extensions::CookieRecord {
+    verve_extensions::CookieRecord {
+        name: c.name.clone(),
+        value: c.value.clone(),
+        domain: c.domain.clone(),
+        host_only: c.host_only,
+        path: c.path.clone(),
+        secure: c.secure,
+        http_only: c.http_only,
+        same_site: "unspecified".to_owned(),
+        session: c.expires.is_none(),
+        expiration_date: c.expires.and_then(|t| {
+            t.duration_since(SystemTime::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs_f64())
+        }),
+        store_id: "0".to_owned(),
     }
 }
 

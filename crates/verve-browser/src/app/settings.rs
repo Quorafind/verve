@@ -14,6 +14,7 @@ use gpui::{
 };
 
 use super::{BrowserTab, BrowserWindow};
+use crate::extensions::ExtensionChange;
 use crate::locations::{Location, Locations};
 use crate::page_guest::Opening;
 use crate::protection::Settings as Rules;
@@ -348,6 +349,7 @@ impl BrowserWindow {
                 }
             }
             Effect::Rule(change) => self.submit_rule_change(profile, change, cx),
+            Effect::Extension(change) => self.submit_extension_change(profile, change, cx),
             Effect::Confirm => {}
             Effect::DefaultBrowser => {
                 let wake = self.wake_tx.clone();
@@ -412,6 +414,16 @@ impl BrowserWindow {
                                 Pick::Rules => {
                                     browser.submit_rule_change(profile, Change::Load(path), cx)
                                 }
+                                Pick::UnpackedExtension => browser.submit_extension_change(
+                                    profile,
+                                    ExtensionChange::LoadUnpacked(path),
+                                    cx,
+                                ),
+                                Pick::ExtensionPackage => browser.submit_extension_change(
+                                    profile,
+                                    ExtensionChange::LoadPackage(path),
+                                    cx,
+                                ),
                             }
                         }
                     }
@@ -507,6 +519,41 @@ impl BrowserWindow {
                     applied.error.map_or(Ok(message), Err)
                 });
                 browser.settings_result(outcome, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn submit_extension_change(
+        &mut self,
+        id: u64,
+        change: ExtensionChange,
+        cx: &mut Context<Self>,
+    ) {
+        let extensions = self.cookies.extensions().clone();
+        let invalidate = matches!(
+            change,
+            ExtensionChange::LoadUnpacked(_)
+                | ExtensionChange::LoadPackage(_)
+                | ExtensionChange::Remove(_)
+        );
+        self.settings.pending = self.settings_document();
+        let task = cx
+            .background_executor()
+            .spawn(async move { change.apply(&extensions) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |browser, cx| {
+                if result.is_ok() && invalidate {
+                    for tab in browser.tabs.iter_mut().filter(|tab| tab.profile == id) {
+                        if let Some(page) = &mut tab.settings
+                            && page.section == Section::Extensions
+                        {
+                            page.selected = None;
+                        }
+                    }
+                }
+                browser.settings_result(result, cx);
             });
         })
         .detach();

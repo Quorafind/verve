@@ -7,6 +7,7 @@
 
 mod clipboard;
 pub use clipboard::ClipboardCall;
+mod extensions;
 mod input;
 mod job;
 mod lifecycle;
@@ -385,6 +386,11 @@ pub struct WebPageGuest {
     /// 按住 Ctrl 滚动时，还不够缩放一档的位移。
     zoom_scroll: f32,
     stopped: bool,
+    extensions: crate::extensions::BrowserExtensions,
+    content_scripts: Option<verve_extensions::ContentScriptHost>,
+    remote_ext_apis: Option<extensions::RemoteExtensionApis>,
+    preloaded_extensions: Option<crate::extensions::InitialExtensions>,
+    content_scripts_url: Option<String>,
 }
 
 impl Drop for WebPageGuest {
@@ -405,7 +411,11 @@ impl WebPageGuest {
     pub fn new_with_media(config: PageConfig, media: Box<dyn MediaBackend>) -> Self {
         let partition = config.cookies.partition();
         let mut runtime = build_sandbox_runtime(&partition);
-        protection::install(&mut runtime, config.cookies.protection().clone());
+        protection::install(
+            &mut runtime,
+            config.cookies.protection().clone(),
+            config.cookies.extensions().dnr(),
+        );
         runtime.set_cookie_jar(Some(Arc::new(config.cookies.clone())));
         let storage = config.cookies.document_storage();
         let cookies = Box::new(config.cookies.clone());
@@ -414,11 +424,26 @@ impl WebPageGuest {
 
     fn install(
         config: PageConfig,
+        media: Box<dyn MediaBackend>,
+        partition: crate::net::Partition,
+        runtime: Runtime,
+        storage: Box<dyn verve_dom::StorageBackend>,
+        cookies: Box<dyn verve_dom::CookieBackend>,
+    ) -> Self {
+        Self::install_with_extensions(config, media, partition, runtime, storage, cookies, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_with_extensions(
+        config: PageConfig,
         mut media: Box<dyn MediaBackend>,
         partition: crate::net::Partition,
         mut runtime: Runtime,
         storage: Box<dyn verve_dom::StorageBackend>,
         cookies: Box<dyn verve_dom::CookieBackend>,
+        ext_loader: Option<Box<dyn verve_dom::Loader>>,
+        remote_ext_apis: Option<extensions::RemoteExtensionApis>,
+        preloaded_extensions: Option<crate::extensions::InitialExtensions>,
     ) -> Self {
         // `VERVE_JS_PROFILE=<dir>` samples each page's JavaScript, as Electron renderers do;
         // every page gets its own role so two pages of the process never share a file.
@@ -428,6 +453,8 @@ impl WebPageGuest {
             runtime.start_js_profile_from_env(&format!("page{page}"));
         }
         let styles = config.cookies.styles.clone();
+        let extensions = config.cookies.extensions().clone();
+        let loader = ext_loader.or_else(|| (!extensions.is_empty()).then(|| extensions.dom_loader()));
         let document = verve_dom::install(
             &mut runtime,
             DomOptions {
@@ -436,7 +463,7 @@ impl WebPageGuest {
                 device_pixel_ratio: config.scale,
                 dark: config.dark,
                 frames: FrameClock::Host,
-                loader: None,
+                loader,
                 storage: Some(storage),
                 cookies: Some(cookies),
                 permissions: None,
@@ -495,6 +522,11 @@ impl WebPageGuest {
             pending_events: Vec::new(),
             zoom_scroll: 0.,
             stopped: false,
+            extensions,
+            content_scripts: None,
+            remote_ext_apis,
+            preloaded_extensions,
+            content_scripts_url: None,
         }
     }
 
@@ -573,6 +605,10 @@ impl WebPageGuest {
             self.show_error_page(url, DISALLOWED_SCHEME, "ERR_DISALLOWED_URL_SCHEME");
             return;
         }
+        if crate::url_bar::is_extension_url(url) && !self.extensions.is_enabled_extension_url(url) {
+            self.show_error_page(url, -6, "ERR_FILE_NOT_FOUND");
+            return;
+        }
         if let Some(diag) = &self.diag {
             diag.set_url(url);
         }
@@ -584,7 +620,12 @@ impl WebPageGuest {
             body,
             headers: Vec::new(),
         };
-        (self.document).navigate_initial_as(&mut self.runtime, url, navigation, |_| {});
+        if crate::url_bar::is_extension_url(url) {
+            self.prepare_extensions_for_url(url);
+            (self.document).navigate_initial_as(&mut self.runtime, url, navigation, |_| {});
+        } else {
+            (self.document).navigate_initial_as(&mut self.runtime, url, navigation, |_| {});
+        }
         self.collect_load_events();
     }
 

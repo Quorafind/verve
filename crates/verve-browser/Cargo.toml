@@ -70,6 +70,7 @@ required-features = ["renderer-process"]
 
 [dependencies]
 verve-browser-components = { path = "../verve-browser-components", optional = true }
+verve-extensions = { path = "../verve-extensions", optional = true }
 verve = { path = "../verve", default-features = false, optional = true }
 verve-dom = { path = "../verve-dom", default-features = false, optional = true }
 verve-layout = { path = "../verve-layout", optional = true, default-features = false }
@@ -155,7 +156,7 @@ png = ["headless", "png-output", "svg-filters"]
 png-output = ["render-core", "paint", "image-png", "verve-webview/png", "dep:rustybuzz", "dep:skrifa"]
 shell = [
     "paint", "svg-filters", "verve-webview/png", "web-platform", "image-codecs", "code-cache",
-    "dep:verve-browser-components", "dep:roxmltree", "dep:tiny-skia",
+    "dep:verve-browser-components", "dep:verve-extensions", "dep:roxmltree", "dep:tiny-skia",
     "dep:async-channel", "dep:cookie", "dep:arc-swap", "dep:serde_json",
     "dep:getrandom", "dep:windows-sys", "dep:libc",
 ]

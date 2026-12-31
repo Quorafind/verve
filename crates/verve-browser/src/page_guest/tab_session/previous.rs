@@ -34,7 +34,8 @@ impl Previous {
     fn drain(&mut self) -> bool {
         match &mut self.renderer {
             Renderer::Local(isolate) => {
-                drop((isolate.take_view(), isolate.take_events()));
+                let guard = isolate.lock().unwrap_or_else(|e| e.into_inner());
+                drop((guard.take_view(), guard.take_events()));
                 true
             }
             #[cfg(feature = "renderer-process")]
