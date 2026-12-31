@@ -775,6 +775,44 @@ fn frames_within(tree: &BoxTree, placed: &Placed, inside: &[[f32; 2]], index: us
     }
 }
 
+// For a table cell inheriting `position: sticky` from its `<tr>` / `<thead>` / `<tfoot>`,
+// compute the group's bounding span inside `parent` so multi-row headers stick and unstick
+// together rigidly without rows overlapping each other.
+fn sticky_group_bounds(
+    tree: &BoxTree,
+    laid: &Laid,
+    index: usize,
+    parent: usize,
+) -> ([f32; 2], [f32; 2], [f32; 2]) {
+    let node = &tree.boxes[index];
+    let size = laid.size[index];
+    if let Some(group_id) = node.props.sticky_group() {
+        let (mut min_x, mut min_y) = (laid.origin[index][0], laid.origin[index][1]);
+        let (mut max_x, mut max_y) = (min_x + size[0], min_y + size[1]);
+        for &sib in tree.children(parent) {
+            let sib = sib as usize;
+            if tree.boxes[sib].props.sticky_group() == Some(group_id) {
+                let o = laid.origin[sib];
+                let s = laid.size[sib];
+                min_x = min_x.min(o[0]);
+                min_y = min_y.min(o[1]);
+                max_x = max_x.max(o[0] + s[0]);
+                max_y = max_y.max(o[1] + s[1]);
+            }
+        }
+        (
+            [laid.origin[index][0] - min_x, laid.origin[index][1] - min_y],
+            [
+                max_x - (laid.origin[index][0] + size[0]),
+                max_y - (laid.origin[index][1] + size[1]),
+            ],
+            [(max_x - min_x).max(size[0]), (max_y - min_y).max(size[1])],
+        )
+    } else {
+        ([0.; 2], [0.; 2], size)
+    }
+}
+
 /// What holds a sticky box: it is pushed from where its place in the flow puts it far enough to
 /// stay `top`/`bottom`/`left`/`right` inside the scrollport of the nearest scroll container, and
 /// no further than its margins are inside its parent (CSS Positioned Layout 3 §3.5). `None` for
@@ -826,36 +864,8 @@ fn sticky_item(
         .style_of(parent)
         .map(|style| style.writing_mode.physical_x_direction(style.direction))
         .is_some_and(|direction| direction == taffy::Direction::Rtl);
-    let size = laid.size[index];
-    // For a table cell inheriting `position: sticky` from its `<tr>` / `<thead>` / `<tfoot>`,
-    // compute the group's bounding span inside `parent` so multi-row headers stick and unstick
-    // together rigidly without rows overlapping each other.
     let (group_offset_start, group_offset_end, group_size) =
-        if let Some(group_id) = node.props.sticky_group() {
-            let (mut min_x, mut min_y) = (laid.origin[index][0], laid.origin[index][1]);
-            let (mut max_x, mut max_y) = (min_x + size[0], min_y + size[1]);
-            for &sib in tree.children(parent) {
-                let sib = sib as usize;
-                if tree.boxes[sib].props.sticky_group() == Some(group_id) {
-                    let o = laid.origin[sib];
-                    let s = laid.size[sib];
-                    min_x = min_x.min(o[0]);
-                    min_y = min_y.min(o[1]);
-                    max_x = max_x.max(o[0] + s[0]);
-                    max_y = max_y.max(o[1] + s[1]);
-                }
-            }
-            (
-                [laid.origin[index][0] - min_x, laid.origin[index][1] - min_y],
-                [
-                    max_x - (laid.origin[index][0] + size[0]),
-                    max_y - (laid.origin[index][1] + size[1]),
-                ],
-                [(max_x - min_x).max(size[0]), (max_y - min_y).max(size[1])],
-            )
-        } else {
-            ([0.; 2], [0.; 2], size)
-        };
+        sticky_group_bounds(tree, laid, index, parent);
     let mut limits = [[0.; 2]; 2];
     for axis in 0..2 {
         keep_start_inset(
@@ -888,7 +898,7 @@ fn sticky_item(
     Some(StickyItem {
         scroller: node.node,
         natural,
-        size,
+        size: laid.size[index],
         insets: [insets[1][0], insets[0][1], insets[1][1], insets[0][0]],
         port: [ends[0][0], ends[1][0], ends[0][1], ends[1][1]],
         clamp: [limits[0][0], limits[0][1], limits[1][0], limits[1][1]],

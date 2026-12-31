@@ -23,11 +23,7 @@ impl<'a, C: ParserConfig> ParserImpl<'a, C> {
         let span = Span::new(0, end);
         // 源文件的 Script/Module 目标仍决定 import.meta 等规则。片段本身不处于
         // 模块顶层，箭头继承的 new.target 已在外侧验证，async/yield 由函数头恢复。
-        self.ctx = self
-            .ctx
-            .and_await(false)
-            .and_yield(false)
-            .and_new_target(true);
+        self.ctx = self.ctx.and_await(false).and_yield(false).and_new_target(true);
         self.bump_any();
         if self.cur_start() != 0 || self.at(Kind::Eof) {
             return self.unexpected();

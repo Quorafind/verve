@@ -64,7 +64,9 @@ pub fn family_names(bytes: &[u8]) -> Vec<String> {
             continue;
         };
         let units: Vec<u16> = raw
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
             .collect();
         found.push((id, language != ENGLISH_US, String::from_utf16_lossy(&units)));

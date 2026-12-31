@@ -188,24 +188,13 @@ impl BrowserWindow {
             Action::NewPane => self.open_new_pane(window, cx),
             Action::DetachPane(id) => self.take_out_pane(id, window, cx),
             Action::StopSplit => self.end_split(window, cx),
-            Action::Balance => {
-                self.workspace.current_mut().split.balance();
-                self.sync_active_viewport(window, cx);
-                self.persist_workspace();
-                cx.notify();
-            }
+            Action::Balance => self.balance_panes(window, cx),
             Action::Close(id) => {
                 if let Some(i) = self.tab_index(id) {
                     self.close_tab(i, window, cx);
                 }
             }
-            Action::Freeze(id) => {
-                if let Some(i) = self.tab_index(id)
-                    && self.tabs[i].session.borrow_mut().toggle_background_freeze()
-                {
-                    cx.notify();
-                }
-            }
+            Action::Freeze(id) => self.toggle_tab_freeze(id, cx),
             Action::Restore(id) => self.restore_archived(id, window, cx),
             Action::Expiry(expiry) => {
                 self.workspace.archive_after = expiry;
@@ -224,13 +213,7 @@ impl BrowserWindow {
             }
             Action::Elements => self.copy_page(CopyKind::Elements, cx),
             Action::CopyUrl => self.copy_active_url(cx),
-            Action::CopyFeedbackReport => {
-                if let Some(tab) = self.tabs.get(self.active) {
-                    let report = tab.session.borrow().feedback_report();
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(report));
-                    self.toast(FEEDBACK_COPIED, cx);
-                }
-            }
+            Action::CopyFeedbackReport => self.copy_feedback_report(cx),
             Action::Find => self.open_find(window, cx),
             Action::FindNext(forward) => self.find_next(forward, window, cx),
             Action::Zoom(step) => self.zoom_page(self.active, step, cx),
@@ -242,6 +225,29 @@ impl BrowserWindow {
             Action::Reload => self.reload_or_stop(window, cx),
             Action::Keep => self.keep_peek(window, cx),
             Action::Download(action) => self.run_download(action, window, cx),
+        }
+    }
+
+    fn balance_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace.current_mut().split.balance();
+        self.sync_active_viewport(window, cx);
+        self.persist_workspace();
+        cx.notify();
+    }
+
+    fn toggle_tab_freeze(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(i) = self.tab_index(id)
+            && self.tabs[i].session.borrow_mut().toggle_background_freeze()
+        {
+            cx.notify();
+        }
+    }
+
+    fn copy_feedback_report(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let report = tab.session.borrow().feedback_report();
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(report));
+            self.toast(FEEDBACK_COPIED, cx);
         }
     }
 

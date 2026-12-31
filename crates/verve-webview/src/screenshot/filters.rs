@@ -131,7 +131,7 @@ pub(crate) fn filter_backdrop(backdrop: &Pixmap, filters: &[FilterOp]) -> Option
     for (y, row) in around.data_mut().chunks_exact_mut(wide * 4).enumerate() {
         let from = mirrored(y, height) * width * 4;
         let source = &backdrop.data()[from..from + width * 4];
-        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let from = mirrored(x, width) * 4;
             pixel.copy_from_slice(&source[from..from + 4]);
         }
@@ -153,8 +153,10 @@ fn apply_drop_shadow(pixmap: &mut Pixmap, offset: [f32; 2], blur: f32, color: [f
     let [sr, sg, sb, sa] = color;
     for (dst, src) in shadow
         .data_mut()
-        .chunks_exact_mut(4)
-        .zip(pixmap.data().chunks_exact(4))
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(pixmap.data().as_chunks::<4>().0)
     {
         let a = (f32::from(src[3]) / 255.) * sa;
         dst[0] = (sr * a * 255.).round().clamp(0., 255.) as u8;
@@ -190,7 +192,7 @@ fn apply_drop_shadow(pixmap: &mut Pixmap, offset: [f32; 2], blur: f32, color: [f
 fn apply_color_filter(pixmap: &mut Pixmap, op: &FilterOp) {
     let data = pixmap.data_mut();
     unpremultiply(data);
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         let mut r = f32::from(px[0]) / 255.;
         let mut g = f32::from(px[1]) / 255.;
         let mut b = f32::from(px[2]) / 255.;

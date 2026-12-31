@@ -27,10 +27,8 @@ fn one(text: &str, current: Rgba, units: &Units) -> Option<Shadow> {
             inset = true;
         } else if let Some(px) = pixels(word, units) {
             lengths.push(px);
-        } else if let Some(found) = color_with(word, current) {
-            color = Some(found);
         } else {
-            return None;
+            color = Some(color_with(word, current)?);
         }
     }
     let [x, y, rest @ ..] = lengths.as_slice() else {

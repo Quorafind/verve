@@ -447,6 +447,34 @@ pub(crate) struct ProjectedOverlay {
 }
 
 impl ProjectedOverlay {
+    fn shown(&self, window: Rect) -> Option<Rect> {
+        let Self {
+            bounds,
+            visible,
+            radii,
+            alpha,
+            ..
+        } = *self;
+        if !finite(bounds)
+            || !finite(visible)
+            || !alpha.is_finite()
+            || alpha <= 0.
+            || !radii.into_iter().all(|r| r.is_finite() && r >= 0.)
+        {
+            return None;
+        }
+        let effective_clip = match self.clip {
+            Some(c) if finite(c) => visible.intersection(&c),
+            Some(_) => None,
+            None => Some(visible),
+        };
+
+        let shown = effective_clip?.intersection(&window)?;
+        if shown.width <= 0. || shown.height <= 0. {
+            return None;
+        }
+        Some(shown)
+    }
     pub(crate) fn scaled(self, factor: f32) -> Self {
         Self {
             node: self.node,
@@ -478,10 +506,8 @@ pub(super) struct ExtractedSlots {
     pub underlay_holes: HashSet<NodeId>,
 }
 
-/// 只拆能完整表示为单个槽位的效果组。圆角不能被二次裁切，透明度组里的
-/// 边框必须完全在内容之外，否则单独混合子帧会改变背景或其它元素的颜色。
-fn projected_slot(group: &[Command]) -> Option<(ProjectedOverlay, std::ops::Range<usize>)> {
-    let (cmd, remove) = match group {
+fn slot_command(group: &[Command]) -> Option<(&Command, std::ops::Range<usize>)> {
+    Some(match group {
         [cmd] => (cmd, 0..1),
         [
             Command {
@@ -507,7 +533,13 @@ fn projected_slot(group: &[Command]) -> Option<(ProjectedOverlay, std::ops::Rang
             },
         ] => (cmd, 2..3),
         _ => return None,
-    };
+    })
+}
+
+/// 只拆能完整表示为单个槽位的效果组。圆角不能被二次裁切，透明度组里的
+/// 边框必须完全在内容之外，否则单独混合子帧会改变背景或其它元素的颜色。
+fn projected_slot(group: &[Command]) -> Option<(ProjectedOverlay, std::ops::Range<usize>)> {
+    let (cmd, remove) = slot_command(group)?;
     let Shape::Video {
         bounds,
         mut visible,
@@ -579,6 +611,25 @@ fn projected_slot(group: &[Command]) -> Option<(ProjectedOverlay, std::ops::Rang
     ))
 }
 
+fn apply_slot_edits(
+    commands: &mut Vec<Command>,
+    flattened: Vec<(usize, Command)>,
+    remove_indices: Vec<usize>,
+) {
+    for (index, cmd) in flattened {
+        commands[index] = cmd;
+    }
+    if !remove_indices.is_empty() {
+        let mut drop_iter = remove_indices.into_iter().peekable();
+        let mut idx = 0usize;
+        commands.retain(|_| {
+            let keep = drop_iter.next_if_eq(&idx).is_none();
+            idx += 1;
+            keep
+        });
+    }
+}
+
 impl Overlays {
     /// 从可见绘制命令中识别归属 `direct_nodes`（直通视频/GPU 画布）与 `remote_frame_nodes`
     /// （跨进程 OOPIF `<iframe>`）的顶层 `Shape::Video`：
@@ -610,14 +661,7 @@ impl Overlays {
             let Some((mut entry, remove)) = projected_slot(step.commands) else {
                 continue;
             };
-            let ProjectedOverlay {
-                node,
-                bounds,
-                visible,
-                radii,
-                alpha,
-                ..
-            } = entry;
+            let node = entry.node;
             let is_direct = direct_nodes.contains(&node);
             let is_frame = !is_direct && remote_frame_nodes.contains(&node);
             if (!is_direct && !is_frame)
@@ -626,28 +670,12 @@ impl Overlays {
             {
                 continue;
             }
-            if !finite(bounds)
-                || !finite(visible)
-                || !alpha.is_finite()
-                || alpha <= 0.
-                || !radii.into_iter().all(|r| r.is_finite() && r >= 0.)
-            {
-                continue;
-            }
-            let effective_clip = match entry.clip {
-                Some(c) if finite(c) => visible.intersection(&c),
-                Some(_) => None,
-                None => Some(visible),
-            };
-            let Some(shown) = effective_clip.and_then(|r| r.intersection(&window)) else {
+            let Some(shown) = entry.shown(window) else {
                 continue;
             };
-            if shown.width <= 0. || shown.height <= 0. {
-                continue;
-            }
             let step_end = step.prior.len() + step.commands.len();
             let (occluded, needs_backdrop) = check_occluders(&commands[step_end..], shown);
-            if is_direct && (needs_backdrop || (occluded && alpha < 0.999)) {
+            if is_direct && (needs_backdrop || (occluded && entry.alpha < 0.999)) {
                 continue;
             }
             if occluded {
@@ -661,10 +689,10 @@ impl Overlays {
                         Command {
                             shape: Shape::Video {
                                 node,
-                                bounds,
-                                visible,
-                                radii,
-                                alpha,
+                                bounds: entry.bounds,
+                                visible: entry.visible,
+                                radii: entry.radii,
+                                alpha: entry.alpha,
                             },
                             clip: entry.clip,
                         },
@@ -674,7 +702,7 @@ impl Overlays {
             } else {
                 remove_indices.extend(remove.map(|i| step.prior.len() + i));
             }
-            entry.alpha = alpha.clamp(0., 1.);
+            entry.alpha = entry.alpha.clamp(0., 1.);
             entry.underlay = occluded;
             if is_direct {
                 overlays.push(entry);
@@ -682,18 +710,7 @@ impl Overlays {
                 frames.push(entry);
             }
         }
-        for (index, cmd) in flattened {
-            commands[index] = cmd;
-        }
-        if !remove_indices.is_empty() {
-            let mut drop_iter = remove_indices.into_iter().peekable();
-            let mut idx = 0usize;
-            commands.retain(|_| {
-                let keep = drop_iter.next_if_eq(&idx).is_none();
-                idx += 1;
-                keep
-            });
-        }
+        apply_slot_edits(commands, flattened, remove_indices);
         let next_ov = Self(overlays);
         let next_rf = RemoteFrames(frames);
         ExtractedSlots {

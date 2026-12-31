@@ -285,47 +285,57 @@ impl Reached {
             } else {
                 elements.len()
             };
-            let Some(changed_kids) = self.attr_siblings.remove(&parent) else {
-                continue;
-            };
-            if split_limit == 0 {
-                continue;
+            self.resolve_attribute_siblings(dom, features, parent, &elements[..split_limit]);
+        }
+    }
+
+    fn resolve_attribute_siblings(
+        &mut self,
+        dom: &Dom,
+        features: &Features,
+        parent: NodeId,
+        elements: &[NodeId],
+    ) {
+        let split_limit = elements.len();
+        let Some(changed_kids) = self.attr_siblings.remove(&parent) else {
+            return;
+        };
+        if split_limit == 0 {
+            return;
+        }
+        let changed_set: HashSet<NodeId> = changed_kids.into_iter().collect();
+        let mut indices: Vec<usize> = Vec::new();
+        for (idx, &el) in elements.iter().enumerate() {
+            if changed_set.contains(&el) {
+                indices.push(idx);
             }
-            let changed_set: HashSet<NodeId> = changed_kids.into_iter().collect();
-            let mut indices: Vec<usize> = Vec::new();
-            for (idx, &el) in elements[..split_limit].iter().enumerate() {
-                if changed_set.contains(&el) {
-                    indices.push(idx);
+        }
+        let Some(&min_idx) = indices.first() else {
+            return;
+        };
+        if features.sibling_nth_of {
+            self.earlier(dom, features, &elements[..min_idx]);
+            elements[min_idx..]
+                .iter()
+                .for_each(|child| self.whole(*child));
+            return;
+        }
+        if features.has_subsequent_targets() {
+            for &sib in &elements[min_idx + 1..] {
+                if !self.seen_whole.contains(&sib)
+                    && features.is_subsequent_target(dom, parent, sib)
+                {
+                    self.whole(sib);
                 }
             }
-            let Some(&min_idx) = indices.first() else {
-                continue;
-            };
-            if features.sibling_nth_of {
-                self.earlier(dom, features, &elements[..min_idx]);
-                elements[min_idx..split_limit]
-                    .iter()
-                    .for_each(|child| self.whole(*child));
-                continue;
-            }
-            if features.has_subsequent_targets() {
-                for &sib in &elements[min_idx + 1..split_limit] {
-                    if !self.seen_whole.contains(&sib)
-                        && features.is_subsequent_target(dom, parent, sib)
+        }
+        if features.has_next_targets() {
+            for at in indices {
+                if at + 1 < split_limit {
+                    let sib = elements[at + 1];
+                    if !self.seen_whole.contains(&sib) && features.is_next_target(dom, parent, sib)
                     {
                         self.whole(sib);
-                    }
-                }
-            }
-            if features.has_next_targets() {
-                for at in indices {
-                    if at + 1 < split_limit {
-                        let sib = elements[at + 1];
-                        if !self.seen_whole.contains(&sib)
-                            && features.is_next_target(dom, parent, sib)
-                        {
-                            self.whole(sib);
-                        }
                     }
                 }
             }
@@ -499,44 +509,10 @@ pub(super) fn roots(
         }
         let element = dom.get(id).is_some_and(|node| node.is_element());
         let touch = touched.get(&id).copied();
-        // 文字替换未改变选择器能看到的树形。后续清空或改向会撤销子节点上的标记。
-        if touch == Some(Touch::TextData)
-            || (touch == Some(Touch::TextReplacement)
-                && matches!(dom.children(id), [child] if touched.get(child) == Some(&Touch::TextData)))
-        {
-            out.whole(id);
+        if reached_locally(&mut out, dom, features, id, touch, touched) {
             continue;
         }
-        // 只有当前节点的选择器可能受影响时，仍重算伪元素、attr() 和必要的继承值。
-        if touch.is_some_and(|change| features.local_attribute_change(dom, id, change))
-            && (id != dom.html || !matches!(touch, Some(Touch::Style | Touch::ClassAndStyle(_))))
-            && !dom.is_iframe_document_root(id)
-            && dom.shadow_root(id).is_none()
-            && select_of(dom, id).is_none()
-        {
-            if id == dom.html {
-                out.own(id);
-            } else {
-                out.style_only(id);
-            }
-            continue;
-        }
-        // What a host's light children are slotted into, and what its slots show when they have
-        // none, follows them coming, going and changing their `slot`: the host is worked out
-        // whole, the shadow tree with it.
-        let host = if touch == Some(Touch::Children) {
-            Some(id)
-        } else {
-            dom.parent(id)
-        };
-        if let Some(host) = host.filter(|host| dom.shadow_root(*host).is_some()) {
-            out.whole(host);
-        }
-        // Options come, go and move in their select: which of them is chosen follows, and
-        // `option:checked` is on another one. The select is worked out whole.
-        if let Some(select) = select_of(dom, id) {
-            out.whole(select);
-        }
+        reach_containers(&mut out, dom, id, touch);
         match touch {
             None
             | Some(
@@ -592,9 +568,62 @@ pub(super) fn roots(
             out.above(dom, features, id);
         }
     }
+
     out.resolve_siblings(dom, features, uses_sibling_fn);
     let misses = out.misses;
     (order(dom, out), misses)
+}
+
+fn reach_containers(out: &mut Reached, dom: &Dom, id: NodeId, touch: Option<Touch>) {
+    // What a host's light children are slotted into, and what its slots show when they have
+    // none, follows them coming, going and changing their `slot`: the host is worked out
+    // whole, the shadow tree with it.
+    let host = if touch == Some(Touch::Children) {
+        Some(id)
+    } else {
+        dom.parent(id)
+    };
+    if let Some(host) = host.filter(|host| dom.shadow_root(*host).is_some()) {
+        out.whole(host);
+    }
+    // Options come, go and move in their select: which of them is chosen follows, and
+    // `option:checked` is on another one. The select is worked out whole.
+    if let Some(select) = select_of(dom, id) {
+        out.whole(select);
+    }
+}
+
+fn reached_locally(
+    out: &mut Reached,
+    dom: &Dom,
+    features: &Features,
+    id: NodeId,
+    touch: Option<Touch>,
+    touched: &HashMap<NodeId, Touch>,
+) -> bool {
+    // 文字替换未改变选择器能看到的树形。后续清空或改向会撤销子节点上的标记。
+    if touch == Some(Touch::TextData)
+        || (touch == Some(Touch::TextReplacement)
+            && matches!(dom.children(id), [child] if touched.get(child) == Some(&Touch::TextData)))
+    {
+        out.whole(id);
+        return true;
+    }
+    // 只有当前节点的选择器可能受影响时，仍重算伪元素、attr() 和必要的继承值。
+    if touch.is_some_and(|change| features.local_attribute_change(dom, id, change))
+        && (id != dom.html || !matches!(touch, Some(Touch::Style | Touch::ClassAndStyle(_))))
+        && !dom.is_iframe_document_root(id)
+        && dom.shadow_root(id).is_none()
+        && select_of(dom, id).is_none()
+    {
+        if id == dom.html {
+            out.own(id);
+        } else {
+            out.style_only(id);
+        }
+        return true;
+    }
+    false
 }
 
 fn order(dom: &Dom, reached: Reached) -> Vec<(NodeId, RootMode)> {

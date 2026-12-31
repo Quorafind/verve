@@ -169,6 +169,8 @@ impl SiblingCache {
         let is_empty = styler.features().empty && is_node_empty(dom, id);
         let data = node.element_data();
 
+        let miss = |hash, target| Self::pending_probe(id, node, tag, is_empty, hash, target);
+
         // Cross-parent cousin sharing path when our parent belongs to a shared sibling group.
         if parent_group != 0 {
             let group_ready =
@@ -194,20 +196,12 @@ impl SiblingCache {
                     return SiblingProbe::Hit(result);
                 }
                 self.active_groups.push((id, 0));
-                return SiblingProbe::Miss(PendingSibling {
-                    node: id,
-                    has_children: !node.children().is_empty(),
-                    target: PendingTarget::Cousin {
+                return miss(
+                    hash,
+                    PendingTarget::Cousin {
                         group: parent_group,
                     },
-                    key: SiblingKey {
-                        hash,
-                        namespace: node.namespace,
-                        tag: Arc::clone(tag),
-                        element_data: data.cloned(),
-                        is_empty,
-                    },
-                });
+                );
             }
         }
 
@@ -230,15 +224,26 @@ impl SiblingCache {
             return SiblingProbe::Hit(result);
         }
         self.active_groups.push((id, 0));
+        miss(hash, PendingTarget::Direct { level_idx, parent })
+    }
+
+    fn pending_probe(
+        id: NodeId,
+        node: &Node,
+        tag: &Arc<str>,
+        is_empty: bool,
+        hash: u64,
+        target: PendingTarget,
+    ) -> SiblingProbe {
         SiblingProbe::Miss(PendingSibling {
             node: id,
             has_children: !node.children().is_empty(),
-            target: PendingTarget::Direct { level_idx, parent },
+            target,
             key: SiblingKey {
                 hash,
                 namespace: node.namespace,
                 tag: Arc::clone(tag),
-                element_data: data.cloned(),
+                element_data: node.element_data().cloned(),
                 is_empty,
             },
         })

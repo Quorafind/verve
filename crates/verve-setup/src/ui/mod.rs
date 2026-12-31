@@ -4,26 +4,6 @@
 pub mod canvas;
 pub mod layout;
 
-#[cfg(not(windows))]
-pub fn run_gui(
-    _model: layout::Model,
-    _dark_override: Option<bool>,
-    _lang: crate::cli::Lang,
-) -> Result<(), String> {
-    Err("Verve Setup GUI currently targets Windows; use --silent on other platforms".to_owned())
-}
-
-#[cfg(not(windows))]
-pub fn render_snapshot_png(
-    _model: &layout::Model,
-    _dark: bool,
-    _lang: crate::cli::Lang,
-    _out_path: &std::path::Path,
-) -> Result<(), String> {
-    Err("PNG snapshot rendering with GDI ClearType is only available on Windows".to_owned())
-}
-
-#[cfg(windows)]
 mod win_gui {
     use std::ffi::c_void;
     use std::path::Path;
@@ -1037,5 +1017,4 @@ mod win_gui {
     }
 }
 
-#[cfg(windows)]
 pub use win_gui::{render_snapshot_png, run_gui};

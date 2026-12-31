@@ -374,61 +374,6 @@ fn with_buffer_bytes(
     Ok(())
 }
 
-#[cfg(test)]
-mod upload_tests {
-    use super::*;
-    use std::sync::Arc;
-    use tiny_skia::Pixmap;
-
-    #[test]
-    fn view_stays_within_its_byte_range_and_offsets_are_in_elements() {
-        let mut runtime = verve::Runtime::new();
-        let view = runtime
-            .eval("new Uint16Array([9, 3, 5, 7, 11]).subarray(1, 4)")
-            .unwrap();
-        let undef = JsValue::undefined();
-        let mut calls = 0;
-        let mut check = |off: JsValue, len: JsValue, words: &[u16]| {
-            with_buffer_bytes(&view, &off, &len, runtime.context(), |bytes| {
-                calls += 1;
-                assert_eq!(
-                    bytes,
-                    words
-                        .iter()
-                        .flat_map(|v| v.to_ne_bytes())
-                        .collect::<Vec<_>>()
-                );
-            })
-            .unwrap();
-        };
-        check(undef.clone(), undef.clone(), &[3, 5, 7]);
-        check(1.into(), 1.into(), &[5]);
-        check(1.into(), 0.into(), &[5, 7]);
-        check(99.into(), undef, &[]);
-        assert_eq!(calls, 4);
-    }
-
-    #[test]
-    fn pixmap_upload_only_writes_to_the_private_copy() {
-        let mut canvas = Pixmap::new(2, 1).unwrap();
-        canvas
-            .data_mut()
-            .copy_from_slice(&[0, 0, 0, 0, 7, 8, 9, 255]);
-        let mut image = Arc::new(canvas);
-        let ptr = image.data().as_ptr();
-        let sibling = image.clone();
-        assert_eq!(straight_pixels(&mut image).as_ptr(), ptr);
-        drop(sibling);
-        Arc::get_mut(&mut image).unwrap().data_mut()[..4].copy_from_slice(&[32, 16, 64, 128]);
-        let mut private = image.clone();
-        assert_eq!(&straight_pixels(&mut private)[..4], &[64, 32, 128, 128]);
-        assert_eq!(&image.data()[..4], &[32, 16, 64, 128]);
-        let ptr = image.data().as_ptr();
-        assert_eq!(straight_pixels(&mut image).as_ptr(), ptr);
-        assert_eq!(image.data(), private.data());
-    }
-}
-
 // ─── VAO & Vertex Attributes ────────────────────────────────────────────────────────────────
 
 fn create_vao(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -733,7 +678,9 @@ fn straight_pixels(pixmap: &mut std::sync::Arc<tiny_skia::Pixmap>) -> &[u8] {
     if Arc::get_mut(pixmap).is_none()
         && pixmap
             .data()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|px| matches!(px[3], 0 | 255))
     {
         return pixmap.data();
@@ -1051,4 +998,59 @@ fn renderbuffer_storage_ms(
         g.renderbuffer_storage(internal_format, width, height);
     }
     Ok(JsValue::undefined())
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tiny_skia::Pixmap;
+
+    #[test]
+    fn view_stays_within_its_byte_range_and_offsets_are_in_elements() {
+        let mut runtime = verve::Runtime::new();
+        let view = runtime
+            .eval("new Uint16Array([9, 3, 5, 7, 11]).subarray(1, 4)")
+            .unwrap();
+        let undef = JsValue::undefined();
+        let mut calls = 0;
+        let mut check = |off: JsValue, len: JsValue, words: &[u16]| {
+            with_buffer_bytes(&view, &off, &len, runtime.context(), |bytes| {
+                calls += 1;
+                assert_eq!(
+                    bytes,
+                    words
+                        .iter()
+                        .flat_map(|v| v.to_ne_bytes())
+                        .collect::<Vec<_>>()
+                );
+            })
+            .unwrap();
+        };
+        check(undef.clone(), undef.clone(), &[3, 5, 7]);
+        check(1.into(), 1.into(), &[5]);
+        check(1.into(), 0.into(), &[5, 7]);
+        check(99.into(), undef, &[]);
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn pixmap_upload_only_writes_to_the_private_copy() {
+        let mut canvas = Pixmap::new(2, 1).unwrap();
+        canvas
+            .data_mut()
+            .copy_from_slice(&[0, 0, 0, 0, 7, 8, 9, 255]);
+        let mut image = Arc::new(canvas);
+        let ptr = image.data().as_ptr();
+        let sibling = image.clone();
+        assert_eq!(straight_pixels(&mut image).as_ptr(), ptr);
+        drop(sibling);
+        Arc::get_mut(&mut image).unwrap().data_mut()[..4].copy_from_slice(&[32, 16, 64, 128]);
+        let mut private = image.clone();
+        assert_eq!(&straight_pixels(&mut private)[..4], &[64, 32, 128, 128]);
+        assert_eq!(&image.data()[..4], &[32, 16, 64, 128]);
+        let ptr = image.data().as_ptr();
+        assert_eq!(straight_pixels(&mut image).as_ptr(), ptr);
+        assert_eq!(image.data(), private.data());
+    }
 }

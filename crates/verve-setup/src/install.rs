@@ -40,6 +40,13 @@ pub enum Stage {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(windows),
+    expect(
+        dead_code,
+        reason = "The silent installer discards progress events consumed by the Windows GUI"
+    )
+)]
 pub struct Progress {
     pub stage: Stage,
     /// `0.0..=1.0`, or `None` when indeterminate.
@@ -54,6 +61,7 @@ pub struct InstallResult {
     pub edition: Edition,
     pub install_dir: PathBuf,
     pub exe_path: PathBuf,
+    #[cfg(windows)]
     pub registered_default_browser: bool,
 }
 
@@ -306,6 +314,7 @@ fn run_install_inner(
         edition: resolved_edition,
         install_dir: cfg.install_dir.clone(),
         exe_path: installed_exe,
+        #[cfg(windows)]
         registered_default_browser: cfg.register_default_browser && !cfg.skip_system_integration,
     })
 }

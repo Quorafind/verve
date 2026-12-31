@@ -57,47 +57,7 @@ pub(crate) fn apply_margin_trim(tree: &mut BoxTree) -> bool {
             let dir = container_style
                 .as_ref()
                 .map_or(taffy::FlexDirection::Row, |s| s.flex_direction);
-            let is_col = matches!(
-                dir,
-                taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse
-            );
-            let rev = matches!(
-                dir,
-                taffy::FlexDirection::RowReverse | taffy::FlexDirection::ColumnReverse
-            );
-            let first = if rev {
-                *in_flow.last().expect("non-empty")
-            } else {
-                in_flow[0]
-            };
-            let last = if rev {
-                in_flow[0]
-            } else {
-                *in_flow.last().expect("non-empty")
-            };
-            for &child in &in_flow {
-                let mut sides = [false; 4]; // top, right, bottom, left
-                if is_col {
-                    if bits & TRIM_BLOCK_START != 0 && child == first {
-                        sides[0] = true;
-                    }
-                    if bits & TRIM_BLOCK_END != 0 && child == last {
-                        sides[2] = true;
-                    }
-                    sides[3] = trim_left;
-                    sides[1] = trim_right;
-                } else {
-                    sides[0] = bits & TRIM_BLOCK_START != 0;
-                    sides[2] = bits & TRIM_BLOCK_END != 0;
-                    if trim_left && child == first {
-                        sides[3] = true;
-                    }
-                    if trim_right && child == last {
-                        sides[1] = true;
-                    }
-                }
-                changed |= zero_child_margins(tree, child, sides);
-            }
+            changed |= trim_flex_margins(tree, &in_flow, dir, bits, trim_left, trim_right);
             continue;
         }
         // Block / FlowRoot / Grid container:
@@ -112,6 +72,42 @@ pub(crate) fn apply_margin_trim(tree: &mut BoxTree) -> bool {
                 changed |= zero_child_margins(tree, child, [false, trim_right, false, trim_left]);
             }
         }
+    }
+    changed
+}
+
+fn trim_flex_margins(
+    tree: &mut BoxTree,
+    in_flow: &[usize],
+    dir: taffy::FlexDirection,
+    bits: u8,
+    trim_left: bool,
+    trim_right: bool,
+) -> bool {
+    let is_col = matches!(
+        dir,
+        taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse
+    );
+    let reverse = matches!(
+        dir,
+        taffy::FlexDirection::RowReverse | taffy::FlexDirection::ColumnReverse
+    );
+    let top = bits & TRIM_BLOCK_START != 0;
+    let bottom = bits & TRIM_BLOCK_END != 0;
+    let mut changed = false;
+    for (i, &child) in in_flow.iter().enumerate() {
+        let (first, last) = (i == 0, i + 1 == in_flow.len());
+        let (first, last) = if reverse {
+            (last, first)
+        } else {
+            (first, last)
+        };
+        let sides = if is_col {
+            [top && first, trim_right, bottom && last, trim_left]
+        } else {
+            [top, trim_right && last, bottom, trim_left && first]
+        };
+        changed |= zero_child_margins(tree, child, sides);
     }
     changed
 }
@@ -565,25 +561,15 @@ fn stretch_border_height(
                     taffy::FlexDirection::Row | taffy::FlexDirection::RowReverse
                 )
             {
-                let parent_definite = !p_style.size.height.is_auto()
-                    || Some(parent) == tree.html
-                    || p_props.position.is_out_of_flow();
-                let is_single_line = p_style.flex_wrap == taffy::FlexWrap::NoWrap;
-                let base_h = if is_single_line && parent_definite {
-                    // CSS Flexbox 1 §9.4: a single-line flex container's cross size IS its line's
-                    // cross size, regardless of overflowing children.
-                    content_box_h
-                } else {
-                    let line_h =
-                        flex_row_line_height(tree, laid, parent, index, cb_w, exclude_self_flex);
-                    if parent_definite {
-                        content_box_h.max(line_h)
-                    } else if line_h > 0. {
-                        line_h
-                    } else {
-                        return None;
-                    }
-                };
+                let base_h = stretch_row_height(
+                    tree,
+                    laid,
+                    parent,
+                    index,
+                    cb_w,
+                    content_box_h,
+                    exclude_self_flex,
+                )?;
                 (base_h, 0.)
             } else {
                 let parent_definite = !p_style.size.height.is_auto()
@@ -624,6 +610,38 @@ fn stretch_border_height(
     let [pt, _, pb, _] = laid.padding[index];
     let around_v = bt + bb + pt + pb;
     Some((cb_h - insets_v - margin_v).max(around_v))
+}
+
+fn stretch_row_height(
+    tree: &BoxTree,
+    laid: &Laid,
+    parent: usize,
+    index: usize,
+    cb_w: f32,
+    content_box_h: f32,
+    exclude_self_flex: bool,
+) -> Option<f32> {
+    let p_style = tree.style_of(parent)?;
+    let p_props = &tree.boxes[parent].props;
+    let parent_definite = !p_style.size.height.is_auto()
+        || Some(parent) == tree.html
+        || p_props.position.is_out_of_flow();
+    let is_single_line = p_style.flex_wrap == taffy::FlexWrap::NoWrap;
+    let base_h = if is_single_line && parent_definite {
+        // CSS Flexbox 1 §9.4: a single-line flex container's cross size IS its line's
+        // cross size, regardless of overflowing children.
+        content_box_h
+    } else {
+        let line_h = flex_row_line_height(tree, laid, parent, index, cb_w, exclude_self_flex);
+        if parent_definite {
+            content_box_h.max(line_h)
+        } else if line_h > 0. {
+            line_h
+        } else {
+            return None;
+        }
+    };
+    Some(base_h)
 }
 
 fn resolve_stretch_height_limit(
@@ -843,22 +861,20 @@ fn flex_row_line_height(
     line_h
 }
 
-fn measure_intrinsic_kind(
-    tree: &mut BoxTree,
+fn intrinsic_width_space(
+    tree: &BoxTree,
     laid: &Laid,
     index: usize,
     kind: IntrinsicSize,
-    fit_arg: Option<crate::value::Dim>,
-    measurer: &dyn TextMeasurer,
-) -> Option<f32> {
-    let current = tree.style_of(index)?.clone();
+    current: &taffy::Style,
+    containing: &ContainingBlock,
+) -> (f32, f32) {
     let props = &tree.boxes[index].props;
     let out_of_flow = props.position.is_out_of_flow();
     let is_float = props.float;
     let mut static_pad_left = 0.;
     let mut collapse_left = false;
     let mut collapse_right = false;
-    let containing = containing_block(tree, laid, index);
     let cb_w = containing.width;
     if let Some(parent) = tree.boxes[index].parent() {
         let p_props = &tree.boxes[parent].props;
@@ -901,6 +917,22 @@ fn measure_intrinsic_kind(
         0.
     };
     let avail = (cb_w - insets_h - margin_h).max(0.);
+    (avail, margin_h)
+}
+
+fn measure_intrinsic_kind(
+    tree: &mut BoxTree,
+    laid: &Laid,
+    index: usize,
+    kind: IntrinsicSize,
+    fit_arg: Option<crate::value::Dim>,
+    measurer: &dyn TextMeasurer,
+) -> Option<f32> {
+    let current = tree.style_of(index)?.clone();
+    let containing = containing_block(tree, laid, index);
+    let cb_w = containing.width;
+    let out_of_flow = tree.boxes[index].props.position.is_out_of_flow();
+    let (avail, margin_h) = intrinsic_width_space(tree, laid, index, kind, &current, &containing);
     let [_, br, _, bl] = laid.border[index];
     let [_, pr, _, pl] = laid.padding[index];
     let around_h = bl + br + pl + pr;
@@ -1199,47 +1231,14 @@ fn eval_calc_size_flex_basis(
             return Some(f64::from(if border_box { nat + around } else { nat }));
         }
         if is_col {
-            let natural_box = |border_h: f32| -> f64 {
-                if border_box {
-                    f64::from(border_h)
-                } else {
-                    f64::from((border_h - around).max(0.))
-                }
-            };
-            match kw {
-                BasisKeyword::Stretch => {
-                    let bh = stretch_border_height(tree, laid, index, current, false)
-                        .unwrap_or(laid.size[index][1]);
-                    Some(natural_box(bh))
-                }
-                _ => {
-                    let measured_h = without_own_size(tree, index, false, |tree| {
-                        let width = taffy::AvailableSpace::Definite(laid.size[index][0]);
-                        tree.layout_alone(index, width, measurer);
-                        tree.taffy
-                            .layout(tree.boxes[index].taffy)
-                            .map_or(laid.size[index][1], |l| l.size.height)
-                    });
-                    Some(natural_box(measured_h))
-                }
-            }
-        } else {
-            let kind = match kw {
-                BasisKeyword::MinContent => IntrinsicSize::Min,
-                BasisKeyword::MaxContent | BasisKeyword::Content | BasisKeyword::Auto => {
-                    IntrinsicSize::Max
-                }
-                BasisKeyword::FitContent => IntrinsicSize::Fit,
-                BasisKeyword::Stretch => IntrinsicSize::Stretch,
-            };
-            let px = if kind == IntrinsicSize::Stretch {
-                measure_intrinsic_kind(tree, laid, index, kind, None, measurer)
+            let border_h = flex_basis_height(tree, laid, index, current, measurer, kw);
+            Some(f64::from(if border_box {
+                border_h
             } else {
-                without_own_size(tree, index, true, |tree| {
-                    measure_intrinsic_kind(tree, laid, index, kind, None, measurer)
-                })
-            };
-            Some(f64::from(px?))
+                (border_h - around).max(0.)
+            }))
+        } else {
+            flex_basis_width(tree, laid, index, measurer, kw).map(f64::from)
         }
     };
     let val = cs.eval(&mut measure, cb_main)? as f32;
@@ -1248,6 +1247,50 @@ fn eval_calc_size_flex_basis(
     } else {
         val.max(0.)
     })
+}
+
+fn flex_basis_height(
+    tree: &mut BoxTree,
+    laid: &Laid,
+    index: usize,
+    current: &taffy::Style,
+    measurer: &dyn TextMeasurer,
+    kw: verve_dom::css::BasisKeyword,
+) -> f32 {
+    if matches!(kw, verve_dom::css::BasisKeyword::Stretch) {
+        return stretch_border_height(tree, laid, index, current, false)
+            .unwrap_or(laid.size[index][1]);
+    }
+    without_own_size(tree, index, false, |tree| {
+        let width = taffy::AvailableSpace::Definite(laid.size[index][0]);
+        tree.layout_alone(index, width, measurer);
+        tree.taffy
+            .layout(tree.boxes[index].taffy)
+            .map_or(laid.size[index][1], |l| l.size.height)
+    })
+}
+
+fn flex_basis_width(
+    tree: &mut BoxTree,
+    laid: &Laid,
+    index: usize,
+    measurer: &dyn TextMeasurer,
+    kw: verve_dom::css::BasisKeyword,
+) -> Option<f32> {
+    use verve_dom::css::BasisKeyword;
+    let kind = match kw {
+        BasisKeyword::MinContent => IntrinsicSize::Min,
+        BasisKeyword::MaxContent | BasisKeyword::Content | BasisKeyword::Auto => IntrinsicSize::Max,
+        BasisKeyword::FitContent => IntrinsicSize::Fit,
+        BasisKeyword::Stretch => IntrinsicSize::Stretch,
+    };
+    let measure =
+        |tree: &mut BoxTree| measure_intrinsic_kind(tree, laid, index, kind, None, measurer);
+    if kind == IntrinsicSize::Stretch {
+        measure(tree)
+    } else {
+        without_own_size(tree, index, true, measure)
+    }
 }
 
 fn basis_is_indefinite_content(basis: &verve_dom::css::CalcSizeBasis) -> bool {

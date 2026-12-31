@@ -235,7 +235,10 @@ fn on_response(
         text_of(&status_text, cx)?
     };
     let mut headers = Vec::new();
-    for pair in list_of(&get(&message, "rawHeaders", cx)?, cx)?.chunks_exact(2) {
+    for pair in list_of(&get(&message, "rawHeaders", cx)?, cx)?
+        .as_chunks::<2>()
+        .0
+    {
         let (name, value) = (text_of(&pair[0], cx)?, text_of(&pair[1], cx)?);
         headers.push(wire_header(&(name, value)));
     }

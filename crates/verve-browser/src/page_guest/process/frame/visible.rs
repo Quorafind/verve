@@ -460,7 +460,7 @@ mod tests {
         let Shape::Glyphs { origin, .. } = &mut shifted.shape else {
             unreachable!()
         };
-        origin[0] = 3.14;
+        origin[0] = 3.0 + 0.14;
         assert!(!same_pixels(&original, &[shifted], 1.));
 
         let pair = [text(10.1), text(10.4)];

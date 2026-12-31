@@ -128,66 +128,8 @@ pub(crate) fn serialize_shorthand_from_fn(
                 return None;
             }
         }
-        "border" => {
-            // All four sides must match and border-image longhands must be reset (`initial` or initial values).
-            let w0 = val("border-top-width");
-            let s0 = val("border-top-style");
-            let c0 = val("border-top-color");
-            if val("border-right-width") != w0
-                || val("border-bottom-width") != w0
-                || val("border-left-width") != w0
-                || val("border-right-style") != s0
-                || val("border-bottom-style") != s0
-                || val("border-left-style") != s0
-                || val("border-right-color") != c0
-                || val("border-bottom-color") != c0
-                || val("border-left-color") != c0
-            {
-                return None;
-            }
-            let img_reset = [
-                ("border-image-source", "none"),
-                ("border-image-slice", "100%"),
-                ("border-image-width", "1"),
-                ("border-image-outset", "0"),
-                ("border-image-repeat", "stretch"),
-            ]
-            .iter()
-            .all(|&(lh, init)| {
-                let raw = val(lh).trim().to_ascii_lowercase();
-                raw == "initial" || raw == init || (init == "0" && raw == "0px")
-            });
-            if !img_reset {
-                return None;
-            }
-            serialize_border_triple(&w0, &s0, &c0)
-        }
-        "border-radius" => {
-            let v: Vec<String> = longhands.iter().map(|lh| val(lh)).collect();
-            if v.iter().any(|s| s.contains(' ')) {
-                let mut hs = Vec::with_capacity(4);
-                let mut vs = Vec::with_capacity(4);
-                for s in &v {
-                    let parts = words(s);
-                    hs.push(parts.first().copied().unwrap_or("0px").to_owned());
-                    vs.push(
-                        parts
-                            .get(1)
-                            .or(parts.first())
-                            .copied()
-                            .unwrap_or("0px")
-                            .to_owned(),
-                    );
-                }
-                format!(
-                    "{} / {}",
-                    crate::css::sides_text([&hs[0], &hs[1], &hs[2], &hs[3]]),
-                    crate::css::sides_text([&vs[0], &vs[1], &vs[2], &vs[3]])
-                )
-            } else {
-                crate::css::sides_text([&v[0], &v[1], &v[2], &v[3]])
-            }
-        }
+        "border" => serialize_border_sides(val)?,
+        "border-radius" => serialize_corner_radii(longhands, val),
         "gap" => {
             let (r, c) = (val("row-gap"), val("column-gap"));
             if r == c { r } else { format!("{r} {c}") }
@@ -215,6 +157,101 @@ pub(crate) fn serialize_shorthand_from_fn(
                 _ => format!("{d} {w}"),
             }
         }
+        _ => return serialize_other_shorthand(shorthand, val),
+    };
+    Some(serialized)
+}
+
+fn serialize_border_sides(val: &mut dyn FnMut(&str) -> String) -> Option<String> {
+    // All four sides must match and border-image longhands must be reset (`initial` or initial values).
+    let w0 = val("border-top-width");
+    let s0 = val("border-top-style");
+    let c0 = val("border-top-color");
+    if val("border-right-width") != w0
+        || val("border-bottom-width") != w0
+        || val("border-left-width") != w0
+        || val("border-right-style") != s0
+        || val("border-bottom-style") != s0
+        || val("border-left-style") != s0
+        || val("border-right-color") != c0
+        || val("border-bottom-color") != c0
+        || val("border-left-color") != c0
+    {
+        return None;
+    }
+    let img_reset = [
+        ("border-image-source", "none"),
+        ("border-image-slice", "100%"),
+        ("border-image-width", "1"),
+        ("border-image-outset", "0"),
+        ("border-image-repeat", "stretch"),
+    ]
+    .iter()
+    .all(|&(lh, init)| {
+        let raw = val(lh).trim().to_ascii_lowercase();
+        raw == "initial" || raw == init || (init == "0" && raw == "0px")
+    });
+    if !img_reset {
+        return None;
+    }
+    Some(serialize_border_triple(&w0, &s0, &c0))
+}
+
+fn serialize_corner_radii(longhands: &[&str], val: &mut dyn FnMut(&str) -> String) -> String {
+    let v: Vec<String> = longhands.iter().map(|lh| val(lh)).collect();
+    if v.iter().any(|s| s.contains(' ')) {
+        let mut hs = Vec::with_capacity(4);
+        let mut vs = Vec::with_capacity(4);
+        for s in &v {
+            let parts = words(s);
+            hs.push(parts.first().copied().unwrap_or("0px").to_owned());
+            vs.push(
+                parts
+                    .get(1)
+                    .or(parts.first())
+                    .copied()
+                    .unwrap_or("0px")
+                    .to_owned(),
+            );
+        }
+        format!(
+            "{} / {}",
+            crate::css::sides_text([&hs[0], &hs[1], &hs[2], &hs[3]]),
+            crate::css::sides_text([&vs[0], &vs[1], &vs[2], &vs[3]])
+        )
+    } else {
+        crate::css::sides_text([&v[0], &v[1], &v[2], &v[3]])
+    }
+}
+
+fn serialize_synthesis(val: &mut dyn FnMut(&str) -> String) -> String {
+    let mut out = Vec::new();
+    if val("font-synthesis-weight") != "none" {
+        out.push("weight");
+    }
+    match val("font-synthesis-style").as_str() {
+        "none" => {}
+        "oblique-only" => out.push("oblique-only"),
+        _ => out.push("style"),
+    }
+    if val("font-synthesis-small-caps") != "none" {
+        out.push("small-caps");
+    }
+    if val("font-synthesis-position") != "none" {
+        out.push("position");
+    }
+    if out.is_empty() {
+        "none".to_owned()
+    } else {
+        out.join(" ")
+    }
+}
+
+fn serialize_other_shorthand(
+    shorthand: &str,
+    val: &mut dyn FnMut(&str) -> String,
+) -> Option<String> {
+    Some(match shorthand {
         "grid-row" => {
             let raw = format!("{} / {}", val("grid-row-start"), val("grid-row-end"));
             crate::css::specified_text("grid-row", &raw).unwrap_or(raw)
@@ -267,28 +304,7 @@ pub(crate) fn serialize_shorthand_from_fn(
             );
             if w == h { w } else { format!("{w} {h}") }
         }
-        "font-synthesis" => {
-            let mut out = Vec::new();
-            if val("font-synthesis-weight") != "none" {
-                out.push("weight");
-            }
-            match val("font-synthesis-style").as_str() {
-                "none" => {}
-                "oblique-only" => out.push("oblique-only"),
-                _ => out.push("style"),
-            }
-            if val("font-synthesis-small-caps") != "none" {
-                out.push("small-caps");
-            }
-            if val("font-synthesis-position") != "none" {
-                out.push("position");
-            }
-            if out.is_empty() {
-                "none".to_owned()
-            } else {
-                out.join(" ")
-            }
-        }
+        "font-synthesis" => serialize_synthesis(val),
         "font-variant" => serialize_font_variant(val)?,
         "font" => serialize_font_shorthand(val)?,
         "animation-range" => {
@@ -297,8 +313,7 @@ pub(crate) fn serialize_shorthand_from_fn(
         "transition" => serialize_transition(val)?,
         "animation" => serialize_animation(val)?,
         _ => super::groups::serialize(shorthand, val)?,
-    };
-    Some(serialized)
+    })
 }
 
 fn serialize_border_triple(w: &str, s: &str, c: &str) -> String {
@@ -599,8 +614,7 @@ fn serialize_animation(val: &mut dyn FnMut(&str) -> String) -> Option<String> {
     }
     let mut layers = Vec::with_capacity(n);
     for i in 0..n {
-        let mut w = Vec::new();
-        let (dur, delay, timing, count, dir, fill, state, name) = (
+        layers.push(animation_layer([
             durs[i].trim(),
             delays[i].trim(),
             timings[i].trim(),
@@ -609,49 +623,53 @@ fn serialize_animation(val: &mut dyn FnMut(&str) -> String) -> Option<String> {
             fills[i].trim(),
             states[i].trim(),
             names[i].trim(),
-        );
-        let zero_delay = matches!(delay, "0s" | "0ms" | "0");
-        let name_lower = name.to_ascii_lowercase();
-        let name_is_timing = matches!(
-            name_lower.as_str(),
-            "ease" | "ease-in" | "ease-out" | "ease-in-out" | "linear" | "step-start" | "step-end"
-        );
-        let name_is_count = name_lower == "infinite";
-        let name_is_dir = matches!(
-            name_lower.as_str(),
-            "normal" | "reverse" | "alternate" | "alternate-reverse"
-        );
-        let name_is_fill = matches!(name_lower.as_str(), "forwards" | "backwards" | "both");
-        let name_is_state = matches!(name_lower.as_str(), "running" | "paused");
-        if dur != "auto" && (dur != "0s" || !zero_delay) {
-            w.push(dur);
-        } else if !zero_delay {
-            w.push(if dur == "auto" { "0s" } else { dur });
-        }
-        if timing != "ease" || name_is_timing {
-            w.push(timing);
-        }
-        if !zero_delay {
-            w.push(delay);
-        }
-        if count != "1" || name_is_count {
-            w.push(count);
-        }
-        if dir != "normal" || name_is_dir {
-            w.push(dir);
-        }
-        if fill != "none" || name_is_fill {
-            w.push(fill);
-        }
-        if state != "running" || name_is_state {
-            w.push(state);
-        }
-        if name != "none" || w.is_empty() {
-            w.push(name);
-        }
-        layers.push(w.join(" "));
+        ]));
     }
     Some(layers.join(", "))
+}
+
+fn animation_layer([dur, delay, timing, count, dir, fill, state, name]: [&str; 8]) -> String {
+    let mut w = Vec::new();
+    let zero_delay = matches!(delay, "0s" | "0ms" | "0");
+    let name_lower = name.to_ascii_lowercase();
+    let name_is_timing = matches!(
+        name_lower.as_str(),
+        "ease" | "ease-in" | "ease-out" | "ease-in-out" | "linear" | "step-start" | "step-end"
+    );
+    let name_is_count = name_lower == "infinite";
+    let name_is_dir = matches!(
+        name_lower.as_str(),
+        "normal" | "reverse" | "alternate" | "alternate-reverse"
+    );
+    let name_is_fill = matches!(name_lower.as_str(), "forwards" | "backwards" | "both");
+    let name_is_state = matches!(name_lower.as_str(), "running" | "paused");
+    if dur != "auto" && (dur != "0s" || !zero_delay) {
+        w.push(dur);
+    } else if !zero_delay {
+        w.push(if dur == "auto" { "0s" } else { dur });
+    }
+    if timing != "ease" || name_is_timing {
+        w.push(timing);
+    }
+    if !zero_delay {
+        w.push(delay);
+    }
+    if count != "1" || name_is_count {
+        w.push(count);
+    }
+    if dir != "normal" || name_is_dir {
+        w.push(dir);
+    }
+    if fill != "none" || name_is_fill {
+        w.push(fill);
+    }
+    if state != "running" || name_is_state {
+        w.push(state);
+    }
+    if name != "none" || w.is_empty() {
+        w.push(name);
+    }
+    w.join(" ")
 }
 
 /// Candidate shorthands tried (most-encompassing first) when collapsing a declaration block into

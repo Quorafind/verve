@@ -96,8 +96,10 @@ impl Page {
 fn changed_pixels(before: &[u8], after: &[u8]) -> usize {
     assert_eq!(before.len(), after.len());
     before
-        .chunks_exact(4)
-        .zip(after.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(after.as_chunks::<4>().0)
         .filter(|(before, after)| before != after)
         .count()
 }
@@ -126,10 +128,7 @@ fn pixel_at(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
     pixels[at..at + 4].try_into().expect("one BGRA pixel")
 }
 
-#[test]
-fn identified_gradient_transform_repaints_without_layout_during_scroll() {
-    on_page(|| {
-        let html = r##"
+const GRADIENT_PAGE: &str = r##"
           <style>html, body { margin: 0 } html { background: #102030 } #logo { display: block }</style>
           <div style="height: 180px"></div>
           <svg id="logo" width="64" height="32" viewBox="0 0 64 32">
@@ -149,55 +148,62 @@ fn identified_gradient_transform_repaints_without_layout_during_scroll() {
           </svg>
           <div style="height: 2400px"></div>
         "##;
-        let mut page = Page::new(html, "window.scrollTo(0, 180);");
+
+fn assert_gradient_visible(page: &Page, root: NodeId, logo: NodeId, top: f32) {
+    let list = page.engine.display_list();
+    let placed = list.placed(&|_| None);
+    let background = placed.iter().find_map(|item| match item.item {
+        PaintItem::Box(box_item)
+            if box_item.node == root
+                && box_item.fills_vec()
+                    == vec![Fill::Color([16. / 255., 32. / 255., 48. / 255., 1.])] =>
+        {
+            Some(item.in_window(box_item.bounds))
+        }
+        _ => None,
+    });
+    let background = background.expect("dark canvas background must remain painted");
+    assert!(
+        background.x <= 0.
+            && background.y <= 0.
+            && background.x + background.width >= 800.
+            && background.y + background.height >= 600.,
+        "scrollY={top}: background must cover the viewport: {background:?}"
+    );
+    let image = placed.iter().find_map(|item| match item.item {
+        PaintItem::Image { node, bounds, .. } if *node == logo => {
+            Some((item.in_window(*bounds), item.clip, item.opacity))
+        }
+        _ => None,
+    });
+    let (bounds, clip, opacity) = image.expect("SVG image must remain in the display list");
+    let visible = bounds.intersection(&Rect::new(0., 0., 800., 600.));
+    let visible = visible.and_then(|rect| match clip {
+        Some(clip) => rect.intersection(&clip),
+        None => Some(rect),
+    });
+    assert!(visible.is_some(), "scrollY={top}: SVG must remain visible");
+    assert!(opacity > 0., "scrollY={top}: SVG must not be transparent");
+    assert!(
+        page.svg_pixels(logo, 64, 32)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] > 0),
+        "scrollY={top}: SVG raster must not be transparent"
+    );
+}
+
+#[test]
+fn identified_gradient_transform_repaints_without_layout_during_scroll() {
+    on_page(|| {
+        let mut page = Page::new(GRADIENT_PAGE, "window.scrollTo(0, 180);");
         let logo = page.node("logo");
         let root = page.document.dom().html;
         let baseline_geometry = page.document_geometry(180.);
         let mut previous_key = page.svg_key(logo);
         let mut previous_pixels = page.svg_pixels(logo, 64, 32);
-        let assert_visible = |page: &Page, top: f32| {
-            let list = page.engine.display_list();
-            let placed = list.placed(&|_| None);
-            let background = placed.iter().find_map(|item| match item.item {
-                PaintItem::Box(box_item)
-                    if box_item.node == root
-                        && box_item.fills_vec()
-                            == vec![Fill::Color([16. / 255., 32. / 255., 48. / 255., 1.])] =>
-                {
-                    Some(item.in_window(box_item.bounds))
-                }
-                _ => None,
-            });
-            let background = background.expect("dark canvas background must remain painted");
-            assert!(
-                background.x <= 0.
-                    && background.y <= 0.
-                    && background.x + background.width >= 800.
-                    && background.y + background.height >= 600.,
-                "scrollY={top}: background must cover the viewport: {background:?}"
-            );
-            let image = placed.iter().find_map(|item| match item.item {
-                PaintItem::Image { node, bounds, .. } if *node == logo => {
-                    Some((item.in_window(*bounds), item.clip, item.opacity))
-                }
-                _ => None,
-            });
-            let (bounds, clip, opacity) = image.expect("SVG image must remain in the display list");
-            let visible = bounds.intersection(&Rect::new(0., 0., 800., 600.));
-            let visible = visible.and_then(|rect| match clip {
-                Some(clip) => rect.intersection(&clip),
-                None => Some(rect),
-            });
-            assert!(visible.is_some(), "scrollY={top}: SVG must remain visible");
-            assert!(opacity > 0., "scrollY={top}: SVG must not be transparent");
-            assert!(
-                page.svg_pixels(logo, 64, 32)
-                    .chunks_exact(4)
-                    .any(|pixel| pixel[3] > 0),
-                "scrollY={top}: SVG raster must not be transparent"
-            );
-        };
-        assert_visible(&page, 180.);
+        assert_gradient_visible(&page, root, logo, 180.);
 
         // 与 Obsidian 的滚动回调相同：先滚动，再更新两个带 id 的渐变，最后读取 scrollY。
         for (step, top) in [(1u32, 184.), (2, 190.), (3, 185.), (4, 178.)] {
@@ -231,7 +237,7 @@ fn identified_gradient_transform_repaints_without_layout_during_scroll() {
                 baseline_geometry,
                 "step {step}: SVG geometry must stay put"
             );
-            assert_visible(&page, top);
+            assert_gradient_visible(&page, root, logo, top);
 
             let key = page.svg_key(logo);
             assert_ne!(

@@ -146,6 +146,10 @@ fn a_message_for_another_origin_is_dropped_and_a_bad_target_origin_throws() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Input coordinates and related targets depend on the same iframe event sequence"
+)]
 fn iframe_input_uses_frame_realm_local_coordinates_and_sanitizes_related_target() {
     on_page(|| {
         let mut page = Page::new(Options::default());

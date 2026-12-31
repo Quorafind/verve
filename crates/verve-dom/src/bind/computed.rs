@@ -300,170 +300,41 @@ fn value_of(context: &Context, id: NodeId, target: Target, property: &str) -> St
             ),
         }
     };
+    resolve_property(
+        context,
+        id,
+        target,
+        &source,
+        property,
+        font_size,
+        &mut resolve_one,
+    )
+}
+
+fn resolve_property<'a>(
+    context: &Context,
+    id: NodeId,
+    target: Target,
+    source: &ComputedSource,
+    property: &str,
+    font_size: f32,
+    resolve_one: &mut impl FnMut(&str) -> Cow<'a, str>,
+) -> String {
     // A logical name reads the physical values its element's direction maps it to.
     if let Some(value) =
         crate::css::logical_computed(property, |p| source.raw(p), |p| resolve_one(p).into_owned())
     {
-        return resolved_min_size(context, id, target, &source, property, value);
+        return resolved_min_size(context, id, target, source, property, value);
     }
-    // A box shorthand is what its four longhands are, which an animation may be moving.
-    if let Some(sides) = crate::css::box_sides(property) {
-        let v0 = resolve_one(sides[0]).into_owned();
-        let v1 = resolve_one(sides[1]).into_owned();
-        let v2 = resolve_one(sides[2]).into_owned();
-        let v3 = resolve_one(sides[3]).into_owned();
-        let values = [v0.as_str(), v1.as_str(), v2.as_str(), v3.as_str()];
-        if values.iter().all(|v| !v.is_empty()) {
-            return crate::css::sides_text(values);
-        }
-    }
-    // `contain-intrinsic-size` shorthand computed value combines width & height longhands.
-    if property == "contain-intrinsic-size" {
-        let w = resolve_one("contain-intrinsic-width").into_owned();
-        let h = resolve_one("contain-intrinsic-height").into_owned();
-        return if w == h { w } else { format!("{w} {h}") };
-    }
-    if property == "font-synthesis" {
-        let w = resolve_one("font-synthesis-weight");
-        let s = resolve_one("font-synthesis-style");
-        let c = resolve_one("font-synthesis-small-caps");
-        let p = resolve_one("font-synthesis-position");
-        let mut parts = Vec::new();
-        if w != "none" {
-            parts.push("weight");
-        }
-        if s == "oblique-only" {
-            parts.push("oblique-only");
-        } else if s != "none" {
-            parts.push("style");
-        }
-        if c != "none" {
-            parts.push("small-caps");
-        }
-        if p != "none" {
-            parts.push("position");
-        }
-        return if parts.is_empty() {
-            "none".to_owned()
-        } else {
-            parts.join(" ")
-        };
-    }
-    if matches!(property, "font-stretch" | "font-width") {
-        let raw = source
-            .raw(property)
-            .or_else(|| {
-                let alias = if property == "font-width" {
-                    "font-stretch"
-                } else {
-                    "font-width"
-                };
-                source.raw(alias)
-            })
-            .unwrap_or("100%");
-        return crate::css::font_stretch_computed(raw);
-    }
-    if property == "font" {
-        // CSS Fonts 4 / CSSOM: any non-initial reset-only font subproperty, non-small-caps
-        // variant, or non-keyword stretch prevents the `font` shorthand from serializing.
-        for &(lh, init) in crate::cssom::shorthand::FONT_RESET_ONLY {
-            let v = resolve_one(lh);
-            if !v.is_empty() && !v.eq_ignore_ascii_case(init) {
-                return String::new();
-            }
-        }
-        let caps = resolve_one("font-variant-caps");
-        let variant_v = match caps.to_ascii_lowercase().as_str() {
-            "" | "normal" => {
-                // Also check legacy `font-variant` if set directly without expanding.
-                let fv = resolve_one("font-variant");
-                match fv.to_ascii_lowercase().as_str() {
-                    "" | "normal" => None,
-                    "small-caps" => Some("small-caps".to_owned()),
-                    _ => return String::new(),
-                }
-            }
-            "small-caps" => Some("small-caps".to_owned()),
-            _ => return String::new(),
-        };
-        let stretch_raw = source
-            .raw("font-stretch")
-            .or_else(|| source.raw("font-width"))
-            .unwrap_or("100%");
-        let Some(stretch_kw) =
-            crate::cssom::shorthand::font_stretch_to_shorthand_keyword(stretch_raw)
-        else {
-            return String::new();
-        };
-        let stretch_v = (!stretch_kw.is_empty()).then(|| stretch_kw.to_owned());
-        let style_raw = resolve_one("font-style");
-        let style_v = match style_raw.to_ascii_lowercase().as_str() {
-            "" | "normal" => None,
-            "italic" | "oblique" => Some(style_raw.to_ascii_lowercase()),
-            _ if style_raw.to_ascii_lowercase().starts_with("oblique ") => {
-                Some(style_raw.to_ascii_lowercase())
-            }
-            _ => return String::new(),
-        };
-        let weight_raw = resolve_one("font-weight");
-        let weight_v = match weight_raw.to_ascii_lowercase().as_str() {
-            "" | "normal" | "400" => None,
-            _ => Some(weight_raw.into_owned()),
-        };
-        let lh_raw = resolve_one("line-height");
-        let line_h = (!lh_raw.is_empty() && !lh_raw.eq_ignore_ascii_case("normal"))
-            .then(|| lh_raw.into_owned());
-        let family_v = resolve_one("font-family").into_owned();
-        if !family_v.is_empty() {
-            let mut out: Vec<String> = [style_v, variant_v, weight_v, stretch_v]
-                .into_iter()
-                .flatten()
-                .collect();
-            out.push(fmt_px(font_size));
-            if let Some(lh) = line_h {
-                out.push("/".to_owned());
-                out.push(lh);
-            }
-            out.push(family_v);
-            return out.join(" ");
-        }
-    }
-    if property == "animation-range"
-        && (source.raw("animation-range-start").is_some()
-            || source.raw("animation-range-end").is_some())
-    {
-        let start = resolve_one("animation-range-start").into_owned();
-        let end = resolve_one("animation-range-end").into_owned();
-        if let Some(synth) =
-            crate::cssom::shorthand::serialize_shorthand_from_fn("animation-range", &mut |lh| {
-                if lh == "animation-range-start" {
-                    start.clone()
-                } else {
-                    end.clone()
-                }
-            })
-        {
-            return synth;
-        }
-    }
-    if property == "font-variant" {
-        if let Some(raw) = source.raw("font-variant") {
-            return raw.to_owned();
-        }
-        if let Some(synth) =
-            crate::cssom::shorthand::serialize_shorthand_from_fn("font-variant", &mut |lh| {
-                resolve_one(lh).into_owned()
-            })
-        {
-            return synth;
-        }
+    if let Some(value) = computed_shorthand(source, property, font_size, resolve_one) {
+        return value;
     }
     if let Some(axis) = property.strip_prefix("background-position-")
         && source.raw(property).is_none()
     {
         let (x, y) = crate::css::layers::axes(&resolve_one("background-position"));
         let value = if axis == "x" { x } else { y };
-        return computed_places(&source, property, &value).unwrap_or(value);
+        return computed_places(source, property, &value).unwrap_or(value);
     }
     if property == "background" {
         return crate::css::layers::computed_background(&mut |longhand| {
@@ -499,11 +370,195 @@ fn value_of(context: &Context, id: NodeId, target: Target, property: &str) -> St
         })
         .unwrap_or_default();
     }
+    if let Some(value) = serialize_longhands(property, resolve_one) {
+        return value;
+    }
+    let value = resolve_one(property);
+    format_computed_value(context, id, target, source, property, value)
+}
+
+fn computed_shorthand<'a>(
+    source: &ComputedSource,
+    property: &str,
+    font_size: f32,
+    resolve_one: &mut impl FnMut(&str) -> Cow<'a, str>,
+) -> Option<String> {
+    // A box shorthand is what its four longhands are, which an animation may be moving.
+    if let Some(sides) = crate::css::box_sides(property) {
+        let v0 = resolve_one(sides[0]).into_owned();
+        let v1 = resolve_one(sides[1]).into_owned();
+        let v2 = resolve_one(sides[2]).into_owned();
+        let v3 = resolve_one(sides[3]).into_owned();
+        let values = [v0.as_str(), v1.as_str(), v2.as_str(), v3.as_str()];
+        if values.iter().all(|v| !v.is_empty()) {
+            return Some(crate::css::sides_text(values));
+        }
+    }
+    // `contain-intrinsic-size` shorthand computed value combines width & height longhands.
+    if property == "contain-intrinsic-size" {
+        let w = resolve_one("contain-intrinsic-width").into_owned();
+        let h = resolve_one("contain-intrinsic-height").into_owned();
+        return Some(if w == h { w } else { format!("{w} {h}") });
+    }
+    if property == "font-synthesis" {
+        return Some(computed_font_synthesis(resolve_one));
+    }
+    if matches!(property, "font-stretch" | "font-width") {
+        let raw = source
+            .raw(property)
+            .or_else(|| {
+                let alias = if property == "font-width" {
+                    "font-stretch"
+                } else {
+                    "font-width"
+                };
+                source.raw(alias)
+            })
+            .unwrap_or("100%");
+        return Some(crate::css::font_stretch_computed(raw));
+    }
+    if property == "font" {
+        return font_shorthand(source, font_size, resolve_one);
+    }
+    if property == "animation-range"
+        && (source.raw("animation-range-start").is_some()
+            || source.raw("animation-range-end").is_some())
+    {
+        let start = resolve_one("animation-range-start").into_owned();
+        let end = resolve_one("animation-range-end").into_owned();
+        if let Some(synth) =
+            crate::cssom::shorthand::serialize_shorthand_from_fn("animation-range", &mut |lh| {
+                if lh == "animation-range-start" {
+                    start.clone()
+                } else {
+                    end.clone()
+                }
+            })
+        {
+            return Some(synth);
+        }
+    }
+    if property == "font-variant" {
+        if let Some(raw) = source.raw("font-variant") {
+            return Some(raw.to_owned());
+        }
+        if let Some(synth) =
+            crate::cssom::shorthand::serialize_shorthand_from_fn("font-variant", &mut |lh| {
+                resolve_one(lh).into_owned()
+            })
+        {
+            return Some(synth);
+        }
+    }
+    None
+}
+
+fn computed_font_synthesis<'a>(resolve_one: &mut impl FnMut(&str) -> Cow<'a, str>) -> String {
+    let w = resolve_one("font-synthesis-weight");
+    let s = resolve_one("font-synthesis-style");
+    let c = resolve_one("font-synthesis-small-caps");
+    let p = resolve_one("font-synthesis-position");
+    let mut parts = Vec::new();
+    if w != "none" {
+        parts.push("weight");
+    }
+    if s == "oblique-only" {
+        parts.push("oblique-only");
+    } else if s != "none" {
+        parts.push("style");
+    }
+    if c != "none" {
+        parts.push("small-caps");
+    }
+    if p != "none" {
+        parts.push("position");
+    }
+    if parts.is_empty() {
+        "none".to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn font_shorthand<'a>(
+    source: &ComputedSource,
+    font_size: f32,
+    resolve_one: &mut impl FnMut(&str) -> Cow<'a, str>,
+) -> Option<String> {
+    // CSS Fonts 4 / CSSOM: any non-initial reset-only font subproperty, non-small-caps
+    // variant, or non-keyword stretch prevents the `font` shorthand from serializing.
+    for &(lh, init) in crate::cssom::shorthand::FONT_RESET_ONLY {
+        let v = resolve_one(lh);
+        if !v.is_empty() && !v.eq_ignore_ascii_case(init) {
+            return Some(String::new());
+        }
+    }
+    let caps = resolve_one("font-variant-caps");
+    let variant_v = match caps.to_ascii_lowercase().as_str() {
+        "" | "normal" => {
+            // Also check legacy `font-variant` if set directly without expanding.
+            let fv = resolve_one("font-variant");
+            match fv.to_ascii_lowercase().as_str() {
+                "" | "normal" => None,
+                "small-caps" => Some("small-caps".to_owned()),
+                _ => return Some(String::new()),
+            }
+        }
+        "small-caps" => Some("small-caps".to_owned()),
+        _ => return Some(String::new()),
+    };
+    let stretch_raw = source
+        .raw("font-stretch")
+        .or_else(|| source.raw("font-width"))
+        .unwrap_or("100%");
+    let Some(stretch_kw) = crate::cssom::shorthand::font_stretch_to_shorthand_keyword(stretch_raw)
+    else {
+        return Some(String::new());
+    };
+    let stretch_v = (!stretch_kw.is_empty()).then(|| stretch_kw.to_owned());
+    let style_raw = resolve_one("font-style");
+    let style_v = match style_raw.to_ascii_lowercase().as_str() {
+        "" | "normal" => None,
+        "italic" | "oblique" => Some(style_raw.to_ascii_lowercase()),
+        _ if style_raw.to_ascii_lowercase().starts_with("oblique ") => {
+            Some(style_raw.to_ascii_lowercase())
+        }
+        _ => return Some(String::new()),
+    };
+    let weight_raw = resolve_one("font-weight");
+    let weight_v = match weight_raw.to_ascii_lowercase().as_str() {
+        "" | "normal" | "400" => None,
+        _ => Some(weight_raw.into_owned()),
+    };
+    let lh_raw = resolve_one("line-height");
+    let line_h =
+        (!lh_raw.is_empty() && !lh_raw.eq_ignore_ascii_case("normal")).then(|| lh_raw.into_owned());
+    let family_v = resolve_one("font-family").into_owned();
+    if !family_v.is_empty() {
+        let mut out: Vec<String> = [style_v, variant_v, weight_v, stretch_v]
+            .into_iter()
+            .flatten()
+            .collect();
+        out.push(fmt_px(font_size));
+        if let Some(lh) = line_h {
+            out.push("/".to_owned());
+            out.push(lh);
+        }
+        out.push(family_v);
+        return Some(out.join(" "));
+    }
+    None
+}
+
+fn serialize_longhands<'a>(
+    property: &str,
+    resolve_one: &mut impl FnMut(&str) -> Cow<'a, str>,
+) -> Option<String> {
     if let Some(text) = border_shorthand(property, &mut |part| {
         let value = resolve_one(part).into_owned();
         crate::css::computed_text(part, &value).unwrap_or(value)
     }) {
-        return text;
+        return Some(text);
     }
     if matches!(
         property,
@@ -530,8 +585,8 @@ fn value_of(context: &Context, id: NodeId, target: Target, property: &str) -> St
             | "scroll-padding"
             | "list-style"
             | "border-radius"
-    ) && let Some(synth) =
-        crate::cssom::shorthand::serialize_shorthand_from_fn(property, &mut |lh| {
+    ) {
+        return crate::cssom::shorthand::serialize_shorthand_from_fn(property, &mut |lh| {
             let v = resolve_one(lh).into_owned();
             let v = crate::css::computed_text(lh, &v).unwrap_or(v);
             if lh == "flex-grow" || lh == "flex-shrink" {
@@ -550,11 +605,19 @@ fn value_of(context: &Context, id: NodeId, target: Target, property: &str) -> St
                 return "0px".to_owned();
             }
             v
-        })
-    {
-        return synth;
+        });
     }
-    let value = resolve_one(property);
+    None
+}
+
+fn format_computed_value(
+    context: &Context,
+    id: NodeId,
+    target: Target,
+    source: &ComputedSource,
+    property: &str,
+    value: Cow<'_, str>,
+) -> String {
     let current_color = source.raw("color").unwrap_or("rgb(0, 0, 0)");
     // The caret is drawn in the text's colour until it is given one of its own.
     if property == "caret-color" && value.eq_ignore_ascii_case("auto") {
@@ -566,11 +629,10 @@ fn value_of(context: &Context, id: NodeId, target: Target, property: &str) -> St
         return value.into_owned();
     }
     if value.contains("gradient(") || value.contains("image-set(") {
-        let current = source.raw("color").unwrap_or("rgb(0, 0, 0)");
         let dark = source.raw("color-scheme").is_some_and(|scheme| {
             crate::css::takes_dark(scheme, shared(context).borrow().env.dark)
         });
-        if let Some(text) = crate::css::computed_images(&value, current, dark) {
+        if let Some(text) = crate::css::computed_images(&value, current_color, dark) {
             return text;
         }
     }
@@ -579,12 +641,12 @@ fn value_of(context: &Context, id: NodeId, target: Target, property: &str) -> St
     {
         return canon;
     }
-    if let Some(text) = computed_places(&source, property, &value) {
+    if let Some(text) = computed_places(source, property, &value) {
         return text;
     }
     // Shorthands and keyword lists are written as CSSOM has them: `flex: none` is `0 0 auto`.
     let value = crate::css::computed_text(property, &value).unwrap_or_else(|| value.into_owned());
-    resolved_min_size(context, id, target, &source, property, value)
+    resolved_min_size(context, id, target, source, property, value)
 }
 
 /// A minimum size of `auto` as `getComputedStyle` resolves it: `auto` on a flex or grid item,
@@ -907,33 +969,20 @@ fn format_resolved_property(
     font_size: f32,
 ) -> Option<String> {
     match property {
-        "width" => {
-            if r.is_inline_non_replaced {
-                return None;
-            }
-            let border_box = source
+        "width" | "height" if !r.is_inline_non_replaced => {
+            let size = if source
                 .raw("box-sizing")
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("border-box"));
-            let w = if border_box {
-                r.border_box.width
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("border-box"))
+            {
+                &r.border_box
             } else {
-                r.content_box.width
+                &r.content_box
             };
-            Some(fmt_px(w))
-        }
-        "height" => {
-            if r.is_inline_non_replaced {
-                return None;
-            }
-            let border_box = source
-                .raw("box-sizing")
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("border-box"));
-            let h = if border_box {
-                r.border_box.height
+            Some(fmt_px(if property == "width" {
+                size.width
             } else {
-                r.content_box.height
-            };
-            Some(fmt_px(h))
+                size.height
+            }))
         }
         "margin-top" if !r.is_inline_non_replaced => Some(fmt_px(r.margin[0])),
         "margin-right" if !r.is_inline_non_replaced => Some(fmt_px(r.margin[1])),
@@ -943,87 +992,13 @@ fn format_resolved_property(
         "padding-right" if !r.is_inline_non_replaced => Some(fmt_px(r.padding[1])),
         "padding-bottom" if !r.is_inline_non_replaced => Some(fmt_px(r.padding[2])),
         "padding-left" if !r.is_inline_non_replaced => Some(fmt_px(r.padding[3])),
-        "top" => r.insets.map(|ins| {
-            if ins[0].is_nan() {
-                "auto".to_owned()
-            } else {
-                fmt_px(ins[0])
-            }
-        }),
-        "right" => r.insets.map(|ins| {
-            if ins[1].is_nan() {
-                "auto".to_owned()
-            } else {
-                fmt_px(ins[1])
-            }
-        }),
-        "bottom" => r.insets.map(|ins| {
-            if ins[2].is_nan() {
-                "auto".to_owned()
-            } else {
-                fmt_px(ins[2])
-            }
-        }),
-        "left" => r.insets.map(|ins| {
-            if ins[3].is_nan() {
-                "auto".to_owned()
-            } else {
-                fmt_px(ins[3])
-            }
-        }),
-        "transform" => {
-            if let Some(raw) = source.raw("transform")
-                && !raw.trim().eq_ignore_ascii_case("none")
-                && let Some(m) = crate::css::eval_transform_4x4(
-                    raw,
-                    Some([
-                        f64::from(r.border_box.width),
-                        f64::from(r.border_box.height),
-                    ]),
-                    font_size,
-                    crate::css::ROOT_FONT_SIZE,
-                )
-            {
-                return Some(crate::css::format_mat4(m));
-            }
-            let m = r.transform?;
-            Some(format!(
-                "matrix({}, {}, {}, {}, {}, {})",
-                fmt_matrix_num(m[0]),
-                fmt_matrix_num(m[1]),
-                fmt_matrix_num(m[2]),
-                fmt_matrix_num(m[3]),
-                fmt_matrix_num(m[4]),
-                fmt_matrix_num(m[5]),
-            ))
-        }
+        "top" => r.insets.map(|ins| format_inset(ins[0])),
+        "right" => r.insets.map(|ins| format_inset(ins[1])),
+        "bottom" => r.insets.map(|ins| format_inset(ins[2])),
+        "left" => r.insets.map(|ins| format_inset(ins[3])),
+        "transform" => resolved_transform(r, source, font_size),
         "transform-origin" if !r.is_inline_non_replaced => {
-            if let Some(raw) = source.raw("transform-origin")
-                && let Some([tx, ty, tz]) = crate::css::parse_transform_origin_triple(raw)
-            {
-                let env = crate::css::Environment::default();
-                let eval_axis = |tok: &str, basis: f32| -> Option<f32> {
-                    let c =
-                        crate::css::length_calc(tok, font_size, crate::css::ROOT_FONT_SIZE, &env)?;
-                    Some(c.px + c.percent / 100. * basis)
-                };
-                if let (Some(ox), Some(oy), Some(oz)) = (
-                    eval_axis(&tx, r.border_box.width),
-                    eval_axis(&ty, r.border_box.height),
-                    eval_axis(&tz, 0.),
-                ) {
-                    return Some(if oz.abs() > 1e-4 {
-                        format!("{} {} {}", fmt_px(ox), fmt_px(oy), fmt_px(oz))
-                    } else {
-                        format!("{} {}", fmt_px(ox), fmt_px(oy))
-                    });
-                }
-            }
-            Some(format!(
-                "{} {}",
-                fmt_px(r.transform_origin[0]),
-                fmt_px(r.transform_origin[1])
-            ))
+            Some(resolved_transform_origin(r, source, font_size))
         }
         "perspective-origin" if !r.is_inline_non_replaced => {
             let raw = source.raw("perspective-origin").unwrap_or("50% 50%");
@@ -1053,6 +1028,77 @@ fn format_resolved_property(
             .map(|tracks| format_grid_tracks(tracks, source.raw("grid-template-rows"))),
         _ => None,
     }
+}
+
+fn format_inset(value: f32) -> String {
+    if value.is_nan() {
+        "auto".to_owned()
+    } else {
+        fmt_px(value)
+    }
+}
+
+fn resolved_transform(
+    r: &ResolvedLayout,
+    source: &ComputedSource,
+    font_size: f32,
+) -> Option<String> {
+    if let Some(raw) = source.raw("transform")
+        && !raw.trim().eq_ignore_ascii_case("none")
+        && let Some(m) = crate::css::eval_transform_4x4(
+            raw,
+            Some([
+                f64::from(r.border_box.width),
+                f64::from(r.border_box.height),
+            ]),
+            font_size,
+            crate::css::ROOT_FONT_SIZE,
+        )
+    {
+        return Some(crate::css::format_mat4(m));
+    }
+    let m = r.transform?;
+    Some(format!(
+        "matrix({}, {}, {}, {}, {}, {})",
+        fmt_matrix_num(m[0]),
+        fmt_matrix_num(m[1]),
+        fmt_matrix_num(m[2]),
+        fmt_matrix_num(m[3]),
+        fmt_matrix_num(m[4]),
+        fmt_matrix_num(m[5]),
+    ))
+}
+
+fn resolved_transform_origin(
+    r: &ResolvedLayout,
+    source: &ComputedSource,
+    font_size: f32,
+) -> String {
+    if let Some(raw) = source.raw("transform-origin")
+        && let Some([tx, ty, tz]) = crate::css::parse_transform_origin_triple(raw)
+    {
+        let env = crate::css::Environment::default();
+        let eval_axis = |tok: &str, basis: f32| -> Option<f32> {
+            let c = crate::css::length_calc(tok, font_size, crate::css::ROOT_FONT_SIZE, &env)?;
+            Some(c.px + c.percent / 100. * basis)
+        };
+        if let (Some(ox), Some(oy), Some(oz)) = (
+            eval_axis(&tx, r.border_box.width),
+            eval_axis(&ty, r.border_box.height),
+            eval_axis(&tz, 0.),
+        ) {
+            return if oz.abs() > 1e-4 {
+                format!("{} {} {}", fmt_px(ox), fmt_px(oy), fmt_px(oz))
+            } else {
+                format!("{} {}", fmt_px(ox), fmt_px(oy))
+            };
+        }
+    }
+    format!(
+        "{} {}",
+        fmt_px(r.transform_origin[0]),
+        fmt_px(r.transform_origin[1])
+    )
 }
 
 /// CSS Display 3 §2.7 blockification of `display` for root, floated, out-of-flow positioned,

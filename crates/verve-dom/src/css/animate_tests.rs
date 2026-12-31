@@ -45,6 +45,19 @@ fn advance_keeps_the_active_buffer_and_releases_a_finished_batch() {
     assert_eq!(store.running.capacity(), 0);
 }
 
+fn script_animation(store: &mut AnimationStore, node: NodeId, timing: Timing) -> u32 {
+    store.push(
+        node,
+        None,
+        Drives::Script {
+            raw: Arc::default(),
+            keyframes: Arc::default(),
+        },
+        timing,
+        Arc::default(),
+    )
+}
+
 #[test]
 fn advance_keeps_cancellations_starts_and_endings_in_phase_order() {
     let mut store = AnimationStore::default();
@@ -72,16 +85,7 @@ fn advance_keeps_cancellations_starts_and_endings_in_phase_order() {
     );
     store.start_transition((5, None), "opacity", ("0", "1"), once.clone(), false, false);
     let removed = store.running.last().unwrap().id;
-    let backward = store.push(
-        6,
-        None,
-        Drives::Script {
-            raw: Arc::default(),
-            keyframes: Arc::default(),
-        },
-        once.clone(),
-        Arc::default(),
-    );
+    let backward = script_animation(&mut store, 6, once.clone());
     let scroll = fade(&mut store, 7, once.clone());
     if let Drives::Animation { timeline, .. } = &mut store.find_mut(scroll).unwrap().drives {
         *timeline = ScrollTimeline::parse("scroll()");

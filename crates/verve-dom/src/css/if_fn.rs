@@ -330,6 +330,15 @@ fn eval_style<L: Lookup + ?Sized>(
     if let Some(inner) = strip_outer_parens(text) {
         return eval_style(inner, custom, env, depth + 1);
     }
+    eval_style_feature(text, custom, env, depth)
+}
+
+fn eval_style_feature<L: Lookup + ?Sized>(
+    text: &str,
+    custom: &mut L,
+    env: &Environment,
+    depth: usize,
+) -> EvalOutcome {
     if let Some((name, value)) = split_once_top(text, ':') {
         let name = name.trim();
         if !name.starts_with("--") || name.chars().any(char::is_whitespace) {
@@ -382,6 +391,27 @@ fn eval_style<L: Lookup + ?Sized>(
     }
 }
 
+fn check_pair(
+    lhs: &str,
+    lhs_reg: Option<&RegisteredProperty>,
+    op: &str,
+    rhs: &str,
+    rhs_reg: Option<&RegisteredProperty>,
+    env: &Environment,
+) -> bool {
+    if let Some(reg) = lhs_reg
+        && !matches_registered_syntax(&reg.syntax, rhs, env)
+    {
+        return false;
+    }
+    if let Some(reg) = rhs_reg
+        && !matches_registered_syntax(&reg.syntax, lhs, env)
+    {
+        return false;
+    }
+    compare_values(lhs, op, rhs, env)
+}
+
 fn eval_range<L: Lookup + ?Sized>(
     range: Range<'_>,
     custom: &mut L,
@@ -407,23 +437,6 @@ fn eval_range<L: Lookup + ?Sized>(
             }
         }
     };
-    let check_pair = |lhs: &str,
-                      lhs_reg: Option<&RegisteredProperty>,
-                      op: &str,
-                      rhs: &str,
-                      rhs_reg: Option<&RegisteredProperty>| {
-        if let Some(reg) = lhs_reg
-            && !matches_registered_syntax(&reg.syntax, rhs, env)
-        {
-            return false;
-        }
-        if let Some(reg) = rhs_reg
-            && !matches_registered_syntax(&reg.syntax, lhs, env)
-        {
-            return false;
-        }
-        compare_values(lhs, op, rhs, env)
-    };
     match range {
         Range::Binary { left, op, right } => {
             let lhs = match eval_side(left, custom) {
@@ -436,7 +449,7 @@ fn eval_range<L: Lookup + ?Sized>(
                 Ok(None) => return EvalOutcome::False,
                 Err(e) => return e,
             };
-            if check_pair(&lhs.0, lhs.1.as_ref(), op, &rhs.0, rhs.1.as_ref()) {
+            if check_pair(&lhs.0, lhs.1.as_ref(), op, &rhs.0, rhs.1.as_ref(), env) {
                 EvalOutcome::True
             } else {
                 EvalOutcome::False
@@ -464,8 +477,8 @@ fn eval_range<L: Lookup + ?Sized>(
                 Ok(None) => return EvalOutcome::False,
                 Err(e) => return e,
             };
-            let ok = check_pair(&lhs.0, lhs.1.as_ref(), op1, &m.0, m.1.as_ref())
-                && check_pair(&m.0, m.1.as_ref(), op2, &rhs.0, rhs.1.as_ref());
+            let ok = check_pair(&lhs.0, lhs.1.as_ref(), op1, &m.0, m.1.as_ref(), env)
+                && check_pair(&m.0, m.1.as_ref(), op2, &rhs.0, rhs.1.as_ref(), env);
             if ok {
                 EvalOutcome::True
             } else {

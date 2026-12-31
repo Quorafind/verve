@@ -366,84 +366,89 @@ fn cross_origin_stylesheet_cors_accepts_only_allowed_response() {
     });
 }
 
+fn redirect_server_port() -> u16 {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let first_port = first.local_addr().unwrap().port();
+    let second_port = second.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in first.incoming().flatten().take(4) {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let location = if request.contains(" /same.css ") {
+                Some(format!("http://127.0.0.1:{first_port}/same-final.css"))
+            } else if request.contains(" /cross.css ") {
+                Some(format!("http://127.0.0.1:{second_port}/middle.css"))
+            } else {
+                None
+            };
+            if let Some(location) = location {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            } else if request.contains(" /same-final.css ")
+                || request.contains(" /cross-final.css ")
+            {
+                let body = if request.contains(" /same-final.css ") {
+                    "#p { margin-left: 21px }"
+                } else {
+                    "#p { margin-right: 37px }"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            } else {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = second.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            if request.contains(" /middle.css ") {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{first_port}/cross-final.css\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            } else {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        }
+    });
+    first_port
+}
+
 #[test]
 fn loopback_stylesheet_redirect_chain_preserves_origin_clean() {
     on_page(|| {
-        use std::io::{BufRead, BufReader, Write};
-        use std::net::{Ipv4Addr, TcpListener};
-
-        let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let first_port = first.local_addr().unwrap().port();
-        let second_port = second.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            for mut stream in first.incoming().flatten().take(4) {
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut request = String::new();
-                reader.read_line(&mut request).unwrap();
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                        break;
-                    }
-                }
-                let location = if request.contains(" /same.css ") {
-                    Some(format!("http://127.0.0.1:{first_port}/same-final.css"))
-                } else if request.contains(" /cross.css ") {
-                    Some(format!("http://127.0.0.1:{second_port}/middle.css"))
-                } else {
-                    None
-                };
-                if let Some(location) = location {
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
-                } else if request.contains(" /same-final.css ")
-                    || request.contains(" /cross-final.css ")
-                {
-                    let body = if request.contains(" /same-final.css ") {
-                        "#p { margin-left: 21px }"
-                    } else {
-                        "#p { margin-right: 37px }"
-                    };
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                } else {
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
-                }
-            }
-        });
-        std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = second.accept() {
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut request = String::new();
-                reader.read_line(&mut request).unwrap();
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                        break;
-                    }
-                }
-                if request.contains(" /middle.css ") {
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{first_port}/cross-final.css\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
-                } else {
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
-                }
-            }
-        });
+        let first_port = redirect_server_port();
         let (mut page, _, _, _) = setup(&[]);
         page.runtime.set_permissions(verve::Permissions::all());
         page.document.load_html(

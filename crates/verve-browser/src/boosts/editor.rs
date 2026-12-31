@@ -564,24 +564,46 @@ impl BoostEditor {
         self.apply_action(action, text, store)
     }
 
-    fn apply_action(
-        &mut self,
-        action: Action,
-        text: Option<&str>,
-        store: &mut BoostStore,
-    ) -> Result<Effect, &'static str> {
+    fn ignores_action(&self, action: Action) -> bool {
         // 必须由保存请求进入确认页。确认页只允许审核、明确批准或取消，防止旧控件改动草稿。
-        if matches!(action, Action::Section(Section::Confirm))
+        matches!(action, Action::Section(Section::Confirm))
             || (self.section == Section::Confirm
                 && !matches!(
                     action,
                     Action::Trust | Action::Cancel | Action::Section(Section::Javascript)
                 ))
             || (matches!(action, Action::Trust) && self.section != Section::Confirm)
-        {
-            return Ok(Effect::Refresh);
+            || (matches!(action, Action::Section(Section::Element(_))) && self.element.is_none())
+    }
+
+    fn apply_pending_text(&mut self, text: &str) -> Result<(), &'static str> {
+        match self.section {
+            Section::Custom(field) => field.apply(&mut self.draft, text)?,
+            Section::Element(Part::Selector) => {
+                let selector = check_selector(text)?.to_owned();
+                self.rename(selector);
+            }
+            Section::Element(Part::Property(property)) => {
+                let value = property.parse(text)?;
+                self.set_value(property, value);
+            }
+            Section::Css => self.draft.css = text.to_owned(),
+            Section::Javascript => {
+                self.draft.run_script &= !text.trim().is_empty();
+                self.draft.javascript = text.to_owned();
+            }
+            _ => {}
         }
-        if matches!(action, Action::Section(Section::Element(_))) && self.element.is_none() {
+        Ok(())
+    }
+
+    fn apply_action(
+        &mut self,
+        action: Action,
+        text: Option<&str>,
+        store: &mut BoostStore,
+    ) -> Result<Effect, &'static str> {
+        if self.ignores_action(action) {
             return Ok(Effect::Refresh);
         }
         if matches!(
@@ -589,23 +611,7 @@ impl BoostEditor {
             Action::Section(_) | Action::Save | Action::Target(_) | Action::Similar(_)
         ) && let Some(text) = text
         {
-            match self.section {
-                Section::Custom(field) => field.apply(&mut self.draft, text)?,
-                Section::Element(Part::Selector) => {
-                    let selector = check_selector(text)?.to_owned();
-                    self.rename(selector);
-                }
-                Section::Element(Part::Property(property)) => {
-                    let value = property.parse(text)?;
-                    self.set_value(property, value);
-                }
-                Section::Css => self.draft.css = text.to_owned(),
-                Section::Javascript => {
-                    self.draft.run_script &= !text.trim().is_empty();
-                    self.draft.javascript = text.to_owned();
-                }
-                _ => {}
-            }
+            self.apply_pending_text(text)?;
         }
         match action {
             Action::Section(section) => {

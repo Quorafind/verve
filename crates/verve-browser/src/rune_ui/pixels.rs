@@ -325,7 +325,9 @@ mod tests {
         assert!(paint(&mut page, (2., 1., 1.), [0.1, 0.1, 0.1, 1.]));
         let (_, _, rgba) = handle.to_rgba().unwrap();
         assert!(
-            rgba.chunks_exact(4)
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
                 .all(|p| p[3] == 255 && p[..3].iter().all(|&c| c < 32))
         );
     }

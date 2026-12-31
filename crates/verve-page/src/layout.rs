@@ -20,6 +20,19 @@ use verve_layout::{DisplayList, Glides, LayoutEngine, TextMeasurer};
 
 use crate::MemoryFields;
 
+fn answer_box_query(engine: &LayoutEngine, query: BoxQuery) -> BoxAnswer {
+    match query {
+        BoxQuery::Client(node) => BoxAnswer::Rect(engine.client_box(node)),
+        BoxQuery::Offset(node) => BoxAnswer::Offset(engine.offset_box(node)),
+        BoxQuery::Rect(node) => BoxAnswer::Rect(engine.rect(node)),
+        BoxQuery::BoundingRect(node) => BoxAnswer::Rect(engine.bounding_rect(node)),
+        BoxQuery::Fragments(node) => BoxAnswer::Fragments(engine.inline_fragments(node)),
+        BoxQuery::ScrollExtent(node) => BoxAnswer::Extent(engine.scroll_extent(node)),
+        BoxQuery::Content(node) => BoxAnswer::Rect(engine.content_rect(node)),
+        BoxQuery::ResolvedStyle(node) => BoxAnswer::ResolvedStyle(engine.resolved_layout(node)),
+    }
+}
+
 /// What the document is told of the boxes after `update`.
 fn lay_out(engine: &mut LayoutEngine, update: &verve_dom::Update) -> Layout {
     // 首次建树和深睡后首次重建共用此路径，包括可见性回调中的同步几何读取。
@@ -144,19 +157,7 @@ impl PageLayout {
         let asked = Rc::clone(&uses);
         document.set_box_query_provider(Some(Box::new(move |query| {
             asked.set(asked.get().wrapping_add(1));
-            let engine = queries.borrow();
-            match query {
-                BoxQuery::Client(node) => BoxAnswer::Rect(engine.client_box(node)),
-                BoxQuery::Offset(node) => BoxAnswer::Offset(engine.offset_box(node)),
-                BoxQuery::Rect(node) => BoxAnswer::Rect(engine.rect(node)),
-                BoxQuery::BoundingRect(node) => BoxAnswer::Rect(engine.bounding_rect(node)),
-                BoxQuery::Fragments(node) => BoxAnswer::Fragments(engine.inline_fragments(node)),
-                BoxQuery::ScrollExtent(node) => BoxAnswer::Extent(engine.scroll_extent(node)),
-                BoxQuery::Content(node) => BoxAnswer::Rect(engine.content_rect(node)),
-                BoxQuery::ResolvedStyle(node) => {
-                    BoxAnswer::ResolvedStyle(engine.resolved_layout(node))
-                }
-            }
+            answer_box_query(&queries.borrow(), query)
         })));
         document.set_style_offset_parent(true);
         let units = Rc::clone(&engine);

@@ -534,52 +534,8 @@ impl BorderImageSpec {
                 natural,
             )))
         };
-        let mut fill_center = false;
-        let mut slice_vals = Vec::new();
-        for tok in words(
-            style
-                .get("border-image-slice")
-                .map_or("100%", String::as_str),
-        ) {
-            if tok.eq_ignore_ascii_case("fill") {
-                fill_center = true;
-            } else if let Some(pct) = tok.strip_suffix('%') {
-                if let Some(n) = number(pct) {
-                    slice_vals.push(Dim::Percent((n / 100.).clamp(0., 1.)));
-                }
-            } else if let Some(n) = number(tok) {
-                slice_vals.push(Dim::Px(n.max(0.)));
-            }
-        }
-        let slice = match slice_vals.as_slice() {
-            [a] => [*a; 4],
-            [v, h] => [*v, *h, *v, *h],
-            [t, h, b] => [*t, *h, *b, *h],
-            [t, r, b, l, ..] => [*t, *r, *b, *l],
-            [] => [Dim::Percent(1.); 4],
-        };
-        let width_vals: Vec<BorderImageWidth> =
-            words(style.get("border-image-width").map_or("1", String::as_str))
-                .into_iter()
-                .filter_map(|tok| {
-                    if tok.eq_ignore_ascii_case("auto") {
-                        Some(BorderImageWidth::Auto)
-                    } else if let Some(pct) = tok.strip_suffix('%') {
-                        number(pct).map(|n| BorderImageWidth::Percent((n / 100.).max(0.)))
-                    } else if let Some(px) = pixels(tok, units) {
-                        Some(BorderImageWidth::Px(px.max(0.)))
-                    } else {
-                        number(tok).map(|n| BorderImageWidth::Number(n.max(0.)))
-                    }
-                })
-                .collect();
-        let width = match width_vals.as_slice() {
-            [a] => [*a; 4],
-            [v, h] => [*v, *h, *v, *h],
-            [t, h, b] => [*t, *h, *b, *h],
-            [t, r, b, l, ..] => [*t, *r, *b, *l],
-            [] => [BorderImageWidth::Number(1.); 4],
-        };
+        let (slice, fill_center) = Self::read_slice(style);
+        let width = Self::read_width(style, units);
         let outset_vals: Vec<BorderImageOutset> =
             words(style.get("border-image-outset").map_or("0", String::as_str))
                 .into_iter()
@@ -616,6 +572,59 @@ impl BorderImageSpec {
             outset,
             repeat,
         })
+    }
+
+    fn read_slice(style: &Style) -> ([Dim; 4], bool) {
+        let mut fill_center = false;
+        let mut slice_vals = Vec::new();
+        for tok in words(
+            style
+                .get("border-image-slice")
+                .map_or("100%", String::as_str),
+        ) {
+            if tok.eq_ignore_ascii_case("fill") {
+                fill_center = true;
+            } else if let Some(pct) = tok.strip_suffix('%') {
+                if let Some(n) = number(pct) {
+                    slice_vals.push(Dim::Percent((n / 100.).clamp(0., 1.)));
+                }
+            } else if let Some(n) = number(tok) {
+                slice_vals.push(Dim::Px(n.max(0.)));
+            }
+        }
+        let slice = match slice_vals.as_slice() {
+            [a] => [*a; 4],
+            [v, h] => [*v, *h, *v, *h],
+            [t, h, b] => [*t, *h, *b, *h],
+            [t, r, b, l, ..] => [*t, *r, *b, *l],
+            [] => [Dim::Percent(1.); 4],
+        };
+        (slice, fill_center)
+    }
+
+    fn read_width(style: &Style, units: &Units) -> [BorderImageWidth; 4] {
+        let width_vals: Vec<BorderImageWidth> =
+            words(style.get("border-image-width").map_or("1", String::as_str))
+                .into_iter()
+                .filter_map(|tok| {
+                    if tok.eq_ignore_ascii_case("auto") {
+                        Some(BorderImageWidth::Auto)
+                    } else if let Some(pct) = tok.strip_suffix('%') {
+                        number(pct).map(|n| BorderImageWidth::Percent((n / 100.).max(0.)))
+                    } else if let Some(px) = pixels(tok, units) {
+                        Some(BorderImageWidth::Px(px.max(0.)))
+                    } else {
+                        number(tok).map(|n| BorderImageWidth::Number(n.max(0.)))
+                    }
+                })
+                .collect();
+        match width_vals.as_slice() {
+            [a] => [*a; 4],
+            [v, h] => [*v, *h, *v, *h],
+            [t, h, b] => [*t, *h, *b, *h],
+            [t, r, b, l, ..] => [*t, *r, *b, *l],
+            [] => [BorderImageWidth::Number(1.); 4],
+        }
     }
 
     /// Resolves effective border-image drawing bounds (expanded by `border-image-outset`) and

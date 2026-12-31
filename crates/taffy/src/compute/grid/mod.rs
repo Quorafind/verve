@@ -474,9 +474,7 @@ fn grid_layout<Tree: LayoutGridContainer>(
     };
 
     // If only the container's size has been requested
-    if run_mode == RunMode::ComputeSize
-        && !items.iter().any(|item| item.writing_mode.is_vertical() != is_vertical)
-    {
+    if run_mode == RunMode::ComputeSize && !items.iter().any(|item| item.writing_mode.is_vertical() != is_vertical) {
         return LayoutOutput::from_outer_size(container_border_box);
     }
 
@@ -785,10 +783,7 @@ fn grid_layout<Tree: LayoutGridContainer>(
     // Align rows
     align_tracks(
         container_content_box.get(AbstractAxis::Block),
-        Line {
-            start: padding.top + scrollbar_gutter.top,
-            end: padding.bottom + scrollbar_gutter.bottom,
-        },
+        Line { start: padding.top + scrollbar_gutter.top, end: padding.bottom + scrollbar_gutter.bottom },
         Line { start: border.top, end: border.bottom },
         &mut rows,
         align_content,
@@ -976,7 +971,9 @@ fn grid_layout<Tree: LayoutGridContainer>(
                     .start
                     .map(|index| line_as_start_edge(&columns, index))
                     .unwrap_or(border.left + scrollbar_gutter.left),
-                right: maybe_col_indexes.end.map(|index| line_as_end_edge(&columns, index))
+                right: maybe_col_indexes
+                    .end
+                    .map(|index| line_as_end_edge(&columns, index))
                     .unwrap_or(container_border_box.width - border.right - scrollbar_gutter.right),
             };
             drop(child_style);
@@ -1162,25 +1159,14 @@ fn sync_collapsed_gutters(tracks: &mut [GridTrack]) {
     if tracks.len() < 3 {
         return;
     }
-    let has_collapsed_track =
-        tracks.iter().skip(1).step_by(2).any(|track| track.is_collapsed);
+    let has_collapsed_track = tracks.iter().skip(1).step_by(2).any(|track| track.is_collapsed);
     if !has_collapsed_track {
         return;
     }
-    let Some(gap_template) = tracks
-        .iter()
-        .step_by(2)
-        .find(|gutter| !gutter.is_collapsed)
-        .cloned()
-    else {
+    let Some(gap_template) = tracks.iter().step_by(2).find(|gutter| !gutter.is_collapsed).cloned() else {
         return;
     };
-    let last_open_track = tracks
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(i, t)| i % 2 == 1 && !t.is_collapsed)
-        .map(|(i, _)| i);
+    let last_open_track = tracks.iter().enumerate().rev().find(|(i, t)| i % 2 == 1 && !t.is_collapsed).map(|(i, _)| i);
     let len = tracks.len();
     for i in (0..len).step_by(2) {
         if i == 0 || i + 1 >= len {

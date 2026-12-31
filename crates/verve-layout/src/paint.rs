@@ -18,6 +18,7 @@ use verve_dom::Rect;
 
 #[cfg(test)]
 mod around_tests;
+mod columns;
 mod control;
 mod repaint;
 mod text;
@@ -562,33 +563,7 @@ impl Painter<'_> {
                 HolderEntry::Skipped { top, node } => {
                     finish_text_mark(self, &mut active_text_mark);
                     block = Some(top);
-                    let id = crate::display_list::ChunkId {
-                        node,
-                        phase: 2,
-                        ordinal: 0,
-                    };
-                    let reused = if let Some(stream) = self.stream.as_mut() {
-                        if let Some((old_idx, exit_open)) =
-                            stream.find_reusable_chunk(id, &self.open)
-                        {
-                            stream.emit_reused(&mut self.items, old_idx);
-                            self.open = (*exit_open).clone();
-                            self.cached_parent = None;
-                            true
-                        } else {
-                            !stream.has_old_chunk(id)
-                        }
-                    } else {
-                        false
-                    };
-                    if !reused {
-                        self.mark(top, 2);
-                        let mut fallback = Vec::new();
-                        self.collect_flow_boxes(top, &mut fallback);
-                        for h in fallback {
-                            self.inline_content(h);
-                        }
-                    }
+                    self.reuse_or_paint_inline(top, node);
                 }
             }
         }
@@ -598,6 +573,34 @@ impl Painter<'_> {
         for entry in holders.iter().skip(1).rev() {
             if let HolderEntry::Box(holder, _) = *entry {
                 self.scroller(holder);
+            }
+        }
+    }
+
+    fn reuse_or_paint_inline(&mut self, top: usize, node: verve_dom::NodeId) {
+        let id = crate::display_list::ChunkId {
+            node,
+            phase: 2,
+            ordinal: 0,
+        };
+        let reused = if let Some(stream) = self.stream.as_mut() {
+            if let Some((old_idx, exit_open)) = stream.find_reusable_chunk(id, &self.open) {
+                stream.emit_reused(&mut self.items, old_idx);
+                self.open = (*exit_open).clone();
+                self.cached_parent = None;
+                true
+            } else {
+                !stream.has_old_chunk(id)
+            }
+        } else {
+            false
+        };
+        if !reused {
+            self.mark(top, 2);
+            let mut fallback = Vec::new();
+            self.collect_flow_boxes(top, &mut fallback);
+            for h in fallback {
+                self.inline_content(h);
             }
         }
     }
@@ -961,26 +964,11 @@ impl Painter<'_> {
         background: Vec<Fill>,
         background_blend: Vec<BlendMode>,
     ) {
+        let border_img = self.border_image_item(index, rect);
         let node = &self.tree.boxes[index];
         let paint = &node.props.paint;
         let border = paint.border();
-        let border_img = paint.border_image().and_then(|spec| {
-            let (bounds, widths) = spec.resolve_geometry(rect, border.widths);
-            if !widths.iter().any(|w| *w > 0.) && !spec.fill_center {
-                return None;
-            }
-            let (fill, slice) =
-                spec.resolve_fill([bounds.width, bounds.height], &mut self.rasters)?;
-            Some(PaintItem::BorderImage(Box::new(BorderImageItem {
-                node: node.node,
-                bounds,
-                widths,
-                fill,
-                slice,
-                fill_center: spec.fill_center,
-                repeat: spec.repeat,
-            })))
-        });
+
         let box_border = if border_img.is_some() {
             Border::NONE
         } else {
@@ -1050,62 +1038,28 @@ impl Painter<'_> {
         } else if let Some(item) = border_img {
             self.items.push(item);
         }
-        if !node.props.hides_content()
-            && let Some(mc) = node.props.multicol()
-            && mc.rule_width > 0.
-            && mc.rule_style != crate::display_list::BorderLine::None
-            && mc.rule_color[3] > 0.
-        {
-            self.paint_column_rules(index, self.placed.paint_rect[index], mc);
-        }
+        self.paint_column_rules(index);
     }
 
-    /// Draws CSS Multi-column `column-rule` vertical separators centered inside each column gap.
-    fn paint_column_rules(&mut self, index: usize, rect: Rect, mc: crate::props_anchor::MultiCol) {
-        let taffy_node = self.tree.boxes[index].taffy;
-        let Some((cols, _)) = self.tree.taffy.grid_tracks(taffy_node) else {
-            return;
-        };
-        let cols = &cols.sizes;
-        if cols.len() < 2 {
-            return;
+    fn border_image_item(&mut self, index: usize, rect: Rect) -> Option<PaintItem> {
+        let node = &self.tree.boxes[index];
+        let paint = &node.props.paint;
+        let border = paint.border();
+        let spec = paint.border_image()?;
+        let (bounds, widths) = spec.resolve_geometry(rect, border.widths);
+        if !widths.iter().any(|w| *w > 0.) && !spec.fill_center {
+            return None;
         }
-        let [bt, _, bb, bl] = self.laid.border[index];
-        let [pt, _, pb, pl] = self.laid.padding[index];
-        let content_y = rect.y + bt + pt;
-        let content_h = (rect.height - bt - bb - pt - pb).max(0.);
-        if content_h <= 0. {
-            return;
-        }
-        let mut x = rect.x + bl + pl;
-        let node_id = self.tree.boxes[index].node;
-        for col_w in &cols[..cols.len() - 1] {
-            let rule_x = x + col_w + (mc.gap - mc.rule_width) * 0.5;
-            let rule_rect = Rect::new(rule_x, content_y, mc.rule_width, content_h);
-            let rule_border = Border {
-                widths: [0., 0., 0., mc.rule_width],
-                colors: [mc.rule_color; 4],
-                styles: [
-                    crate::display_list::BorderLine::None,
-                    crate::display_list::BorderLine::None,
-                    crate::display_list::BorderLine::None,
-                    mc.rule_style,
-                ],
-            };
-            self.items
-                .push(PaintItem::Box(Box::new(BoxItem::from_solid_and_parts(
-                    node_id,
-                    rule_rect,
-                    [0.; 4],
-                    None,
-                    [0.; 4],
-                    Vec::new(),
-                    Vec::new(),
-                    rule_border,
-                    Vec::new(),
-                ))));
-            x += col_w + mc.gap;
-        }
+        let (fill, slice) = spec.resolve_fill([bounds.width, bounds.height], &mut self.rasters)?;
+        Some(PaintItem::BorderImage(Box::new(BorderImageItem {
+            node: node.node,
+            bounds,
+            widths,
+            fill,
+            slice,
+            fill_center: spec.fill_center,
+            repeat: spec.repeat,
+        })))
     }
 
     /// The `outside` marker of a list item: at the start edge of its content, on the baseline of

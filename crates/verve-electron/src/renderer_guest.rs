@@ -350,6 +350,12 @@ impl RendererGuest {
                         .settle_permission(&mut self.runtime, ask, granted);
                 }
             }
+            command => self.apply_page_command(command),
+        }
+    }
+
+    fn apply_page_command(&mut self, command: ToRenderer) {
+        match command {
             ToRenderer::ExecuteJavaScript {
                 call,
                 code,
@@ -954,6 +960,46 @@ impl RendererGuest {
         self.report_move_within_page();
     }
 
+    fn publish_hidden(&mut self, applied: u64, ran: bool) -> Option<RendererView> {
+        if ran {
+            self.last_job = Instant::now();
+        }
+        let flipped = std::mem::replace(&mut self.said_wants_frame, false);
+        if !flipped {
+            return None;
+        }
+        Some(RendererView {
+            applied,
+            update: None,
+            wants_frame: false,
+            gliding: Vec::new(),
+            ime_rect: None,
+            drop_effect: self.drop_effect,
+            display_list: None,
+            images: self.images.table().0,
+            videos: Arc::clone(&self.published_videos),
+            open_select: None,
+        })
+    }
+
+    fn prepare_visible_layout(&mut self) {
+        // What a task drew in a canvas is a change the layout has to hear of.
+        self.document.commit_canvases();
+        self.document.ensure_layout();
+        self.layout.follow_focus(&mut self.runtime, &self.document);
+        self.layout
+            .show_selection(&mut self.runtime, &self.document);
+    }
+
+    fn refresh_published_videos(&mut self) -> bool {
+        let latest_videos = self.media.snapshot_frames();
+        let new_videos = !self.published_videos.same_seqs(&latest_videos);
+        if new_videos {
+            self.published_videos = Arc::new(latest_videos);
+        }
+        new_videos
+    }
+
     /// Takes a fresh DOM update and syncs images/canvases only when the document or layout
     /// changed; strips heavy media payloads after syncing so published views do not keep raw
     /// pixel buffers alive across threads.
@@ -1199,37 +1245,14 @@ impl Guest for RendererGuest {
 
     fn publish(&mut self, applied: u64, ran: bool) -> Option<RendererView> {
         if self.document.is_hidden() {
-            if ran {
-                self.last_job = Instant::now();
-            }
-            let flipped = std::mem::replace(&mut self.said_wants_frame, false);
-            if !flipped {
-                return None;
-            }
-            return Some(RendererView {
-                applied,
-                update: None,
-                wants_frame: false,
-                gliding: Vec::new(),
-                ime_rect: None,
-                drop_effect: self.drop_effect,
-                display_list: None,
-                images: self.images.table().0,
-                videos: Arc::clone(&self.published_videos),
-                open_select: None,
-            });
+            return self.publish_hidden(applied, ran);
         }
         let resume = self.resume.take();
         let tracing_resume = resume.is_some() && *TRACE_RESUME;
         let started = (tracing_resume || *TRACE_ACTIVITY).then(Instant::now);
         let forced = resume.is_some() || !self.has_published_snapshot;
         let ack = std::mem::take(&mut self.ack_pending);
-        // What a task drew in a canvas is a change the layout has to hear of.
-        self.document.commit_canvases();
-        self.document.ensure_layout();
-        self.layout.follow_focus(&mut self.runtime, &self.document);
-        self.layout
-            .show_selection(&mut self.runtime, &self.document);
+        self.prepare_visible_layout();
         let (list, new_list) = self.layout.list();
         let doc_changed = forced || new_list || self.document.has_pending_update();
         let sync_list = new_list || resume == Some(Resume::Cold);
@@ -1239,11 +1262,7 @@ impl Guest for RendererGuest {
         let changed = update.as_ref().is_some_and(|u| !u.changes.is_empty());
         let (images, new_images) = self.images.table();
         let (list, moved) = self.images.animate(&list, Instant::now());
-        let latest_videos = self.media.snapshot_frames();
-        let new_videos = !self.published_videos.same_seqs(&latest_videos);
-        if new_videos {
-            self.published_videos = Arc::new(latest_videos);
-        }
+        let new_videos = self.refresh_published_videos();
         let open_select = self.document.take_open_select();
         // The shell sends frames while the view says the page wants them, and a change of what
         // it wants is published.

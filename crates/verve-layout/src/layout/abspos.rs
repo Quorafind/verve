@@ -253,44 +253,7 @@ pub(super) fn follow_ghosts(tree: &mut BoxTree, laid: &Laid) -> bool {
                 false,
             ),
         };
-        let (cb_origin, cb_size, cb_wm, cb_dir) = match (
-            node.parent(),
-            tree.taffy.abspos_grid_area_origin(node.taffy),
-        ) {
-            (Some(parent), Some([gx, gy])) => (
-                [laid.origin[parent][0] + gx, laid.origin[parent][1] + gy],
-                [
-                    (laid.size[parent][0] - laid.border[parent][3] - laid.border[parent][1])
-                        .max(0.),
-                    (laid.size[parent][1] - laid.border[parent][0] - laid.border[parent][2])
-                        .max(0.),
-                ],
-                tree.boxes[parent].props.writing_mode,
-                tree.style_of(parent)
-                    .map_or(taffy::Direction::Ltr, |s| s.direction),
-            ),
-            (Some(parent), None) => (
-                [
-                    laid.origin[parent][0] + laid.border[parent][3],
-                    laid.origin[parent][1] + laid.border[parent][0],
-                ],
-                [
-                    (laid.size[parent][0] - laid.border[parent][3] - laid.border[parent][1])
-                        .max(0.),
-                    (laid.size[parent][1] - laid.border[parent][0] - laid.border[parent][2])
-                        .max(0.),
-                ],
-                tree.boxes[parent].props.writing_mode,
-                tree.style_of(parent)
-                    .map_or(taffy::Direction::Ltr, |s| s.direction),
-            ),
-            (None, _) => (
-                [0., 0.],
-                [tree.viewport.0, tree.viewport.1],
-                taffy::WritingMode::HorizontalTb,
-                taffy::Direction::Ltr,
-            ),
-        };
+        let (cb_origin, cb_size, cb_wm, cb_dir) = ghost_containing_block(tree, laid, index);
         let flat_wm = tree.boxes[flat].props.writing_mode;
         let flat_dir = tree
             .style_of(flat)
@@ -323,4 +286,35 @@ pub(super) fn follow_ghosts(tree: &mut BoxTree, laid: &Laid) -> bool {
         }
     }
     moved
+}
+
+fn ghost_containing_block(
+    tree: &BoxTree,
+    laid: &Laid,
+    index: usize,
+) -> ([f32; 2], [f32; 2], taffy::WritingMode, taffy::Direction) {
+    let node = &tree.boxes[index];
+    let Some(parent) = node.parent() else {
+        return (
+            [0., 0.],
+            [tree.viewport.0, tree.viewport.1],
+            taffy::WritingMode::HorizontalTb,
+            taffy::Direction::Ltr,
+        );
+    };
+    let [top, right, bottom, left] = laid.border[parent];
+    let [dx, dy] = tree
+        .taffy
+        .abspos_grid_area_origin(node.taffy)
+        .unwrap_or([left, top]);
+    (
+        [laid.origin[parent][0] + dx, laid.origin[parent][1] + dy],
+        [
+            (laid.size[parent][0] - left - right).max(0.),
+            (laid.size[parent][1] - top - bottom).max(0.),
+        ],
+        tree.boxes[parent].props.writing_mode,
+        tree.style_of(parent)
+            .map_or(taffy::Direction::Ltr, |s| s.direction),
+    )
 }

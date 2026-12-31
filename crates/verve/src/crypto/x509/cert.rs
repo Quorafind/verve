@@ -242,15 +242,19 @@ fn attribute_text(tag: u32, bytes: &[u8]) -> Option<String> {
         18 | 19 | 20 | 22 | 26 => bytes.iter().map(|b| char::from(*b)).collect(),
         30 => String::from_utf16_lossy(
             &bytes
-                .chunks_exact(2)
-                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_be_bytes)
                 .collect::<Vec<_>>(),
         ),
         28 => bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|quad| {
-                char::from_u32(u32::from_be_bytes([quad[0], quad[1], quad[2], quad[3]]))
-                    .unwrap_or(char::REPLACEMENT_CHARACTER)
+                char::from_u32(u32::from_be_bytes(*quad)).unwrap_or(char::REPLACEMENT_CHARACTER)
             })
             .collect(),
         _ => return None,
@@ -409,8 +413,10 @@ fn ip_text(bytes: &[u8]) -> String {
         16 => format!(
             "IP Address:{}",
             bytes
-                .chunks_exact(2)
-                .map(|pair| format!("{:X}", u16::from_be_bytes([pair[0], pair[1]])))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| format!("{:X}", u16::from_be_bytes(*pair)))
                 .collect::<Vec<_>>()
                 .join(":")
         ),

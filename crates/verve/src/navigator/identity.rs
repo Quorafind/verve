@@ -245,7 +245,7 @@ mod tests {
             header("zh-CN,zh, en-US,en").as_deref(),
             Some("zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
         );
-        let many = vec!["fr"; 12].join(",");
+        let many = ["fr"; 12].join(",");
         assert!(header(&many).is_some_and(|list| list.ends_with("fr;q=0.1,fr;q=0.1,fr;q=0.1")));
         for wrong in ["", "en,", "en;q=1", "en\r\nHost: other", "e n"] {
             assert_eq!(header(wrong), None, "{wrong:?}");

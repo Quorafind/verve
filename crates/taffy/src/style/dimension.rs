@@ -359,7 +359,10 @@ impl<'de> serde::Deserialize<'de> for Dimension {
         // Note: validation intentionally excludes the CALC_TAG as deserializing calc() values is not supported
         if matches!(
             inner.tag(),
-            CompactLength::LENGTH_TAG | CompactLength::PERCENT_TAG | CompactLength::AUTO_TAG | CompactLength::CONTENT_TAG
+            CompactLength::LENGTH_TAG
+                | CompactLength::PERCENT_TAG
+                | CompactLength::AUTO_TAG
+                | CompactLength::CONTENT_TAG
         ) {
             Ok(Self(inner))
         } else {

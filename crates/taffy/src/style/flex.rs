@@ -173,15 +173,9 @@ pub fn flex_overflow_reversed_in(
     let layout_direction = writing_mode.flex_layout_direction(flex_direction.is_column(), direction);
     if flex_direction.is_row() {
         let cross_is_rtl = writing_mode.physical_y_direction(direction).is_rtl();
-        Point {
-            x: layout_direction.is_rtl() ^ flex_direction.is_reverse(),
-            y: cross_is_rtl ^ is_wrap_reverse,
-        }
+        Point { x: layout_direction.is_rtl() ^ flex_direction.is_reverse(), y: cross_is_rtl ^ is_wrap_reverse }
     } else {
-        Point {
-            x: layout_direction.is_rtl() ^ is_wrap_reverse,
-            y: flex_direction.is_reverse(),
-        }
+        Point { x: layout_direction.is_rtl() ^ is_wrap_reverse, y: flex_direction.is_reverse() }
     }
 }
 

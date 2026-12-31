@@ -572,35 +572,35 @@ mod tests {
         assert_eq!(repeat("space no-repeat"), [Repeat::Space, Repeat::Single]);
     }
 
+    struct PanicLoader;
+    impl verve_dom::Loader for PanicLoader {
+        fn handles(&self, _scheme: &str) -> bool {
+            true
+        }
+        fn fetch(
+            &self,
+            req: verve_dom::LoadRequest,
+            _done: Box<dyn FnOnce(verve_dom::LoadResult)>,
+        ) {
+            panic!("cross-origin iframe must not fetch locally: {}", req.url);
+        }
+    }
+    struct NoopBridge;
+    impl verve_dom::RemoteFrameBridge for NoopBridge {
+        fn navigate_frame(&self, _request: verve_dom::RemoteFrameRequest) {}
+        fn remove_frame(&self, _owner_node: NodeId) {}
+        fn post_message(
+            &self,
+            _target: verve_dom::RemoteFrameTarget,
+            _target_origin: Option<String>,
+            _payload: Vec<u8>,
+        ) {
+        }
+        fn navigate_top(&self, _url: String, _user_activated: bool) {}
+    }
+
     #[test]
     fn remote_iframe_paints_as_replaced_video_and_skips_fallback_children() {
-        struct PanicLoader;
-        impl verve_dom::Loader for PanicLoader {
-            fn handles(&self, _scheme: &str) -> bool {
-                true
-            }
-            fn fetch(
-                &self,
-                req: verve_dom::LoadRequest,
-                _done: Box<dyn FnOnce(verve_dom::LoadResult)>,
-            ) {
-                panic!("cross-origin iframe must not fetch locally: {}", req.url);
-            }
-        }
-        struct NoopBridge;
-        impl verve_dom::RemoteFrameBridge for NoopBridge {
-            fn navigate_frame(&self, _request: verve_dom::RemoteFrameRequest) {}
-            fn remove_frame(&self, _owner_node: NodeId) {}
-            fn post_message(
-                &self,
-                _target: verve_dom::RemoteFrameTarget,
-                _target_origin: Option<String>,
-                _payload: Vec<u8>,
-            ) {
-            }
-            fn navigate_top(&self, _url: String, _user_activated: bool) {}
-        }
-
         std::thread::Builder::new()
             .stack_size(16 << 20)
             .spawn(|| {

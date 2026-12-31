@@ -330,27 +330,105 @@ fn trailing_neighbor(ifc: &Ifc, placed: &[Placed]) -> (Option<PunctClass>, bool)
     (None, barrier)
 }
 
-/// Computes `(always_delta, optional_end_save)` when considering placing `chunk` onto `current`
-/// during greedy line breaking in `lines.rs`.
-///
-/// - `always_delta <= 0.0` accounts for deterministic trims (line-start rule B when `!current.content`,
-///   boundary pair rule A with `current`'s trailing char, intra-chunk pairs rule A, `trim-all` rule D,
-///   and unconditional line-end rule C when `chunk.forced` with `trim-both`).
-/// - `optional_end_save >= 0.0` is the additional positive width saved if trimming a trailing
-///   untrimmed fullwidth `Close` (for `normal` / `space-first` / `trim-start` / `trim-both`) allows
-///   this chunk to fit without wrapping.
-pub(super) fn chunk_trim_adjustment(
+fn feature_adjustment(ifc: &Ifc, measurer: &dyn TextMeasurer, tokens: &[LineToken]) -> f32 {
+    let mut always_delta = 0.0_f32;
+    for tok in tokens {
+        if let Some(text) = item_text(ifc, tok.item_idx)
+            && let Some(halt) = feature_halt(
+                text,
+                tok.byte as usize,
+                tok.ch,
+                measurer,
+                ifc.mode.has_central_baseline(),
+            )
+        {
+            always_delta += halt.advance_delta;
+        }
+    }
+
+    always_delta
+}
+
+fn chunk_pair_adjustment(
     ifc: &Ifc,
     measurer: &dyn TextMeasurer,
     current: &Acc,
-    chunk: ChunkRef<'_>,
-    wrap_width: f32,
-) -> (f32, f32) {
-    // Collect tokens for the chunk (excluding collapsible trailing spaces at the end of the chunk).
-    let mut tokens: Vec<LineToken> = Vec::new();
-    let mut pending_barrier = false;
-    let mut trailing_barrier = false;
+    tokens: &[LineToken],
+    trimmed: &mut [bool],
+    prev_cls: Option<PunctClass>,
+) -> f32 {
+    let mut always_delta = feature_adjustment(ifc, measurer, tokens);
+    let apply_trim = |idx: usize, trimmed: &mut [bool], acc: &mut f32| {
+        if trimmed[idx] {
+            return;
+        }
+        let tok = tokens[idx];
+        let Some(class) = tok.class else {
+            return;
+        };
+        if !tok.fullwidth || tok.mode == TextSpacingTrim::SpaceAll {
+            return;
+        }
+        let Some(text) = item_text(ifc, tok.item_idx) else {
+            return;
+        };
+        if let Some(halt) = resolve_trim(
+            text,
+            tok.byte as usize,
+            tok.ch,
+            class,
+            measurer,
+            ifc.mode.has_central_baseline(),
+        ) {
+            trimmed[idx] = true;
+            *acc += halt.advance_delta;
+        }
+    };
 
+    // Rule D (TrimAll) + Rule B (line start) + Rule A (adjacent pairs).
+    for i in 0..tokens.len() {
+        let tok = tokens[i];
+        if !tok.fullwidth || tok.mode == TextSpacingTrim::SpaceAll {
+            continue;
+        }
+        let Some(cls) = tok.class else {
+            continue;
+        };
+        if tok.mode == TextSpacingTrim::TrimAll && cls.trims_everywhere(tok.ch) {
+            apply_trim(i, trimmed, &mut always_delta);
+            continue;
+        }
+        if i == 0
+            && !current.content
+            && !tok.barrier_before
+            && cls == PunctClass::Open
+            && trims_line_start(tok.mode, current.first, current.after_forced)
+        {
+            apply_trim(i, trimmed, &mut always_delta);
+            continue;
+        }
+        if cls == PunctClass::Open && !tok.barrier_before {
+            let prev = if i == 0 {
+                prev_cls
+            } else {
+                tokens[i - 1].class
+            };
+            if prev.is_some_and(PunctClass::trims_open_after) {
+                apply_trim(i, trimmed, &mut always_delta);
+            }
+        } else if cls == PunctClass::Close
+            && i + 1 < tokens.len()
+            && !tokens[i + 1].barrier_before
+            && (tokens[i + 1].class).is_some_and(PunctClass::trims_close_before)
+        {
+            apply_trim(i, trimmed, &mut always_delta);
+        }
+    }
+
+    always_delta
+}
+
+fn effective_chunk_ends(ifc: &Ifc, chunk: ChunkRef<'_>, wrap_width: f32) -> Vec<Option<usize>> {
     // Locate where collapsible trailing spaces begin in the chunk so line-end closing punctuation
     // before collapsible trailing spaces is recognized accurately.
     let mut effective_ends: Vec<Option<usize>> = vec![None; chunk.pieces.len()];
@@ -380,6 +458,16 @@ pub(super) fn chunk_trim_adjustment(
         }
     }
 
+    effective_ends
+}
+
+fn chunk_tokens(ifc: &Ifc, chunk: ChunkRef<'_>, wrap_width: f32) -> (Vec<LineToken>, bool) {
+    // Collect tokens for the chunk (excluding collapsible trailing spaces at the end of the chunk).
+    let mut tokens: Vec<LineToken> = Vec::new();
+    let mut pending_barrier = false;
+    let mut trailing_barrier = false;
+
+    let effective_ends = effective_chunk_ends(ifc, chunk, wrap_width);
     for (p_idx, piece) in chunk.pieces.iter().enumerate() {
         match *piece {
             Piece::Text { item, a, b } => {
@@ -423,13 +511,31 @@ pub(super) fn chunk_trim_adjustment(
         }
     }
 
+    (tokens, trailing_barrier)
+}
+
+/// Computes `(always_delta, optional_end_save)` when considering placing `chunk` onto `current`
+/// during greedy line breaking in `lines.rs`.
+///
+/// - `always_delta <= 0.0` accounts for deterministic trims (line-start rule B when `!current.content`,
+///   boundary pair rule A with `current`'s trailing char, intra-chunk pairs rule A, `trim-all` rule D,
+///   and unconditional line-end rule C when `chunk.forced` with `trim-both`).
+/// - `optional_end_save >= 0.0` is the additional positive width saved if trimming a trailing
+///   untrimmed fullwidth `Close` (for `normal` / `space-first` / `trim-start` / `trim-both`) allows
+///   this chunk to fit without wrapping.
+pub(super) fn chunk_trim_adjustment(
+    ifc: &Ifc,
+    measurer: &dyn TextMeasurer,
+    current: &Acc,
+    chunk: ChunkRef<'_>,
+    wrap_width: f32,
+) -> (f32, f32) {
+    let (tokens, trailing_barrier) = chunk_tokens(ifc, chunk, wrap_width);
     if tokens.is_empty() {
         return (0., 0.);
     }
 
     let mut trimmed = vec![false; tokens.len()];
-    let mut always_delta = 0.0_f32;
-
     // Neighbor immediately preceding this chunk on the current line.
     let (prev_cls, prev_barrier) = if current.content {
         trailing_neighbor(ifc, &current.placed)
@@ -438,87 +544,14 @@ pub(super) fn chunk_trim_adjustment(
     };
     let line_empty = !current.content;
 
-    let apply_trim = |idx: usize, trimmed: &mut [bool], acc: &mut f32| {
-        if trimmed[idx] {
-            return;
-        }
-        let tok = tokens[idx];
-        let Some(class) = tok.class else {
-            return;
-        };
-        if !tok.fullwidth || tok.mode == TextSpacingTrim::SpaceAll {
-            return;
-        }
-        let Some(text) = item_text(ifc, tok.item_idx) else {
-            return;
-        };
-        if let Some(halt) = resolve_trim(
-            text,
-            tok.byte as usize,
-            tok.ch,
-            class,
-            measurer,
-            ifc.mode.has_central_baseline(),
-        ) {
-            trimmed[idx] = true;
-            *acc += halt.advance_delta;
-        }
-    };
-
-    for tok in &tokens {
-        if let Some(text) = item_text(ifc, tok.item_idx)
-            && let Some(halt) = feature_halt(
-                text,
-                tok.byte as usize,
-                tok.ch,
-                measurer,
-                ifc.mode.has_central_baseline(),
-            )
-        {
-            always_delta += halt.advance_delta;
-        }
-    }
-
-    // Rule D (TrimAll) + Rule B (line start) + Rule A (adjacent pairs).
-    for i in 0..tokens.len() {
-        let tok = tokens[i];
-        if !tok.fullwidth || tok.mode == TextSpacingTrim::SpaceAll {
-            continue;
-        }
-        let Some(cls) = tok.class else {
-            continue;
-        };
-        if tok.mode == TextSpacingTrim::TrimAll && cls.trims_everywhere(tok.ch) {
-            apply_trim(i, &mut trimmed, &mut always_delta);
-            continue;
-        }
-        if i == 0
-            && line_empty
-            && !tok.barrier_before
-            && cls == PunctClass::Open
-            && trims_line_start(tok.mode, current.first, current.after_forced)
-        {
-            apply_trim(i, &mut trimmed, &mut always_delta);
-            continue;
-        }
-        if cls == PunctClass::Open && !tok.barrier_before {
-            let prev = if i == 0 {
-                if !prev_barrier { prev_cls } else { None }
-            } else {
-                tokens[i - 1].class
-            };
-            if prev.is_some_and(PunctClass::trims_open_after) {
-                apply_trim(i, &mut trimmed, &mut always_delta);
-            }
-        } else if cls == PunctClass::Close
-            && i + 1 < tokens.len()
-            && !tokens[i + 1].barrier_before
-            && (tokens[i + 1].class).is_some_and(PunctClass::trims_close_before)
-        {
-            apply_trim(i, &mut trimmed, &mut always_delta);
-        }
-    }
-
+    let mut always_delta = chunk_pair_adjustment(
+        ifc,
+        measurer,
+        current,
+        &tokens,
+        &mut trimmed,
+        if prev_barrier { None } else { prev_cls },
+    );
     // Also handle the case where `current` ended with an untrimmed `Close` and this chunk starts
     // with a fullwidth `Close | Colon | MiddleDot` (no barrier between them): placing this chunk
     // collapses that trailing `Close` on the current line!
@@ -616,52 +649,7 @@ pub(super) fn compute_line_trims(
     let mut trims = LineTrims {
         per_placed: vec![Vec::new(); acc.placed.len()],
     };
-    let mut tokens: Vec<LineToken> = Vec::new();
-    let mut pending_barrier = false;
-    let mut trailing_barrier = false;
-
-    for (p_idx, p) in acc.placed.iter().enumerate() {
-        match p.piece {
-            Piece::Text { item, a, b } => {
-                let Some(text) = item_text(ifc, item) else {
-                    continue;
-                };
-                let (a_u, b_u) = (a as usize, b as usize);
-                if a_u >= b_u {
-                    continue;
-                }
-                let mode = text.style.text_spacing_trim;
-                for (rel, ch) in text.processed.text[a_u..b_u].char_indices() {
-                    let byte = a_u + rel;
-                    let class = class_in_font(text, byte, ch);
-                    let fullwidth = classify(ch).is_some() && is_fullwidth_char(text, byte, ch);
-                    tokens.push(LineToken {
-                        placed_idx: p_idx,
-                        item_idx: item,
-                        byte: byte as u32,
-                        ch,
-                        class,
-                        mode,
-                        fullwidth,
-                        barrier_before: pending_barrier,
-                    });
-                    pending_barrier = false;
-                    trailing_barrier = false;
-                }
-            }
-            Piece::Atomic(_) | Piece::Break => {
-                pending_barrier = true;
-                trailing_barrier = true;
-            }
-            Piece::Open(_) | Piece::Close(_) => {
-                if p.width > 0. {
-                    pending_barrier = true;
-                    trailing_barrier = true;
-                }
-            }
-        }
-    }
-
+    let (tokens, trailing_barrier) = placed_tokens(ifc, acc);
     if tokens.is_empty() {
         return trims;
     }
@@ -742,4 +730,54 @@ pub(super) fn compute_line_trims(
     }
 
     trims
+}
+
+fn placed_tokens(ifc: &Ifc, acc: &Acc) -> (Vec<LineToken>, bool) {
+    let mut tokens: Vec<LineToken> = Vec::new();
+    let mut pending_barrier = false;
+    let mut trailing_barrier = false;
+
+    for (p_idx, p) in acc.placed.iter().enumerate() {
+        match p.piece {
+            Piece::Text { item, a, b } => {
+                let Some(text) = item_text(ifc, item) else {
+                    continue;
+                };
+                let (a_u, b_u) = (a as usize, b as usize);
+                if a_u >= b_u {
+                    continue;
+                }
+                let mode = text.style.text_spacing_trim;
+                for (rel, ch) in text.processed.text[a_u..b_u].char_indices() {
+                    let byte = a_u + rel;
+                    let class = class_in_font(text, byte, ch);
+                    let fullwidth = classify(ch).is_some() && is_fullwidth_char(text, byte, ch);
+                    tokens.push(LineToken {
+                        placed_idx: p_idx,
+                        item_idx: item,
+                        byte: byte as u32,
+                        ch,
+                        class,
+                        mode,
+                        fullwidth,
+                        barrier_before: pending_barrier,
+                    });
+                    pending_barrier = false;
+                    trailing_barrier = false;
+                }
+            }
+            Piece::Atomic(_) | Piece::Break => {
+                pending_barrier = true;
+                trailing_barrier = true;
+            }
+            Piece::Open(_) | Piece::Close(_) => {
+                if p.width > 0. {
+                    pending_barrier = true;
+                    trailing_barrier = true;
+                }
+            }
+        }
+    }
+
+    (tokens, trailing_barrier)
 }

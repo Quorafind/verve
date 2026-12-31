@@ -74,6 +74,47 @@ const PAGE: &str = "<body style='margin:0;font:20px Arial'>\
         pointer-events:none'>Overlay</div>\
     <button id=n style='margin:0'>Plain</button></body>";
 
+fn secondary_click_events() -> [gpui::PlatformInput; 9] {
+    use gpui::{
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px,
+    };
+    let covered = point(px(20.), px(20.));
+    let visible = point(px(100.), px(20.));
+    let button = MouseButton::Right;
+    let down = |position| {
+        PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position,
+            click_count: 1,
+            ..Default::default()
+        })
+    };
+    let up = |position| {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position,
+            click_count: 1,
+            ..Default::default()
+        })
+    };
+    // 浮层只做遮挡，不主动拦截，窗口监听器仍会收到整组鼠标事件。
+    [
+        up(visible),
+        down(covered),
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: visible,
+            pressed_button: Some(button),
+            ..Default::default()
+        }),
+        up(visible),
+        down(visible),
+        up(covered),
+        down(visible),
+        up(visible),
+        up(visible),
+    ]
+}
+
 #[gpui::test]
 fn secondary_click_belongs_to_the_visible_page_that_received_the_press(
     cx: &mut gpui::TestAppContext,
@@ -82,9 +123,7 @@ fn secondary_click_belongs_to_the_visible_page_that_received_the_press(
     use std::rc::Rc;
 
     use gpui::prelude::*;
-    use gpui::{
-        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, div, point, px,
-    };
+    use gpui::{div, px};
     use verve_page::{PageInput, PointerKind};
 
     let page = showing(
@@ -124,41 +163,7 @@ fn secondary_click_belongs_to_the_visible_page_that_received_the_press(
     cx.run_until_parked();
     received.borrow_mut().clear();
     cx.update(|window, cx| {
-        let covered = point(px(20.), px(20.));
-        let visible = point(px(100.), px(20.));
-        let button = MouseButton::Right;
-        let down = |position| {
-            PlatformInput::MouseDown(MouseDownEvent {
-                button,
-                position,
-                click_count: 1,
-                ..Default::default()
-            })
-        };
-        let up = |position| {
-            PlatformInput::MouseUp(MouseUpEvent {
-                button,
-                position,
-                click_count: 1,
-                ..Default::default()
-            })
-        };
-        // 浮层只做遮挡，不主动拦截，窗口监听器仍会收到整组鼠标事件。
-        for event in [
-            up(visible),
-            down(covered),
-            PlatformInput::MouseMove(MouseMoveEvent {
-                position: visible,
-                pressed_button: Some(button),
-                ..Default::default()
-            }),
-            up(visible),
-            down(visible),
-            up(covered),
-            down(visible),
-            up(visible),
-            up(visible),
-        ] {
+        for event in secondary_click_events() {
             window.dispatch_event(event, cx);
         }
     });

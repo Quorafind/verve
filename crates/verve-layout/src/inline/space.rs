@@ -385,29 +385,14 @@ pub(crate) fn process(
             }
             continue;
         }
-        match transform {
-            Transform::None => line.push(ch, byte),
-            Transform::Uppercase => {
-                for made in ch.to_uppercase() {
-                    line.push(made, byte);
-                }
-            }
-            Transform::Lowercase => {
-                for made in ch.to_lowercase() {
-                    line.push(made, byte);
-                }
-            }
-            Transform::Capitalize if !flow.after_letter && ch.is_alphanumeric() => {
-                for made in ch.to_uppercase() {
-                    line.push(made, byte);
-                }
-            }
-            Transform::Capitalize => line.push(ch, byte),
-            Transform::FullWidth => line.push(verve_dom::css::full_width(ch), byte),
-            Transform::FullSizeKana => line.push(verve_dom::css::full_size_kana(ch), byte),
-            Transform::MathAuto if single_char => line.push(verve_dom::css::math_auto(ch), byte),
-            Transform::MathAuto => line.push(ch, byte),
-        }
+        push_transformed(
+            &mut line,
+            ch,
+            byte,
+            transform,
+            single_char,
+            flow.after_letter,
+        );
         flow.after_letter = ch.is_alphanumeric() || ch == '\'';
         flow.at_line_start = false;
         flow.after_space = false;
@@ -418,6 +403,39 @@ pub(crate) fn process(
         out.push(Segment::Text(line.take_processed()));
     }
     out
+}
+
+fn push_transformed(
+    line: &mut ProcessedBuilder,
+    ch: char,
+    byte: usize,
+    transform: Transform,
+    single_char: bool,
+    after_letter: bool,
+) {
+    match transform {
+        Transform::None => line.push(ch, byte),
+        Transform::Uppercase => {
+            for made in ch.to_uppercase() {
+                line.push(made, byte);
+            }
+        }
+        Transform::Lowercase => {
+            for made in ch.to_lowercase() {
+                line.push(made, byte);
+            }
+        }
+        Transform::Capitalize if !after_letter && ch.is_alphanumeric() => {
+            for made in ch.to_uppercase() {
+                line.push(made, byte);
+            }
+        }
+        Transform::Capitalize => line.push(ch, byte),
+        Transform::FullWidth => line.push(verve_dom::css::full_width(ch), byte),
+        Transform::FullSizeKana => line.push(verve_dom::css::full_size_kana(ch), byte),
+        Transform::MathAuto if single_char => line.push(verve_dom::css::math_auto(ch), byte),
+        Transform::MathAuto => line.push(ch, byte),
+    }
 }
 
 fn is_bidi_formatting(ch: char) -> bool {

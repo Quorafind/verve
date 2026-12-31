@@ -8,7 +8,7 @@ use crate::net::renderer::{
     BODY_PIECE, CacheMode, Client, ConnectionHint, MAX_HEADERS, Transport, TransportRoute,
 };
 
-fn get(id: u64, url: &str) -> Hop {
+fn get_hop(id: u64, url: &str) -> Hop {
     Hop {
         class: verve_net::RequestClass::Other,
         resource_type: verve::browser_net::ResourceType::Other,
@@ -35,7 +35,7 @@ fn renderer_keeps_the_same_connection_class_as_local_requests() {
         (ResourceType::Media, RequestClass::Asset),
         (ResourceType::Other, RequestClass::Other),
     ] {
-        let mut hop = get(1, "https://example.test/no-extension");
+        let mut hop = get_hop(1, "https://example.test/no-extension");
         hop.class = crate::net::request_class(kind);
         let encoded = postcard::to_allocvec(&Request::Start(hop)).unwrap();
         let Request::Start(decoded) = postcard::from_bytes(&encoded).unwrap() else {
@@ -48,7 +48,7 @@ fn renderer_keeps_the_same_connection_class_as_local_requests() {
 #[test]
 fn binary_bodies_are_not_varints_and_the_header_count_is_bounded() {
     let bytes = vec![0xff; 65536];
-    let mut hop = get(9, "https://example.test/");
+    let mut hop = get_hop(9, "https://example.test/");
     hop.method = "POST".into();
     hop.body = Some(bytes.clone());
     hop.cache = CacheMode::OnlyIfCached;
@@ -63,7 +63,7 @@ fn binary_bodies_are_not_varints_and_the_header_count_is_bounded() {
         matches!(postcard::from_bytes::<Response>(&data), Ok(Response::Chunk(9, body)) if body == bytes)
     );
 
-    let mut hop = get(10, "https://example.test/");
+    let mut hop = get_hop(10, "https://example.test/");
     hop.headers = vec![("x".into(), String::new()); MAX_HEADERS + 1];
     let data = postcard::to_allocvec(&Request::Start(hop)).unwrap();
     assert!(postcard::from_bytes::<Request>(&data).is_err());
@@ -98,7 +98,7 @@ fn request_cannot_override_route_authority_or_framing() {
     ] {
         assert!(http_url(bad).is_none());
     }
-    let mut hop = get(1, "https://a.test/");
+    let mut hop = get_hop(1, "https://a.test/");
     hop.body = Some(vec![3; 12]);
     hop.headers.push(("Content-Length".into(), "12".into()));
     assert!(valid_head(&hop));
@@ -210,7 +210,7 @@ fn only_an_activated_form_navigation_gets_fetch_user_until_commit() {
     let (mut server, _) = server();
     let url = Url::parse("https://page.example.test/").unwrap();
     let stamped = |server: &mut Server, authorized| {
-        let mut hop = get(1, url.as_str());
+        let mut hop = get_hop(1, url.as_str());
         hop.resource_type = ResourceType::MainFrame;
         hop.headers.push(("sec-fetch-user".into(), "?1".into()));
         server.prepare_hop(&mut hop, &url, authorized).unwrap();
@@ -241,7 +241,7 @@ fn form_origin_is_stamped_for_post_only_and_tainted_by_cross_origin_redirects() 
         ..Default::default()
     });
     let mut send = |method: &str, raw: &str| {
-        let mut hop = get(1, raw);
+        let mut hop = get_hop(1, raw);
         hop.resource_type = ResourceType::MainFrame;
         hop.method = method.into();
         hop.headers
@@ -267,7 +267,7 @@ fn form_origin_is_stamped_for_post_only_and_tainted_by_cross_origin_redirects() 
 }
 
 fn begin(server: &mut Server, listener: &TcpListener, id: u64, credentials: bool) -> TcpStream {
-    let mut hop = get(id, &format!("http://{}/", listener.local_addr().unwrap()));
+    let mut hop = get_hop(id, &format!("http://{}/", listener.local_addr().unwrap()));
     hop.credentials = credentials;
     hop.headers.push(("cookie".into(), "forged=yes".into()));
     server.receive(Request::Start(hop)).unwrap();
@@ -388,7 +388,7 @@ fn a_large_upload_arrives_whole_in_pieces_that_fit_the_pipe() {
             .receive(postcard::from_bytes(&sent).unwrap())
             .unwrap();
     }
-    let mut hop = get(5, &format!("http://{address}/"));
+    let mut hop = get_hop(5, &format!("http://{address}/"));
     hop.method = "PUT".into();
     server.receive(Request::Start(hop)).unwrap();
     assert!(matches!(
@@ -407,7 +407,7 @@ fn an_upload_beyond_the_budget_fails_alone() {
         server.receive(Request::Body(id, vec![1; piece])).unwrap();
     }
     server
-        .receive(Request::Start(get(2, "http://127.0.0.1:9/")))
+        .receive(Request::Start(get_hop(2, "http://127.0.0.1:9/")))
         .unwrap();
     assert!(matches!(rx.try_recv(), Ok(Response::Fail(2, code, _)) if code == "ENOBUFS"));
     assert_eq!(server.uploads.take(1), Some(vec![1; 6]));
@@ -416,14 +416,10 @@ fn an_upload_beyond_the_budget_fails_alone() {
     assert!(server.receive(Request::Body(3, Vec::new())).is_err());
 }
 
-#[test]
-fn host_gateway_enforces_dnr_redirect_modify_headers_and_web_accessible_resources() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (mut srv, rx) = server();
-    srv.set_committed_url("https://allowed-origin.test/app");
-
-    let files = std::collections::BTreeMap::from([
+fn gateway_extension_files(
+    addr: std::net::SocketAddr,
+) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::collections::BTreeMap::from([
         (
             "manifest.json".into(),
             br#"{
@@ -480,56 +476,11 @@ fn host_gateway_enforces_dnr_redirect_modify_headers_and_web_accessible_resource
         ),
         ("public.txt".into(), b"hello-war".to_vec()),
         ("secret.txt".into(), b"private".to_vec()),
-    ]);
-    let summary = srv
-        .cookies
-        .extensions()
-        .manager()
-        .install_in_memory(None, files)
-        .unwrap();
+    ])
+}
 
-    // 1. DNR Block
-    srv.receive(Request::Start(get(1, "https://blocked.example.test/ad.js")))
-        .unwrap();
-    assert!(matches!(
-        rx.recv_timeout(WAIT),
-        Ok(Response::Fail(1, ref code, _)) if code == "ERR_BLOCKED_BY_CLIENT"
-    ));
-
-    // 2. DNR Redirect -> synthetic 307 + Location
-    srv.receive(Request::Start(get(2, "https://old.example.test/go")))
-        .unwrap();
-    let Response::Head(2, 307, _, redir_hdrs) = rx.recv_timeout(WAIT).unwrap() else {
-        panic!("expected 307 redirect");
-    };
-    assert!(
-        redir_hdrs
-            .iter()
-            .any(|(k, v)| k == "Location" && v == "https://redirected.example.test/ok")
-    );
-    assert!(matches!(rx.recv_timeout(WAIT), Ok(Response::End(2))));
-
-    // 3. web_accessible_resources: public allowed, private blocked!
-    srv.receive(Request::Start(get(3, &summary.id.url_for("public.txt"))))
-        .unwrap();
-    assert!(matches!(
-        rx.recv_timeout(WAIT),
-        Ok(Response::Head(3, 200, ..))
-    ));
-    let Response::Chunk(3, body) = rx.recv_timeout(WAIT).unwrap() else {
-        panic!("expected WAR chunk");
-    };
-    assert_eq!(body, b"hello-war");
-    assert!(matches!(rx.recv_timeout(WAIT), Ok(Response::End(3))));
-
-    srv.receive(Request::Start(get(4, &summary.id.url_for("secret.txt"))))
-        .unwrap();
-    assert!(matches!(
-        rx.recv_timeout(WAIT),
-        Ok(Response::Fail(4, ref code, _)) if code == "ERR_BLOCKED_BY_CLIENT"
-    ));
-
-    // 4. DNR ModifyHeaders: request header reaches upstream, response header reaches renderer!
+fn assert_modified_headers(srv: &mut Server, rx: &Receiver<Response>, listener: TcpListener) {
+    let addr = listener.local_addr().unwrap();
     let server_thread = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         socket.set_read_timeout(Some(WAIT)).unwrap();
@@ -545,7 +496,7 @@ fn host_gateway_enforces_dnr_redirect_modify_headers_and_web_accessible_resource
         .unwrap();
         lines
     });
-    srv.receive(Request::Start(get(5, &format!("http://{addr}/mod"))))
+    srv.receive(Request::Start(get_hop(5, &format!("http://{addr}/mod"))))
         .unwrap();
     let req_lines = server_thread.join().unwrap();
     assert!(
@@ -566,11 +517,74 @@ fn host_gateway_enforces_dnr_redirect_modify_headers_and_web_accessible_resource
 }
 
 #[test]
-fn response_head_redirect_and_cancel_stop_upstream_without_leaking_body() {
+fn host_gateway_enforces_dnr_redirect_modify_headers_and_web_accessible_resources() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (mut srv, rx) = server();
+    srv.set_committed_url("https://allowed-origin.test/app");
 
+    let files = gateway_extension_files(addr);
+    let summary = srv
+        .cookies
+        .extensions()
+        .manager()
+        .install_in_memory(None, files)
+        .unwrap();
+
+    // 1. DNR Block
+    srv.receive(Request::Start(get_hop(
+        1,
+        "https://blocked.example.test/ad.js",
+    )))
+    .unwrap();
+    assert!(matches!(
+        rx.recv_timeout(WAIT),
+        Ok(Response::Fail(1, ref code, _)) if code == "ERR_BLOCKED_BY_CLIENT"
+    ));
+
+    // 2. DNR Redirect -> synthetic 307 + Location
+    srv.receive(Request::Start(get_hop(2, "https://old.example.test/go")))
+        .unwrap();
+    let Response::Head(2, 307, _, redir_hdrs) = rx.recv_timeout(WAIT).unwrap() else {
+        panic!("expected 307 redirect");
+    };
+    assert!(
+        redir_hdrs
+            .iter()
+            .any(|(k, v)| k == "Location" && v == "https://redirected.example.test/ok")
+    );
+    assert!(matches!(rx.recv_timeout(WAIT), Ok(Response::End(2))));
+
+    // 3. web_accessible_resources: public allowed, private blocked!
+    srv.receive(Request::Start(get_hop(
+        3,
+        &summary.id.url_for("public.txt"),
+    )))
+    .unwrap();
+    assert!(matches!(
+        rx.recv_timeout(WAIT),
+        Ok(Response::Head(3, 200, ..))
+    ));
+    let Response::Chunk(3, body) = rx.recv_timeout(WAIT).unwrap() else {
+        panic!("expected WAR chunk");
+    };
+    assert_eq!(body, b"hello-war");
+    assert!(matches!(rx.recv_timeout(WAIT), Ok(Response::End(3))));
+
+    srv.receive(Request::Start(get_hop(
+        4,
+        &summary.id.url_for("secret.txt"),
+    )))
+    .unwrap();
+    assert!(matches!(
+        rx.recv_timeout(WAIT),
+        Ok(Response::Fail(4, ref code, _)) if code == "ERR_BLOCKED_BY_CLIENT"
+    ));
+
+    assert_modified_headers(&mut srv, &rx, listener);
+}
+
+fn install_response_interceptor(srv: &Server) {
     let files = std::collections::BTreeMap::from([
         (
             "manifest.json".into(),
@@ -587,20 +601,18 @@ fn response_head_redirect_and_cancel_stop_upstream_without_leaking_body() {
         ),
         (
             "sw.js".into(),
-            format!(
-                r#"
-                chrome.webRequest.onHeadersReceived.addListener((details) => {{
-                    if (details.url.endsWith("/redir")) {{
-                        return {{ redirectUrl: "https://redirect-target.example.test/final" }};
-                    }}
-                    if (details.url.endsWith("/cancel")) {{
-                        return {{ cancel: true }};
-                    }}
-                    return {{}};
-                }}, {{ urls: ["<all_urls>"] }}, ["blocking"]);
+            br#"
+                chrome.webRequest.onHeadersReceived.addListener((details) => {
+                    if (details.url.endsWith("/redir")) {
+                        return { redirectUrl: "https://redirect-target.example.test/final" };
+                    }
+                    if (details.url.endsWith("/cancel")) {
+                        return { cancel: true };
+                    }
+                    return {};
+                }, { urls: ["<all_urls>"] }, ["blocking"]);
                 "#
-            )
-            .into_bytes(),
+            .to_vec(),
         ),
     ]);
     srv.cookies
@@ -608,6 +620,15 @@ fn response_head_redirect_and_cancel_stop_upstream_without_leaking_body() {
         .manager()
         .install_in_memory(None, files)
         .unwrap();
+}
+
+#[test]
+fn response_head_redirect_and_cancel_stop_upstream_without_leaking_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (mut srv, rx) = server();
+
+    install_response_interceptor(&srv);
 
     // Serve two responses that both include large bodies after their HTTP headers.
     let server_thread = std::thread::spawn(move || {
@@ -635,7 +656,7 @@ fn response_head_redirect_and_cancel_stop_upstream_without_leaking_body() {
     // redirect target as an observed navigation!
     let redir_url = format!("http://{addr}/redir");
     srv.set_committed_url(&redir_url);
-    let mut hop = get(10, &redir_url);
+    let mut hop = get_hop(10, &redir_url);
     hop.resource_type = verve::browser_net::ResourceType::MainFrame;
     srv.receive(Request::Start(hop)).unwrap();
     let Response::Head(10, 307, _, hdrs) = rx.recv_timeout(WAIT).unwrap() else {
@@ -653,7 +674,7 @@ fn response_head_redirect_and_cancel_stop_upstream_without_leaking_body() {
     assert!(rx.recv_timeout(Duration::from_millis(80)).is_err());
 
     // 2. Response-head cancel: must emit Fail(11, ERR_BLOCKED_BY_CLIENT) and clear pending.
-    let hop_cancel = get(11, &format!("http://{addr}/cancel"));
+    let hop_cancel = get_hop(11, &format!("http://{addr}/cancel"));
     srv.receive(Request::Start(hop_cancel)).unwrap();
     assert!(matches!(
         rx.recv_timeout(WAIT),
@@ -673,24 +694,14 @@ fn unsolicited_main_frame_request_cannot_poison_observed_navigations() {
     // A compromised renderer claims `ResourceType::MainFrame` for an arbitrary victim origin.
     // Even if it fires and cancels the request (or gets redirected), the host must NOT admit
     // the unsolicited URL into `observed_navigations`.
-    let mut forged = get(20, "https://bank.example.test/account");
+    let mut forged = get_hop(20, "https://bank.example.test/account");
     forged.resource_type = verve::browser_net::ResourceType::MainFrame;
     srv.receive(Request::Start(forged)).unwrap();
     srv.receive(Request::Cancel(20)).unwrap();
     assert!(!srv.is_observed_navigation("https://bank.example.test/account"));
 }
 
-#[test]
-fn host_websocket_gateway_stamps_origin_cookies_blocks_dnr_and_streams_frames() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (mut srv, rx) = server();
-    srv.set_committed_url("https://app.example.test/chat");
-
-    let http_target = Url::parse(&format!("http://{addr}/ws")).unwrap();
-    srv.cookies
-        .store(&http_target, "sid=secret-http-only; HttpOnly; Path=/");
-
+fn install_websocket_blocker(srv: &Server) {
     // Install a DNR rule blocking ws://blocked-ws.example.test/.
     let files = std::collections::BTreeMap::from([
         (
@@ -725,19 +736,10 @@ fn host_websocket_gateway_stamps_origin_cookies_blocks_dnr_and_streams_frames() 
         .manager()
         .install_in_memory(None, files)
         .unwrap();
+}
 
-    // 1. DNR blocks websocket URL on the host before any socket opens.
-    srv.receive(Request::WsOpen(super::super::websocket::WsHop {
-        id: 1,
-        url: "ws://blocked-ws.example.test/stream".into(),
-        protocols: Vec::new(),
-    }))
-    .unwrap();
-    assert!(matches!(rx.recv_timeout(WAIT), Ok(Response::WsFail(1))));
-
-    // 2. Allowed WebSocket upgrades through host: Origin + HttpOnly Cookie sent, Set-Cookie stored
-    // on host, raw duplex bytes relayed cleanly.
-    let server_thread = std::thread::spawn(move || {
+fn spawn_websocket_peer(listener: TcpListener) -> std::thread::JoinHandle<(Vec<String>, [u8; 4])> {
+    std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         socket.set_read_timeout(Some(WAIT)).unwrap();
         let mut reader = BufReader::new(socket.try_clone().unwrap());
@@ -770,7 +772,34 @@ fn host_websocket_gateway_stamps_origin_cookies_blocks_dnr_and_streams_frames() 
         let mut buf = [0u8; 4];
         reader.read_exact(&mut buf).unwrap();
         (lines, buf)
-    });
+    })
+}
+
+#[test]
+fn host_websocket_gateway_stamps_origin_cookies_blocks_dnr_and_streams_frames() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (mut srv, rx) = server();
+    srv.set_committed_url("https://app.example.test/chat");
+
+    let http_target = Url::parse(&format!("http://{addr}/ws")).unwrap();
+    srv.cookies
+        .store(&http_target, "sid=secret-http-only; HttpOnly; Path=/");
+
+    install_websocket_blocker(&srv);
+
+    // 1. DNR blocks websocket URL on the host before any socket opens.
+    srv.receive(Request::WsOpen(super::super::websocket::WsHop {
+        id: 1,
+        url: "ws://blocked-ws.example.test/stream".into(),
+        protocols: Vec::new(),
+    }))
+    .unwrap();
+    assert!(matches!(rx.recv_timeout(WAIT), Ok(Response::WsFail(1))));
+
+    // 2. Allowed WebSocket upgrades through host: Origin + HttpOnly Cookie sent, Set-Cookie stored
+    // on host, raw duplex bytes relayed cleanly.
+    let server_thread = spawn_websocket_peer(listener);
 
     srv.receive(Request::WsOpen(super::super::websocket::WsHop {
         id: 2,
@@ -826,7 +855,7 @@ fn sha1_accept(key: &str) -> String {
         0x1032_5476,
         0xC3D2_E1F0,
     ];
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([

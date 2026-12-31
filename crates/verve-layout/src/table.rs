@@ -636,29 +636,7 @@ pub(crate) fn finalize_table(
     if placed.is_empty() || rows == 0 || columns == 0 {
         return;
     }
-    // 1. Propagate table-layer backgrounds (`row` > `row-group` > `col` > `col-group`) to cells
-    //    that have no opaque background or background image layers of their own.
-    for cell in placed {
-        let paint = &boxes[cell.box_index].props.paint;
-        if paint.background_color[3] <= 0. && paint.layers().is_empty() {
-            let col_spec = cols.get(usize::from(cell.col));
-            let candidates = [
-                cell.tr,
-                cell.group,
-                col_spec.and_then(|c| c.col),
-                col_spec.and_then(|c| c.group),
-            ];
-            for source in candidates.into_iter().flatten() {
-                let bg = node_bg(snapshot, source);
-                if bg[3] > 0. {
-                    Rc::make_mut(&mut boxes[cell.box_index].props)
-                        .paint
-                        .background_color = bg;
-                    break;
-                }
-            }
-        }
-    }
+    propagate_cell_backgrounds(snapshot, cols, placed, boxes);
 
     let collapsed = table.is_some_and(|t| {
         snapshot
@@ -689,7 +667,101 @@ pub(crate) fn finalize_table(
     //    merged with enclosing `tr` / `row-group` / `col` / `colgroup` borders.
     let nrows = usize::from(rows);
     let ncols = usize::from(columns);
-    let mut grid: Vec<Option<usize>> = vec![None; nrows * ncols];
+    let mut grid = vec![None; nrows * ncols];
+    let mut edges = collect_cell_edges(
+        snapshot,
+        table,
+        cols,
+        placed,
+        units,
+        boxes,
+        (&mut grid, nrows, ncols),
+    );
+
+    // Resolve horizontal shared borders between row `r` (bottom) and row `r + 1` (top).
+    for r in 0..nrows.saturating_sub(1) {
+        for c in 0..ncols {
+            let (Some(top_i), Some(bot_i)) = (grid[r * ncols + c], grid[(r + 1) * ncols + c])
+            else {
+                continue;
+            };
+            if top_i == bot_i {
+                continue;
+            }
+            let winner = resolve_edge(edges[top_i][2], edges[bot_i][0]);
+            edges[top_i][2] = winner;
+            edges[bot_i][0] = Edge::NONE;
+        }
+    }
+
+    // Resolve vertical shared borders between col `c` (right) and col `c + 1` (left).
+    for r in 0..nrows {
+        for c in 0..ncols.saturating_sub(1) {
+            let (Some(left_i), Some(right_i)) = (grid[r * ncols + c], grid[r * ncols + c + 1])
+            else {
+                continue;
+            };
+            if left_i == right_i {
+                continue;
+            }
+            let winner = resolve_edge(edges[left_i][1], edges[right_i][3]);
+            edges[left_i][1] = winner;
+            edges[right_i][3] = Edge::NONE;
+        }
+    }
+
+    // Write deduplicated borders back to cells and clear the table's own outer border so it does
+    // not double up with the perimeter cells.
+    for (ci, cell) in placed.iter().enumerate() {
+        for (side, &edge) in edges[ci].iter().enumerate() {
+            set_box_border_side(&mut boxes[cell.box_index].props, side, edge);
+        }
+    }
+    for side in 0..4 {
+        set_box_border_side(&mut boxes[table_index].props, side, Edge::NONE);
+    }
+}
+
+fn propagate_cell_backgrounds(
+    snapshot: &Snapshot,
+    cols: &[ColSpec],
+    placed: &[PlacedCellBox],
+    boxes: &mut [BoxNode],
+) {
+    // 1. Propagate table-layer backgrounds (`row` > `row-group` > `col` > `col-group`) to cells
+    //    that have no opaque background or background image layers of their own.
+    for cell in placed {
+        let paint = &boxes[cell.box_index].props.paint;
+        if paint.background_color[3] <= 0. && paint.layers().is_empty() {
+            let col_spec = cols.get(usize::from(cell.col));
+            let candidates = [
+                cell.tr,
+                cell.group,
+                col_spec.and_then(|c| c.col),
+                col_spec.and_then(|c| c.group),
+            ];
+            for source in candidates.into_iter().flatten() {
+                let bg = node_bg(snapshot, source);
+                if bg[3] > 0. {
+                    Rc::make_mut(&mut boxes[cell.box_index].props)
+                        .paint
+                        .background_color = bg;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn collect_cell_edges(
+    snapshot: &Snapshot,
+    table: Option<NodeId>,
+    cols: &[ColSpec],
+    placed: &[PlacedCellBox],
+    units: &Units,
+    boxes: &[BoxNode],
+    (grid, nrows, ncols): (&mut [Option<usize>], usize, usize),
+) -> Vec<[Edge; 4]> {
     let mut edges: Vec<[Edge; 4]> = Vec::with_capacity(placed.len());
 
     let table_border = table.map_or(Border::NONE, |t| read_node_border(snapshot, t, units));
@@ -761,49 +833,7 @@ pub(crate) fn finalize_table(
         }
         edges.push(sides);
     }
-
-    // Resolve horizontal shared borders between row `r` (bottom) and row `r + 1` (top).
-    for r in 0..nrows.saturating_sub(1) {
-        for c in 0..ncols {
-            let (Some(top_i), Some(bot_i)) = (grid[r * ncols + c], grid[(r + 1) * ncols + c])
-            else {
-                continue;
-            };
-            if top_i == bot_i {
-                continue;
-            }
-            let winner = resolve_edge(edges[top_i][2], edges[bot_i][0]);
-            edges[top_i][2] = winner;
-            edges[bot_i][0] = Edge::NONE;
-        }
-    }
-
-    // Resolve vertical shared borders between col `c` (right) and col `c + 1` (left).
-    for r in 0..nrows {
-        for c in 0..ncols.saturating_sub(1) {
-            let (Some(left_i), Some(right_i)) = (grid[r * ncols + c], grid[r * ncols + c + 1])
-            else {
-                continue;
-            };
-            if left_i == right_i {
-                continue;
-            }
-            let winner = resolve_edge(edges[left_i][1], edges[right_i][3]);
-            edges[left_i][1] = winner;
-            edges[right_i][3] = Edge::NONE;
-        }
-    }
-
-    // Write deduplicated borders back to cells and clear the table's own outer border so it does
-    // not double up with the perimeter cells.
-    for (ci, cell) in placed.iter().enumerate() {
-        for (side, &edge) in edges[ci].iter().enumerate() {
-            set_box_border_side(&mut boxes[cell.box_index].props, side, edge);
-        }
-    }
-    for side in 0..4 {
-        set_box_border_side(&mut boxes[table_index].props, side, Edge::NONE);
-    }
+    edges
 }
 
 /// Reads the `border-spacing` column/row gap and table padding (`0` gap when collapsed),

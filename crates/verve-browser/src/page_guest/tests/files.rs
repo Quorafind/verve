@@ -104,11 +104,11 @@ impl Page {
             self.actions.extend(self.tab.poll().1);
             std::thread::sleep(Duration::from_millis(5));
         }
-        let asked = self.actions.drain(..).filter_map(|action| match action {
+        let mut asked = self.actions.drain(..).filter_map(|action| match action {
             TabAction::ChooseFiles(choice) => Some(choice),
             _ => None,
         });
-        asked.last()
+        asked.next_back()
     }
 
     fn answer(&self, choice: &FileChoice, paths: &[PathBuf]) {

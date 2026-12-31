@@ -115,13 +115,6 @@ impl Meta {
         }
     }
 
-    pub(super) fn is_file(&self) -> bool {
-        match self {
-            Self::Disk(meta) => meta.is_file(),
-            Self::Overlay(meta) => meta.kind == vfs::Kind::File,
-        }
-    }
-
     pub(super) fn is_readonly(&self) -> bool {
         match self {
             Self::Disk(meta) => meta.permissions().readonly(),

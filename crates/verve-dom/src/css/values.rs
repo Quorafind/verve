@@ -117,6 +117,10 @@ const INHERITED: &[&str] = &[
 /// rejection of hot non-inherited properties like `display`, `margin-*`, `padding-*`, `flex-*`,
 /// `grid-*`, `background-*`, `width`, `height`).
 #[inline]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the inherited property lookup together so its byte dispatch can be audited as one table"
+)]
 pub(crate) fn is_plain_inherited(property: &str) -> bool {
     let bytes = property.as_bytes();
     let Some(&first) = bytes.first() else {
@@ -372,77 +376,7 @@ pub(crate) fn computed_length_value<'a>(
         return Cow::Owned(super::serialize::times_in_seconds(value));
     }
     if name == "font" {
-        if let Some(longhands) = font_longhands(value) {
-            let mut root = Some(root);
-            let mut style_v = None;
-            let mut variant_v = None;
-            let mut weight_v = None;
-            let mut stretch_v = None;
-            let mut line_h = None;
-            let mut family_v = None;
-            for (n, v) in longhands {
-                match n {
-                    "font-style" if !v.eq_ignore_ascii_case("normal") => style_v = Some(v),
-                    "font-variant" if !v.eq_ignore_ascii_case("normal") => variant_v = Some(v),
-                    "font-weight" => {
-                        let w = match v.to_ascii_lowercase().as_str() {
-                            "normal" | "400" => None,
-                            _ => Some(v),
-                        };
-                        weight_v = w;
-                    }
-                    "font-stretch" if !v.eq_ignore_ascii_case("normal") && v.trim() != "100%" => {
-                        stretch_v = Some(v);
-                    }
-                    "line-height" if !v.eq_ignore_ascii_case("normal") => {
-                        let lh = if let Ok(factor) = v.trim().parse::<f32>()
-                            && factor.is_finite()
-                        {
-                            format_px(factor * font_size)
-                        } else if let Some(pct) = v
-                            .trim()
-                            .strip_suffix('%')
-                            .and_then(|p| p.trim().parse::<f32>().ok())
-                        {
-                            format_px(pct / 100. * font_size)
-                        } else if v.contains('(') {
-                            let r = root.take().map_or(font_size, |f| f());
-                            let metrics = super::calc::Metrics::from_fonts(font_size, r);
-                            super::calc::math_text_with_metrics(
-                                &v,
-                                metrics,
-                                &Environment::default(),
-                            )
-                            .unwrap_or(v)
-                        } else if is_relative_length(v.trim()) {
-                            let r = root.take().map_or(font_size, |f| f());
-                            absolute_length(v.trim(), font_size, r).unwrap_or(v)
-                        } else if v.trim() == "0" {
-                            "0px".to_owned()
-                        } else {
-                            v
-                        };
-                        line_h = Some(lh);
-                    }
-                    "font-family" => family_v = Some(v),
-                    _ => {}
-                }
-            }
-            if let Some(family) = family_v {
-                let mut out: Vec<String> = [style_v, variant_v, weight_v, stretch_v]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                out.push(format_px(font_size));
-                if let Some(lh) = line_h {
-                    out.push("/".to_owned());
-                    out.push(lh);
-                }
-                out.push(family);
-                return Cow::Owned(out.join(" "));
-            }
-        }
-        return Cow::Borrowed(value);
+        return computed_font(value, font_size, root);
     }
     if value.contains(['(', '"', '\'']) {
         // A grid's tracks and names are resolved with its layout.
@@ -494,6 +428,81 @@ pub(crate) fn computed_length_value<'a>(
         .collect();
     current = Cow::Owned(words.join(" "));
     current
+}
+
+fn computed_font(
+    value: &str,
+    font_size: f32,
+    root: impl FnOnce() -> f32,
+) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if let Some(longhands) = font_longhands(value) {
+        let mut root = Some(root);
+        let mut style_v = None;
+        let mut variant_v = None;
+        let mut weight_v = None;
+        let mut stretch_v = None;
+        let mut line_h = None;
+        let mut family_v = None;
+        for (n, v) in longhands {
+            match n {
+                "font-style" if !v.eq_ignore_ascii_case("normal") => style_v = Some(v),
+                "font-variant" if !v.eq_ignore_ascii_case("normal") => variant_v = Some(v),
+                "font-weight" => {
+                    let w = match v.to_ascii_lowercase().as_str() {
+                        "normal" | "400" => None,
+                        _ => Some(v),
+                    };
+                    weight_v = w;
+                }
+                "font-stretch" if !v.eq_ignore_ascii_case("normal") && v.trim() != "100%" => {
+                    stretch_v = Some(v);
+                }
+                "line-height" if !v.eq_ignore_ascii_case("normal") => {
+                    let lh = if let Ok(factor) = v.trim().parse::<f32>()
+                        && factor.is_finite()
+                    {
+                        format_px(factor * font_size)
+                    } else if let Some(pct) = v
+                        .trim()
+                        .strip_suffix('%')
+                        .and_then(|p| p.trim().parse::<f32>().ok())
+                    {
+                        format_px(pct / 100. * font_size)
+                    } else if v.contains('(') {
+                        let r = root.take().map_or(font_size, |f| f());
+                        let metrics = super::calc::Metrics::from_fonts(font_size, r);
+                        super::calc::math_text_with_metrics(&v, metrics, &Environment::default())
+                            .unwrap_or(v)
+                    } else if is_relative_length(v.trim()) {
+                        let r = root.take().map_or(font_size, |f| f());
+                        absolute_length(v.trim(), font_size, r).unwrap_or(v)
+                    } else if v.trim() == "0" {
+                        "0px".to_owned()
+                    } else {
+                        v
+                    };
+                    line_h = Some(lh);
+                }
+                "font-family" => family_v = Some(v),
+                _ => {}
+            }
+        }
+        if let Some(family) = family_v {
+            let mut out: Vec<String> = [style_v, variant_v, weight_v, stretch_v]
+                .into_iter()
+                .flatten()
+                .collect();
+            out.push(format_px(font_size));
+            if let Some(lh) = line_h {
+                out.push("/".to_owned());
+                out.push(lh);
+            }
+            out.push(family);
+            return Cow::Owned(out.join(" "));
+        }
+    }
+    Cow::Borrowed(value)
 }
 
 /// `value` with the lengths in its functions in pixels (`circle(2em)` is `circle(32px)`), its
@@ -804,6 +813,10 @@ pub(crate) fn starts_at_current_color(property: &str) -> bool {
 }
 
 /// What a property is when nothing set it, as `getComputedStyle` answers it.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep CSS initial values and tag-specific defaults in one searchable property table"
+)]
 pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> {
     Some(match property {
         "display" => match tag {

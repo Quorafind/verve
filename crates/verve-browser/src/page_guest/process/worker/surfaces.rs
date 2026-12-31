@@ -4,9 +4,14 @@
 #[cfg(all(target_os = "macos", feature = "gpu"))]
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 #[cfg(all(target_os = "macos", feature = "gpu"))]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(any(
+    all(target_os = "macos", feature = "gpu"),
+    all(windows, feature = "media")
+))]
+use std::sync::{Mutex, PoisonError};
 
 use verve_dom::NodeId;
 use verve_page::surface::LiveSurfaceControl;

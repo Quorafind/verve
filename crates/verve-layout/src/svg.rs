@@ -524,7 +524,7 @@ pub fn rasterize(source: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     resvg::render(&tree, scale, &mut pixmap.as_mut());
     let mut bytes = pixmap.take();
     verve_dom::canvas::unpremultiply(&mut bytes);
-    for pixel in bytes.chunks_exact_mut(4) {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Some(bytes)
@@ -713,7 +713,9 @@ pub fn rasterize_svg_alpha(source: &[u8], width: u32, height: u32) -> Option<Vec
     Some(
         pixmap
             .data()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|px| f32::from(px[3]) / 255.)
             .collect(),
     )
@@ -1311,7 +1313,7 @@ mod reading {
         let bytes = rasterize(svg.as_bytes(), 4, 4).expect("the drawing parses");
         let _ = std::fs::remove_file(&path);
         assert!(
-            bytes.chunks_exact(4).all(|pixel| pixel[3] == 0),
+            bytes.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0),
             "a file was drawn"
         );
     }

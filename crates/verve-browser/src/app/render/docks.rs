@@ -12,7 +12,7 @@ use crate::shell::brand::Logo;
 use crate::shell::components::{Component, Config, Dock, Edit, Resolved, TOP_ROW_HEIGHT};
 use crate::shell::layout::{FRAME_PAD, TOP_FRAME_HEIGHT, TitlebarStyle as Bar, truncate_title};
 use crate::shell::sidebar::{GUTTER, Row};
-use crate::ui::chrome::{drag_region, render_sidebar_header, traffic_light_inset};
+use crate::ui::chrome::{SidebarHeader, drag_region, render_sidebar_header, traffic_light_inset};
 use crate::ui::components::{LayoutHost, Tab, grip, panel, tab_bar};
 
 struct Desktop<'a> {
@@ -223,6 +223,52 @@ impl BrowserWindow {
         Some(header)
     }
 
+    fn dock_navigation(
+        &self,
+        dock: Dock,
+        width: f32,
+        frame: &Desktop<'_>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = frame.theme;
+        let buttons = self.build_nav_buttons(frame.tab, theme, cx);
+        let row = panel(Component::Navigation, cx).w_full().flex_shrink_0();
+        let logo = Logo::for_load(frame.tab.loading, self.workspace.reduce_motion);
+        if dock == Dock::Top {
+            return row
+                .h(px(TOP_ROW_HEIGHT))
+                .flex()
+                .items_center()
+                .px(px(Bar::SIDEBAR_PADDING))
+                .gap(px(Bar::GAP))
+                .child(crate::ui::icons::logo(logo, theme.brand(), Bar::BRAND_SIZE))
+                .child(buttons.row(&frame.config, 4))
+                .into_any_element();
+        }
+        let first = frame.config.visible(dock).next() == Some(Component::Navigation);
+        let inset = if dock == Dock::Left && first {
+            traffic_light_inset(frame.window)
+        } else {
+            0.
+        };
+        row.child(render_sidebar_header(
+            SidebarHeader {
+                dock,
+                width,
+                inset,
+                brand: logo,
+                theme,
+            },
+            Box::new(move |this: &mut Self, window, cx| {
+                this.edit_layout(Edit::Toggle(dock), window, cx);
+            }),
+            buttons,
+            &frame.config,
+            cx,
+        ))
+        .into_any_element()
+    }
+
     fn dock_item(
         &mut self,
         item: Component,
@@ -255,41 +301,7 @@ impl BrowserWindow {
                 .justify_center()
                 .child(self.window_tools(width, false, theme, cx))
                 .into_any_element(),
-            Component::Navigation => {
-                let buttons = self.build_nav_buttons(frame.tab, theme, cx);
-                let row = panel(item, cx).w_full().flex_shrink_0();
-                let logo = Logo::for_load(frame.tab.loading, self.workspace.reduce_motion);
-                if top {
-                    return row
-                        .h(px(TOP_ROW_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .px(px(Bar::SIDEBAR_PADDING))
-                        .gap(px(Bar::GAP))
-                        .child(crate::ui::icons::logo(logo, theme.brand(), Bar::BRAND_SIZE))
-                        .child(buttons.row(&frame.config, 4))
-                        .into_any_element();
-                }
-                let first = frame.config.visible(dock).next() == Some(Component::Navigation);
-                let inset = if dock == Dock::Left && first {
-                    traffic_light_inset(frame.window)
-                } else {
-                    0.
-                };
-                row.child(render_sidebar_header(
-                    dock,
-                    Box::new(move |this: &mut Self, window, cx| {
-                        this.edit_layout(Edit::Toggle(dock), window, cx);
-                    }),
-                    buttons,
-                    &frame.config,
-                    logo,
-                    (width, inset),
-                    theme,
-                    cx,
-                ))
-                .into_any_element()
-            }
+            Component::Navigation => self.dock_navigation(dock, width, frame, cx),
             Component::Address => panel(item, cx)
                 .w_full()
                 .h(px(TOP_ROW_HEIGHT))

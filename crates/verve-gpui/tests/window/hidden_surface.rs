@@ -12,11 +12,43 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 fn tiles(red: u8) -> Arc<ImageTable> {
-    let tile = WindowTile::new(8, 8, [24, 80, red, 255].repeat(64)).unwrap();
+    let tile = WindowTile::new(8, 8, [24, 80, red, 255].repeat(64)).expect("8x8 BGRA tile");
     Arc::new(ImageTable::from_bgra_tiles([(
         canvas_key(1, 0),
         Arc::new(tile),
     )]))
+}
+
+fn test_view() -> DomView {
+    let mut view = DomView::new(Some(verve_webview::white()));
+    let rect = Rect::new(0., 0., 640., 480.);
+    view.show_images(tiles(44));
+    view.show(Arc::new(DisplayList {
+        revision: 1,
+        items: vec![PaintItem::Image {
+            node: 1,
+            bounds: rect,
+            clip: rect,
+            image: canvas_key(1, 0),
+            fit: ObjectFit::Fill,
+            frame: 0,
+        }]
+        .into(),
+        ..Default::default()
+    }));
+    view
+}
+
+fn hidden_hwnd(view: &DomView, window: &gpui::Window) -> isize {
+    assert!(!window.is_visible());
+    assert!(view.memory().contains(&("pages", 0)));
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)
+        .expect("native window handle")
+        .as_raw()
+    else {
+        panic!("expected a Win32 window")
+    };
+    handle.hwnd.get()
 }
 
 #[test]
@@ -36,41 +68,12 @@ fn native_window_rebuilds_latest_tile_after_hide_and_minimize() {
                     ..Default::default()
                 };
                 let handle = cx
-                    .open_window(options, |_, cx| {
-                        cx.new(|_| {
-                            let mut view = DomView::new(Some(verve_webview::white()));
-                            let rect = Rect::new(0., 0., 640., 480.);
-                            view.show_images(tiles(44));
-                            view.show(Arc::new(DisplayList {
-                                revision: 1,
-                                items: vec![PaintItem::Image {
-                                    node: 1,
-                                    bounds: rect,
-                                    clip: rect,
-                                    image: canvas_key(1, 0),
-                                    fit: ObjectFit::Fill,
-                                    frame: 0,
-                                }]
-                                .into(),
-                                ..Default::default()
-                            }));
-                            view
-                        })
-                    })
+                    .open_window(options, |_, cx| cx.new(|_| test_view()))
                     .await
-                    .unwrap();
+                    .expect("open hidden test window");
                 let hwnd = handle
-                    .update(cx, |view, window, _| {
-                        assert!(!window.is_visible());
-                        assert!(view.memory().contains(&("pages", 0)));
-                        let RawWindowHandle::Win32(handle) =
-                            HasWindowHandle::window_handle(window).unwrap().as_raw()
-                        else {
-                            panic!("expected a Win32 window")
-                        };
-                        handle.hwnd.get()
-                    })
-                    .unwrap();
+                    .update(cx, |view, window, _| hidden_hwnd(view, window))
+                    .expect("inspect hidden window");
                 for (command, red) in [
                     (SW_SHOWNOACTIVATE, 44),
                     (SW_HIDE, 44),
@@ -89,7 +92,7 @@ fn native_window_rebuilds_latest_tile_after_hide_and_minimize() {
                             .await;
                         if handle
                             .update(cx, |_, window, _| window.is_visible() == visible)
-                            .unwrap()
+                            .expect("poll window visibility")
                         {
                             break;
                         }
@@ -117,7 +120,7 @@ fn native_window_rebuilds_latest_tile_after_hide_and_minimize() {
                             assert_eq!(pixel, [24, 80, red, 255]);
                             println!("shown {width}x{height} BGRA {pixel:?}");
                         })
-                        .unwrap();
+                        .expect("check restored window");
                 }
                 success.store(true, std::sync::atomic::Ordering::Relaxed);
                 cx.update(|app| app.quit());

@@ -41,13 +41,13 @@ pub(super) fn pair_hash(key: &[u8], value: &[u8]) -> u64 {
 fn bytes_hash(bytes: &[u8]) -> u64 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
     let mut hash = bytes.len() as u64;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
         hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
     }
     let mut last = 0u64;
-    for (at, byte) in chunks.remainder().iter().enumerate() {
+    for (at, byte) in tail.iter().enumerate() {
         last |= u64::from(*byte) << (8 * at);
     }
     (hash.rotate_left(5) ^ last).wrapping_mul(K)

@@ -473,49 +473,7 @@ pub(super) fn resolve_variables(
         .keys()
         .filter_map(|name| css_keyword(style.get(name)?).map(|keyword| (name.clone(), keyword)))
         .collect();
-    // Only the node's own custom properties can be too long to be substituted: they are dropped,
-    // as they are when resolved.
-    let too_long = style.touched().iter().filter(|name| {
-        style
-            .get(name)
-            .is_some_and(|value| value.len() > MAX_VARIABLE_BYTES)
-    });
-    let mut resolutions: Vec<(String, Option<String>, bool)> =
-        too_long.map(|name| (name.clone(), None, false)).collect();
-    let substituted = |value: &str| value.contains("var(") || value.contains("if(");
-    let mut lookup = StyleLookup {
-        style: Some(&*style),
-        inherited: Some(inherited),
-        properties: Some(properties),
-    };
-    if style.shares_inherited_with(inherited) {
-        resolutions.extend(
-            style
-                .own()
-                .iter()
-                .filter(|(_, value)| substituted(value))
-                .map(|(key, value)| {
-                    (
-                        key.clone(),
-                        substitute_env(value, &mut lookup, env, 0),
-                        true,
-                    )
-                }),
-        );
-    } else {
-        resolutions.extend(
-            style
-                .plain_iter()
-                .filter(|(_, value)| substituted(value))
-                .map(|(key, value)| {
-                    (
-                        key.clone(),
-                        substitute_env(value, &mut lookup, env, 0),
-                        true,
-                    )
-                }),
-        );
-    }
+    let resolutions = variable_resolutions(style, inherited, properties, env);
     let mut reopen = Vec::new();
     for (key, resolved, varied) in resolutions {
         let resolved = resolved.filter(|value| !varied || takes(&key, value));
@@ -653,4 +611,56 @@ fn map_waiting_logical(style: &mut Style) {
             };
         }
     }
+}
+
+fn variable_resolutions(
+    style: &Style,
+    inherited: &Style,
+    properties: &FxHashMap<String, RegisteredProperty>,
+    env: &Environment,
+) -> Vec<(String, Option<String>, bool)> {
+    // Only the node's own custom properties can be too long to be substituted: they are dropped,
+    // as they are when resolved.
+    let too_long = style.touched().iter().filter(|name| {
+        style
+            .get(name)
+            .is_some_and(|value| value.len() > MAX_VARIABLE_BYTES)
+    });
+    let mut resolutions: Vec<(String, Option<String>, bool)> =
+        too_long.map(|name| (name.clone(), None, false)).collect();
+    let substituted = |value: &str| value.contains("var(") || value.contains("if(");
+    let mut lookup = StyleLookup {
+        style: Some(style),
+        inherited: Some(inherited),
+        properties: Some(properties),
+    };
+    if style.shares_inherited_with(inherited) {
+        resolutions.extend(
+            style
+                .own()
+                .iter()
+                .filter(|(_, value)| substituted(value))
+                .map(|(key, value)| {
+                    (
+                        key.clone(),
+                        substitute_env(value, &mut lookup, env, 0),
+                        true,
+                    )
+                }),
+        );
+    } else {
+        resolutions.extend(
+            style
+                .plain_iter()
+                .filter(|(_, value)| substituted(value))
+                .map(|(key, value)| {
+                    (
+                        key.clone(),
+                        substitute_env(value, &mut lookup, env, 0),
+                        true,
+                    )
+                }),
+        );
+    }
+    resolutions
 }

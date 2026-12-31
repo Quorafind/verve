@@ -29,6 +29,7 @@ mod borders;
 mod filters;
 pub mod glyph;
 mod glyph_mask;
+mod layers;
 mod skia;
 mod viewport;
 
@@ -38,12 +39,13 @@ pub use viewport::{LayerRaster, raster_target, render_viewport_with_text};
 
 pub(crate) use filters::{apply_filters, filter_backdrop, filter_group_len, filter_margin};
 use glyph_mask::GlyphTint;
+use layers::scale_opacity;
 pub(crate) use skia::rounded;
 use skia::{bgra_to_pixmap, linear, ring, rounded_elliptical, skia_blend, solid};
 
 #[cfg(feature = "gpui")]
 use crate::glyph_raster::GlyphRasterizer;
-use crate::plan::{self, Command, Paint as Fill, Shape, TextClipPlan};
+use crate::plan::{self, Command, Paint as Fill, Shape};
 use crate::{masked, raster};
 
 /// Bounded thread-local cache of rasterized SVG pixmaps shared across offscreen effect bakes
@@ -359,6 +361,20 @@ pub(crate) struct Painter<'a> {
     pub(super) video_holes: Option<&'a std::collections::HashSet<NodeId>>,
 }
 
+#[cfg(feature = "gpui")]
+fn tint_glyph(bmp: &crate::glyph_raster::GlyphBitmap, [cr, cg, cb, ca]: Rgba) -> Option<Pixmap> {
+    let int_size = tiny_skia::IntSize::from_wh(bmp.width, bmp.height)?;
+    let mut rgba = Vec::with_capacity((bmp.width as usize) * (bmp.height as usize) * 4);
+    for &cov in &bmp.alpha {
+        let a = (f32::from(cov) / 255.) * ca;
+        rgba.push((cr * a * 255.).round().clamp(0., 255.) as u8);
+        rgba.push((cg * a * 255.).round().clamp(0., 255.) as u8);
+        rgba.push((cb * a * 255.).round().clamp(0., 255.) as u8);
+        rgba.push((a * 255.).round().clamp(0., 255.) as u8);
+    }
+    Pixmap::from_vec(rgba, int_size)
+}
+
 impl<'a> Painter<'a> {
     /// A painter drawing onto `picture`.
     pub(crate) fn over(
@@ -486,224 +502,6 @@ impl<'a> Painter<'a> {
         }
     }
 
-    // 子画布的坐标始终从原设备画布求得。局部更新的偏移只作用于可见性
-    // 检查和最终贴回，避免把嵌套变换、裁剪与文字的坐标平移两次。
-    fn isolated_layer(&mut self, bounds: Rect, group: &[Command]) -> Option<(i32, i32, Pixmap)> {
-        #[cfg(feature = "renderer-process")]
-        let (dx, dy) = self.patch_origin;
-        #[cfg(not(feature = "renderer-process"))]
-        let (dx, dy) = (0, 0);
-        let visible = Rect::new(
-            bounds.x - dx as f32,
-            bounds.y - dy as f32,
-            bounds.width,
-            bounds.height,
-        );
-        if self.outside(visible) {
-            return None;
-        }
-        let (left, top, width, height) = masked::device_rect(bounds, 1.)?;
-        let content = Pixmap::new(width, height)?;
-        let glyph_ctx = self.glyph_ctx.as_mut().map(GlyphCtx::reborrow);
-        let mut sub =
-            Painter::over_with_glyphs(content, self.list, self.images, self.videos, glyph_ctx);
-        sub.glyphs = self.glyphs;
-        sub.run(&masked::moved_all(group, (left, top), 1.));
-        Some((left, top, sub.picture))
-    }
-
-    fn composite_layer(&mut self, left: i32, top: i32, inner: &Pixmap) {
-        // tiny-skia 对负设备原点的矩形取整会在末端延展边缘像素。
-        // 仅补丁平移造成的负坐标应直接裁切，保持与完整画布一致。
-        let nonnegative_origin = left >= 0 && top >= 0;
-        #[cfg(feature = "renderer-process")]
-        let (left, top) = (
-            left.saturating_sub(self.patch_origin.0),
-            top.saturating_sub(self.patch_origin.1),
-        );
-        let blend_mode = self.current_blend();
-        let transform = self.current_transform();
-        if nonnegative_origin && blend_mode == SkiaBlendMode::SourceOver && transform.is_identity()
-        {
-            source_over_at(&mut self.picture, inner, left, top);
-            return;
-        }
-        let paint = PixmapPaint {
-            blend_mode,
-            ..PixmapPaint::default()
-        };
-        self.picture
-            .draw_pixmap(left, top, inner.as_ref(), &paint, transform, None);
-    }
-
-    fn draw_rounded_clip(&mut self, bounds: Rect, radii: [f32; 4], group: &[Command]) {
-        let Some((left, top, mut inner)) = self.isolated_layer(bounds, group) else {
-            return;
-        };
-        let local = Rect::new(
-            bounds.x - left as f32,
-            bounds.y - top as f32,
-            bounds.width,
-            bounds.height,
-        );
-        if rounded(local, radii)
-            .and_then(|path| clip_layer(&mut inner, &path))
-            .is_some()
-        {
-            self.composite_layer(left, top, &inner);
-        }
-    }
-
-    fn draw_opacity_group(&mut self, alpha: f32, group: &[Command]) {
-        if alpha <= 0. && self.current_blend() == SkiaBlendMode::SourceOver {
-            return;
-        }
-        let Some(bounds) = plan::commands_bounds(group) else {
-            return;
-        };
-        let Some((left, top, mut inner)) = self.isolated_layer(bounds, group) else {
-            return;
-        };
-        let factor = alpha.clamp(0., 1.);
-        if factor < 0.999 {
-            scale_opacity(inner.data_mut(), factor);
-        }
-        self.composite_layer(left, top, &inner);
-    }
-
-    fn draw_filtered(&mut self, bounds: Rect, filters: &[FilterOp], group: &[Command]) {
-        let margin = filter_margin(filters);
-        let left = (bounds.x - margin).floor() as i32;
-        let top = (bounds.y - margin).floor() as i32;
-        let width = (bounds.width + 2. * margin).ceil().clamp(1., 4096.) as u32;
-        let height = (bounds.height + 2. * margin).ceil().clamp(1., 4096.) as u32;
-        // 只检查最终要贴回的临时层，保留可能进入画布的模糊和阴影。
-        if self.outside(Rect::new(
-            left as f32,
-            top as f32,
-            width as f32,
-            height as f32,
-        )) {
-            return;
-        }
-        let Some(pixmap) = Pixmap::new(width, height) else {
-            return;
-        };
-        let filtered = {
-            let glyph_ctx = self.glyph_ctx.as_mut().map(GlyphCtx::reborrow);
-            let mut sub =
-                Painter::over_with_glyphs(pixmap, self.list, self.images, self.videos, glyph_ctx);
-            sub.glyphs = self.glyphs;
-            sub.run(&masked::moved_all(group, (left, top), 1.));
-            apply_filters(&mut sub.picture, filters);
-            sub.picture
-        };
-        let paint = PixmapPaint {
-            blend_mode: self.current_blend(),
-            ..PixmapPaint::default()
-        };
-        self.picture.draw_pixmap(
-            left,
-            top,
-            filtered.as_ref(),
-            &paint,
-            self.current_transform(),
-            None,
-        );
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn draw_text_clip(&mut self, plan: &TextClipPlan, group: &[Command]) {
-        if self.outside(plan.bounds) {
-            return;
-        }
-        let Some((left, top, width, height)) = masked::device_rect(plan.bounds, 1.) else {
-            return;
-        };
-        let (Some(fill_pix), Some(mask_pix)) =
-            (Pixmap::new(width, height), Pixmap::new(width, height))
-        else {
-            return;
-        };
-        let mut mask_painter = Painter::over_with_glyphs(
-            mask_pix,
-            self.list,
-            self.images,
-            self.videos,
-            self.glyph_ctx.as_mut().map(GlyphCtx::reborrow),
-        );
-        mask_painter.glyphs = self.glyphs;
-        for cmd in group {
-            if let Shape::Glyphs {
-                origin,
-                size,
-                glyphs,
-                orientation,
-                ..
-            } = &cmd.shape
-            {
-                let local_origin = [origin[0] - left as f32, origin[1] - top as f32];
-                let clip_mask = cmd.clip.and_then(|c| {
-                    mask_painter.mask_of(Rect::new(
-                        c.x - left as f32,
-                        c.y - top as f32,
-                        c.width,
-                        c.height,
-                    ))
-                });
-                mask_painter.draw_glyphs(
-                    local_origin,
-                    *size,
-                    [1., 1., 1., 1.],
-                    glyphs,
-                    *orientation,
-                    clip_mask.as_deref(),
-                );
-            }
-        }
-        let mut fill_painter = Painter::over(fill_pix, self.list, self.images, self.videos);
-        fill_painter.run(&masked::moved_all(&plan.fills, (left, top), 1.));
-        for (dst, m) in fill_painter
-            .picture
-            .data_mut()
-            .chunks_exact_mut(4)
-            .zip(mask_painter.picture.data().chunks_exact(4))
-        {
-            let cov = u16::from(m[3]);
-            for c in dst {
-                *c = ((u16::from(*c) * cov + 127) / 255) as u8;
-            }
-        }
-        // Semi-transparent or opaque glyph color paints over the clipped background fills.
-        if group
-            .iter()
-            .any(|cmd| matches!(cmd.shape, Shape::Glyphs { color, .. } if color[3] > 0.004))
-        {
-            let mut over = Painter::over_with_glyphs(
-                fill_painter.picture,
-                self.list,
-                self.images,
-                self.videos,
-                self.glyph_ctx.as_mut().map(GlyphCtx::reborrow),
-            );
-            over.glyphs = self.glyphs;
-            over.run(&masked::moved_all(group, (left, top), 1.));
-            fill_painter.picture = over.picture;
-        }
-        let paint = PixmapPaint {
-            blend_mode: self.current_blend(),
-            ..PixmapPaint::default()
-        };
-        self.picture.draw_pixmap(
-            left,
-            top,
-            fill_painter.picture.as_ref(),
-            &paint,
-            self.current_transform(),
-            None,
-        );
-    }
-
     // 局部栅格沿用全页命令。坐标已按 DPR 缩放并扣除绘制原点。
     // 只对覆盖范围已知的形状剔除，给边缘取整和抗锯齿留一个设备像素。
     fn outside(&self, shown: Rect) -> bool {
@@ -726,7 +524,7 @@ impl<'a> Painter<'a> {
                 || top > self.picture.height() as f32 + 1.)
     }
 
-    fn draw(&mut self, command: &Command) {
+    fn command_outside(&self, command: &Command) -> bool {
         let outside = match &command.shape {
             Shape::Picture {
                 bounds, visible, ..
@@ -739,7 +537,7 @@ impl<'a> Painter<'a> {
             _ => false,
         };
         if outside {
-            return;
+            return true;
         }
         // mask_of 在设备坐标中绘制裁剪框，不跟随图元的当前变换。
         // 仅跳过确定被完全遮掉的叶节点，保留所有成组命令和退化裁剪。
@@ -760,9 +558,17 @@ impl<'a> Painter<'a> {
             && clip.width > 0.
             && clip.height > 0.
         {
+            return true;
+        }
+        false
+    }
+
+    fn draw(&mut self, command: &Command) {
+        if self.command_outside(command) {
             return;
         }
-        let mask = command.clip.and_then(|clip| self.mask_of(clip));
+        let clip_mask = command.clip.and_then(|clip| self.mask_of(clip));
+        let mask = clip_mask.as_deref();
         match &command.shape {
             Shape::TransformBegin(m) => {
                 self.transforms
@@ -781,18 +587,18 @@ impl<'a> Painter<'a> {
             | Shape::Border { .. }
             | Shape::StyledBorder { .. }
             | Shape::Shadow { inset: false, .. }
-            | Shape::Caret { .. } => self.draw_box_shape(&command.shape, mask.as_deref()),
+            | Shape::Caret { .. } => self.draw_box_shape(&command.shape, mask),
             Shape::BackdropFilter {
                 bounds,
                 radii,
                 filters,
-            } => self.backdrop_filter(*bounds, *radii, filters, mask.as_deref()),
+            } => self.backdrop_filter(*bounds, *radii, filters, mask),
             Shape::Decoration {
                 bounds,
                 color,
                 style,
                 ..
-            } => self.decoration(*bounds, *color, *style, mask.as_deref()),
+            } => self.decoration(*bounds, *color, *style, mask),
             Shape::Picture {
                 bounds,
                 visible,
@@ -800,20 +606,14 @@ impl<'a> Painter<'a> {
                 image,
                 frame,
                 alpha,
-            } => self.page_picture(
-                *bounds,
-                *visible,
-                *radii,
-                (*image, *frame, *alpha),
-                mask.as_deref(),
-            ),
+            } => self.page_picture(*bounds, *visible, *radii, (*image, *frame, *alpha), mask),
             Shape::Video {
                 bounds,
                 visible,
                 radii,
                 node,
                 alpha,
-            } => self.video_picture(*bounds, *visible, *radii, (*node, *alpha), mask.as_deref()),
+            } => self.video_picture(*bounds, *visible, *radii, (*node, *alpha), mask),
             Shape::Glyphs {
                 origin,
                 size,
@@ -821,14 +621,7 @@ impl<'a> Painter<'a> {
                 glyphs,
                 orientation,
                 ..
-            } => self.draw_glyphs(
-                *origin,
-                *size,
-                *color,
-                glyphs,
-                *orientation,
-                mask.as_deref(),
-            ),
+            } => self.draw_glyphs(*origin, *size, *color, glyphs, *orientation, mask),
             Shape::FilterBegin { .. }
             | Shape::FilterEnd
             | Shape::Shadow { .. }
@@ -869,7 +662,6 @@ impl<'a> Painter<'a> {
             }
             let xf = self.current_transform();
             let blend = self.current_blend();
-            let [cr, cg, cb, ca] = color;
             let paint = PixmapPaint {
                 blend_mode: blend,
                 quality: FilterQuality::Bilinear,
@@ -886,56 +678,19 @@ impl<'a> Painter<'a> {
                 else {
                     continue;
                 };
-                let Some(int_size) = tiny_skia::IntSize::from_wh(bmp.width, bmp.height) else {
+                let Some(gpix) = tint_glyph(&bmp, color) else {
                     continue;
                 };
-                let mut rgba = Vec::with_capacity((bmp.width as usize) * (bmp.height as usize) * 4);
-                for &cov in &bmp.alpha {
-                    let a = (f32::from(cov) / 255.) * ca;
-                    rgba.push((cr * a * 255.).round().clamp(0., 255.) as u8);
-                    rgba.push((cg * a * 255.).round().clamp(0., 255.) as u8);
-                    rgba.push((cb * a * 255.).round().clamp(0., 255.) as u8);
-                    rgba.push((a * 255.).round().clamp(0., 255.) as u8);
-                }
-                let Some(gpix) = Pixmap::from_vec(rgba, int_size) else {
-                    continue;
-                };
-                match orientation {
+                let (gx, gy) = match orientation {
                     verve_layout::GlyphOrientation::Horizontal => {
                         let gx = origin[0] + glyph.x * scale + bmp.left as f32;
                         let gy = origin[1] + bmp.top as f32;
-                        if xf.is_identity() {
-                            self.picture.draw_pixmap(
-                                gx.round() as i32,
-                                gy.round() as i32,
-                                gpix.as_ref(),
-                                &paint,
-                                Transform::identity(),
-                                mask,
-                            );
-                        } else {
-                            let placed_xf = xf.pre_translate(gx, gy);
-                            self.picture
-                                .draw_pixmap(0, 0, gpix.as_ref(), &paint, placed_xf, mask);
-                        }
+                        (gx, gy)
                     }
                     verve_layout::GlyphOrientation::VerticalUpright => {
                         let gx = origin[0] - size * 0.5 + bmp.left as f32;
                         let gy = origin[1] + glyph.x * scale + size * 0.85 + bmp.top as f32;
-                        if xf.is_identity() {
-                            self.picture.draw_pixmap(
-                                gx.round() as i32,
-                                gy.round() as i32,
-                                gpix.as_ref(),
-                                &paint,
-                                Transform::identity(),
-                                mask,
-                            );
-                        } else {
-                            let placed_xf = xf.pre_translate(gx, gy);
-                            self.picture
-                                .draw_pixmap(0, 0, gpix.as_ref(), &paint, placed_xf, mask);
-                        }
+                        (gx, gy)
                     }
                     verve_layout::GlyphOrientation::VerticalSideways
                     | verve_layout::GlyphOrientation::SidewaysLr => {
@@ -950,7 +705,22 @@ impl<'a> Painter<'a> {
                             .pre_translate(glyph.x * scale + bmp.left as f32, bmp.top as f32);
                         self.picture
                             .draw_pixmap(0, 0, gpix.as_ref(), &paint, placed_xf, mask);
+                        continue;
                     }
+                };
+                if xf.is_identity() {
+                    self.picture.draw_pixmap(
+                        gx.round() as i32,
+                        gy.round() as i32,
+                        gpix.as_ref(),
+                        &paint,
+                        Transform::identity(),
+                        mask,
+                    );
+                } else {
+                    let placed_xf = xf.pre_translate(gx, gy);
+                    self.picture
+                        .draw_pixmap(0, 0, gpix.as_ref(), &paint, placed_xf, mask);
                 }
             }
         }
@@ -1354,7 +1124,7 @@ impl<'a> Painter<'a> {
             .map(|spec| &spec.source)
             .or_else(|| self.images.vector(key))?;
         let mut rgba = verve_layout::rasterize_svg(source, width, height)?;
-        for pixel in rgba.chunks_exact_mut(4) {
+        for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         verve_dom::canvas::premultiply(&mut rgba);
@@ -1624,80 +1394,6 @@ impl<'a> Painter<'a> {
             self.current_transform(),
             mask,
         );
-    }
-}
-
-/// 覆盖率是 8 位整数。与高精度纹理采样相同，按最近整数取整。
-/// 分母是奇数，整数乘积不会恰好落在两个字节值的正中。
-fn scaled_byte(value: u8, coverage: u8) -> u8 {
-    ((u16::from(value) * u16::from(coverage) + 127) / 255) as u8
-}
-
-/// 原图层已预乘透明度。仅生成一字节的覆盖图，省去第二张 RGBA 画布与整层纹理取样。
-fn clip_layer(inner: &mut Pixmap, path: &SkiaPath) -> Option<()> {
-    let mut mask = Mask::new(inner.width(), inner.height())?;
-    mask.fill_path(path, FillRule::Winding, true, Transform::identity());
-    for (px, &coverage) in inner.data_mut().chunks_exact_mut(4).zip(mask.data()) {
-        if coverage != 255 {
-            for c in px {
-                *c = scaled_byte(*c, coverage);
-            }
-        }
-    }
-    Some(())
-}
-
-/// 整数平移的同尺寸 SourceOver 不需要逐像素反查源坐标。
-/// 先求交集，局部画布两边可能同时裁掉图层。
-fn source_over_at(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
-    let sx = x.saturating_neg().max(0) as u32;
-    let sy = y.saturating_neg().max(0) as u32;
-    let dx = x.max(0) as u32;
-    let dy = y.max(0) as u32;
-    let w = src
-        .width()
-        .saturating_sub(sx)
-        .min(dst.width().saturating_sub(dx));
-    let h = src
-        .height()
-        .saturating_sub(sy)
-        .min(dst.height().saturating_sub(dy));
-    if w == 0 || h == 0 {
-        return;
-    }
-    let stride = dst.width() as usize * 4;
-    let bytes = w as usize * 4;
-    for row in 0..h {
-        let i = ((sy + row) as usize * src.width() as usize + sx as usize) * 4;
-        let j = (dy + row) as usize * stride + dx as usize * 4;
-        let source = src.data()[i..i + bytes].chunks_exact(4);
-        let target = dst.data_mut()[j..j + bytes].chunks_exact_mut(4);
-        for (s, d) in source.zip(target) {
-            match s[3] {
-                255 => d.copy_from_slice(s),
-                0 => (),
-                alpha => {
-                    for (channel, &value) in d.iter_mut().zip(s) {
-                        *channel = value.saturating_add(scaled_byte(*channel, 255 - alpha));
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// 大图层里的覆盖值只有 256 种。沿用原有逐通道取整，避免更改半透明像素。
-fn scale_opacity(bytes: &mut [u8], factor: f32) {
-    let scale = |byte: u8| (f32::from(byte) * factor).round() as u8;
-    if bytes.len() < 1024 {
-        for byte in bytes {
-            *byte = scale(*byte);
-        }
-        return;
-    }
-    let table: [u8; 256] = std::array::from_fn(|i| scale(i as u8));
-    for byte in bytes {
-        *byte = table[*byte as usize];
     }
 }
 

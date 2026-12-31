@@ -733,6 +733,14 @@ fn matches_syntax_atom(atom: &str, val: &str) -> bool {
     if val.is_empty() {
         return false;
     }
+    let computed_math = || {
+        super::calc::math_text(
+            val,
+            super::ROOT_FONT_SIZE,
+            super::ROOT_FONT_SIZE,
+            &super::media::Environment::default(),
+        )
+    };
     let lower_atom = atom.to_ascii_lowercase();
     match lower_atom.as_str() {
         "<string>" => {
@@ -753,25 +761,13 @@ fn matches_syntax_atom(atom: &str, val: &str) -> bool {
         "<color>" => matches!(color_value::checked("color", val), Some(Some(_))),
         "<number>" => {
             parse_strict_number(val).is_some()
-                || super::calc::math_text(
-                    val,
-                    super::ROOT_FONT_SIZE,
-                    super::ROOT_FONT_SIZE,
-                    &super::media::Environment::default(),
-                )
-                .is_some_and(|s| parse_strict_number(&s).is_some())
+                || computed_math().is_some_and(|s| parse_strict_number(&s).is_some())
         }
         "<integer>" => val.parse::<i64>().is_ok(),
         "<percentage>" => {
             val.strip_suffix('%')
                 .is_some_and(|n| parse_strict_number(n).is_some())
-                || super::calc::math_text(
-                    val,
-                    super::ROOT_FONT_SIZE,
-                    super::ROOT_FONT_SIZE,
-                    &super::media::Environment::default(),
-                )
-                .is_some_and(|s| s.ends_with('%'))
+                || computed_math().is_some_and(|s| s.ends_with('%'))
         }
         "<length>" => {
             grammar::checked("margin-left", val) == Some(true)
@@ -782,14 +778,7 @@ fn matches_syntax_atom(atom: &str, val: &str) -> bool {
             grammar::checked("margin-left", val) == Some(true) && !val.eq_ignore_ascii_case("auto")
         }
         "<angle>" => {
-            super::calc::angle(val).is_some()
-                || super::calc::math_text(
-                    val,
-                    super::ROOT_FONT_SIZE,
-                    super::ROOT_FONT_SIZE,
-                    &super::media::Environment::default(),
-                )
-                .is_some_and(|s| s.ends_with("deg"))
+            super::calc::angle(val).is_some() || computed_math().is_some_and(|s| s.ends_with("deg"))
         }
         "<time>" => grammar::checked("transition-delay", val) == Some(true),
         "<frequency>" => {

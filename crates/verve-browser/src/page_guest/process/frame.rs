@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use verve_dom::{DropEffect, HostSnapshot, NodeId, Rect, Snapshot, Update};
 use verve_layout::{DisplayList, ImageTable, PaintItem, PaintItems};
 use verve_page::{PageView, VideoFrameTable};
-use verve_webview::plan::paint_plan_within;
+use verve_webview::plan::{Command, paint_plan_within};
 use verve_webview::screenshot::{GlyphRaster, LayerRaster};
 
 use super::zoom::{Zoom, grown};
@@ -78,6 +78,28 @@ pub enum FramePacket {
 }
 
 impl Frame {
+    fn validate_metadata(&self) -> io::Result<()> {
+        if self.ime_rect.is_some_and(|rect| !finite(rect))
+            || self.gliding.len() > 65_536
+            || (self.full && self.hits.is_none())
+        {
+            return Err(invalid("invalid renderer metadata"));
+        }
+        if let Some(hits) = &self.hits {
+            Hit::validate(&hits.0)?;
+        }
+        if let Some(scrollers) = &self.scrollers {
+            scrollers.validate()?;
+        }
+        if let Some(overlays) = &self.overlays {
+            overlays.validate()?;
+        }
+        if let Some(remote_frames) = &self.remote_frames {
+            remote_frames.validate()?;
+        }
+        Ok(())
+    }
+
     fn can_repeat(&self) -> bool {
         !self.full
             && self.tiles.is_empty()
@@ -168,12 +190,182 @@ pub struct Encoder {
     direct_dirty: bool,
 }
 
+#[derive(Default)]
 struct Drawn {
     tiles: Vec<Patch>,
     hits: Option<Arc<Hits>>,
     scrollers: Option<Arc<Scrollers>>,
     overlays: Option<Arc<Overlays>>,
     remote_frames: Option<Arc<RemoteFrames>>,
+}
+
+struct DrawInput<'a> {
+    list: &'a DisplayList,
+    view: &'a PageView,
+    grid: Grid,
+    glyphs: Option<&'a dyn GlyphRaster>,
+    background: [f32; 4],
+    transparent: bool,
+    force: bool,
+    new_images: bool,
+    refresh: bool,
+}
+
+struct FrameDamage {
+    unchanged: bool,
+    local: Option<repaint::Change>,
+    region: Option<damage::Region>,
+}
+
+impl DrawInput<'_> {
+    fn damage(
+        &self,
+        encoder: &Encoder,
+        commands: &[Command],
+        mut trace: Option<&mut trace::Trace>,
+    ) -> FrameDamage {
+        let Self {
+            list,
+            view,
+            grid,
+            glyphs,
+            force,
+            new_images,
+            refresh,
+            ..
+        } = *self;
+        let has_holes = !encoder.underlay_holes.is_empty();
+        if let Some(t) = &mut trace {
+            t.force = force;
+            t.lap();
+        }
+        // 不复用投影和交互状态。只有全部可见绘制输入和所引用资源相同，
+        // 才免去复杂效果的整帧光栅化、像素比较和分块。
+        let unchanged = !force
+            && encoder.scene.as_ref().is_some_and(|scene| {
+                scene.matches(
+                    grid.scale,
+                    commands,
+                    list,
+                    new_images.then_some(view.images.as_ref()),
+                )
+            });
+        // 允许动图切帧和 SVG 换键，资源表换代、视频、网格变化照常处理。
+        let local = encoder
+            .scene
+            .as_ref()
+            .filter(|_| !unchanged && !force && !has_holes)
+            .and_then(|s| {
+                // 同一清单在解码完成后再提交，只有图片表换代。按旧清单
+                // 的所有引用求损伤，不沿用解码前的底图。
+                if new_images && !refresh {
+                    return s.image_damage(list, &view.images, grid);
+                }
+                let supported = if new_images {
+                    s.same_resources(list, Some(&view.images))
+                } else {
+                    s.supports_patch(commands, list)
+                };
+                if !supported {
+                    return None;
+                }
+                repaint::damage(&s.commands, commands, grid)
+            });
+        let region = if unchanged {
+            None
+        } else if let Some(change) = local {
+            Some(change.region)
+        } else if new_images && !force && list.vectors.is_empty() {
+            encoder.damage.image_update(commands, grid, &view.images)
+        } else {
+            encoder
+                .damage
+                .update(commands, grid, force || new_images, glyphs)
+        };
+        if let Some(t) = &mut trace {
+            t.damage_us = t.lap();
+            t.size = region.map_or((0, 0), |r| r.size);
+            t.svg_replaced = local.is_some()
+                && encoder
+                    .scene
+                    .as_ref()
+                    .is_some_and(|s| !s.same_resources(list, None));
+        }
+
+        FrameDamage {
+            unchanged,
+            local,
+            region,
+        }
+    }
+
+    fn pixels(
+        &self,
+        underlay: &mut Option<repaint::Underlay>,
+        holes: &HashSet<NodeId>,
+        commands: &[Command],
+        region: damage::Region,
+        local: Option<repaint::Change>,
+        mut trace: Option<&mut trace::Trace>,
+    ) -> io::Result<Vec<u8>> {
+        let Self {
+            list,
+            view,
+            grid,
+            glyphs,
+            background,
+            ..
+        } = *self;
+        let mut pixels = match glyphs {
+            Some(glyphs) => {
+                let raster = LayerRaster {
+                    list,
+                    images: &view.images,
+                    videos: &view.videos,
+                    glyphs,
+                    scale: grid.scale,
+                };
+                if let Some(change) = local {
+                    change
+                        .render(&raster, commands, grid, background, underlay)
+                        .map(|(pixels, hit)| {
+                            if let Some(t) = &mut trace {
+                                t.underlay_hit = hit;
+                            }
+                            pixels
+                        })
+                } else {
+                    raster
+                        .render_patch_with_holes(
+                            commands,
+                            region.origin,
+                            region.size,
+                            background,
+                            holes,
+                        )
+                        .map(|image| image.take())
+                }
+            }
+            None => verve_webview::screenshot::render_with_videos(
+                list,
+                &view.images,
+                &view.videos,
+                region.size,
+                Some(background),
+                &|_| None,
+            )
+            .map(|image| image.take()),
+        }
+        .ok_or_else(|| invalid("cannot rasterize renderer viewport"))?;
+        if self.transparent || !holes.is_empty() {
+            // 光栅输出预乘 RGBA，纯色和位图图块均使用非预乘通道。
+            verve_dom::canvas::unpremultiply(&mut pixels);
+        }
+        if let Some(t) = &mut trace {
+            t.raster_us = t.lap();
+        }
+        Ok(pixels)
+    }
 }
 
 impl Encoder {
@@ -335,6 +527,85 @@ impl Encoder {
         })
     }
 
+    fn project(
+        &mut self,
+        list: &DisplayList,
+        grid: Grid,
+        full: bool,
+        refresh: bool,
+        drawn: &mut Drawn,
+        mut trace: Option<&mut trace::Trace>,
+    ) -> Vec<Command> {
+        let window = grid.window();
+        let mut plan = paint_plan_within(list, &|_| None, window, refresh);
+        visible::prune(&mut plan.commands, grid);
+        let prev_overlays = (!full).then_some(self.overlays.as_ref());
+        let prev_frames = (!full).then_some(self.remote_frames.as_ref());
+        let ExtractedSlots {
+            overlays: next_overlays,
+            remote_frames: next_frames,
+            underlay_holes: holes,
+        } = Overlays::extract(
+            &mut plan.commands,
+            &self.direct_nodes,
+            &self.remote_frame_nodes,
+            window,
+            prev_overlays,
+            prev_frames,
+        );
+        if !self.direct_nodes.is_empty() {
+            // 仍需源像素的可见命令（如滤镜）不能只保留 GPU 占位符。
+            for cmd in &plan.commands {
+                if let verve_webview::plan::Shape::Video { node, .. } = cmd.shape
+                    && self.direct_nodes.contains(&node)
+                    && !holes.contains(&node)
+                {
+                    self.surface_fallbacks.push(node);
+                }
+            }
+        }
+        if let Some(next) = next_overlays {
+            self.overlays = Arc::new(next);
+            drawn.overlays = Some(self.overlays.clone());
+        }
+        if let Some(next) = next_frames {
+            self.remote_frames = Arc::new(next);
+            drawn.remote_frames = Some(self.remote_frames.clone());
+        }
+        self.underlay_holes = holes;
+        if let Some(t) = &mut trace {
+            t.project_us = t.lap();
+            t.commands = plan.commands.len();
+            t.capacity = plan.commands.capacity();
+        }
+        if refresh {
+            let previous = (!full).then_some(self.hits.0.as_slice());
+            if let Some(next) = Hit::capture(
+                &plan.hitboxes,
+                &plan.texts,
+                self.snapshot.as_ref(),
+                window,
+                previous,
+            ) {
+                self.hits = Arc::new(Hits(next));
+                drawn.hits = Some(self.hits.clone());
+            }
+            let prev_scrollers = (!full).then_some(self.scrollers.as_ref());
+            if let Some(next) = Scrollers::capture(list, window, prev_scrollers) {
+                self.scrollers = Arc::new(next);
+                drawn.scrollers = Some(self.scrollers.clone());
+            }
+            if let Some(t) = &mut trace {
+                t.hits_us = t.lap();
+            }
+        }
+        plan.commands
+    }
+
+    fn has_cached_commands(&self) -> bool {
+        self.damage.commands().is_some() || self.scene.is_some()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
@@ -349,7 +620,7 @@ impl Encoder {
         let new_list = self.revision != Some(list.revision);
         let new_images = self.images.as_ptr() != Arc::as_ptr(&view.images);
         if let Some(t) = &mut trace {
-            t.cached = self.damage.commands().is_some() || self.scene.is_some();
+            t.cached = self.has_cached_commands();
             t.commands = self.damage.commands().map_or_else(
                 || self.scene.as_ref().map_or(0, |s| s.commands.len()),
                 |c| c.len(),
@@ -358,11 +629,7 @@ impl Encoder {
             t.new_images = new_images;
             t.lap();
         }
-        let mut tiles = Vec::new();
-        let mut hits = None;
-        let mut scrollers = None;
-        let mut overlays = None;
-        let mut remote_frames = None;
+        let mut drawn = Drawn::default();
         let direct_dirty = std::mem::take(&mut self.direct_dirty);
         // 输入确认和调度标志经常单独变化。弱引用既可识别资源换代，也不会
         // 在后台页面释放图片与视频时继续占用它们的像素。
@@ -376,206 +643,27 @@ impl Encoder {
             // 滚动由清单版本标记，视口与缩放由网格标记。图片异步解码或画布换帧
             // 不改变命令和命中区域，直接借用损伤比较已有的基线，不再保留第二份清单。
             let refresh = full || new_list || direct_dirty;
-            let cached = self
-                .damage
-                .commands()
-                .or_else(|| self.scene.as_ref().map(|scene| scene.commands.as_slice()));
-            let projected = (refresh || cached.is_none()).then(|| {
-                let window = grid.window();
-                let mut plan = paint_plan_within(list, &|_| None, window, refresh);
-                visible::prune(&mut plan.commands, grid);
-                let prev_overlays = (!full).then_some(self.overlays.as_ref());
-                let prev_frames = (!full).then_some(self.remote_frames.as_ref());
-                let ExtractedSlots {
-                    overlays: next_overlays,
-                    remote_frames: next_frames,
-                    underlay_holes: holes,
-                } = Overlays::extract(
-                    &mut plan.commands,
-                    &self.direct_nodes,
-                    &self.remote_frame_nodes,
-                    window,
-                    prev_overlays,
-                    prev_frames,
-                );
-                if !self.direct_nodes.is_empty() {
-                    // 仍需源像素的可见命令（如滤镜）不能只保留 GPU 占位符。
-                    for cmd in &plan.commands {
-                        if let verve_webview::plan::Shape::Video { node, .. } = cmd.shape
-                            && self.direct_nodes.contains(&node)
-                            && !holes.contains(&node)
-                        {
-                            self.surface_fallbacks.push(node);
-                        }
-                    }
-                }
-                if let Some(next) = next_overlays {
-                    self.overlays = Arc::new(next);
-                    overlays = Some(self.overlays.clone());
-                }
-                if let Some(next) = next_frames {
-                    self.remote_frames = Arc::new(next);
-                    remote_frames = Some(self.remote_frames.clone());
-                }
-                self.underlay_holes = holes;
-                if let Some(t) = &mut trace {
-                    t.project_us = t.lap();
-                    t.commands = plan.commands.len();
-                    t.capacity = plan.commands.capacity();
-                }
-                if refresh {
-                    let previous = (!full).then_some(self.hits.0.as_slice());
-                    if let Some(next) = Hit::capture(
-                        &plan.hitboxes,
-                        &plan.texts,
-                        self.snapshot.as_ref(),
-                        window,
-                        previous,
-                    ) {
-                        self.hits = Arc::new(Hits(next));
-                        hits = Some(self.hits.clone());
-                    }
-                    let prev_scrollers = (!full).then_some(self.scrollers.as_ref());
-                    if let Some(next) = Scrollers::capture(list, window, prev_scrollers) {
-                        self.scrollers = Arc::new(next);
-                        scrollers = Some(self.scrollers.clone());
-                    }
-                    if let Some(t) = &mut trace {
-                        t.hits_us = t.lap();
-                    }
-                }
-                plan.commands
-            });
-            let commands = projected
-                .as_deref()
-                .or(cached)
-                .expect("fresh or cached renderer commands");
+            let projected = (refresh || !self.has_cached_commands())
+                .then(|| self.project(list, grid, full, refresh, &mut drawn, trace.as_deref_mut()));
             let background = if self.transparent {
                 [0.; 4]
             } else {
                 verve_layout::canvas_color(self.snapshot.as_ref(), dark)
             };
-            let has_holes = !self.underlay_holes.is_empty();
             let force = full || direct_dirty || self.dark != dark || glyphs.is_none();
-            if let Some(t) = &mut trace {
-                t.force = force;
-                t.lap();
-            }
-            // 不复用投影和交互状态。只有全部可见绘制输入和所引用资源相同，
-            // 才免去复杂效果的整帧光栅化、像素比较和分块。
-            let unchanged = !force
-                && self.scene.as_ref().is_some_and(|scene| {
-                    scene.matches(
-                        grid.scale,
-                        commands,
-                        list,
-                        new_images.then_some(view.images.as_ref()),
-                    )
-                });
-            // 允许动图切帧和 SVG 换键，资源表换代、视频、网格变化照常处理。
-            let local = self
-                .scene
-                .as_ref()
-                .filter(|_| !unchanged && !force && !has_holes)
-                .and_then(|s| {
-                    // 同一清单在解码完成后再提交，只有图片表换代。按旧清单
-                    // 的所有引用求损伤，不沿用解码前的底图。
-                    if new_images && !refresh {
-                        return s.image_damage(list, &view.images, grid);
-                    }
-                    let supported = if new_images {
-                        s.same_resources(list, Some(&view.images))
-                    } else {
-                        s.supports_patch(commands, list)
-                    };
-                    if !supported {
-                        return None;
-                    }
-                    repaint::damage(&s.commands, commands, grid)
-                });
-            if !unchanged && local.is_none() {
-                self.underlay = None;
-            }
-            let region = if unchanged {
-                None
-            } else if let Some(change) = local {
-                Some(change.region)
-            } else if new_images && !force && list.vectors.is_empty() {
-                self.damage.image_update(commands, grid, &view.images)
-            } else {
-                self.damage
-                    .update(commands, grid, force || new_images, glyphs)
+            let input = DrawInput {
+                list,
+                view,
+                grid,
+                glyphs,
+                background,
+                transparent: self.transparent,
+                force,
+                new_images,
+                refresh,
             };
-            if let Some(t) = &mut trace {
-                t.damage_us = t.lap();
-                t.size = region.map_or((0, 0), |r| r.size);
-                t.svg_replaced = local.is_some()
-                    && self
-                        .scene
-                        .as_ref()
-                        .is_some_and(|s| !s.same_resources(list, None));
-            }
-            if let Some(region) = region {
-                let mut pixels = match glyphs {
-                    Some(glyphs) => {
-                        let raster = LayerRaster {
-                            list,
-                            images: &view.images,
-                            videos: &view.videos,
-                            glyphs,
-                            scale: grid.scale,
-                        };
-                        if let Some(change) = local {
-                            change
-                                .render(&raster, commands, grid, background, &mut self.underlay)
-                                .map(|(pixels, hit)| {
-                                    if let Some(t) = &mut trace {
-                                        t.underlay_hit = hit;
-                                    }
-                                    pixels
-                                })
-                        } else {
-                            raster
-                                .render_patch_with_holes(
-                                    commands,
-                                    region.origin,
-                                    region.size,
-                                    background,
-                                    &self.underlay_holes,
-                                )
-                                .map(|image| image.take())
-                        }
-                    }
-                    None => verve_webview::screenshot::render_with_videos(
-                        list,
-                        &view.images,
-                        &view.videos,
-                        region.size,
-                        Some(background),
-                        &|_| None,
-                    )
-                    .map(|image| image.take()),
-                }
-                .ok_or_else(|| invalid("cannot rasterize renderer viewport"))?;
-                if self.transparent || has_holes {
-                    // 光栅输出预乘 RGBA，纯色和位图图块均使用非预乘通道。
-                    verve_dom::canvas::unpremultiply(&mut pixels);
-                }
-                if let Some(t) = &mut trace {
-                    t.raster_us = t.lap();
-                }
-                tiles = self.stamps.take_region(grid, pixels, full, region);
-                if let Some(t) = trace {
-                    t.tile_us = t.lap();
-                    if !force
-                        && tiles.is_empty()
-                        && region == damage::Region::full(grid)
-                        && let Some(previous) = &self.scene
-                    {
-                        trace::empty_redraw(&previous.commands, commands, list.revision);
-                    }
-                }
-            }
+            let unchanged =
+                self.rasterize(&input, projected.as_deref(), full, &mut drawn, trace)?;
             // 仅图片换代时复用复杂帧的命令，重画后仍须刷新弱引用和 SVG 版本。
             if !unchanged
                 && let Some(commands) = projected.or_else(|| self.scene.take().map(|s| s.commands))
@@ -595,13 +683,55 @@ impl Encoder {
             self.videos = Arc::downgrade(&view.videos);
             self.dark = dark;
         }
-        Ok(Drawn {
-            tiles,
-            hits,
-            scrollers,
-            overlays,
-            remote_frames,
-        })
+        Ok(drawn)
+    }
+
+    fn rasterize(
+        &mut self,
+        input: &DrawInput<'_>,
+        projected: Option<&[Command]>,
+        full: bool,
+        drawn: &mut Drawn,
+        mut trace: Option<&mut trace::Trace>,
+    ) -> io::Result<bool> {
+        let grid = input.grid;
+        let cached = self
+            .damage
+            .commands()
+            .or_else(|| self.scene.as_ref().map(|scene| scene.commands.as_slice()));
+        let commands = projected
+            .or(cached)
+            .expect("fresh or cached renderer commands");
+        let FrameDamage {
+            unchanged,
+            local,
+            region,
+        } = input.damage(self, commands, trace.as_deref_mut());
+        if !unchanged && local.is_none() {
+            self.underlay = None;
+        }
+        if let Some(region) = region {
+            let pixels = input.pixels(
+                &mut self.underlay,
+                &self.underlay_holes,
+                commands,
+                region,
+                local,
+                trace.as_deref_mut(),
+            )?;
+            drawn.tiles = self.stamps.take_region(grid, pixels, full, region);
+            if let Some(t) = trace {
+                t.tile_us = t.lap();
+                if !input.force
+                    && drawn.tiles.is_empty()
+                    && region == damage::Region::full(grid)
+                    && let Some(previous) = &self.scene
+                {
+                    trace::empty_redraw(&previous.commands, commands, input.list.revision);
+                }
+            }
+        }
+        Ok(unchanged)
     }
 }
 
@@ -704,9 +834,10 @@ impl Decoder {
         self.tiles.slot_base = slot_base;
     }
 
-    pub fn decode(&mut self, frame: Frame) -> io::Result<PageView> {
+    pub fn decode(&mut self, mut frame: Frame) -> io::Result<PageView> {
         let mut update = frame
             .snapshot
+            .take()
             .map(|projection| self.projection.decode(projection))
             .transpose()?
             .map(|snapshot| Update {
@@ -727,24 +858,7 @@ impl Decoder {
         if let (Some(zoom), Some(update)) = (frame.zoom, &mut update) {
             update.snapshot = HostSnapshot::resized(&update.snapshot, zoom.window, zoom.density);
         }
-        if frame.ime_rect.is_some_and(|rect| !finite(rect))
-            || frame.gliding.len() > 65_536
-            || (frame.full && frame.hits.is_none())
-        {
-            return Err(invalid("invalid renderer metadata"));
-        }
-        if let Some(hits) = &frame.hits {
-            Hit::validate(&hits.0)?;
-        }
-        if let Some(scrollers) = &frame.scrollers {
-            scrollers.validate()?;
-        }
-        if let Some(overlays) = &frame.overlays {
-            overlays.validate()?;
-        }
-        if let Some(remote_frames) = &frame.remote_frames {
-            remote_frames.validate()?;
-        }
+        frame.validate_metadata()?;
         let select = (frame.select.map(|select| select.into_item(factor))).transpose()?;
         let select_changed = update.is_some() && select != self.select;
         let zoomed = self.zoom != frame.zoom;

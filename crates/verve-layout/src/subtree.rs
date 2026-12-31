@@ -937,21 +937,7 @@ fn update_tree_metadata(
     tree.unsupported = tree.unsupported.saturating_sub(old_unsupported) + new_unsupported;
     tree.features.merge(new_features);
 
-    // Update `atoms` and `atom_sized` in lockstep, keeping deepest-first order (`Reverse(depth)`).
-    let mut pairs: Vec<(AtomRef, Option<(Option<f32>, Option<f32>)>)> =
-        Vec::with_capacity(tree.atoms.len() + new_atoms.len());
-    for (mut atom, sized) in tree.atoms.drain(..).zip(tree.atom_sized.drain(..)) {
-        if atom.holder == container || (old_start..old_end).contains(&atom.holder) {
-            continue;
-        }
-        atom.box_index = remap_old(atom.box_index, old_end, delta);
-        atom.holder = remap_old(atom.holder, old_end, delta);
-        pairs.push((atom, sized));
-    }
-    pairs.extend(new_atoms.into_iter().map(|atom| (atom, None)));
-    pairs.sort_by_key(|(atom, _)| std::cmp::Reverse(atom.depth));
-    tree.atoms = pairs.iter().map(|(a, _)| AtomRef { ..*a }).collect();
-    tree.atom_sized = pairs.into_iter().map(|(_, s)| s).collect();
+    remap_atoms(tree, container, old_start, old_end, delta, new_atoms);
 
     // Update `settled_boxes` for removed/remapped/new boxes and invalidate cached `RoomFit`.
     let mut next_settled = Vec::with_capacity(tree.settled_boxes.len());
@@ -1000,6 +986,31 @@ fn update_tree_metadata(
         delta,
         new_markers,
     );
+}
+
+fn remap_atoms(
+    tree: &mut BoxTree,
+    container: usize,
+    old_start: usize,
+    old_end: usize,
+    delta: isize,
+    new_atoms: Vec<AtomRef>,
+) {
+    // Update `atoms` and `atom_sized` in lockstep, keeping deepest-first order (`Reverse(depth)`).
+    type SizedAtom = (AtomRef, Option<(Option<f32>, Option<f32>)>);
+    let mut pairs: Vec<SizedAtom> = Vec::with_capacity(tree.atoms.len() + new_atoms.len());
+    for (mut atom, sized) in tree.atoms.drain(..).zip(tree.atom_sized.drain(..)) {
+        if atom.holder == container || (old_start..old_end).contains(&atom.holder) {
+            continue;
+        }
+        atom.box_index = remap_old(atom.box_index, old_end, delta);
+        atom.holder = remap_old(atom.holder, old_end, delta);
+        pairs.push((atom, sized));
+    }
+    pairs.extend(new_atoms.into_iter().map(|atom| (atom, None)));
+    pairs.sort_by_key(|(atom, _)| std::cmp::Reverse(atom.depth));
+    tree.atoms = pairs.iter().map(|(a, _)| AtomRef { ..*a }).collect();
+    tree.atom_sized = pairs.into_iter().map(|(_, s)| s).collect();
 }
 
 fn remap_atom_at(

@@ -478,13 +478,13 @@ fn unpack_rgba8(
             }
             wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
                 let src_row = &raw[src_off..src_off + row_bytes];
-                for src in src_row.chunks_exact(4) {
+                for src in src_row.as_chunks::<4>().0 {
                     out.extend_from_slice(&[src[2], src[1], src[0], src[3]]);
                 }
             }
             wgpu::TextureFormat::Rgba16Float => {
                 let src_row = &raw[src_off..src_off + w * 8];
-                for src in src_row.chunks_exact(8) {
+                for src in src_row.as_chunks::<8>().0 {
                     for ch in 0..4 {
                         let bits = u16::from_le_bytes([src[ch * 2], src[ch * 2 + 1]]);
                         let v = f16::from_bits(bits).to_f32().clamp(0.0, 1.0);
@@ -495,7 +495,7 @@ fn unpack_rgba8(
             _ => out.resize(start + row_bytes, 0),
         }
         if alpha == SurfaceAlpha::Opaque {
-            for px in out[start..start + row_bytes].chunks_exact_mut(4) {
+            for px in out[start..start + row_bytes].as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
         }

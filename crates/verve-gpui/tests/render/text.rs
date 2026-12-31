@@ -395,7 +395,7 @@ fn faces_are_matched_by_their_descriptors_and_draw_only_their_characters() {
         // A face for the capitals alone draws only them; the rest, and the line's height, are the
         // next family's.
         let capitals = FaceDescriptors {
-            unicode_range: vec![0x41..=0x5A],
+            unicode_range: std::iter::once(0x41..=0x5A).collect(),
             ..FaceDescriptors::default()
         };
         assert!(

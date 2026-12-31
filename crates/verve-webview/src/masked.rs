@@ -131,7 +131,7 @@ fn apply_coverage(picture: &mut Pixmap, values: impl IntoIterator<Item = f32>) {
 
 /// How much of each pixel a layer's picture lets through.
 fn coverage(picture: &Pixmap, luminance: bool) -> impl Iterator<Item = f32> + '_ {
-    picture.data().chunks_exact(4).map(move |pixel| {
+    picture.data().as_chunks::<4>().0.iter().map(move |pixel| {
         let [r, g, b, a] = [0, 1, 2, 3].map(|at| f32::from(pixel[at]) / 255.);
         // The colour is premultiplied, which is what the alpha scales a luminance by.
         if luminance {

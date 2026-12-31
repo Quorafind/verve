@@ -160,6 +160,20 @@ pub(super) struct Inbox {
 }
 
 impl Inbox {
+    pub(super) fn renderer_ready(&mut self, id: u64, generation: u64) {
+        let pid = self.pid;
+        // 子进程已在 Ready 前完成共享内存映射并关闭描述符，宿主立即移除系统命名/临时链接。
+        if let Some(shm) = &mut self.frame_shm {
+            shm.unlink();
+        }
+        crate::diag::emit_lifecycle(
+            id,
+            &self.url,
+            "renderer_ready",
+            &format!("pid={pid} generation={generation}"),
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         _id: u64,
@@ -351,12 +365,7 @@ impl Inbox {
             } => {
                 if !self.direct_surfaces {
                     // CPU 窗口、无头检查和子帧使用自身瓦片，不复制共享句柄。
-                    link.send(ToPage::LiveSurface(LiveSurfaceControl::Release {
-                        node,
-                        seq,
-                        release_value: 0,
-                    }));
-                    link.send(ToPage::LiveSurface(LiveSurfaceControl::Disable { node }));
+                    disable_surface(link, node, seq);
                     return Ok(());
                 }
                 desc.validate()?;
@@ -391,6 +400,7 @@ impl Inbox {
         kind: verve_page::surface::SharedSurfaceKind,
         desc: verve_page::surface::SharedSurfaceDescriptor,
     ) {
+        #[cfg(any(target_os = "macos", all(windows, feature = "media")))]
         use verve_page::surface::SharedSurfaceDescriptor;
 
         let imported = match desc {
@@ -466,12 +476,7 @@ impl Inbox {
         } else {
             self.active_surfaces.remove(&node);
             self.live_videos.remove_frame(node);
-            link.send(ToPage::LiveSurface(LiveSurfaceControl::Release {
-                node,
-                seq,
-                release_value: 0,
-            }));
-            link.send(ToPage::LiveSurface(LiveSurfaceControl::Disable { node }));
+            disable_surface(link, node, seq);
         }
     }
 
@@ -582,6 +587,15 @@ impl Inbox {
             pos.as_ref(),
         );
     }
+}
+
+fn disable_surface(link: &Connection, node: NodeId, seq: u64) {
+    link.send(ToPage::LiveSurface(LiveSurfaceControl::Release {
+        node,
+        seq,
+        release_value: 0,
+    }));
+    link.send(ToPage::LiveSurface(LiveSurfaceControl::Disable { node }));
 }
 
 fn trace_surfaces() -> bool {

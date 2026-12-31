@@ -982,59 +982,64 @@ fn link_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidat
         return None;
     }
     if is_preload {
-        let dest = find_attr(attrs, "as").unwrap_or_default();
-        let trimmed = dest.trim_ascii();
-        if trimmed.eq_ignore_ascii_case("style") {
-            let href = find_attr(attrs, "href")?;
-            let url = prefetchable_url(base, &href)?;
-            return Some(Candidate {
-                url,
-                destination: Destination::Style,
-                cors: CorsMode::of_attribute(find_attr(attrs, "crossorigin").as_deref()),
-                policy: None,
-            });
-        }
-        if trimmed.eq_ignore_ascii_case("script") {
-            let href = find_attr(attrs, "href")?;
-            let url = prefetchable_url(base, &href)?;
-            let cors = CorsMode::of_attribute(find_attr(attrs, "crossorigin").as_deref());
-            return Some(Candidate {
-                url,
-                destination: Destination::Script,
-                cors,
-                policy: None,
-            });
-        }
-        if trimmed.eq_ignore_ascii_case("font") {
-            let href = find_attr(attrs, "href")?;
-            let url = prefetchable_url(base, &href)?;
-            return Some(Candidate {
-                url,
-                destination: Destination::Font,
-                cors: CorsMode::Cors { credentials: false },
-                policy: None,
-            });
-        }
-        if trimmed.eq_ignore_ascii_case("image") {
-            let href = find_attr(attrs, "href");
-            let srcset = find_attr(attrs, "imagesrcset");
-            let chosen = match srcset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(set) => {
-                    let sizes = find_attr(attrs, "imagesizes").unwrap_or_default();
-                    crate::canvas::sources::choose(href.as_deref(), set, &sizes, env)
-                        .map(|(u, _)| u)?
-                }
-                None => href?,
-            };
-            let url = prefetchable_url(base, &chosen)?;
-            let cors = CorsMode::of_attribute(find_attr(attrs, "crossorigin").as_deref());
-            return Some(Candidate {
-                url,
-                destination: Destination::Image,
-                cors,
-                policy: None,
-            });
-        }
+        preload_candidate(attrs, base, env)
+    } else {
+        None
+    }
+}
+
+fn preload_candidate(attrs: &str, base: &Url, env: &Environment) -> Option<Candidate> {
+    let dest = find_attr(attrs, "as").unwrap_or_default();
+    let trimmed = dest.trim_ascii();
+    if trimmed.eq_ignore_ascii_case("style") {
+        let href = find_attr(attrs, "href")?;
+        let url = prefetchable_url(base, &href)?;
+        return Some(Candidate {
+            url,
+            destination: Destination::Style,
+            cors: CorsMode::of_attribute(find_attr(attrs, "crossorigin").as_deref()),
+            policy: None,
+        });
+    }
+    if trimmed.eq_ignore_ascii_case("script") {
+        let href = find_attr(attrs, "href")?;
+        let url = prefetchable_url(base, &href)?;
+        let cors = CorsMode::of_attribute(find_attr(attrs, "crossorigin").as_deref());
+        return Some(Candidate {
+            url,
+            destination: Destination::Script,
+            cors,
+            policy: None,
+        });
+    }
+    if trimmed.eq_ignore_ascii_case("font") {
+        let href = find_attr(attrs, "href")?;
+        let url = prefetchable_url(base, &href)?;
+        return Some(Candidate {
+            url,
+            destination: Destination::Font,
+            cors: CorsMode::Cors { credentials: false },
+            policy: None,
+        });
+    }
+    if trimmed.eq_ignore_ascii_case("image") {
+        let href = find_attr(attrs, "href");
+        let srcset = find_attr(attrs, "imagesrcset");
+        let chosen = match srcset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(set) => {
+                let sizes = find_attr(attrs, "imagesizes").unwrap_or_default();
+                crate::canvas::sources::choose(href.as_deref(), set, &sizes, env).map(|(u, _)| u)?
+            }
+            None => href?,
+        };
+        let url = prefetchable_url(base, &chosen)?;
+        let cors = CorsMode::of_attribute(find_attr(attrs, "crossorigin").as_deref());
+        return Some(Candidate {
+            url,
+            destination: Destination::Image,
+            cors,
+            policy: None,
+        });
     }
     None
 }

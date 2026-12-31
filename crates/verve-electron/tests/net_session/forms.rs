@@ -28,8 +28,11 @@ struct Asked {
 type Seen = Arc<Mutex<Vec<Asked>>>;
 
 fn serve() -> (String, Seen) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback form server");
+    let base = format!(
+        "http://{}",
+        listener.local_addr().expect("form server address")
+    );
     let seen = Seen::default();
     let heard = Arc::clone(&seen);
     std::thread::spawn(move || {
@@ -69,7 +72,7 @@ fn answer(mut stream: TcpStream, heard: &Seen) -> Option<()> {
     } else {
         ("text/html", format!("<!doctype html><title>{line}</title>"))
     };
-    heard.lock().unwrap().push(Asked {
+    heard.lock().expect("form request log").push(Asked {
         line,
         referer: header("referer"),
         agent: header("user-agent"),
@@ -108,14 +111,14 @@ fn titled(app: &App, title: &str) {
 }
 
 fn asked(seen: &Seen, line: &str) -> Vec<Asked> {
-    let all = seen.lock().unwrap();
+    let all = seen.lock().expect("form request log");
     all.iter().filter(|a| a.line == line).cloned().collect()
 }
 
 fn heard(app: &App, count: usize) -> Value {
     let enough = |app: &App| app.eval_main(&format!("heard.length >= {count}")) == "true";
     assert!(app.run_until(enough, TIMEOUT), "{:?}", app.console());
-    serde_json::from_str(&app.eval_main("globalThis.heard")).unwrap()
+    serde_json::from_str(&app.eval_main("globalThis.heard")).expect("app event log as JSON")
 }
 
 #[test]

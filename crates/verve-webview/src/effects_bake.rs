@@ -284,8 +284,10 @@ pub(crate) fn bake_blend(
     coverage.run(&moved_all(group, (x, y), scale));
     for (dst, cov) in blended_pix
         .data_mut()
-        .chunks_exact_mut(4)
-        .zip(coverage.picture.data().chunks_exact(4))
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(coverage.picture.data().as_chunks::<4>().0)
     {
         if cov[3] == 0 {
             dst.fill(0);
@@ -852,7 +854,9 @@ mod tests {
         let opaque_pixels = baked
             .pixmap
             .data()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[3] > 64 && (px[0] > 30 || px[2] > 30))
             .count();
         assert!(

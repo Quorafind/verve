@@ -141,13 +141,15 @@ impl Videos {
 
 fn upload(sample: VideoSample, previous: Option<VideoSurface>) -> Option<VideoSurface> {
     let previous = previous.unwrap_or_default();
-    let mut video = VideoSurface {
+    let video = VideoSurface {
         surface: previous.surface,
         #[cfg(all(windows, feature = "media"))]
         texture: windows::Texture::default(),
         #[cfg(target_os = "macos")]
         iosurface: None,
     };
+    #[cfg(any(all(windows, feature = "media"), target_os = "macos"))]
+    let mut video = video;
     #[cfg(all(windows, feature = "media"))]
     if let VideoSample::Texture(frame) = &sample {
         if WAITING_FOR_CAPTURE.load(std::sync::atomic::Ordering::Acquire) {

@@ -38,35 +38,7 @@ pub(super) fn address(s: &Browser, t: Theme) -> El {
             Color::srgb(style.icon_color),
         ));
 
-    let content = if s.editing {
-        let look = Look {
-            size: Style::TEXT_SIZE,
-            height: Style::CARET_HEIGHT,
-            text: t.text,
-            muted: t.muted,
-            accent: t.accent,
-            focused: true,
-        };
-        let field = line::field(s.address.line(), Line::Address, &look, Style::PLACEHOLDER);
-        if s.address.completion().is_empty() {
-            field
-        } else {
-            field.child(
-                label(s.address.completion(), Style::TEXT_SIZE, 400., t.page)
-                    .key("address-completion")
-                    .fill(Color::srgb(t.accent)),
-            )
-        }
-    } else {
-        let (text, color) = match s.address.preview() {
-            Some(text) => (text, t.text),
-            None => (Style::PLACEHOLDER, t.muted),
-        };
-        label(text, Style::TEXT_SIZE, 400., color)
-            .min_w(0.)
-            .shrink()
-    };
-    let mut field = field.child(content);
+    let mut field = field.child(address_content(s, t));
     let zoom = s.current().session.zoom();
     if !s.editing && zoom != 100 {
         let badge = row()
@@ -97,4 +69,35 @@ pub(super) fn address(s: &Browser, t: Theme) -> El {
         );
     }
     field
+}
+
+fn address_content(s: &Browser, t: Theme) -> El {
+    if s.editing {
+        let look = Look {
+            size: Style::TEXT_SIZE,
+            height: Style::CARET_HEIGHT,
+            text: t.text,
+            muted: t.muted,
+            accent: t.accent,
+            focused: true,
+        };
+        let field = line::field(s.address.line(), Line::Address, &look, Style::PLACEHOLDER);
+        if s.address.completion().is_empty() {
+            field
+        } else {
+            field.child(
+                label(s.address.completion(), Style::TEXT_SIZE, 400., t.page)
+                    .key("address-completion")
+                    .fill(Color::srgb(t.accent)),
+            )
+        }
+    } else {
+        let (text, color) = match s.address.preview() {
+            Some(text) => (text, t.text),
+            None => (Style::PLACEHOLDER, t.muted),
+        };
+        label(text, Style::TEXT_SIZE, 400., color)
+            .min_w(0.)
+            .shrink()
+    }
 }

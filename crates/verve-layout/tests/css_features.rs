@@ -505,50 +505,54 @@ fn grid_shorthand_shape_outside_and_logical_scroll_overflow_properties() {
             Some("12px")
         );
 
-        let line_xs = |id: &str| {
-            let text_node = page.snapshot.dom.children(page.node(id))[0];
-            let mut xs: Vec<(f32, f32)> = page
-                .engine
-                .display_list()
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    PaintItem::Glyphs { node, origin, .. } if *node == text_node => {
-                        Some((origin[1], origin[0]))
-                    }
-                    _ => None,
-                })
-                .collect();
-            xs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            xs
-        };
-
-        let tri_xs = line_xs("p");
-        assert!(
-            tri_xs.len() >= 3,
-            "expected >=3 wrapped lines around triangle: {tri_xs:?}"
-        );
-        assert!(
-            tri_xs[0].1 < tri_xs[2].1 - 20.,
-            "polygon shape-outside should shift lower lines further right than top line: {tri_xs:?}"
-        );
-
-        // Circle(40%) on 120x120 (cx=60, r=48) + shape-margin 6px -> top ~96px, middle ~114px,
-        // bottom contracts back to ~96px, and lines below y=120 return to x=0.
-        let circ_xs = line_xs("cp");
-        assert!(
-            circ_xs.len() >= 7,
-            "expected >=7 wrapped lines around circle: {circ_xs:?}"
-        );
-        assert!(
-            circ_xs[2].1 > circ_xs[0].1 + 10. && circ_xs[2].1 >= 113.5,
-            "circle shape-outside + shape-margin should push middle lines past 113.5px and >10px right of top line: {circ_xs:?}"
-        );
-        assert!(
-            circ_xs[5].1 < circ_xs[2].1 - 10. && circ_xs[6].1 < 1.0,
-            "circle bottom should contract back and resume x=0 below float: {circ_xs:?}"
-        );
+        assert_shape_outside_lines(&page);
     });
+}
+
+fn assert_shape_outside_lines(page: &Laid) {
+    let line_xs = |id: &str| {
+        let text_node = page.snapshot.dom.children(page.node(id))[0];
+        let mut xs: Vec<(f32, f32)> = page
+            .engine
+            .display_list()
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                PaintItem::Glyphs { node, origin, .. } if *node == text_node => {
+                    Some((origin[1], origin[0]))
+                }
+                _ => None,
+            })
+            .collect();
+        xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        xs
+    };
+
+    let tri_xs = line_xs("p");
+    assert!(
+        tri_xs.len() >= 3,
+        "expected >=3 wrapped lines around triangle: {tri_xs:?}"
+    );
+    assert!(
+        tri_xs[0].1 < tri_xs[2].1 - 20.,
+        "polygon shape-outside should shift lower lines further right than top line: {tri_xs:?}"
+    );
+
+    // Circle(40%) on 120x120 (cx=60, r=48) + shape-margin 6px -> top ~96px, middle ~114px,
+    // bottom contracts back to ~96px, and lines below y=120 return to x=0.
+    let circ_xs = line_xs("cp");
+    assert!(
+        circ_xs.len() >= 7,
+        "expected >=7 wrapped lines around circle: {circ_xs:?}"
+    );
+    assert!(
+        circ_xs[2].1 > circ_xs[0].1 + 10. && circ_xs[2].1 >= 113.5,
+        "circle shape-outside + shape-margin should push middle lines past 113.5px and >10px right of top line: {circ_xs:?}"
+    );
+    assert!(
+        circ_xs[5].1 < circ_xs[2].1 - 10. && circ_xs[6].1 < 1.0,
+        "circle bottom should contract back and resume x=0 below float: {circ_xs:?}"
+    );
 }
 
 #[test]
@@ -1209,109 +1213,116 @@ fn grid_vertical_writing_modes_track_transpose_and_placement() {
             <div id="vlr-min"></div>"#,
         );
 
-        let vrl = page.rect("vrl");
-        let v1 = page.rect("vrl-1");
-        let v2 = page.rect("vrl-2");
-        let v3 = page.rect("vrl-3");
-        let abs = page.rect("abs");
-        // vertical-rl: CSS rows (80 + 20 + 50 = 150) run right-to-left along X;
-        // CSS columns (40 + 10 + 60 = 110) run top-to-bottom along Y.
-        assert!(
-            (v1[0] - (vrl[0] + 70.)).abs() < 0.5
-                && (v1[1] - vrl[1]).abs() < 0.5
-                && (v1[2] - 80.).abs() < 0.5
-                && (v1[3] - 40.).abs() < 0.5,
-            "vrl-1 mismatch: vrl={vrl:?}, v1={v1:?}"
-        );
-        assert!(
-            (v2[0] - (vrl[0] + 70.)).abs() < 0.5
-                && (v2[1] - (vrl[1] + 50.)).abs() < 0.5
-                && (v2[2] - 80.).abs() < 0.5
-                && (v2[3] - 60.).abs() < 0.5,
-            "vrl-2 mismatch: vrl={vrl:?}, v2={v2:?}"
-        );
-        assert!(
-            (v3[0] - vrl[0]).abs() < 0.5
-                && (v3[1] - vrl[1]).abs() < 0.5
-                && (v3[2] - 50.).abs() < 0.5
-                && (v3[3] - 40.).abs() < 0.5,
-            "vrl-3 mismatch: vrl={vrl:?}, v3={v3:?}"
-        );
-        // In `vertical-rl`, `grid-row: 1` spans X `[vrl[0] + 70, vrl[0] + 150]`; a 20px-wide
-        // abspos item with auto insets aligns to block-start (the right edge `150 - 20 = 130`).
-        assert!(
-            (abs[0] - (vrl[0] + 130.)).abs() < 0.5 && (abs[1] - (vrl[1] + 50.)).abs() < 0.5,
-            "vertical-rl abspos grid-column:2 grid-row:1 mismatch: vrl={vrl:?}, abs={abs:?}"
-        );
-
-        // CSSOM resolved tracks stay in CSS logical order `(columns=[40, 60], rows=[80, 50])`.
-        let resolved = page
-            .engine
-            .resolved_layout(page.node("vrl"))
-            .expect("vrl resolved layout");
-        assert_eq!(
-            resolved.grid_columns.map(|tracks| tracks.sizes),
-            Some(vec![40., 60.])
-        );
-        assert_eq!(
-            resolved.grid_rows.map(|tracks| tracks.sizes),
-            Some(vec![80., 50.])
-        );
-
-        // vertical-lr: rows run left-to-right along X.
-        let vlr = page.rect("vlr");
-        let l1 = page.rect("vlr-1");
-        let l3 = page.rect("vlr-3");
-        assert!(
-            (l1[0] - vlr[0]).abs() < 0.5 && (l3[0] - (vlr[0] + 100.)).abs() < 0.5,
-            "vertical-lr block progression mismatch: vlr={vlr:?}, l1={l1:?}, l3={l3:?}"
-        );
-
-        // sideways-lr: inline (columns) runs bottom-to-top along Y, block (rows) runs left-to-right.
-        let slr = page.rect("slr");
-        let s1 = page.rect("slr-1");
-        let s2 = page.rect("slr-2");
-        assert!(
-            (s1[0] - slr[0]).abs() < 0.5
-                && (s1[1] - (slr[1] + 70.)).abs() < 0.5
-                && (s2[1] - slr[1]).abs() < 0.5,
-            "sideways-lr inline bottom-to-top mismatch: slr={slr:?}, s1={s1:?}, s2={s2:?}"
-        );
-
-        // vertical-rl + direction: rtl: inline runs bottom-to-top, block runs right-to-left.
-        let vrl_rtl = page.rect("vrl-rtl");
-        let rr1 = page.rect("vrl-rtl-1");
-        let rr2 = page.rect("vrl-rtl-2");
-        assert!(
-            (rr1[0] - (vrl_rtl[0] + 70.)).abs() < 0.5
-                && (rr1[1] - (vrl_rtl[1] + 70.)).abs() < 0.5
-                && (rr2[1] - vrl_rtl[1]).abs() < 0.5,
-            "vertical-rl rtl mismatch: vrl_rtl={vrl_rtl:?}, rr1={rr1:?}, rr2={rr2:?}"
-        );
-
-        // grid-template-areas in vertical-rl: "a b" is row 1 (rightmost X), "c d" is row 2 (left X).
-        let va = page.rect("vrl-areas");
-        let aa = page.rect("area-a");
-        let ab = page.rect("area-b");
-        let ac = page.rect("area-c");
-        assert!(
-            (aa[0] - (va[0] + 60.)).abs() < 0.5
-                && (aa[1] - va[1]).abs() < 0.5
-                && (ab[0] - (va[0] + 60.)).abs() < 0.5
-                && (ab[1] - (va[1] + 30.)).abs() < 0.5
-                && (ac[0] - va[0]).abs() < 0.5
-                && (ac[1] - va[1]).abs() < 0.5,
-            "vertical-rl areas mismatch: va={va:?}, a={aa:?}, b={ab:?}, c={ac:?}"
-        );
-
-        // Vertical grid block-axis `width: min-content` behaves as `auto` (100px) while inline-axis
-        // `height: min-content` resolves to min-content (100px).
-        let vmin = page.rect("vlr-min");
-        assert!(
-            (vmin[2] - 100.).abs() < 0.5 && (vmin[3] - 100.).abs() < 0.5,
-            "vertical-lr min-content sizing mismatch: {vmin:?}"
-        );
+        assert_vertical_rl_grid(&page);
+        assert_grid_axis_directions(&page);
     });
+}
+
+fn assert_vertical_rl_grid(page: &Laid) {
+    let vrl = page.rect("vrl");
+    let v1 = page.rect("vrl-1");
+    let v2 = page.rect("vrl-2");
+    let v3 = page.rect("vrl-3");
+    let abs = page.rect("abs");
+    // vertical-rl: CSS rows (80 + 20 + 50 = 150) run right-to-left along X;
+    // CSS columns (40 + 10 + 60 = 110) run top-to-bottom along Y.
+    assert!(
+        (v1[0] - (vrl[0] + 70.)).abs() < 0.5
+            && (v1[1] - vrl[1]).abs() < 0.5
+            && (v1[2] - 80.).abs() < 0.5
+            && (v1[3] - 40.).abs() < 0.5,
+        "vrl-1 mismatch: vrl={vrl:?}, v1={v1:?}"
+    );
+    assert!(
+        (v2[0] - (vrl[0] + 70.)).abs() < 0.5
+            && (v2[1] - (vrl[1] + 50.)).abs() < 0.5
+            && (v2[2] - 80.).abs() < 0.5
+            && (v2[3] - 60.).abs() < 0.5,
+        "vrl-2 mismatch: vrl={vrl:?}, v2={v2:?}"
+    );
+    assert!(
+        (v3[0] - vrl[0]).abs() < 0.5
+            && (v3[1] - vrl[1]).abs() < 0.5
+            && (v3[2] - 50.).abs() < 0.5
+            && (v3[3] - 40.).abs() < 0.5,
+        "vrl-3 mismatch: vrl={vrl:?}, v3={v3:?}"
+    );
+    // In `vertical-rl`, `grid-row: 1` spans X `[vrl[0] + 70, vrl[0] + 150]`; a 20px-wide
+    // abspos item with auto insets aligns to block-start (the right edge `150 - 20 = 130`).
+    assert!(
+        (abs[0] - (vrl[0] + 130.)).abs() < 0.5 && (abs[1] - (vrl[1] + 50.)).abs() < 0.5,
+        "vertical-rl abspos grid-column:2 grid-row:1 mismatch: vrl={vrl:?}, abs={abs:?}"
+    );
+
+    // CSSOM resolved tracks stay in CSS logical order `(columns=[40, 60], rows=[80, 50])`.
+    let resolved = page
+        .engine
+        .resolved_layout(page.node("vrl"))
+        .expect("vrl resolved layout");
+    assert_eq!(
+        resolved.grid_columns.map(|tracks| tracks.sizes),
+        Some(vec![40., 60.])
+    );
+    assert_eq!(
+        resolved.grid_rows.map(|tracks| tracks.sizes),
+        Some(vec![80., 50.])
+    );
+}
+
+fn assert_grid_axis_directions(page: &Laid) {
+    // vertical-lr: rows run left-to-right along X.
+    let vlr = page.rect("vlr");
+    let l1 = page.rect("vlr-1");
+    let l3 = page.rect("vlr-3");
+    assert!(
+        (l1[0] - vlr[0]).abs() < 0.5 && (l3[0] - (vlr[0] + 100.)).abs() < 0.5,
+        "vertical-lr block progression mismatch: vlr={vlr:?}, l1={l1:?}, l3={l3:?}"
+    );
+
+    // sideways-lr: inline (columns) runs bottom-to-top along Y, block (rows) runs left-to-right.
+    let slr = page.rect("slr");
+    let s1 = page.rect("slr-1");
+    let s2 = page.rect("slr-2");
+    assert!(
+        (s1[0] - slr[0]).abs() < 0.5
+            && (s1[1] - (slr[1] + 70.)).abs() < 0.5
+            && (s2[1] - slr[1]).abs() < 0.5,
+        "sideways-lr inline bottom-to-top mismatch: slr={slr:?}, s1={s1:?}, s2={s2:?}"
+    );
+
+    // vertical-rl + direction: rtl: inline runs bottom-to-top, block runs right-to-left.
+    let vrl_rtl = page.rect("vrl-rtl");
+    let rr1 = page.rect("vrl-rtl-1");
+    let rr2 = page.rect("vrl-rtl-2");
+    assert!(
+        (rr1[0] - (vrl_rtl[0] + 70.)).abs() < 0.5
+            && (rr1[1] - (vrl_rtl[1] + 70.)).abs() < 0.5
+            && (rr2[1] - vrl_rtl[1]).abs() < 0.5,
+        "vertical-rl rtl mismatch: vrl_rtl={vrl_rtl:?}, rr1={rr1:?}, rr2={rr2:?}"
+    );
+
+    // grid-template-areas in vertical-rl: "a b" is row 1 (rightmost X), "c d" is row 2 (left X).
+    let va = page.rect("vrl-areas");
+    let aa = page.rect("area-a");
+    let ab = page.rect("area-b");
+    let ac = page.rect("area-c");
+    assert!(
+        (aa[0] - (va[0] + 60.)).abs() < 0.5
+            && (aa[1] - va[1]).abs() < 0.5
+            && (ab[0] - (va[0] + 60.)).abs() < 0.5
+            && (ab[1] - (va[1] + 30.)).abs() < 0.5
+            && (ac[0] - va[0]).abs() < 0.5
+            && (ac[1] - va[1]).abs() < 0.5,
+        "vertical-rl areas mismatch: va={va:?}, a={aa:?}, b={ab:?}, c={ac:?}"
+    );
+
+    // Vertical grid block-axis `width: min-content` behaves as `auto` (100px) while inline-axis
+    // `height: min-content` resolves to min-content (100px).
+    let vmin = page.rect("vlr-min");
+    assert!(
+        (vmin[2] - 100.).abs() < 0.5 && (vmin[3] - 100.).abs() < 0.5,
+        "vertical-lr min-content sizing mismatch: {vmin:?}"
+    );
 }
 
 #[test]
@@ -1344,128 +1355,139 @@ fn content_visibility_hidden_paints_own_box_and_skips_subtree_paint_and_hits() {
                <ul><li id="hid_li">hidden item</li></ul>
                <div id="auto_host"><div id="auto_flt"></div><span>visible</span></div>"#,
         );
-        let (host, child, flt, abs, fix) = (
-            page.node("host"),
-            page.node("child"),
-            page.node("flt"),
-            page.node("abs"),
-            page.node("fix"),
-        );
-        let child_text = page.snapshot.dom.children(child)[0];
-        let (hid_svg, hid_inp, hid_li) = (
-            page.node("hid_svg"),
-            page.node("hid_inp"),
-            page.node("hid_li"),
-        );
-        let hid_li_text = page.snapshot.dom.children(hid_li)[0];
-
-        let dl = page.list();
-        let has_box = |list: &verve_layout::DisplayList, n| {
-            list.items
-                .iter()
-                .any(|i| matches!(i, PaintItem::Box(b) if b.node == n))
-        };
-        let has_glyphs = |list: &verve_layout::DisplayList, n| {
-            list.items
-                .iter()
-                .any(|i| matches!(i, PaintItem::Glyphs { node, .. } if *node == n))
-        };
-        let has_image = |list: &verve_layout::DisplayList, n| {
-            list.items
-                .iter()
-                .any(|i| matches!(i, PaintItem::Image { node, .. } if *node == n))
-        };
-        let host_boxes: Vec<_> = dl
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                PaintItem::Box(b) if b.node == host => Some(b.as_ref()),
-                _ => None,
-            })
-            .collect();
-        // #host paints its own box (background/border/shadow), outline, and hitbox,
-        // while skipping column-rules and scroller.
-        assert!(
-            host_boxes
-                .iter()
-                .any(|b| b.background_color[1] > 0.4 && b.border().widths == [4.; 4])
-        );
-        assert!(
-            host_boxes
-                .iter()
-                .any(|b| b.border().widths == [3.; 4] && b.border().colors[0] == [1., 0., 0., 1.])
-        );
-        assert!(
-            !host_boxes
-                .iter()
-                .any(|b| b.border().colors[3] == [1., 1., 0., 1.])
-        );
-        assert!(
-            !dl.items
-                .iter()
-                .any(|i| matches!(i, PaintItem::Scroller { node, .. } if *node == host))
-        );
-        assert!(
-            dl.items
-                .iter()
-                .any(|i| matches!(i, PaintItem::Hitbox { node, .. } if *node == host))
-        );
-
-        // Descendants (flow, text, float, abspos, fixed) emit no boxes, glyphs, or hitboxes.
-        for desc in [child, flt, abs, fix] {
-            assert!(!has_box(&dl, desc) && !has_glyphs(&dl, desc));
-            assert!(
-                !dl.items
-                    .iter()
-                    .any(|i| matches!(i, PaintItem::Hitbox { node, .. } if *node == desc))
-            );
-        }
-        assert!(!has_glyphs(&dl, child_text) && !has_glyphs(&dl, hid_li_text));
-
-        // Hit-testing over child / positioned descendants hits #host itself.
-        let host_rect = page.rect("host");
-        assert_eq!(
-            page.engine.hit_test(host_rect[0] + 25., host_rect[1] + 25.),
-            Some(host)
-        );
-
-        // Replaced content, controls, and list markers are skipped while own boxes paint.
-        assert!(has_box(&dl, hid_svg) && !has_image(&dl, hid_svg));
-        assert!(
-            !dl.items
-                .iter()
-                .any(|i| matches!(i, PaintItem::Control(c) if c.node == hid_inp))
-        );
-        assert!(has_box(&dl, hid_li) && !has_glyphs(&dl, hid_li));
-
-        // `content-visibility: auto` establishes independent BFC (encloses float) and paints children.
-        let auto_host = page.rect("auto_host");
-        assert!(auto_host[3] >= 69.5, "auto BFC mismatch: {auto_host:?}");
-        assert!(has_box(&dl, page.node("auto_flt")));
-
-        // Switching `content-visibility` back to `visible` restores subtree paint, image, and hits.
-        page.runtime
-            .eval(
-                "document.getElementById('host').style.contentVisibility = 'visible';\
-                 document.getElementById('hid_svg').style.contentVisibility = 'visible';",
-            )
-            .expect("toggle content-visibility");
-        let update = page.document.update();
-        page.engine.update(&update.snapshot, &update.changes);
-        let dl_vis = page.list();
-        assert!(
-            has_box(&dl_vis, child)
-                && has_glyphs(&dl_vis, child_text)
-                && has_box(&dl_vis, abs)
-                && has_image(&dl_vis, hid_svg),
-            "visible content-visibility must restore child boxes, text, positioned descendants, and svg image"
-        );
-        assert_eq!(
-            page.engine.hit_test(host_rect[0] + 25., host_rect[1] + 25.),
-            Some(fix),
-            "visible content-visibility must restore descendant hit-testing"
-        );
+        assert_content_visibility_toggle(&mut page);
     });
+}
+
+fn has_box(list: &verve_layout::DisplayList, n: verve_dom::NodeId) -> bool {
+    list.items
+        .iter()
+        .any(|i| matches!(i, PaintItem::Box(b) if b.node == n))
+}
+
+fn has_image(list: &verve_layout::DisplayList, n: verve_dom::NodeId) -> bool {
+    list.items
+        .iter()
+        .any(|i| matches!(i, PaintItem::Image { node, .. } if *node == n))
+}
+
+fn has_glyphs(list: &verve_layout::DisplayList, n: verve_dom::NodeId) -> bool {
+    list.items
+        .iter()
+        .any(|i| matches!(i, PaintItem::Glyphs { node, .. } if *node == n))
+}
+
+fn assert_content_visibility_toggle(page: &mut Laid) {
+    let (host, child, flt, abs, fix) = (
+        page.node("host"),
+        page.node("child"),
+        page.node("flt"),
+        page.node("abs"),
+        page.node("fix"),
+    );
+    let child_text = page.snapshot.dom.children(child)[0];
+    let (hid_svg, hid_inp, hid_li) = (
+        page.node("hid_svg"),
+        page.node("hid_inp"),
+        page.node("hid_li"),
+    );
+    let hid_li_text = page.snapshot.dom.children(hid_li)[0];
+
+    let dl = page.list();
+    assert_hidden_host_paint(page, &dl);
+    // Descendants (flow, text, float, abspos, fixed) emit no boxes, glyphs, or hitboxes.
+    for desc in [child, flt, abs, fix] {
+        assert!(!has_box(&dl, desc) && !has_glyphs(&dl, desc));
+        assert!(
+            !dl.items
+                .iter()
+                .any(|i| matches!(i, PaintItem::Hitbox { node, .. } if *node == desc))
+        );
+    }
+    assert!(!has_glyphs(&dl, child_text) && !has_glyphs(&dl, hid_li_text));
+
+    // Hit-testing over child / positioned descendants hits #host itself.
+    let host_rect = page.rect("host");
+    assert_eq!(
+        page.engine.hit_test(host_rect[0] + 25., host_rect[1] + 25.),
+        Some(host)
+    );
+
+    // Replaced content, controls, and list markers are skipped while own boxes paint.
+    assert!(has_box(&dl, hid_svg) && !has_image(&dl, hid_svg));
+    assert!(
+        !dl.items
+            .iter()
+            .any(|i| matches!(i, PaintItem::Control(c) if c.node == hid_inp))
+    );
+    assert!(has_box(&dl, hid_li) && !has_glyphs(&dl, hid_li));
+
+    // `content-visibility: auto` establishes independent BFC (encloses float) and paints children.
+    let auto_host = page.rect("auto_host");
+    assert!(auto_host[3] >= 69.5, "auto BFC mismatch: {auto_host:?}");
+    assert!(has_box(&dl, page.node("auto_flt")));
+
+    // Switching `content-visibility` back to `visible` restores subtree paint, image, and hits.
+    page.runtime
+        .eval(
+            "document.getElementById('host').style.contentVisibility = 'visible';\
+         document.getElementById('hid_svg').style.contentVisibility = 'visible';",
+        )
+        .expect("toggle content-visibility");
+    let update = page.document.update();
+    page.engine.update(&update.snapshot, &update.changes);
+    let dl_vis = page.list();
+    assert!(
+        has_box(&dl_vis, child)
+            && has_glyphs(&dl_vis, child_text)
+            && has_box(&dl_vis, abs)
+            && has_image(&dl_vis, hid_svg),
+        "visible content-visibility must restore child boxes, text, positioned descendants, and svg image"
+    );
+    assert_eq!(
+        page.engine.hit_test(host_rect[0] + 25., host_rect[1] + 25.),
+        Some(fix),
+        "visible content-visibility must restore descendant hit-testing"
+    );
+}
+
+fn assert_hidden_host_paint(page: &Laid, dl: &verve_layout::DisplayList) {
+    let host = page.node("host");
+    let host_boxes: Vec<_> = dl
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            PaintItem::Box(b) if b.node == host => Some(b.as_ref()),
+            _ => None,
+        })
+        .collect();
+    // #host paints its own box (background/border/shadow), outline, and hitbox,
+    // while skipping column-rules and scroller.
+    assert!(
+        host_boxes
+            .iter()
+            .any(|b| b.background_color[1] > 0.4 && b.border().widths == [4.; 4])
+    );
+    assert!(
+        host_boxes
+            .iter()
+            .any(|b| b.border().widths == [3.; 4] && b.border().colors[0] == [1., 0., 0., 1.])
+    );
+    assert!(
+        !host_boxes
+            .iter()
+            .any(|b| b.border().colors[3] == [1., 1., 0., 1.])
+    );
+    assert!(
+        !dl.items
+            .iter()
+            .any(|i| matches!(i, PaintItem::Scroller { node, .. } if *node == host))
+    );
+    assert!(
+        dl.items
+            .iter()
+            .any(|i| matches!(i, PaintItem::Hitbox { node, .. } if *node == host))
+    );
 }
 
 #[path = "css_features/grid.rs"]

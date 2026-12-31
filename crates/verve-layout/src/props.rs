@@ -1173,27 +1173,8 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     let snapshot = context.snapshot;
     let tag = snapshot.dom.get(node).and_then(|n| n.tag());
     let mut reader = Reader::new(context, node);
-    let top_layer = snapshot.dom.is_in_top_layer(node);
-    let mut position = Position::parse(reader.text_or("position", "static"));
-    if top_layer && !position.is_out_of_flow() {
-        position = Position::Fixed;
-    }
-    // A box out of flow does not float, whatever `float` says.
-    let float = !position.is_out_of_flow() && is_float_keyword(reader.text_or("float", "none"));
-    let raw_display = Display::parse(
-        reader
-            .text("display")
-            .or_else(|| initial_value("display", tag))
-            .unwrap_or("inline"),
-    );
-    let inline_static_pos = position.is_out_of_flow()
-        && matches!(
-            raw_display,
-            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
-        );
-    let is_aside = float || position.is_out_of_flow();
-    let blockify = is_aside || context.blockify;
-    let display = as_laid_out(snapshot, node, raw_display, blockify);
+    let flow = BoxFlow::read(&reader, tag, context.blockify);
+
     // 布局和绘制使用同一份物理边框宽度。透明边框仍占空间，none 和 hidden 则不占。
     let paint = Paint::read(
         snapshot,
@@ -1207,11 +1188,13 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         context,
         paint.border().widths,
         tag,
-        display,
-        position,
-        float,
+        flow.display,
+        flow.position,
+        flow.float,
     );
-    let rendered_legend = !is_aside && crate::fieldset::is_rendered_legend(snapshot, node);
+    let rendered_legend = !flow.float
+        && !flow.position.is_out_of_flow()
+        && crate::fieldset::is_rendered_legend(snapshot, node);
     if rendered_legend {
         crate::fieldset::settle_legend(snapshot, node, &mut style);
     }
@@ -1221,46 +1204,13 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         containment(&reader, transform.is_some(), paint.has_clip_or_mask());
     // A frame is the initial containing block of the document in it.
     let contains_fixed = contains_fixed || snapshot.dom.iframe_document(node).is_some();
-    let grid_areas = if matches!(display, Display::Grid | Display::InlineGrid) {
-        grid::areas(reader.text_or("grid-template-areas", "none"))
-    } else {
-        grid::Areas::default()
-    };
-    let anchor = read_anchor_spec(|k| reader.text(k), &reader.units);
-    let sticky = sticky_insets(&reader, position);
-    let calcs =
-        (!reader.calcs.is_empty()).then(|| std::mem::take(&mut reader.calcs).into_boxed_slice());
-    let shape_outside = if float {
-        ShapeOutside::parse(
-            reader.text("shape-outside"),
-            reader.text("shape-margin"),
-            &reader.units,
-        )
-    } else {
-        None
-    };
     let overflow = overflow_for(&reader, tag);
-    let extras = BoxExtras {
-        transform,
-        sticky,
-        sticky_group: None,
-        calcs,
-        grid_areas,
-        picture,
-        anchor,
-        multicol,
-        shape_outside,
-        intrinsic_limits: reader.intrinsic_limits.map(Box::new),
-        calc_size: reader.calc_size.take().map(Box::new),
-        classic_scrollbar: scrollbar::classic(&reader, overflow, paint.scrollbar()),
-        overflow_clip_edge: OverflowClipEdge::read(&reader, overflow),
-    };
-    let extras = (!extras.is_empty()).then(|| Box::new(extras));
+    let extras = flow.extras(&mut reader, &paint, overflow, transform, picture, multicol);
     let input = input_of(&reader, paint.scrollbar());
     BoxProps {
-        display,
-        position,
-        float,
+        display: flow.display,
+        position: flow.position,
+        float: flow.float,
         z_index: reader.text("z-index").and_then(|t| t.trim().parse().ok()),
         order: reader
             .text("order")
@@ -1279,7 +1229,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         column_span_all: reader
             .text("column-span")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("all")),
-        inline_static_pos,
+        inline_static_pos: flow.inline_static_pos,
         rendered_legend,
         margin_trim: parse_margin_trim(reader.text("margin-trim")),
         writing_mode: reader.writing_mode,
@@ -1294,15 +1244,109 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         style: Some(Rc::new(style)),
         follow,
         intrinsic: [None; 2],
-        baseline: match reader.text("baseline-source").map(str::trim) {
-            Some("first") => BaselineRule::First,
-            Some("last") => BaselineRule::Final,
-            _ if tag == Some("button") => BaselineRule::Content,
-            _ => BaselineRule::Last,
-        },
-        top_layer,
+        baseline: baseline_rule(&reader, tag),
+        top_layer: flow.top_layer,
         subgrid,
         extras,
+    }
+}
+
+fn baseline_rule(reader: &Reader, tag: Option<&str>) -> BaselineRule {
+    match reader.text("baseline-source").map(str::trim) {
+        Some("first") => BaselineRule::First,
+        Some("last") => BaselineRule::Final,
+        _ if tag == Some("button") => BaselineRule::Content,
+        _ => BaselineRule::Last,
+    }
+}
+
+struct BoxFlow {
+    top_layer: bool,
+    position: Position,
+    float: bool,
+    inline_static_pos: bool,
+    display: Display,
+}
+
+impl BoxFlow {
+    fn read(reader: &Reader, tag: Option<&str>, blockify: bool) -> Self {
+        let snapshot = reader.snapshot;
+        let node = reader.node;
+        let top_layer = snapshot.dom.is_in_top_layer(node);
+        let mut position = Position::parse(reader.text_or("position", "static"));
+        if top_layer && !position.is_out_of_flow() {
+            position = Position::Fixed;
+        }
+        // A box out of flow does not float, whatever `float` says.
+        let float = !position.is_out_of_flow() && is_float_keyword(reader.text_or("float", "none"));
+        let raw_display = Display::parse(
+            reader
+                .text("display")
+                .or_else(|| initial_value("display", tag))
+                .unwrap_or("inline"),
+        );
+        let inline_static_pos = position.is_out_of_flow()
+            && matches!(
+                raw_display,
+                Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
+            );
+        let is_aside = float || position.is_out_of_flow();
+        let blockify = is_aside || blockify;
+        let display = as_laid_out(snapshot, node, raw_display, blockify);
+
+        Self {
+            top_layer,
+            position,
+            float,
+            inline_static_pos,
+            display,
+        }
+    }
+
+    fn extras(
+        &self,
+        reader: &mut Reader,
+        paint: &Paint,
+        overflow: [Clip; 2],
+        transform: Option<BoxTransform>,
+        picture: Option<Replaced>,
+        multicol: Option<MultiCol>,
+    ) -> Option<Box<BoxExtras>> {
+        let grid_areas = if matches!(self.display, Display::Grid | Display::InlineGrid) {
+            grid::areas(reader.text_or("grid-template-areas", "none"))
+        } else {
+            grid::Areas::default()
+        };
+        let anchor = read_anchor_spec(|k| reader.text(k), &reader.units);
+        let sticky = sticky_insets(reader, self.position);
+        let calcs = (!reader.calcs.is_empty())
+            .then(|| std::mem::take(&mut reader.calcs).into_boxed_slice());
+        let shape_outside = if self.float {
+            ShapeOutside::parse(
+                reader.text("shape-outside"),
+                reader.text("shape-margin"),
+                &reader.units,
+            )
+        } else {
+            None
+        };
+        let extras = BoxExtras {
+            transform,
+            sticky,
+            sticky_group: None,
+            calcs,
+            grid_areas,
+            picture,
+            anchor,
+            multicol,
+            shape_outside,
+            intrinsic_limits: reader.intrinsic_limits.map(Box::new),
+            calc_size: reader.calc_size.take().map(Box::new),
+            classic_scrollbar: scrollbar::classic(reader, overflow, paint.scrollbar()),
+            overflow_clip_edge: OverflowClipEdge::read(reader, overflow),
+        };
+
+        (!extras.is_empty()).then(|| Box::new(extras))
     }
 }
 

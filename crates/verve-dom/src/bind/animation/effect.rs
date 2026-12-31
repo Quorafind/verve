@@ -98,6 +98,47 @@ fn parse_pseudo_element(value: &JsValue, cx: &mut Context) -> JsResult<Option<Ps
     }
 }
 
+fn copy_effect(state: &State, source_handle: EffectHandle) -> JsResult<KeyframeEffectRecord> {
+    Ok(match source_handle {
+        EffectHandle::Standalone(eid) => {
+            let src = state
+                .keyframe_effects
+                .get(&eid)
+                .ok_or_else(|| type_error("Invalid KeyframeEffect source"))?;
+            KeyframeEffectRecord {
+                target: src.target,
+                pseudo: src.pseudo,
+                keyframes: Arc::clone(&src.keyframes),
+                timing: src.timing.clone(),
+                iteration_composite: src.iteration_composite.clone(),
+                animation: None,
+            }
+        }
+        EffectHandle::Animation(id) => {
+            let (target, pseudo, keyframes, timing) = if let Some(r) = state.animations.find(id) {
+                let kf = keyframes_from_snapshot(r.keyframes_snapshot());
+                (Some(r.node), r.pseudo, Arc::new(kf), r.timing.clone())
+            } else {
+                let rec = state.animation_records.get(&id);
+                (
+                    rec.and_then(|r| r.target),
+                    rec.and_then(|r| r.pseudo),
+                    Arc::default(),
+                    rec.and_then(|r| r.last_timing.clone()).unwrap_or_default(),
+                )
+            };
+            KeyframeEffectRecord {
+                target,
+                pseudo,
+                keyframes,
+                timing,
+                iteration_composite: "replace".to_owned(),
+                animation: None,
+            }
+        }
+    })
+}
+
 /// `new KeyframeEffect(target, keyframes, options)` and `new KeyframeEffect(source)`.
 pub(super) fn construct_keyframe_effect(
     _: &JsValue,
@@ -108,49 +149,7 @@ pub(super) fn construct_keyframe_effect(
     if args.len() == 1
         && let Ok(source_handle) = effect_handle_of(&first)
     {
-        let record = {
-            let state = shared(cx);
-            let state = state.borrow();
-            match source_handle {
-                EffectHandle::Standalone(eid) => {
-                    let src = state
-                        .keyframe_effects
-                        .get(&eid)
-                        .ok_or_else(|| type_error("Invalid KeyframeEffect source"))?;
-                    KeyframeEffectRecord {
-                        target: src.target,
-                        pseudo: src.pseudo,
-                        keyframes: Arc::clone(&src.keyframes),
-                        timing: src.timing.clone(),
-                        iteration_composite: src.iteration_composite.clone(),
-                        animation: None,
-                    }
-                }
-                EffectHandle::Animation(id) => {
-                    let (target, pseudo, keyframes, timing) =
-                        if let Some(r) = state.animations.find(id) {
-                            let kf = keyframes_from_snapshot(r.keyframes_snapshot());
-                            (Some(r.node), r.pseudo, Arc::new(kf), r.timing.clone())
-                        } else {
-                            let rec = state.animation_records.get(&id);
-                            (
-                                rec.and_then(|r| r.target),
-                                rec.and_then(|r| r.pseudo),
-                                Arc::default(),
-                                rec.and_then(|r| r.last_timing.clone()).unwrap_or_default(),
-                            )
-                        };
-                    KeyframeEffectRecord {
-                        target,
-                        pseudo,
-                        keyframes,
-                        timing,
-                        iteration_composite: "replace".to_owned(),
-                        animation: None,
-                    }
-                }
-            }
-        };
+        let record = copy_effect(&shared(cx).borrow(), source_handle)?;
         return Ok(standalone_effect_object(cx, record).into());
     }
 
@@ -214,15 +213,15 @@ pub(super) fn construct_keyframe_effect(
     Ok(standalone_effect_object(cx, record).into())
 }
 
-pub(super) fn keyframes_from_snapshot(
-    snap: Vec<(
-        Option<f64>,
-        f64,
-        Vec<(String, String)>,
-        Option<String>,
-        Option<Composite>,
-    )>,
-) -> Keyframes {
+type KeyframeSnapshot = (
+    Option<f64>,
+    f64,
+    Vec<(String, String)>,
+    Option<String>,
+    Option<Composite>,
+);
+
+pub(super) fn keyframes_from_snapshot(snap: Vec<KeyframeSnapshot>) -> Keyframes {
     Keyframes::from_indexed_frames(
         snap.into_iter()
             .map(|(spec, comp, decls, easing, c)| {
@@ -765,7 +764,14 @@ pub(super) fn keyframes_from(value: &JsValue, context: &mut Context) -> JsResult
         return Ok(Keyframes::from_script_frames(frames));
     }
 
-    let offsets: Vec<Option<f64>> = match get(value, "offset", context)? {
+    let offsets = property_offsets(value, context)?;
+    let easings = property_easings(value, context)?;
+    let composites = property_composites(value, context)?;
+    indexed_keyframes(value, &offsets, &easings, &composites, context)
+}
+
+fn property_offsets(value: &JsValue, context: &mut Context) -> JsResult<Vec<Option<f64>>> {
+    Ok(match get(value, "offset", context)? {
         said if said.is_undefined() || said.is_null() => Vec::new(),
         said if said.as_object().is_some_and(|o| o.is_array()) => list_of(&said, context)?
             .iter()
@@ -789,8 +795,11 @@ pub(super) fn keyframes_from(value: &JsValue, context: &mut Context) -> JsResult
             }
             vec![Some(n)]
         }
-    };
-    let easings: Vec<Option<Easing>> = match get(value, "easing", context)? {
+    })
+}
+
+fn property_easings(value: &JsValue, context: &mut Context) -> JsResult<Vec<Option<Easing>>> {
+    Ok(match get(value, "easing", context)? {
         said if said.is_undefined() || said.is_null() => Vec::new(),
         said if said.as_object().is_some_and(|o| o.is_array()) => list_of(&said, context)?
             .iter()
@@ -804,8 +813,11 @@ pub(super) fn keyframes_from(value: &JsValue, context: &mut Context) -> JsResult
             .collect::<JsResult<Vec<_>>>()?,
         said if said.is_string() => vec![Some(Easing::parse(&text_of(&said, context)?))],
         _ => Vec::new(),
-    };
-    let composites: Vec<Option<Composite>> = match get(value, "composite", context)? {
+    })
+}
+
+fn property_composites(value: &JsValue, context: &mut Context) -> JsResult<Vec<Option<Composite>>> {
+    Ok(match get(value, "composite", context)? {
         said if said.is_undefined() || said.is_null() => Vec::new(),
         said if said.as_object().is_some_and(|o| o.is_array()) => list_of(&said, context)?
             .iter()
@@ -821,7 +833,16 @@ pub(super) fn keyframes_from(value: &JsValue, context: &mut Context) -> JsResult
             vec![Composite::from_keyframe_name(&text_of(&said, context)?)]
         }
         _ => Vec::new(),
-    };
+    })
+}
+
+fn indexed_keyframes(
+    value: &JsValue,
+    offsets: &[Option<f64>],
+    easings: &[Option<Easing>],
+    composites: &[Option<Composite>],
+    context: &mut Context,
+) -> JsResult<Keyframes> {
     let mut frames = Vec::new();
     for name in properties(value, context)? {
         let written = get(value, &name, context)?;
@@ -829,40 +850,7 @@ pub(super) fn keyframes_from(value: &JsValue, context: &mut Context) -> JsResult
             Some(_) => list_of(&written, context)?,
             None => vec![written],
         };
-        let count = values.len();
-        let mut computed_offsets = vec![f64::NAN; count];
-        let mut specified_offsets = vec![None; count];
-        for i in 0..count {
-            let spec = offsets.get(i).copied().flatten();
-            specified_offsets[i] = spec;
-            if let Some(o) = spec {
-                computed_offsets[i] = o;
-            }
-        }
-        if count == 1 && computed_offsets[0].is_nan() {
-            computed_offsets[0] = 1.;
-        } else if count > 1 {
-            if computed_offsets[count - 1].is_nan() {
-                computed_offsets[count - 1] = 1.;
-            }
-            if computed_offsets[0].is_nan() {
-                computed_offsets[0] = 0.;
-            }
-            let mut prev = 0;
-            for i in 1..count {
-                if !computed_offsets[i].is_nan() {
-                    if i > prev + 1 {
-                        let a = computed_offsets[prev];
-                        let b = computed_offsets[i];
-                        let span = (i - prev) as f64;
-                        for k in (prev + 1)..i {
-                            computed_offsets[k] = a + (b - a) * (k - prev) as f64 / span;
-                        }
-                    }
-                    prev = i;
-                }
-            }
-        }
+        let computed_offsets = interpolate_offsets(offsets, values.len());
         for (at, written) in values.iter().enumerate() {
             let decl = declaration(&name, written, context)?;
             let easing = if easings.is_empty() {
@@ -876,7 +864,7 @@ pub(super) fn keyframes_from(value: &JsValue, context: &mut Context) -> JsResult
                 composites[at % composites.len()]
             };
             frames.push((
-                specified_offsets[at],
+                offsets.get(at).copied().flatten(),
                 computed_offsets[at],
                 vec![decl],
                 easing,
@@ -885,6 +873,38 @@ pub(super) fn keyframes_from(value: &JsValue, context: &mut Context) -> JsResult
         }
     }
     Ok(Keyframes::from_indexed_frames(frames))
+}
+
+fn interpolate_offsets(offsets: &[Option<f64>], count: usize) -> Vec<f64> {
+    let mut computed_offsets = vec![f64::NAN; count];
+    for (computed, specified) in computed_offsets.iter_mut().zip(offsets) {
+        *computed = specified.unwrap_or(f64::NAN);
+    }
+    if count == 1 && computed_offsets[0].is_nan() {
+        computed_offsets[0] = 1.;
+    } else if count > 1 {
+        if computed_offsets[count - 1].is_nan() {
+            computed_offsets[count - 1] = 1.;
+        }
+        if computed_offsets[0].is_nan() {
+            computed_offsets[0] = 0.;
+        }
+        let mut prev = 0;
+        for i in 1..count {
+            if !computed_offsets[i].is_nan() {
+                if i > prev + 1 {
+                    let a = computed_offsets[prev];
+                    let b = computed_offsets[i];
+                    let span = (i - prev) as f64;
+                    for (k, offset) in computed_offsets[prev + 1..i].iter_mut().enumerate() {
+                        *offset = a + (b - a) * (k + 1) as f64 / span;
+                    }
+                }
+                prev = i;
+            }
+        }
+    }
+    computed_offsets
 }
 
 fn composite_of(frame: &JsValue, context: &mut Context) -> JsResult<Option<Composite>> {

@@ -57,6 +57,25 @@ impl Frame {
         self.local.list.as_ref().map(|list| list.items.len())
     }
 
+    fn save_screenshot(
+        &self,
+        tab: &TabSession,
+        path: &Path,
+        glyphs: Option<&SystemGlyphs>,
+        size: (u32, u32),
+        timings: bool,
+    ) -> Result<(), String> {
+        let paint = Instant::now();
+        self.write(tab, path, glyphs, size)?;
+        if timings {
+            write_timing_sync(format_args!(
+                "[check] screenshot_and_png_ms={}",
+                paint.elapsed().as_millis()
+            ));
+        }
+        Ok(())
+    }
+
     fn write(
         &self,
         _tab: &TabSession,
@@ -183,18 +202,11 @@ pub(super) fn run(
         verve::js_profile::flush();
         if id == count
             && let Some(path) = &path
+            && let Err(err) =
+                frame.save_screenshot(&tab, path, glyphs.as_ref(), size, options.timings)
         {
-            let paint = Instant::now();
-            if let Err(err) = frame.write(&tab, path, glyphs.as_ref(), size) {
-                eprintln!("verve-browser: screenshot failed: {err}");
-                return ExitCode::FAILURE;
-            }
-            if options.timings {
-                write_timing_sync(format_args!(
-                    "[check] screenshot_and_png_ms={}",
-                    paint.elapsed().as_millis()
-                ));
-            }
+            eprintln!("verve-browser: screenshot failed: {err}");
+            return ExitCode::FAILURE;
         }
         ok &= items > 0 && !tab.is_loading();
         tab.close();

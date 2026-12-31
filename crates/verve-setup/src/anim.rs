@@ -284,6 +284,20 @@ mod tests {
     }
 
     #[test]
+    fn animation_timing_and_resize() {
+        assert_eq!(BrandAnimator::intro_step(0.0), Some(0));
+        assert_eq!(BrandAnimator::intro_step(INTRO_DURATION_SECS), None);
+        assert_eq!(BrandAnimator::loading_step(LOADING_DURATION_SECS), 0);
+        let mut anim = BrandAnimator::new(96);
+        assert_eq!(anim.frame(BrandMotion::Static).expect("static").width(), 96);
+        anim.set_size(64);
+        assert_eq!(
+            anim.frame(BrandMotion::Static).expect("resized").width(),
+            64
+        );
+    }
+
+    #[test]
     fn renders_verve_intro_loading_and_static_brand_keyframes() {
         let mut anim = BrandAnimator::new(96);
 

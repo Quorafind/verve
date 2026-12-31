@@ -742,8 +742,8 @@ pub fn extract_f32_slice(
             .filter(|&n| n > 0)
             .map_or(total, |n| start.saturating_add(n).min(total));
         let mut out = Vec::with_capacity(end - start);
-        for chunk in bytes[start * 4..end * 4].chunks_exact(4) {
-            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for chunk in bytes[start * 4..end * 4].as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(*chunk));
         }
         return Ok(out);
     }
@@ -784,8 +784,8 @@ fn extract_i32_slice(
             .filter(|&n| n > 0)
             .map_or(total, |n| start.saturating_add(n).min(total));
         let mut out = Vec::with_capacity(end - start);
-        for chunk in bytes[start * 4..end * 4].chunks_exact(4) {
-            out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for chunk in bytes[start * 4..end * 4].as_chunks::<4>().0 {
+            out.push(i32::from_le_bytes(*chunk));
         }
         return Ok(out);
     }

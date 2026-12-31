@@ -21,7 +21,7 @@ static NEXT_WEB_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 /// `chrome.webRequest.onHeadersReceived` rules on the trusted host.
 pub(super) struct ResponseIntercept {
     pub(super) dnr_headers: Vec<ModifyHeaderInfo>,
-    pub(super) web_request: Option<WebRequestContext>,
+    pub(super) web_request: Option<Box<WebRequestContext>>,
 }
 
 pub(super) struct WebRequestContext {
@@ -205,7 +205,7 @@ fn intercept_web_request_stages(
 
     RequestDecision::Continue(ResponseIntercept {
         dnr_headers: dnr_resp_headers,
-        web_request: Some(WebRequestContext {
+        web_request: Some(Box::new(WebRequestContext {
             request_id: req_id,
             url: url.as_str().to_owned(),
             method: method.to_owned(),
@@ -213,7 +213,7 @@ fn intercept_web_request_stages(
             resource_type,
             initiator,
             cookies: cookies.clone(),
-        }),
+        })),
     })
 }
 

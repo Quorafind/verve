@@ -1186,6 +1186,59 @@ fn lower_border(
     });
 }
 
+fn scrollbar_cross_axis(
+    scroller: &ResolvedScroller,
+    vertical: bool,
+    cross: f32,
+) -> Option<(f32, f32)> {
+    let axis = usize::from(vertical);
+    let style = scroller.scrollbar_style;
+    let view = scroller.viewport;
+    let custom_thick = if vertical {
+        style.custom_width.or(style.custom_height)
+    } else {
+        style.custom_height.or(style.custom_width)
+    };
+    let [top, right, bottom, left] = style.gutters;
+    let (near_gutter, far_gutter, cross_start) = if vertical {
+        (left, right, view.x)
+    } else {
+        (top, bottom, view.y)
+    };
+    let classic = near_gutter > 0. || far_gutter > 0.;
+    let raw_thick = if classic {
+        near_gutter.max(far_gutter)
+    } else {
+        custom_thick.unwrap_or(match style.width {
+            ScrollbarWidth::Thin => THIN_THUMB,
+            ScrollbarWidth::Auto | ScrollbarWidth::None => THUMB,
+        })
+    };
+    if raw_thick <= 0. {
+        return None;
+    }
+    let bar_thick = if classic {
+        raw_thick
+    } else {
+        raw_thick.min((cross * 0.5).max(1.))
+    };
+    let gap = if classic || style.track.is_some() || custom_thick.is_some() {
+        0.
+    } else if style.width == ScrollbarWidth::Thin {
+        THIN_GAP
+    } else {
+        GAP
+    };
+    let cross_position = if near_gutter > 0. && (far_gutter <= 0. || style.tracks_on_start[axis]) {
+        cross_start - bar_thick
+    } else if far_gutter > 0. {
+        cross_start + cross
+    } else {
+        cross_start + cross - bar_thick - gap
+    };
+    Some((cross_position, bar_thick))
+}
+
 /// The tracks and thumbs of a scroll container's scrollbars: styled by `scrollbar-width`,
 /// `scrollbar-color`, `color-scheme`, and `::-webkit-scrollbar*` pseudo-elements, placed at the
 /// edges of its viewport where its scroll offset puts them.
@@ -1219,49 +1272,10 @@ fn lower_scrollbars(scroller: &ResolvedScroller, out: &mut Vec<Command>) {
         if most <= least || content <= 0. || port <= 0. || cross <= 0. {
             continue;
         }
-        let custom_thick = if vertical {
-            style.custom_width.or(style.custom_height)
-        } else {
-            style.custom_height.or(style.custom_width)
-        };
-        let [top, right, bottom, left] = style.gutters;
-        let (near_gutter, far_gutter, cross_start) = if vertical {
-            (left, right, view.x)
-        } else {
-            (top, bottom, view.y)
-        };
-        let classic = near_gutter > 0. || far_gutter > 0.;
-        let raw_thick = if classic {
-            near_gutter.max(far_gutter)
-        } else {
-            custom_thick.unwrap_or(match style.width {
-                ScrollbarWidth::Thin => THIN_THUMB,
-                ScrollbarWidth::Auto | ScrollbarWidth::None => THUMB,
-            })
-        };
-        if raw_thick <= 0. {
+        let Some((cross_position, bar_thick)) = scrollbar_cross_axis(scroller, vertical, cross)
+        else {
             continue;
-        }
-        let bar_thick = if classic {
-            raw_thick
-        } else {
-            raw_thick.min((cross * 0.5).max(1.))
         };
-        let gap = if classic || style.track.is_some() || custom_thick.is_some() {
-            0.
-        } else if style.width == ScrollbarWidth::Thin {
-            THIN_GAP
-        } else {
-            GAP
-        };
-        let cross_position =
-            if near_gutter > 0. && (far_gutter <= 0. || style.tracks_on_start[axis]) {
-                cross_start - bar_thick
-            } else if far_gutter > 0. {
-                cross_start + cross
-            } else {
-                cross_start + cross - bar_thick - gap
-            };
         if let Some(track) = track_color {
             let track_bounds = if vertical {
                 Rect::new(cross_position, view.y, bar_thick, port)

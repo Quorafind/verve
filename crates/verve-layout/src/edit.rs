@@ -113,6 +113,8 @@ pub(crate) fn same_lines(was: &Option<Arc<InlineLayout>>, now: &Option<Arc<Inlin
     }
 }
 
+type PriorInlineLayout = (usize, Option<Arc<InlineLayout>>);
+
 /// What the tables are told after `changed` moved and the blocks `relaid` have other lines than
 /// the ones in `was` (by box). `None` when a place cannot be told without placing the page (a
 /// sticky box on the way).
@@ -121,7 +123,7 @@ pub(crate) fn edits_of(
     laid: &Laid,
     offsets: &crate::place::ScrollMap,
     changed: &Changed,
-    (relaid, prior_changes): (&[usize], &[(usize, Option<Arc<InlineLayout>>)]),
+    (relaid, prior_changes): (&[usize], &[PriorInlineLayout]),
 ) -> Option<Edits> {
     let mut edits = Edits::default();
     let has_box = |node: NodeId| {

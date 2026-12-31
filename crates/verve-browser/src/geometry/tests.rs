@@ -290,7 +290,8 @@ fn host_glyphs_reach_the_saved_snapshot_without_a_window() -> std::io::Result<()
     let bytes = std::fs::read(store.snapshot_path(&saved)?)?;
     let (w, h, pixels) = verve_dom::canvas::decode_straight_rgba(&bytes, None).expect("PNG");
     assert_eq!((w, h), (400, 300));
-    let red = pixels.chunks_exact(4).filter(|&p| p == [255, 0, 0, 255]);
+    let (rgba, _) = pixels.as_chunks::<4>();
+    let red = rgba.iter().filter(|&&p| p == [255, 0, 0, 255]);
     assert_eq!(red.count(), 12);
     Ok(())
 }

@@ -212,11 +212,7 @@ pub(super) fn place_grid_items<'a, S, ChildIter>(
     let secondary_axis_is_reversed = axis_is_reversed(axis_dirs, secondary_axis);
     let grid_start_position = (
         search_start_line(primary_axis_grid_start_line, primary_axis_grid_end_line, primary_axis_is_reversed),
-        search_start_line(
-            secondary_axis_grid_start_line,
-            secondary_axis_grid_end_line,
-            secondary_axis_is_reversed,
-        ),
+        search_start_line(secondary_axis_grid_start_line, secondary_axis_grid_end_line, secondary_axis_is_reversed),
     );
     let mut grid_position = grid_start_position;
     let mut idx = 0;
@@ -554,8 +550,7 @@ fn record_grid_placement<S: GridItemStyle>(
     // Clamp placements into the limited grid to prevent arithmetic overflow when growing the
     // implicit grid (https://www.w3.org/TR/css-grid-1/#overlarge-grids)
     let primary_span = clamp_span_for_axis(primary_span, primary_axis, axis_dirs, explicit_counts);
-    let secondary_span =
-        clamp_span_for_axis(secondary_span, primary_axis.other_axis(), axis_dirs, explicit_counts);
+    let secondary_span = clamp_span_for_axis(secondary_span, primary_axis.other_axis(), axis_dirs, explicit_counts);
 
     // Mark area of grid as occupied
     cell_occupancy_matrix.mark_area_as(primary_axis, primary_span, secondary_span, placement_type);

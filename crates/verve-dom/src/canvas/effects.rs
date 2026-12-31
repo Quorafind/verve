@@ -222,7 +222,7 @@ fn box_pass_vertical(
     let init_end = (r + 1).min(height);
     for y in 0..init_end {
         let row = &source[y * row_bytes..(y + 1) * row_bytes];
-        for (sum, px) in sums.iter_mut().zip(row.chunks_exact(4)) {
+        for (sum, px) in sums.iter_mut().zip(row.as_chunks::<4>().0) {
             sum[0] += u32::from(px[0]);
             sum[1] += u32::from(px[1]);
             sum[2] += u32::from(px[2]);
@@ -231,7 +231,7 @@ fn box_pass_vertical(
     }
     for y in 0..height {
         let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
-        for (sum, dst) in sums.iter().zip(dst_row.chunks_exact_mut(4)) {
+        for (sum, dst) in sums.iter().zip(dst_row.as_chunks_mut::<4>().0) {
             dst[0] = (sum[0] / window) as u8;
             dst[1] = (sum[1] / window) as u8;
             dst[2] = (sum[2] / window) as u8;
@@ -239,7 +239,7 @@ fn box_pass_vertical(
         }
         if y >= r {
             let sub_row = &source[(y - r) * row_bytes..(y - r + 1) * row_bytes];
-            for (sum, px) in sums.iter_mut().zip(sub_row.chunks_exact(4)) {
+            for (sum, px) in sums.iter_mut().zip(sub_row.as_chunks::<4>().0) {
                 sum[0] -= u32::from(px[0]);
                 sum[1] -= u32::from(px[1]);
                 sum[2] -= u32::from(px[2]);
@@ -249,7 +249,7 @@ fn box_pass_vertical(
         let add_y = y + r + 1;
         if add_y < height {
             let add_row = &source[add_y * row_bytes..(add_y + 1) * row_bytes];
-            for (sum, px) in sums.iter_mut().zip(add_row.chunks_exact(4)) {
+            for (sum, px) in sums.iter_mut().zip(add_row.as_chunks::<4>().0) {
                 sum[0] += u32::from(px[0]);
                 sum[1] += u32::from(px[1]);
                 sum[2] += u32::from(px[2]);

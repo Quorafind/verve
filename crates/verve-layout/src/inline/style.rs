@@ -495,45 +495,7 @@ pub(crate) fn read_generated(env: &Env, owner: NodeId, style: &Style) -> TextSty
     from_reader(&reader, size, weight, rtl, lang)
 }
 
-fn from_reader(
-    reader: &Reader,
-    size: f32,
-    weight: f32,
-    rtl: bool,
-    lang: Option<&str>,
-) -> TextStyle {
-    let color = reader
-        .text("color")
-        .and_then(|text| color_with(text, [0., 0., 0., 1.]))
-        .unwrap_or([0., 0., 0., 1.]);
-    let families = reader
-        .env
-        .families
-        .get(reader.text_or("font-family", ""), lang);
-    let request = FontRequest {
-        weight,
-        slant: Slant::parse(reader.text_or("font-style", "normal")),
-        stretch: reader
-            .text("font-stretch")
-            .or_else(|| reader.text("font-width"))
-            .and_then(verve_dom::stretch_percent)
-            .unwrap_or(100.),
-        lang: crate::measure::ot_lang_tag(lang, reader.text("font-language-override")),
-    };
-    let wrap = reader.text("overflow-wrap").unwrap_or("normal");
-    let mut word_break = reader.text_or("word-break", "normal").trim();
-    let mut overflow_wrap = OverflowWrap::parse(wrap);
-    // The old `word-break: break-word` is `overflow-wrap: anywhere` with the normal word-break.
-    if word_break == "break-word" {
-        overflow_wrap = OverflowWrap::Anywhere;
-        word_break = "normal";
-    }
-    let font = reader.env.measurer.resolve(&families, request);
-    let default_paint = Arc::new(TextPaint {
-        color,
-        decorations: decorations(reader, color),
-        shadows: text_shadows(reader, color),
-    });
+fn resolve_white_space(reader: &Reader) -> WhiteSpace {
     let mut white_space = WhiteSpace::parse(reader.text_or("white-space", "normal"));
     if let Some(collapse) = reader.text("white-space-collapse").map(str::trim) {
         let wraps = white_space.wraps();
@@ -588,6 +550,54 @@ fn from_reader(
             };
         }
     }
+    white_space
+}
+
+fn resolve_breaks(reader: &Reader) -> (WordBreak, OverflowWrap) {
+    let wrap = reader.text("overflow-wrap").unwrap_or("normal");
+    let mut word_break = reader.text_or("word-break", "normal").trim();
+    let mut overflow_wrap = OverflowWrap::parse(wrap);
+    // The old `word-break: break-word` is `overflow-wrap: anywhere` with the normal word-break.
+    if word_break == "break-word" {
+        overflow_wrap = OverflowWrap::Anywhere;
+        word_break = "normal";
+    }
+    (WordBreak::parse(word_break), overflow_wrap)
+}
+
+fn from_reader(
+    reader: &Reader,
+    size: f32,
+    weight: f32,
+    rtl: bool,
+    lang: Option<&str>,
+) -> TextStyle {
+    let color = reader
+        .text("color")
+        .and_then(|text| color_with(text, [0., 0., 0., 1.]))
+        .unwrap_or([0., 0., 0., 1.]);
+    let families = reader
+        .env
+        .families
+        .get(reader.text_or("font-family", ""), lang);
+    let request = FontRequest {
+        weight,
+        slant: Slant::parse(reader.text_or("font-style", "normal")),
+        stretch: reader
+            .text("font-stretch")
+            .or_else(|| reader.text("font-width"))
+            .and_then(verve_dom::stretch_percent)
+            .unwrap_or(100.),
+        lang: crate::measure::ot_lang_tag(lang, reader.text("font-language-override")),
+    };
+    let (word_break, overflow_wrap) = resolve_breaks(reader);
+    let font = reader.env.measurer.resolve(&families, request);
+    let default_paint = Arc::new(TextPaint {
+        color,
+        decorations: decorations(reader, color),
+        shadows: text_shadows(reader, color),
+    });
+    let white_space = resolve_white_space(reader);
     let text_wrap_style = text_wrap_style(reader);
     let (indent, indent_hanging, indent_each_line) = parse_text_indent(reader);
     let orientation = TextOrientation::parse(reader.text_or("text-orientation", "mixed"));
@@ -601,7 +611,7 @@ fn from_reader(
         metrics: reader.env.measurer.metrics(font, size),
         line_height: line_height(reader),
         white_space,
-        word_break: WordBreak::parse(word_break),
+        word_break,
         line_break: LineBreak::parse(reader.text_or("line-break", "auto"), lang),
         overflow_wrap,
         hyphens: Hyphens::parse(

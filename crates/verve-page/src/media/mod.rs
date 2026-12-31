@@ -344,6 +344,8 @@ impl VideoFrameTable {
     }
 }
 
+type DisplaySizeObserver = Arc<dyn Fn(NodeId, u32, u32) + Send + Sync>;
+
 /// 跨线程实时视频帧直通通道：解码线程写入最新帧并直接唤醒宿主 UI 线程拉取上屏，
 /// 彻底绕过页面 Isolate 的 JS/Layout 主循环阻塞。
 pub struct LiveVideoFrames {
@@ -356,7 +358,7 @@ pub struct LiveVideoFrames {
     removed: Mutex<Vec<NodeId>>,
     /// UI 渲染侧上报的 `<video>` 目标显示物理像素尺寸，供硬件视频处理器按需输出、避免无意义超采样回读。
     display_sizes: RwLock<HashMap<NodeId, (u32, u32)>>,
-    display_size_observer: Mutex<Option<Arc<dyn Fn(NodeId, u32, u32) + Send + Sync>>>,
+    display_size_observer: Mutex<Option<DisplaySizeObserver>>,
     revision: AtomicU64,
     frame_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -402,10 +404,7 @@ impl LiveVideoFrames {
 
     /// Registers an optional observer notified whenever `set_display_size` records a changed
     /// quantized display size (used in multi-process mode to forward bounds to the renderer).
-    pub fn set_display_size_observer(
-        &self,
-        observer: Option<Arc<dyn Fn(NodeId, u32, u32) + Send + Sync>>,
-    ) {
+    pub fn set_display_size_observer(&self, observer: Option<DisplaySizeObserver>) {
         *self
             .display_size_observer
             .lock()

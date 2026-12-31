@@ -146,6 +146,10 @@ impl ChromeIcon {
     ];
 
     /// 内置单色 SVG，宿主按其主题着色。
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the exhaustive icon-to-SVG mapping in one const match"
+    )]
     pub const fn svg_bytes(self) -> &'static [u8] {
         match self {
             Self::Back => {

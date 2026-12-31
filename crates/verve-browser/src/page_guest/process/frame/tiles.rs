@@ -773,8 +773,7 @@ pub(super) struct Tiles {
 }
 
 impl Tiles {
-    /// 所有长度与顺序通过校验之后才替换旧块，错误报文不能留下半帧。
-    pub fn apply(&mut self, grid: Grid, full: bool, patches: Vec<Patch>) -> io::Result<bool> {
+    fn validate_patches(&self, grid: Grid, full: bool, patches: &[Patch]) -> io::Result<()> {
         if !grid.fits() || (!full && self.grid != Some(grid)) {
             return Err(invalid("renderer grid missing or invalid"));
         }
@@ -782,7 +781,7 @@ impl Tiles {
             return Err(invalid("incomplete renderer key frame"));
         }
         let mut last = None;
-        for patch in &patches {
+        for patch in patches {
             let index = patch.slot as usize;
             if index >= grid.count() || last.is_some_and(|old| old >= index) {
                 return Err(invalid("invalid renderer tile order"));
@@ -810,6 +809,12 @@ impl Tiles {
             }
             last = Some(index);
         }
+        Ok(())
+    }
+
+    /// 所有长度与顺序通过校验之后才替换旧块，错误报文不能留下半帧。
+    pub fn apply(&mut self, grid: Grid, full: bool, patches: Vec<Patch>) -> io::Result<bool> {
+        self.validate_patches(grid, full, &patches)?;
         if patches.is_empty() {
             return Ok(false);
         }

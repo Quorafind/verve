@@ -61,63 +61,7 @@ impl ShapeOutside {
         let m = self.margin;
         let bounds = Rect::new(0., 0., width, height);
         match &self.geometry {
-            ShapeGeometry::Inset(inset) => {
-                let (rect, radii) = inset.clip_rect(bounds);
-                let top = rect.y - m;
-                let bot = rect.y + rect.height + m;
-                if y1 <= top || y0 >= bot {
-                    return None;
-                }
-                let base_l = (rect.x - m).max(0.);
-                let base_r = (rect.x + rect.width + m).min(width);
-                let mut min_x = width;
-                let mut max_x = 0.0_f32;
-                let samples = [y0, (y0 + y1) * 0.5, y1];
-                for y in samples {
-                    if y < top || y > bot {
-                        continue;
-                    }
-                    let mut xl = base_l;
-                    let mut xr = base_r;
-                    let tl = radii[0] + m;
-                    let tr = radii[1] + m;
-                    let br = radii[2] + m;
-                    let bl = radii[3] + m;
-                    if tl > 0. && y < rect.y + radii[0] {
-                        let dy = (rect.y + radii[0]) - y;
-                        if dy < tl {
-                            let dx = (tl * tl - dy * dy).max(0.).sqrt();
-                            xl = xl.max((rect.x + radii[0] - dx).max(0.));
-                        }
-                    }
-                    if tr > 0. && y < rect.y + radii[1] {
-                        let dy = (rect.y + radii[1]) - y;
-                        if dy < tr {
-                            let dx = (tr * tr - dy * dy).max(0.).sqrt();
-                            xr = xr.min((rect.x + rect.width - radii[1] + dx).min(width));
-                        }
-                    }
-                    if bl > 0. && y > rect.y + rect.height - radii[3] {
-                        let dy = y - (rect.y + rect.height - radii[3]);
-                        if dy < bl {
-                            let dx = (bl * bl - dy * dy).max(0.).sqrt();
-                            xl = xl.max((rect.x + radii[3] - dx).max(0.));
-                        }
-                    }
-                    if br > 0. && y > rect.y + rect.height - radii[2] {
-                        let dy = y - (rect.y + rect.height - radii[2]);
-                        if dy < br {
-                            let dx = (br * br - dy * dy).max(0.).sqrt();
-                            xr = xr.min((rect.x + rect.width - radii[2] + dx).min(width));
-                        }
-                    }
-                    if xr > xl {
-                        min_x = min_x.min(xl);
-                        max_x = max_x.max(xr);
-                    }
-                }
-                (max_x > min_x).then_some((min_x, max_x))
-            }
+            ShapeGeometry::Inset(inset) => inset_span(inset, bounds, m, y0, y1),
             ShapeGeometry::Shape(spec) => match spec.resolve(bounds) {
                 ClipPathShape::Circle { cx, cy, r } => {
                     let rad = r + m;
@@ -151,6 +95,65 @@ impl ShapeOutside {
             },
         }
     }
+}
+
+fn inset_span(inset: &ClipInset, bounds: Rect, m: f32, y0: f32, y1: f32) -> Option<(f32, f32)> {
+    let width = bounds.width;
+    let (rect, radii) = inset.clip_rect(bounds);
+    let top = rect.y - m;
+    let bot = rect.y + rect.height + m;
+    if y1 <= top || y0 >= bot {
+        return None;
+    }
+    let base_l = (rect.x - m).max(0.);
+    let base_r = (rect.x + rect.width + m).min(width);
+    let mut min_x = width;
+    let mut max_x = 0.0_f32;
+    let samples = [y0, (y0 + y1) * 0.5, y1];
+    for y in samples {
+        if y < top || y > bot {
+            continue;
+        }
+        let mut xl = base_l;
+        let mut xr = base_r;
+        let tl = radii[0] + m;
+        let tr = radii[1] + m;
+        let br = radii[2] + m;
+        let bl = radii[3] + m;
+        if tl > 0. && y < rect.y + radii[0] {
+            let dy = (rect.y + radii[0]) - y;
+            if dy < tl {
+                let dx = (tl * tl - dy * dy).max(0.).sqrt();
+                xl = xl.max((rect.x + radii[0] - dx).max(0.));
+            }
+        }
+        if tr > 0. && y < rect.y + radii[1] {
+            let dy = (rect.y + radii[1]) - y;
+            if dy < tr {
+                let dx = (tr * tr - dy * dy).max(0.).sqrt();
+                xr = xr.min((rect.x + rect.width - radii[1] + dx).min(width));
+            }
+        }
+        if bl > 0. && y > rect.y + rect.height - radii[3] {
+            let dy = y - (rect.y + rect.height - radii[3]);
+            if dy < bl {
+                let dx = (bl * bl - dy * dy).max(0.).sqrt();
+                xl = xl.max((rect.x + radii[3] - dx).max(0.));
+            }
+        }
+        if br > 0. && y > rect.y + rect.height - radii[2] {
+            let dy = y - (rect.y + rect.height - radii[2]);
+            if dy < br {
+                let dx = (br * br - dy * dy).max(0.).sqrt();
+                xr = xr.min((rect.x + rect.width - radii[2] + dx).min(width));
+            }
+        }
+        if xr > xl {
+            min_x = min_x.min(xl);
+            max_x = max_x.max(xr);
+        }
+    }
+    (max_x > min_x).then_some((min_x, max_x))
 }
 
 #[inline]
@@ -222,13 +225,11 @@ pub(crate) fn collect_shaped_float_bands(
     let cb_right = (bfc_width - (cb_left + content_width)).max(0.);
     let (left_floats, right_floats) = ctx.placed_floats();
 
-    let mut max_end = content_top;
     let mut any_shaped = false;
     for pf in left_floats.iter().chain(right_floats.iter()) {
         if pf.y + pf.height <= content_top {
             continue;
         }
-        max_end = max_end.max(pf.y + pf.height);
         if pf
             .node_id
             .is_some_and(|id| shapes.contains_key(&(usize::from(id) as u32)))
@@ -241,10 +242,49 @@ pub(crate) fn collect_shaped_float_bands(
         return;
     }
 
-    // Collect vertical event boundaries: float top/bottom plus `SLICE_STEP` ticks across shaped
-    // floats so curved edges track accurately without over-slicing empty spans.
-    let mut ys = Vec::new();
-    ys.push(content_top);
+    let ys = float_boundaries(left_floats, right_floats, shapes, content_top);
+    for pair in ys.windows(2) {
+        let (y0, y1) = (pair[0], pair[1]);
+        if y1 <= y0 + 0.01 {
+            continue;
+        }
+        let left_bfc = float_inset(left_floats, shapes, y0, y1, |_, _, max_x| max_x);
+        let right_bfc = float_inset(right_floats, shapes, y0, y1, |width, min_x, _| {
+            width - min_x
+        });
+        let left_inset = (left_bfc - cb_left).max(0.);
+        let right_inset = (right_bfc - cb_right).max(0.);
+        if left_inset <= 0. && right_inset <= 0. {
+            continue;
+        }
+        let band_start = (y0 - content_top).max(0.);
+        let band_end = y1 - content_top;
+        if let Some(prev) = out.last_mut()
+            && (prev.y_end - band_start).abs() <= 0.05
+            && (prev.left_inset - left_inset).abs() <= 0.25
+            && (prev.right_inset - right_inset).abs() <= 0.25
+        {
+            prev.y_end = band_end;
+            continue;
+        }
+        out.push(FloatBand {
+            y_start: band_start,
+            y_end: band_end,
+            left_inset,
+            right_inset,
+        });
+    }
+}
+
+// Collect vertical event boundaries: float top/bottom plus `SLICE_STEP` ticks across shaped
+// floats so curved edges track accurately without over-slicing empty spans.
+fn float_boundaries(
+    left_floats: &[PlacedFloatedBox],
+    right_floats: &[PlacedFloatedBox],
+    shapes: &FxHashMap<u32, ShapeOutside>,
+    content_top: f32,
+) -> Vec<f32> {
+    let mut ys = vec![content_top];
     let push_float_ys = |pf: &PlacedFloatedBox, ys: &mut Vec<f32>| {
         if pf.y + pf.height <= content_top {
             return;
@@ -273,71 +313,34 @@ pub(crate) fn collect_shaped_float_bands(
     ys.sort_by(|a, b| a.total_cmp(b));
     ys.dedup_by(|a, b| (*a - *b).abs() <= 0.05);
 
-    for pair in ys.windows(2) {
-        let (y0, y1) = (pair[0], pair[1]);
-        if y1 <= y0 + 0.01 {
+    ys
+}
+
+fn float_inset(
+    floats: &[PlacedFloatedBox],
+    shapes: &FxHashMap<u32, ShapeOutside>,
+    y0: f32,
+    y1: f32,
+    extent: impl Fn(f32, f32, f32) -> f32,
+) -> f32 {
+    let mut inset = 0.0_f32;
+    for pf in floats {
+        if pf.y + pf.height <= y0 + 0.001 || pf.y >= y1 - 0.001 {
             continue;
         }
-        let mut left_bfc = 0.0_f32;
-        for pf in left_floats {
-            if pf.y + pf.height <= y0 + 0.001 || pf.y >= y1 - 0.001 {
-                continue;
-            }
-            let edge = match pf
-                .node_id
-                .and_then(|id| shapes.get(&(usize::from(id) as u32)))
-            {
-                Some(shape) => {
-                    match shape.horizontal_span(pf.width, pf.height, y0 - pf.y, y1 - pf.y) {
-                        Some((_, max_x)) => pf.x_inset + max_x,
-                        None => 0.,
-                    }
-                }
-                None => pf.x_inset + pf.width,
-            };
-            left_bfc = left_bfc.max(edge);
-        }
-        let mut right_bfc = 0.0_f32;
-        for pf in right_floats {
-            if pf.y + pf.height <= y0 + 0.001 || pf.y >= y1 - 0.001 {
-                continue;
-            }
-            let edge = match pf
-                .node_id
-                .and_then(|id| shapes.get(&(usize::from(id) as u32)))
-            {
-                Some(shape) => {
-                    match shape.horizontal_span(pf.width, pf.height, y0 - pf.y, y1 - pf.y) {
-                        Some((min_x, _)) => pf.x_inset + (pf.width - min_x),
-                        None => 0.,
-                    }
-                }
-                None => pf.x_inset + pf.width,
-            };
-            right_bfc = right_bfc.max(edge);
-        }
-        let left_inset = (left_bfc - cb_left).max(0.);
-        let right_inset = (right_bfc - cb_right).max(0.);
-        if left_inset <= 0. && right_inset <= 0. {
-            continue;
-        }
-        let band_start = (y0 - content_top).max(0.);
-        let band_end = y1 - content_top;
-        if let Some(prev) = out.last_mut()
-            && (prev.y_end - band_start).abs() <= 0.05
-            && (prev.left_inset - left_inset).abs() <= 0.25
-            && (prev.right_inset - right_inset).abs() <= 0.25
+        let edge = match pf
+            .node_id
+            .and_then(|id| shapes.get(&(usize::from(id) as u32)))
         {
-            prev.y_end = band_end;
-            continue;
-        }
-        out.push(FloatBand {
-            y_start: band_start,
-            y_end: band_end,
-            left_inset,
-            right_inset,
-        });
+            Some(shape) => match shape.horizontal_span(pf.width, pf.height, y0 - pf.y, y1 - pf.y) {
+                Some((min_x, max_x)) => pf.x_inset + extent(pf.width, min_x, max_x),
+                None => 0.,
+            },
+            None => pf.x_inset + pf.width,
+        };
+        inset = inset.max(edge);
     }
+    inset
 }
 
 #[cfg(test)]

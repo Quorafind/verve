@@ -312,13 +312,13 @@ fn browser_app(browser: Browser) -> rune::App<Browser> {
 }
 
 #[cfg(feature = "renderer-process")]
-pub(super) fn renderer_fonts() -> Result<
-    (
-        std::sync::Arc<dyn verve_layout::TextMeasurer>,
-        std::sync::Arc<dyn verve_webview::screenshot::GlyphRaster>,
-    ),
-    String,
-> {
+type RendererFonts = (
+    std::sync::Arc<dyn verve_layout::TextMeasurer>,
+    std::sync::Arc<dyn verve_webview::screenshot::GlyphRaster>,
+);
+
+#[cfg(feature = "renderer-process")]
+pub(super) fn renderer_fonts() -> Result<RendererFonts, String> {
     let fonts = std::sync::Arc::new(fonts::RuneFonts::new()?);
     Ok((fonts.clone(), fonts))
 }

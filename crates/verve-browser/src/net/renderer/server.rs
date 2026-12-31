@@ -179,26 +179,6 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    #[cfg(test)]
-    pub(crate) fn new(
-        tab_id: u64,
-        committed_url: String,
-        partition: Partition,
-        cookies: BrowserCookies,
-        send: SendResponse,
-    ) -> Self {
-        let security = FrameSecurityContext::top_level(&committed_url);
-        Self::new_with_security(
-            tab_id,
-            committed_url,
-            security,
-            None,
-            partition,
-            cookies,
-            send,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_security(
         tab_id: u64,

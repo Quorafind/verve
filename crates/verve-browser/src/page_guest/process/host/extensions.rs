@@ -339,8 +339,7 @@ mod tests {
     use std::collections::BTreeMap;
     use verve_extensions::{StorageAreaKind, StorageOp, TabQuery, WorkerRpcReply};
 
-    #[test]
-    fn host_whitelist_blocks_forged_ipc_replaces_on_redirect_and_gates_privileged_rpc() {
+    fn install_test_extension() -> (BrowserExtensions, ExtensionId) {
         let extensions = BrowserExtensions::new();
         let files = BTreeMap::from([
             (
@@ -378,6 +377,17 @@ mod tests {
             .unwrap()
             .id;
 
+        (extensions, id)
+    }
+
+    #[test]
+    fn host_whitelist_blocks_forged_ipc_replaces_on_redirect_and_gates_privileged_rpc() {
+        let (extensions, id) = install_test_extension();
+        check_web_page_permissions(&extensions, &id);
+        check_extension_page_permissions(extensions, id);
+    }
+
+    fn check_web_page_permissions(extensions: &BrowserExtensions, id: &ExtensionId) {
         // 1. Web page on site-a.test gets allowed initially, loses authorization after redirect to
         // site-b.test, and is ALWAYS denied VfsRead and PrivilegedRpc.
         let allowed = Arc::new(Mutex::new(HashSet::new()));
@@ -387,7 +397,7 @@ mod tests {
             extensions.clone(),
             Arc::clone(&allowed),
         );
-        assert!(allowed.lock().unwrap().contains(&id));
+        assert!(allowed.lock().unwrap().contains(id));
         assert!(matches!(
             web_bridge.execute(
                 "https://site-a.test/start",
@@ -411,7 +421,7 @@ mod tests {
 
         // Redirect to site-b.test revokes site-a.test extension authorization!
         web_bridge.replace_allowed_for_url("https://site-b.test/final");
-        assert!(!allowed.lock().unwrap().contains(&id));
+        assert!(!allowed.lock().unwrap().contains(id));
         assert!(matches!(
             web_bridge.execute(
                 "https://site-b.test/final",
@@ -423,7 +433,9 @@ mod tests {
             ),
             HostRpcReply::Error(_)
         ));
+    }
 
+    fn check_extension_page_permissions(extensions: BrowserExtensions, id: ExtensionId) {
         // 2. Sandboxed extension page can load VFS HTML, but is DENIED PrivilegedRpc!
         let (sb_bridge, _) = HostExtensionBridge::prepare_start(
             43,

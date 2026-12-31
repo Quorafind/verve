@@ -74,22 +74,8 @@ impl Browser {
             Action::Boosts => self.open_boosts(),
             Action::Save => self.save_snapshot(),
             Action::Elements => self.copy_page(CopyKind::Elements),
-            Action::CopyUrl => {
-                self.pending_clipboard =
-                    copy_url(self.current().session.url()).map(rune::ClipboardContent::new);
-                self.toast(if self.pending_clipboard.is_some() {
-                    "URL copied"
-                } else {
-                    "This address can't be copied."
-                });
-            }
-            Action::CopyFeedbackReport => {
-                if let Some(tab) = self.tabs.get(self.active) {
-                    let report = tab.session.feedback_report();
-                    self.pending_clipboard = Some(rune::ClipboardContent::new(report));
-                    self.toast(FEEDBACK_COPIED);
-                }
-            }
+            Action::CopyUrl => self.copy_current_url(),
+            Action::CopyFeedbackReport => self.copy_feedback_report(),
             Action::Find => self.open_find(),
             Action::FindNext(forward) => self.find_next(forward),
             Action::Zoom(step) => self.zoom_page(self.active, step),
@@ -108,6 +94,24 @@ impl Browser {
             Action::Reload => self.navigate(Navigation::ReloadOrStop),
             Action::Keep => self.keep_peek(),
             Action::Download(action) => self.run_download(action),
+        }
+    }
+
+    fn copy_current_url(&mut self) {
+        self.pending_clipboard =
+            copy_url(self.current().session.url()).map(rune::ClipboardContent::new);
+        self.toast(if self.pending_clipboard.is_some() {
+            "URL copied"
+        } else {
+            "This address can't be copied."
+        });
+    }
+
+    fn copy_feedback_report(&mut self) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let report = tab.session.feedback_report();
+            self.pending_clipboard = Some(rune::ClipboardContent::new(report));
+            self.toast(FEEDBACK_COPIED);
         }
     }
 

@@ -1103,6 +1103,13 @@ fn toggle_details(context: &mut Context, summary: NodeId, trusted: bool) -> JsRe
     Ok(())
 }
 
+fn link_destination(context: &Context, link: NodeId) -> Place {
+    let state = shared(context);
+    let state = state.borrow();
+    let target = state.dom.get_attr(link, "target");
+    super::window::place_of(&state, link, target.as_deref())
+}
+
 /// A link activation may download, preview, open a new window or navigate in place.
 fn follow_link(
     context: &mut Context,
@@ -1114,12 +1121,7 @@ fn follow_link(
     };
     let parsed = shared(context).borrow().parse_url_for(link, &href);
     // A link in a frame's document takes that frame (or the one its `target` names) along.
-    let place = {
-        let state = shared(context);
-        let state = state.borrow();
-        let target = state.dom.get_attr(link, "target");
-        super::window::place_of(&state, link, target.as_deref())
-    };
+    let place = link_destination(context, link);
     let framed = matches!(place, Place::Frame(_));
     // 跳至父窗口、顶层窗口或新窗口时，来源仍是链接所在文档。
     let source = super::window::navigation_source(context, link, input.is_some());

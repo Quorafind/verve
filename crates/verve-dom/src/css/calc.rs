@@ -901,7 +901,7 @@ impl Reader<'_> {
 
     /// `calc(…)`, `min(…)`, `max(…)`, `clamp(…)`, `round(…)`, `mod(…)`, `rem(…)`, `abs(…)`,
     /// `sign(…)`.
-    fn function(&mut self) -> Option<Amount> {
+    fn function_name(&mut self) -> String {
         let start = self.at;
         while self.peek().is_some_and(|c| c.is_ascii_alphanumeric()) {
             self.at += 1;
@@ -932,6 +932,11 @@ impl Reader<'_> {
             self.at += 6;
             name.push_str("-count");
         }
+        name
+    }
+
+    fn function(&mut self) -> Option<Amount> {
+        let name = self.function_name();
         // The constants of CSS Values 4 §10.7: `infinity` is what Tailwind's `rounded-full`
         // multiplies a length by.
         let constant = match name.as_str() {
@@ -1315,6 +1320,10 @@ fn apply(name: &str, args: &[Amount], positive_percent_basis: bool) -> Option<Am
             }));
         }
     }
+    apply_numeric(name, args)
+}
+
+fn apply_numeric(name: &str, args: &[Amount]) -> Option<Amount> {
     let (kind, numbers) = numbers(args)?;
     match (name, numbers[..].as_ref()) {
         ("min", _) => Some(kind.of_kind(numbers.iter().copied().fold(f32::INFINITY, least))),

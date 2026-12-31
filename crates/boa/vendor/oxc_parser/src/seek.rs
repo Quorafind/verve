@@ -21,13 +21,7 @@ pub struct Cursor {
 
 impl Cursor {
     pub fn new(table: Rc<[Boundary]>, offset: i64, root: u32, end: u32) -> Self {
-        Self {
-            table,
-            offset,
-            root,
-            end,
-            hits: Vec::new(),
-        }
+        Self { table, offset, root, end, hits: Vec::new() }
     }
 
     fn find(&self, function: u32, body: u32) -> Option<u32> {
@@ -36,10 +30,7 @@ impl Cursor {
             return None;
         }
         let key = u32::try_from(i64::from(function) + self.offset).ok()?;
-        let i = self
-            .table
-            .binary_search_by_key(&key, |entry| entry.function)
-            .ok()?;
+        let i = self.table.binary_search_by_key(&key, |entry| entry.function).ok()?;
         let span = self.table[i].body;
         if i64::from(span.start) != i64::from(body) + self.offset {
             return None;
@@ -72,8 +63,7 @@ impl<'a, C: ParserConfig> ParserImpl<'a, C> {
             return None;
         }
         cursor.hits.push(Span::new(token_end, end - 1));
-        self.lexer
-            .verve_seek_close(self.source_text.len() - (end as usize - 1));
+        self.lexer.verve_seek_close(self.source_text.len() - (end as usize - 1));
         self.bump_any();
         self.expect(Kind::RCurly);
         Some(FunctionBody::boxed(
@@ -94,8 +84,7 @@ impl<'a, C: ParserConfig> ParserImpl<'a, C> {
         }
         // 终点来自原来的表达式节点，不能按逗号、右括号等字符猜测。首个词已被读取。
         cursor.hits.push(Span::new(token_end, end));
-        self.lexer
-            .verve_seek_close(self.source_text.len() - end as usize);
+        self.lexer.verve_seek_close(self.source_text.len() - end as usize);
         self.prev_token_end = end;
         self.token = self.lexer.next_token();
         Some(Expression::new_null_literal(Span::new(start, end), self))

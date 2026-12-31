@@ -1271,7 +1271,7 @@ fn pixmap_to_baked(baked: crate::masked::Baked) -> Option<Baked> {
     let mut bytes = baked.pixmap.take();
     // Premultiplied RGBA to the straight-alpha BGRA of GPUI's sprites.
     verve_dom::canvas::unpremultiply(&mut bytes);
-    for pixel in bytes.chunks_exact_mut(4) {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     let image = image::RgbaImage::from_raw(width, height, bytes)?;
@@ -1387,7 +1387,7 @@ fn draw(spec: &RasterSpec, scale: f32) -> Option<RenderImage> {
     let mut bytes = drawn.rgba;
     // The raster is premultiplied, as CSS mixes colors; the sprite pipeline wants straight alpha.
     verve_dom::canvas::unpremultiply(&mut bytes);
-    for pixel in bytes.chunks_exact_mut(4) {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     let image = image::RgbaImage::from_raw(drawn.width, drawn.height, bytes)?;
@@ -1402,7 +1402,7 @@ fn fade(plain: &RenderImage, opacity: f32) -> Option<RenderImage> {
     for at in 0..count {
         let size = plain.size(at);
         let mut bytes = plain.as_bytes(at)?.to_vec();
-        for pixel in bytes.chunks_exact_mut(4) {
+        for pixel in bytes.as_chunks_mut::<4>().0 {
             pixel[3] = lut[usize::from(pixel[3])];
         }
         let image = image::RgbaImage::from_raw(

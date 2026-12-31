@@ -504,6 +504,11 @@ impl<'a> Parser<'a> {
             }
             return None;
         }
+        self.parse_literal()
+    }
+
+    fn parse_literal(&mut self) -> Option<(SizeExpr, ValType)> {
+        let bytes = self.src.as_bytes();
         // Parse numeric literal + optional `%` or length unit.
         let start = self.pos;
         if matches!(bytes[self.pos], b'+' | b'-') {
@@ -915,78 +920,7 @@ impl SizeExpr {
 
     fn simplified(self) -> SizeExpr {
         match self {
-            Self::Add(terms) => {
-                let mut flat = Vec::new();
-                for t in terms {
-                    let s = t.simplified();
-                    if let Self::Add(inner) = s {
-                        flat.extend(inner);
-                    } else {
-                        flat.push(s);
-                    }
-                }
-                let mut pct = 0.0_f64;
-                let mut has_pct = false;
-                let mut size_coeff = 0.0_f64;
-                let mut has_size = false;
-                let mut dims: Vec<(String, f64)> = Vec::new();
-                let mut others: Vec<SizeExpr> = Vec::new();
-                for t in flat {
-                    match t {
-                        Self::Percent(p) => {
-                            pct += p;
-                            has_pct = true;
-                        }
-                        Self::Dim(v, u) => {
-                            if let Some(entry) = dims.iter_mut().find(|(du, _)| *du == u) {
-                                entry.1 += v;
-                            } else {
-                                dims.push((u, v));
-                            }
-                        }
-                        Self::Size => {
-                            size_coeff += 1.0;
-                            has_size = true;
-                        }
-                        Self::Mul(c, fs) if fs.len() == 1 && fs[0] == Self::Size => {
-                            size_coeff += c;
-                            has_size = true;
-                        }
-                        other => others.push(other),
-                    }
-                }
-                // Canonical order: `%` first, then dimensions in ASCII unit order, then `size` / complex terms.
-                dims.sort_by(|a, b| a.0.cmp(&b.0));
-                let mut out: Vec<SizeExpr> = Vec::new();
-                if has_pct && pct.abs() > 1e-9 {
-                    out.push(Self::Percent(pct));
-                }
-                for (u, v) in dims {
-                    if v.abs() > 1e-9 {
-                        out.push(Self::Dim(v, u));
-                    }
-                }
-                if has_size && size_coeff.abs() > 1e-9 {
-                    if (size_coeff - 1.0).abs() < 1e-9 {
-                        out.push(Self::Size);
-                    } else {
-                        out.push(Self::Mul(size_coeff, vec![Self::Size]));
-                    }
-                }
-                out.extend(others);
-                if out.is_empty() {
-                    // Preserve `0%` only if percentages were the sole term, else `0px`.
-                    if has_pct && !has_size {
-                        return Self::Percent(0.0);
-                    }
-                    return Self::Dim(0.0, "px".to_owned());
-                }
-                if out.len() == 1 {
-                    out.pop().expect("len 1")
-                } else {
-                    Self::Add(out)
-                }
-            }
+            Self::Add(terms) => Self::simplified_sum(terms),
             Self::Mul(mut coeff, fs) => {
                 let mut flat = Vec::new();
                 for f in fs {
@@ -1031,6 +965,79 @@ impl SizeExpr {
                 Self::Func(name, args)
             }
             other => other,
+        }
+    }
+
+    fn simplified_sum(terms: Vec<Self>) -> Self {
+        let mut flat = Vec::new();
+        for t in terms {
+            let s = t.simplified();
+            if let Self::Add(inner) = s {
+                flat.extend(inner);
+            } else {
+                flat.push(s);
+            }
+        }
+        let mut pct = 0.0_f64;
+        let mut has_pct = false;
+        let mut size_coeff = 0.0_f64;
+        let mut has_size = false;
+        let mut dims: Vec<(String, f64)> = Vec::new();
+        let mut others: Vec<SizeExpr> = Vec::new();
+        for t in flat {
+            match t {
+                Self::Percent(p) => {
+                    pct += p;
+                    has_pct = true;
+                }
+                Self::Dim(v, u) => {
+                    if let Some(entry) = dims.iter_mut().find(|(du, _)| *du == u) {
+                        entry.1 += v;
+                    } else {
+                        dims.push((u, v));
+                    }
+                }
+                Self::Size => {
+                    size_coeff += 1.0;
+                    has_size = true;
+                }
+                Self::Mul(c, fs) if fs.len() == 1 && fs[0] == Self::Size => {
+                    size_coeff += c;
+                    has_size = true;
+                }
+                other => others.push(other),
+            }
+        }
+        // Canonical order: `%` first, then dimensions in ASCII unit order, then `size` / complex terms.
+        dims.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut out: Vec<SizeExpr> = Vec::new();
+        if has_pct && pct.abs() > 1e-9 {
+            out.push(Self::Percent(pct));
+        }
+        for (u, v) in dims {
+            if v.abs() > 1e-9 {
+                out.push(Self::Dim(v, u));
+            }
+        }
+        if has_size && size_coeff.abs() > 1e-9 {
+            if (size_coeff - 1.0).abs() < 1e-9 {
+                out.push(Self::Size);
+            } else {
+                out.push(Self::Mul(size_coeff, vec![Self::Size]));
+            }
+        }
+        out.extend(others);
+        if out.is_empty() {
+            // Preserve `0%` only if percentages were the sole term, else `0px`.
+            if has_pct && !has_size {
+                return Self::Percent(0.0);
+            }
+            return Self::Dim(0.0, "px".to_owned());
+        }
+        if out.len() == 1 {
+            out.pop().expect("len 1")
+        } else {
+            Self::Add(out)
         }
     }
 

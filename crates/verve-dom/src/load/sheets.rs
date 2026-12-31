@@ -262,58 +262,7 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
         } else {
             None
         };
-        let wanted = match classify_link(&state, node) {
-            LinkIntent::ModulePreload(url) => {
-                let key = format!("modulepreload:{url}");
-                if !reuse_link(&mut state, node, &key) {
-                    state.load.style_preloads.remove(&node);
-                    state.load.linked.insert(node, key);
-                    state.load.module_preloads.push((node, url));
-                }
-                None
-            }
-            LinkIntent::Stylesheet { url, blocking } => {
-                // 离树期间的属性修改不走已连接节点的激活路径，重新接入时也要核对凭证。
-                invalidate_mismatched_preload(&mut state, node);
-                let key = url.to_string();
-                if reuse_link(&mut state, node, &key) {
-                    if !state.link_sources.contains_key(&node) {
-                        state.load.set_sheet_block(node, blocking);
-                    }
-                    sync_link_sheet(&mut state, node, false);
-                    None
-                } else if let Some(source) = cached_data_sheet(&state, node, &url) {
-                    state.load.linked.insert(node, key);
-                    state.link_sources.insert(node, source);
-                    select_sheet(&mut state, node);
-                    sync_link_sheet(&mut state, node, blocking);
-                    queue_sheet_event(&mut state, node, "load");
-                    None
-                } else {
-                    state.load.linked.insert(node, key.clone());
-                    state.load.blocking_sheets += usize::from(blocking);
-                    Some((url, blocking, true, key))
-                }
-            }
-            LinkIntent::PreloadStyle(url) => {
-                let key = url.to_string();
-                if reuse_link(&mut state, node, &key) {
-                    None
-                } else {
-                    state.load.linked.insert(node, key.clone());
-                    Some((url, false, false, key))
-                }
-            }
-            LinkIntent::None => {
-                // 以 disabled 状态重挂时不会发请求。仅同址的旧表可以在启用时恢复。
-                if let Some(previous) = state.load.linked.get(&node)
-                    && link_url(&state, node).as_ref().map(Url::as_str) != Some(previous.as_str())
-                {
-                    clear_link_cached(&mut state, node);
-                }
-                None
-            }
-        };
+        let wanted = discover_sheet(&mut state, node);
         (wanted, preconnect)
     };
     if let Some(hint) = preconnect {
@@ -413,38 +362,95 @@ pub(super) fn attribute_changed(context: &mut Context, node: NodeId, name: &str)
                     true
                 }
             }
-            "href" | "rel" | "as" => {
-                let current_key = match classify_link(&state, node) {
-                    LinkIntent::Stylesheet { ref url, .. } | LinkIntent::PreloadStyle(ref url) => {
-                        Some(url.to_string())
-                    }
-                    LinkIntent::ModulePreload(ref url) => Some(format!("modulepreload:{url}")),
-                    LinkIntent::None => None,
-                };
-                let prev = state.load.linked.get(&node).cloned();
-                if name == "href" && prev != current_key {
-                    clear_link_cached(&mut state, node);
-                }
-                if prev.is_some() && prev == current_key {
-                    // Same URL already fetched or in flight (e.g. `preload` -> `stylesheet`):
-                    // activate or deactivate cached sheet without issuing a second request.
-                    if name == "rel" {
-                        select_sheet(&mut state, node);
-                    }
-                    sync_link_sheet(&mut state, node, false);
-                    false
-                } else if current_key.is_none() {
-                    sync_link_sheet(&mut state, node, false);
-                    false
-                } else {
-                    true
-                }
-            }
+            "href" | "rel" | "as" => link_target_changed(&mut state, node, name),
             _ => false,
         }
     };
     if should_discover {
         discover(context, node);
+    }
+}
+
+fn discover_sheet(state: &mut State, node: NodeId) -> Option<(Url, bool, bool, String)> {
+    match classify_link(state, node) {
+        LinkIntent::ModulePreload(url) => {
+            let key = format!("modulepreload:{url}");
+            if !reuse_link(state, node, &key) {
+                state.load.style_preloads.remove(&node);
+                state.load.linked.insert(node, key);
+                state.load.module_preloads.push((node, url));
+            }
+            None
+        }
+        LinkIntent::Stylesheet { url, blocking } => {
+            // 离树期间的属性修改不走已连接节点的激活路径，重新接入时也要核对凭证。
+            invalidate_mismatched_preload(state, node);
+            let key = url.to_string();
+            if reuse_link(state, node, &key) {
+                if !state.link_sources.contains_key(&node) {
+                    state.load.set_sheet_block(node, blocking);
+                }
+                sync_link_sheet(state, node, false);
+                None
+            } else if let Some(source) = cached_data_sheet(state, node, &url) {
+                state.load.linked.insert(node, key);
+                state.link_sources.insert(node, source);
+                select_sheet(state, node);
+                sync_link_sheet(state, node, blocking);
+                queue_sheet_event(state, node, "load");
+                None
+            } else {
+                state.load.linked.insert(node, key.clone());
+                state.load.blocking_sheets += usize::from(blocking);
+                Some((url, blocking, true, key))
+            }
+        }
+        LinkIntent::PreloadStyle(url) => {
+            let key = url.to_string();
+            if reuse_link(state, node, &key) {
+                None
+            } else {
+                state.load.linked.insert(node, key.clone());
+                Some((url, false, false, key))
+            }
+        }
+        LinkIntent::None => {
+            // 以 disabled 状态重挂时不会发请求。仅同址的旧表可以在启用时恢复。
+            if let Some(previous) = state.load.linked.get(&node)
+                && link_url(state, node).as_ref().map(Url::as_str) != Some(previous.as_str())
+            {
+                clear_link_cached(state, node);
+            }
+            None
+        }
+    }
+}
+
+fn link_target_changed(state: &mut State, node: NodeId, name: &str) -> bool {
+    let current_key = match classify_link(state, node) {
+        LinkIntent::Stylesheet { ref url, .. } | LinkIntent::PreloadStyle(ref url) => {
+            Some(url.to_string())
+        }
+        LinkIntent::ModulePreload(ref url) => Some(format!("modulepreload:{url}")),
+        LinkIntent::None => None,
+    };
+    let prev = state.load.linked.get(&node).cloned();
+    if name == "href" && prev != current_key {
+        clear_link_cached(state, node);
+    }
+    if prev.is_some() && prev == current_key {
+        // Same URL already fetched or in flight (e.g. `preload` -> `stylesheet`):
+        // activate or deactivate cached sheet without issuing a second request.
+        if name == "rel" {
+            select_sheet(state, node);
+        }
+        sync_link_sheet(state, node, false);
+        false
+    } else if current_key.is_none() {
+        sync_link_sheet(state, node, false);
+        false
+    } else {
+        true
     }
 }
 

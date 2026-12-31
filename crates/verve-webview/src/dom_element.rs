@@ -493,40 +493,35 @@ impl DomElement {
         origin: gpui::Point<Pixels>,
         window: &mut Window,
     ) {
-        match shape {
+        match *shape {
             Shape::Fill {
                 bounds,
                 radii,
-                paint,
-            } => self.fill(*bounds, *radii, paint, list, origin, window),
+                ref paint,
+            } => self.fill(bounds, radii, paint, list, origin, window),
             Shape::EllipticalFill {
                 bounds,
                 radii_x,
                 radii_y,
-                paint,
-            } => self.paint_elliptical_fill(
-                *bounds,
-                (*radii_x, *radii_y),
-                paint,
-                list,
-                origin,
-                window,
-            ),
+                ref paint,
+            } => {
+                self.paint_elliptical_fill(bounds, (radii_x, radii_y), paint, list, origin, window)
+            }
             Shape::BorderImage {
                 bounds,
                 widths,
-                paint,
+                ref paint,
                 slice,
                 fill_center,
                 repeat,
             } => {
                 let spec = BorderImageSpec {
-                    bounds: *bounds,
-                    widths: *widths,
+                    bounds,
+                    widths,
                     paint,
-                    slice: *slice,
-                    fill_center: *fill_center,
-                    repeat: *repeat,
+                    slice,
+                    fill_center,
+                    repeat,
                 };
                 self.paint_baked_border_image(spec, list, origin, window);
             }
@@ -536,7 +531,7 @@ impl DomElement {
                 widths,
                 color,
                 dashed,
-            } => paint_border(*bounds, *radii, *widths, *color, *dashed, origin, window),
+            } => paint_border(bounds, radii, widths, color, dashed, origin, window),
             Shape::StyledBorder {
                 bounds,
                 radii,
@@ -545,11 +540,11 @@ impl DomElement {
                 styles,
             } => {
                 let border = StyledBorderSpec {
-                    bounds: *bounds,
-                    radii: *radii,
-                    widths: *widths,
-                    colors: *colors,
-                    styles: *styles,
+                    bounds,
+                    radii,
+                    widths,
+                    colors,
+                    styles,
                 };
                 self.paint_styled_border(border, list, origin, window);
             }
@@ -564,14 +559,14 @@ impl DomElement {
                 cutout,
             } => {
                 let shadow = ShadowSpec {
-                    bounds: *bounds,
-                    radii: *radii,
-                    offset: *offset,
-                    blur: *blur,
-                    spread: *spread,
-                    color: *color,
+                    bounds,
+                    radii,
+                    offset,
+                    blur,
+                    spread,
+                    color,
                 };
-                self.paint_shadow_cmd(shadow, (*inset, *cutout), list, origin, window);
+                self.paint_shadow_cmd(shadow, (inset, cutout), list, origin, window);
             }
             _ => {}
         }

@@ -14,12 +14,7 @@ pub(crate) fn scrollbar_gutter(style: &impl CoreStyle, rtl: bool) -> Rect<f32> {
         let overflow = style.overflow();
         let width = if overflow.y == Overflow::Scroll { style.scrollbar_width() } else { 0.0 };
         let height = if overflow.x == Overflow::Scroll { style.scrollbar_width() } else { 0.0 };
-        Rect {
-            left: if rtl { width } else { 0.0 },
-            right: if rtl { 0.0 } else { width },
-            top: 0.0,
-            bottom: height,
-        }
+        Rect { left: if rtl { width } else { 0.0 }, right: if rtl { 0.0 } else { width }, top: 0.0, bottom: height }
     })
 }
 

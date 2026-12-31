@@ -334,6 +334,10 @@ impl BrowserWindow {
         browser
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The shell initializes every window field together before any tab can start sending events"
+    )]
     fn window_shell(
         opened: desk::Opened,
         measurer: Arc<GpuiMeasurer>,
@@ -445,6 +449,40 @@ impl BrowserWindow {
         if self.tabs.is_empty() {
             return;
         }
+        changed |= self.pump_tabs(window, cx);
+        changed |= self.pump_downloads(window, cx);
+        changed |= self.pump_boosts(window, cx);
+        changed |= self.pump_dialog(window, cx);
+        changed |= self.pump_find(window, cx);
+        changed |= self.pump_journal(cx);
+        changed |= self.check_archive(window, cx);
+        changed |= self.drain_control_requests(window, cx);
+        if self.tabs.is_empty() {
+            return;
+        }
+        if self.pending_allocator_purge.swap(false, Ordering::AcqRel) {
+            verve_page::allocator::purge();
+        }
+        crate::extensions::poll_extension_memory(
+            &mut self.ext_memory_due,
+            std::iter::once(&self.cookies).chain(self.profiles.values()),
+        );
+        changed |= self.discard_background_tabs(window, cx);
+        self.trim_ui_if_idle(window, cx);
+        if self.fullscreen_transition.is_some_and(|(want, since)| {
+            window.is_fullscreen() == want || since.elapsed() >= FULLSCREEN_SETTLE_TIMEOUT
+        }) {
+            self.sync_active_viewport(window, cx);
+            changed = true;
+        }
+        if changed {
+            self.sync_window_meta(window);
+            cx.notify();
+        }
+    }
+
+    fn pump_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
         let mut pending = Vec::new();
         #[cfg(feature = "renderer-process")]
         let mut exited = Vec::new();
@@ -520,35 +558,7 @@ impl BrowserWindow {
                 changed = true;
             }
         }
-        changed |= self.pump_downloads(window, cx);
-        changed |= self.pump_boosts(window, cx);
-        changed |= self.pump_dialog(window, cx);
-        changed |= self.pump_find(window, cx);
-        changed |= self.pump_journal(cx);
-        changed |= self.check_archive(window, cx);
-        changed |= self.drain_control_requests(window, cx);
-        if self.tabs.is_empty() {
-            return;
-        }
-        if self.pending_allocator_purge.swap(false, Ordering::AcqRel) {
-            verve_page::allocator::purge();
-        }
-        crate::extensions::poll_extension_memory(
-            &mut self.ext_memory_due,
-            std::iter::once(&self.cookies).chain(self.profiles.values()),
-        );
-        changed |= self.discard_background_tabs(window, cx);
-        self.trim_ui_if_idle(window, cx);
-        if self.fullscreen_transition.is_some_and(|(want, since)| {
-            window.is_fullscreen() == want || since.elapsed() >= FULLSCREEN_SETTLE_TIMEOUT
-        }) {
-            self.sync_active_viewport(window, cx);
-            changed = true;
-        }
-        if changed {
-            self.sync_window_meta(window);
-            cx.notify();
-        }
+        changed
     }
 
     fn pump_surface(

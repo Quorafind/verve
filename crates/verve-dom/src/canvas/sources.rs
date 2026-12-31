@@ -275,10 +275,8 @@ fn parse_resolution(token: &str) -> Option<f32> {
         (n, 1. / 96.)
     } else if let Some(n) = lower.strip_suffix("dpcm") {
         (n, 2.54 / 96.)
-    } else if let Some(n) = lower.strip_suffix('x') {
-        (n, 1.)
     } else {
-        return None;
+        (lower.strip_suffix('x')?, 1.)
     };
     num.parse::<f32>()
         .ok()

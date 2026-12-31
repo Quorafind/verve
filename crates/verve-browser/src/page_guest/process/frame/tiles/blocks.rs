@@ -255,8 +255,10 @@ mod tests {
             assert_eq!(raw.len(), header + 2 * BYTES + tile.h as usize * 4);
             assert!(
                 raw[4..header]
-                    .chunks_exact(4)
-                    .all(|mask| mask == 3u32.to_le_bytes())
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|mask| *mask == 3u32.to_le_bytes())
             );
             assert_eq!(
                 packed.expand(tile, rgba).into_vec(),

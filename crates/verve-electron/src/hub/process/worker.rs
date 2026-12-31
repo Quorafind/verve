@@ -165,6 +165,45 @@ impl Worker {
         }
     }
 
+    fn apply(
+        &self,
+        hub: &Arc<Hub>,
+        contents: ContentsId,
+        transfer: Transfer<ToRenderer>,
+    ) -> io::Result<()> {
+        let Transfer { mut value, ports } = transfer;
+        if let ToRenderer::Post { ports: ends, .. } = &mut value {
+            *ends = self.ports.import(ports)?;
+        } else if !ports.is_empty() {
+            return Err(invalid("unexpected application ports"));
+        }
+        if let ToRenderer::ExecuteJavaScript { call, .. } = &value
+            && *TRACE_RESUME
+        {
+            trace_resume(contents, format_args!("stage=script_received call={call}"));
+        }
+        if let ToRenderer::SetZoomFactor(factor) = value {
+            let app = Arc::clone(hub);
+            hub.on_renderer(contents, move |guest| {
+                let worker = app.worker().expect("worker role");
+                let zoom = {
+                    let mut display = lock(&worker.display);
+                    display.set_factor(factor);
+                    display.zoom
+                };
+                // 窗口还没报告尺寸时，随后的第一个视口会带上这个比例。
+                if zoom.is_valid() {
+                    guest.input(zoom.input());
+                }
+            });
+        }
+        // 保留同步 XHR 的 Lane 分流。子进程永不负责导航换代。
+        if hub.to_renderer(contents, value) {
+            return Err(invalid("multiple documents on one renderer connection"));
+        }
+        Ok(())
+    }
+
     fn read(
         &self,
         hub: &Arc<Hub>,
@@ -192,36 +231,7 @@ impl Worker {
                     }
                 }
                 Command::Apply(transfer) => {
-                    let Transfer { mut value, ports } = *transfer;
-                    if let ToRenderer::Post { ports: ends, .. } = &mut value {
-                        *ends = self.ports.import(ports)?;
-                    } else if !ports.is_empty() {
-                        return Err(invalid("unexpected application ports"));
-                    }
-                    if let ToRenderer::ExecuteJavaScript { call, .. } = &value
-                        && *TRACE_RESUME
-                    {
-                        trace_resume(contents, format_args!("stage=script_received call={call}"));
-                    }
-                    if let ToRenderer::SetZoomFactor(factor) = value {
-                        let app = Arc::clone(hub);
-                        hub.on_renderer(contents, move |guest| {
-                            let worker = app.worker().expect("worker role");
-                            let zoom = {
-                                let mut display = lock(&worker.display);
-                                display.set_factor(factor);
-                                display.zoom
-                            };
-                            // 窗口还没报告尺寸时，随后的第一个视口会带上这个比例。
-                            if zoom.is_valid() {
-                                guest.input(zoom.input());
-                            }
-                        });
-                    }
-                    // 保留同步 XHR 的 Lane 分流。子进程永不负责导航换代。
-                    if hub.to_renderer(contents, value) {
-                        return Err(invalid("multiple documents on one renderer connection"));
-                    }
+                    self.apply(hub, contents, *transfer)?;
                 }
                 Command::Input {
                     serial,
@@ -342,7 +352,7 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
         None
     };
     // 在启用内核态 OS 沙箱前映射宿主帧共享内存；映射在沙箱内持续有效。
-    let mut frame_shm = verve_page::shm::open_renderer_frame_shm(
+    let frame_shm = verve_page::shm::open_renderer_frame_shm(
         frame_shm.as_ref(),
         &format!("electron renderer {contents}/{generation}"),
     );
@@ -392,38 +402,61 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
     hub.create_renderer(contents, prefs);
     let control = Arc::clone(&hub);
     thread("electron-renderer-input", move || {
-        // 即使文档在跑无限循环，宿主退出时也要随管道 EOF 退出。
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            control
-                .worker()
-                .expect("worker role")
-                .read(&control, contents, reader, answers)
-        }));
-        std::process::exit(match result {
-            Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                // 中断旧脚本，再等 isolate 完成 shutdown 和析构。只有控制线程等待。
-                if let Some(slot) = control.slot(contents) {
-                    crate::hub::renderers::stop(&slot);
-                }
-                lock(&control.worker().expect("worker role").sync).take();
-                match done.recv_timeout(Duration::from_secs(4)) {
-                    Err(mpsc::RecvTimeoutError::Disconnected) => 0,
-                    _ => 1,
-                }
-            }
-            Ok(Err(e)) => {
-                crate::log::stderr!("electron renderer input: {e}");
-                1
-            }
-            _ => 1,
-        });
+        run_control(control, contents, reader, answers, done);
     })?;
 
     pipe::write(&mut *greeting, &Event::Ready(std::process::id()))?;
     drop(greeting);
 
+    paint_frames(
+        hub.worker().expect("worker role"),
+        signal,
+        glyphs,
+        frame_shm,
+    )
+}
+
+fn run_control(
+    control: Arc<Hub>,
+    contents: ContentsId,
+    reader: BufReader<File>,
+    answers: mpsc::SyncSender<start::Answer>,
+    done: mpsc::Receiver<()>,
+) {
+    // 即使文档在跑无限循环，宿主退出时也要随管道 EOF 退出。
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        control
+            .worker()
+            .expect("worker role")
+            .read(&control, contents, reader, answers)
+    }));
+    std::process::exit(match result {
+        Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            // 中断旧脚本，再等 isolate 完成 shutdown 和析构。只有控制线程等待。
+            if let Some(slot) = control.slot(contents) {
+                crate::hub::renderers::stop(&slot);
+            }
+            lock(&control.worker().expect("worker role").sync).take();
+            match done.recv_timeout(Duration::from_secs(4)) {
+                Err(mpsc::RecvTimeoutError::Disconnected) => 0,
+                _ => 1,
+            }
+        }
+        Ok(Err(e)) => {
+            crate::log::stderr!("electron renderer input: {e}");
+            1
+        }
+        _ => 1,
+    });
+}
+
+fn paint_frames(
+    worker: &Worker,
+    signal: mpsc::Receiver<()>,
+    glyphs: Option<Arc<dyn GlyphRaster>>,
+    mut frame_shm: Option<verve_page::shm::ShmChild>,
+) -> io::Result<()> {
     let mut encoder = Encoder::transparent();
-    let worker = hub.worker().expect("worker role");
     let mut seq = 0_u64;
     while signal.recv().is_ok() {
         let (view, display, trim, published) = {
@@ -446,7 +479,7 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
         };
         if let Some(view) = view {
             if view.display_list.is_none() {
-                output.send(Event::Hidden(view.applied));
+                worker.output.send(Event::Hidden(view.applied));
             } else {
                 let started = published.map(|_| Instant::now());
                 encoder.set_zoom(display.zoom);
@@ -460,7 +493,7 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
                     seq += 1;
                     let send_us = pipe::wall_us();
                     let sending = Instant::now();
-                    output.send(event);
+                    worker.output.send(event);
                     let write_us = sending.elapsed().as_micros();
                     pipe::trace_line(format_args!(
                         "verve_electron_worker pid={} seq={seq} applied={} queue_us={} encode_us={} send_us={send_us} write_us={write_us} repeat={repeat}",
@@ -470,7 +503,7 @@ fn run(fonts: impl FnOnce() -> Fonts) -> io::Result<()> {
                         (sending - started).as_micros()
                     ));
                 } else {
-                    output.send(event);
+                    worker.output.send(event);
                 }
             }
         }

@@ -611,6 +611,47 @@ fn svg_hints(node: &Node) -> Vec<Declaration> {
     hints.out
 }
 
+fn declare_embedded(hints: &mut Hints<'_>, tag: &str) {
+    let node = hints.node;
+    match tag {
+        "video" => {
+            hints.declare_length("width", &["width"]);
+            hints.declare_length("height", &["height"]);
+            hints.declare_ratio(node);
+        }
+        "object" => {
+            hints.declare_replaced();
+            hints.declare_solid_border();
+        }
+        "embed" => {
+            hints.declare_replaced();
+            if node.attr("hidden").is_some() {
+                hints.declare("width", "0px");
+                hints.declare("height", "0px");
+            }
+        }
+        "iframe" => {
+            hints.declare_length("width", &["width"]);
+            hints.declare_length("height", &["height"]);
+            hints.declare_place();
+            let frameborder = node.attr("frameborder");
+            if frameborder.is_some_and(|raw| parse_integer(raw).unwrap_or(0) == 0) {
+                hints.declare("border-width", "0px");
+            }
+        }
+        "input"
+            if node
+                .attr("type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("image")) =>
+        {
+            hints.declare_replaced();
+            hints.declare_ratio(node);
+            hints.declare_solid_border();
+        }
+        _ => {}
+    }
+}
+
 /// The presentational hints of `node`: the declarations its attributes stand for.
 pub(super) fn presentational(
     dom: &Dom,
@@ -659,40 +700,7 @@ pub(super) fn presentational(
             hints.declare_place();
             hints.declare_solid_border();
         }
-        "video" => {
-            hints.declare_length("width", &["width"]);
-            hints.declare_length("height", &["height"]);
-            hints.declare_ratio(node);
-        }
-        "object" => {
-            hints.declare_replaced();
-            hints.declare_solid_border();
-        }
-        "embed" => {
-            hints.declare_replaced();
-            if node.attr("hidden").is_some() {
-                hints.declare("width", "0px");
-                hints.declare("height", "0px");
-            }
-        }
-        "iframe" => {
-            hints.declare_length("width", &["width"]);
-            hints.declare_length("height", &["height"]);
-            hints.declare_place();
-            let frameborder = node.attr("frameborder");
-            if frameborder.is_some_and(|raw| parse_integer(raw).unwrap_or(0) == 0) {
-                hints.declare("border-width", "0px");
-            }
-        }
-        "input"
-            if node
-                .attr("type")
-                .is_some_and(|t| t.eq_ignore_ascii_case("image")) =>
-        {
-            hints.declare_replaced();
-            hints.declare_ratio(node);
-            hints.declare_solid_border();
-        }
+        "video" | "object" | "embed" | "iframe" | "input" => declare_embedded(&mut hints, tag),
         "marquee" => {
             hints.declare_replaced();
             hints.declare_color("bgcolor", "background-color");

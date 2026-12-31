@@ -477,18 +477,9 @@ struct CorsLoad {
     what: &'static str,
 }
 
-fn through_fetch(
-    context: &mut Context,
-    request: LoadRequest,
-    (inbox, token, pieces): (Inbox, u64, Option<Pieces>),
-    cors: Option<CorsLoad>,
-    source: RequestSource,
-) {
+fn resource_type(destination: Destination) -> verve::browser_net::ResourceType {
     use verve::browser_net::ResourceType;
-    let destination = request.destination;
-    let headers = &request.headers;
-    let cors_mode = matches!(request.cors, CorsMode::Cors { .. });
-    let kind = match destination {
+    match destination {
         Destination::Document => ResourceType::MainFrame,
         Destination::Frame => ResourceType::SubFrame,
         Destination::Script | Destination::Module => ResourceType::Script,
@@ -497,7 +488,59 @@ fn through_fetch(
         Destination::Font => ResourceType::Font,
         Destination::Media => ResourceType::Media,
         Destination::Fetch => ResourceType::Xhr,
+    }
+}
+
+fn set_fetch_cors(context: &mut Context, init: &JsObject, cors: &CorsLoad) -> JsResult<()> {
+    let credentials = if cors.credentials {
+        "include"
+    } else {
+        "same-origin"
     };
+    init.set(
+        boa_engine::js_string!("mode"),
+        js_text("cors"),
+        false,
+        context,
+    )?;
+    init.set(
+        boa_engine::js_string!("credentials"),
+        js_text(credentials),
+        false,
+        context,
+    )?;
+    Ok(())
+}
+
+fn set_fetch_headers(context: &mut Context, init: &JsObject, headers: &[(String, String)]) {
+    let hdr_obj = object(context);
+    for (name, value) in headers {
+        let _ = hdr_obj.set(
+            boa_engine::JsString::from(name.as_str()),
+            js_text(value),
+            false,
+            context,
+        );
+    }
+    let _ = init.set(
+        boa_engine::js_string!("headers"),
+        JsValue::from(hdr_obj),
+        false,
+        context,
+    );
+}
+
+fn through_fetch(
+    context: &mut Context,
+    request: LoadRequest,
+    (inbox, token, pieces): (Inbox, u64, Option<Pieces>),
+    cors: Option<CorsLoad>,
+    source: RequestSource,
+) {
+    let destination = request.destination;
+    let headers = &request.headers;
+    let cors_mode = matches!(request.cors, CorsMode::Cors { .. });
+    let kind = resource_type(destination);
     let reply = Reply {
         inbox,
         token,
@@ -533,39 +576,9 @@ fn through_fetch(
                 )?;
             }
             if let Some(cors) = &cors {
-                let credentials = if cors.credentials {
-                    "include"
-                } else {
-                    "same-origin"
-                };
-                init.set(
-                    boa_engine::js_string!("mode"),
-                    js_text("cors"),
-                    false,
-                    context,
-                )?;
-                init.set(
-                    boa_engine::js_string!("credentials"),
-                    js_text(credentials),
-                    false,
-                    context,
-                )?;
+                set_fetch_cors(context, &init, cors)?;
             }
-            let hdr_obj = object(context);
-            for (name, value) in headers {
-                let _ = hdr_obj.set(
-                    boa_engine::JsString::from(name.as_str()),
-                    js_text(value),
-                    false,
-                    context,
-                );
-            }
-            let _ = init.set(
-                boa_engine::js_string!("headers"),
-                JsValue::from(hdr_obj),
-                false,
-                context,
-            );
+            set_fetch_headers(context, &init, headers);
             call_args.push(init.into());
         }
         // The DOM's own load: its headers are the browser's, not a page's.

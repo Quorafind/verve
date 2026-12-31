@@ -492,19 +492,18 @@ fn public_tabs_switching() {
     measure_public_tabs(true);
 }
 
-fn measure_public_tabs(switching: bool) {
-    const SITES: [(&str, &str); 3] = [
-        ("GitHub", "https://github.com/"),
-        ("Python", "https://www.python.org/"),
-        ("Wikipedia", "https://en.wikipedia.org/wiki/Main_Page"),
-    ];
-    let end = deadline() + Duration::from_secs(17);
-    let profile = BrowserCookies::new();
-    let mut pages: Vec<_> = SITES
+const PUBLIC_SITES: [(&str, &str); 3] = [
+    ("GitHub", "https://github.com/"),
+    ("Python", "https://www.python.org/"),
+    ("Wikipedia", "https://en.wikipedia.org/wiki/Main_Page"),
+];
+
+fn load_public_tabs(profile: &BrowserCookies, end: Instant) -> Vec<Page> {
+    let mut pages: Vec<_> = PUBLIC_SITES
         .iter()
         .enumerate()
         .map(|(i, (_, url))| {
-            let mut page = Page::lazy(i as u64 + 1, url.to_string(), &profile, end);
+            let mut page = Page::lazy(i as u64 + 1, url.to_string(), profile, end);
             page.tab.set_viewport(900., 600., 1.);
             page.tab.set_visible(true);
             page
@@ -520,13 +519,14 @@ fn measure_public_tabs(switching: bool) {
             assert!(
                 !actions.contains(&TabAction::RendererExited),
                 "load {}",
-                SITES[i].0
+                PUBLIC_SITES[i].0
             );
             painted[i] |= frame
                 .and_then(|v| v.display_list.as_deref().map(process::is_projected_frame))
                 .unwrap_or(false);
-            complete &=
-                painted[i] && !page.tab.is_loading() && page.tab.title().contains(SITES[i].0);
+            complete &= painted[i]
+                && !page.tab.is_loading()
+                && page.tab.title().contains(PUBLIC_SITES[i].0);
         }
         if complete {
             if ready.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2) {
@@ -545,28 +545,17 @@ fn measure_public_tabs(switching: bool) {
         );
         thread::sleep(Duration::from_millis(25));
     }
-    let pids: Vec<_> = pages
-        .iter()
-        .map(|p| p.tab.renderer_pid().unwrap())
-        .collect();
-    let stage = |phase: &str, pages: &[Page]| {
-        let mut ids = String::new();
-        for (i, page) in pages.iter().enumerate() {
-            assert_eq!(page.tab.renderer_pid(), Some(pids[i]));
-            ids.push_str(&format!(" {}", pids[i]));
+    pages
+}
+
+fn inspect_public_tabs(phase: &str, pages: &[Page], active: Option<usize>, cycles: usize) {
+    for (i, page) in pages.iter().enumerate() {
+        // 切换时只读取前台。后台的隐藏事件在该页面下次显示时回验。
+        if active.is_some_and(|front| front != i) {
+            continue;
         }
-        println!("\nVERVE_WINDOWS {phase} {}{ids}", std::process::id());
-        io::stdout().flush().unwrap();
-        thread::sleep(Duration::from_millis(400));
-    };
-    let inspect = |phase: &str, pages: &[Page], active: Option<usize>, cycles: usize| {
-        for (i, page) in pages.iter().enumerate() {
-            // 切换时只读取前台。后台的隐藏事件在该页面下次显示时回验。
-            if active.is_some_and(|front| front != i) {
-                continue;
-            }
-            if phase == "visible" {
-                assert_eq!(page.eval(r#"(() => {
+        if phase == "visible" {
+            assert_eq!(page.eval(r#"(() => {
                     const doc = document, draft = doc.createElement('textarea');
                     draft.hidden = true;
                     doc.body.appendChild(draft);
@@ -589,69 +578,117 @@ fn measure_public_tabs(switching: bool) {
                     };
                     return 'ready';
                 })()"#), "ready");
+        }
+        let info: serde_json::Value = serde_json::from_str(&page.eval("window.__verveCheckPage()"))
+            .expect("parse the public tab inspection result");
+        println!("\nVERVE_TAB {phase} {i} {info}");
+        assert_eq!(info["url"], PUBLIC_SITES[i].1);
+        assert!(
+            info["title"]
+                .as_str()
+                .expect("public tab title is a string")
+                .contains(PUBLIC_SITES[i].0)
+        );
+        assert_eq!(info["state"], "complete");
+        assert_eq!(info["draft"], true);
+        assert_eq!(info["hidden"], false);
+        assert!(
+            info["text"]
+                .as_u64()
+                .expect("public tab text count is an unsigned integer")
+                >= 500
+                && info["elements"]
+                    .as_u64()
+                    .expect("public tab elements count is an unsigned integer")
+                    >= 200
+        );
+        assert!(
+            info["loaded"]
+                .as_u64()
+                .expect("public tab loaded count is an unsigned integer")
+                > 0
+                && info["pixels"]
+                    .as_u64()
+                    .expect("public tab pixels count is an unsigned integer")
+                    > 1024
+        );
+        let expected = [true, false].repeat(cycles);
+        assert_eq!(info["changes"], serde_json::json!(expected));
+    }
+}
+
+fn switch_public_tabs(pages: &mut [Page], stage: impl Fn(&str, &[Page])) {
+    for page in &mut pages[1..] {
+        page.tab.set_visible(false);
+    }
+    // 每次切换保留约 650 ms。采样标记后的 400 ms 也属于停留时间。
+    let settle = |start: Instant, pages: &mut [Page]| {
+        while start.elapsed() < Duration::from_millis(250) {
+            for page in &mut *pages {
+                let (_, actions) = page.tab.poll();
+                assert!(!actions.contains(&TabAction::RendererExited));
             }
-            let info: serde_json::Value =
-                serde_json::from_str(&page.eval("window.__verveCheckPage()")).unwrap();
-            println!("\nVERVE_TAB {phase} {i} {info}");
-            assert_eq!(info["url"], SITES[i].1);
-            assert!(info["title"].as_str().unwrap().contains(SITES[i].0));
-            assert_eq!(info["state"], "complete");
-            assert_eq!(info["draft"], true);
-            assert_eq!(info["hidden"], false);
-            assert!(
-                info["text"].as_u64().unwrap() >= 500 && info["elements"].as_u64().unwrap() >= 200
-            );
-            assert!(
-                info["loaded"].as_u64().unwrap() > 0 && info["pixels"].as_u64().unwrap() > 1024
-            );
-            let expected = [true, false].repeat(cycles);
-            assert_eq!(info["changes"], serde_json::json!(expected));
+            thread::sleep(Duration::from_millis(10));
         }
     };
-    inspect("visible", &pages, None, 0);
+    settle(Instant::now(), pages);
+    stage("single", pages);
+    let mut front = 0;
+    for (step, phase) in [
+        "python_first",
+        "wiki_first",
+        "github_first",
+        "python_again",
+        "wiki_again",
+        "github_again",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let next = (front + 1) % pages.len();
+        let start = Instant::now();
+        pages[front].tab.set_visible(false);
+        pages[next].tab.set_visible(true);
+        // 首个前台脚本应答是切换终点，排除下方完整内容核验及人为停留。
+        let visibility = pages[next].eval("document.hidden ? 'hidden' : 'visible'");
+        let micros = start.elapsed().as_micros();
+        assert_eq!(visibility, "visible");
+        println!("\nVERVE_SWITCH {phase} {next} {micros}");
+        inspect_public_tabs(phase, pages, Some(next), step / 3 + 1);
+        settle(start, pages);
+        stage(phase, pages);
+        front = next;
+    }
+}
+
+fn measure_public_tabs(switching: bool) {
+    let end = deadline() + Duration::from_secs(17);
+    let profile = BrowserCookies::new();
+    let mut pages = load_public_tabs(&profile, end);
+    let pids: Vec<_> = pages
+        .iter()
+        .map(|p| {
+            p.tab
+                .renderer_pid()
+                .expect("loaded public tab has a renderer process")
+        })
+        .collect();
+    let stage = |phase: &str, pages: &[Page]| {
+        let mut ids = String::new();
+        for (i, page) in pages.iter().enumerate() {
+            assert_eq!(page.tab.renderer_pid(), Some(pids[i]));
+            ids.push_str(&format!(" {}", pids[i]));
+        }
+        println!("\nVERVE_WINDOWS {phase} {}{ids}", std::process::id());
+        io::stdout()
+            .flush()
+            .expect("flush the renderer sampling marker");
+        thread::sleep(Duration::from_millis(400));
+    };
+    inspect_public_tabs("visible", &pages, None, 0);
     stage("visible", &pages);
     if switching {
-        for page in &mut pages[1..] {
-            page.tab.set_visible(false);
-        }
-        // 每次切换保留约 650 ms。采样标记后的 400 ms 也属于停留时间。
-        let settle = |start: Instant, pages: &mut [Page]| {
-            while start.elapsed() < Duration::from_millis(250) {
-                for page in &mut *pages {
-                    let (_, actions) = page.tab.poll();
-                    assert!(!actions.contains(&TabAction::RendererExited));
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-        };
-        settle(Instant::now(), &mut pages);
-        stage("single", &pages);
-        let mut front = 0;
-        for (step, phase) in [
-            "python_first",
-            "wiki_first",
-            "github_first",
-            "python_again",
-            "wiki_again",
-            "github_again",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let next = (front + 1) % pages.len();
-            let start = Instant::now();
-            pages[front].tab.set_visible(false);
-            pages[next].tab.set_visible(true);
-            // 首个前台脚本应答是切换终点，排除下方完整内容核验及人为停留。
-            let visibility = pages[next].eval("document.hidden ? 'hidden' : 'visible'");
-            let micros = start.elapsed().as_micros();
-            assert_eq!(visibility, "visible");
-            println!("\nVERVE_SWITCH {phase} {next} {micros}");
-            inspect(phase, &pages, Some(next), step / 3 + 1);
-            settle(start, &mut pages);
-            stage(phase, &pages);
-            front = next;
-        }
+        switch_public_tabs(&mut pages, stage);
     }
     for page in &mut pages {
         page.tab.set_visible(false);
@@ -669,12 +706,15 @@ fn measure_public_tabs(switching: bool) {
         thread::sleep(Duration::from_millis(25));
     }
     let frozen: Vec<bool> = pages.iter().map(|p| p.tab.is_frozen()).collect();
-    println!("\nVERVE_FROZEN {}", serde_json::to_string(&frozen).unwrap());
+    println!(
+        "\nVERVE_FROZEN {}",
+        serde_json::to_string(&frozen).expect("serialize the frozen state of each public tab")
+    );
     stage("hidden", &pages);
     for page in &mut pages {
         page.tab.set_visible(true);
     }
-    inspect("awake", &pages, None, if switching { 3 } else { 1 });
+    inspect_public_tabs("awake", &pages, None, if switching { 3 } else { 1 });
     thread::sleep(Duration::from_millis(500));
     stage("awake", &pages);
 }

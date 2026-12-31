@@ -80,7 +80,7 @@ fn oversized_storage_values_are_rejected_before_the_ipc_queue() {
         access(&client, &site, false, set("a", &too_large)),
         StorageReply::Flag(false)
     ));
-    assert_eq!(get(&client, &site, true, &too_large), None);
+    assert_eq!(storage_value(&client, &site, true, &too_large), None);
 }
 
 fn access(
@@ -99,7 +99,7 @@ fn set(key: &str, value: &str) -> StorageOperation {
     StorageOperation::Change(StorageChange::Set(key.into(), value.into()))
 }
 
-fn get(client: &Client, site: &OriginValue, session: bool, key: &str) -> Option<String> {
+fn storage_value(client: &Client, site: &OriginValue, session: bool, key: &str) -> Option<String> {
     let read = StorageOperation::Read(StorageRead::Get(key.into()));
     let StorageReply::Value(value) = access(client, site, session, read) else {
         panic!("value reply expected");
@@ -119,15 +119,21 @@ fn writes_are_per_key_and_sessions_follow_the_tab_across_navigation() {
     access(&a, &site, false, set("a", "red"));
     access(&b, &site, false, set("b", "green"));
     access(&a, &site, true, set("session", "one"));
-    assert_eq!(get(&b, &site, false, "a").as_deref(), Some("red"));
-    assert_eq!(get(&a, &site, false, "b").as_deref(), Some("green"));
-    assert_eq!(get(&b_other, &other, false, "a"), None);
-    assert_eq!(get(&b, &site, true, "session"), None);
+    assert_eq!(storage_value(&b, &site, false, "a").as_deref(), Some("red"));
+    assert_eq!(
+        storage_value(&a, &site, false, "b").as_deref(),
+        Some("green")
+    );
+    assert_eq!(storage_value(&b_other, &other, false, "a"), None);
+    assert_eq!(storage_value(&b, &site, true, "session"), None);
     let next = connect(tab, "https://example.org/next");
-    assert_eq!(get(&next, &site, true, "session").as_deref(), Some("one"));
+    assert_eq!(
+        storage_value(&next, &site, true, "session").as_deref(),
+        Some("one")
+    );
     let clear = StorageOperation::Change(StorageChange::Clear);
     access(&a, &site, false, clear);
-    assert_eq!(get(&b, &site, false, "b"), None);
+    assert_eq!(storage_value(&b, &site, false, "b"), None);
 }
 
 #[test]
@@ -135,9 +141,15 @@ fn opaque_areas_stay_local_and_disconnect_never_uses_an_unpartitioned_copy() {
     let client = Client::new(Arc::new(|_| None), Arc::new(|_| {}));
     let opaque = OriginValue::new_opaque();
     access(&client, &opaque, false, set("a", "local"));
-    assert_eq!(get(&client, &opaque, false, "a").as_deref(), Some("local"));
-    assert_eq!(get(&client, &opaque, true, "a"), None);
-    assert_eq!(get(&client, &OriginValue::new_opaque(), false, "a"), None);
+    assert_eq!(
+        storage_value(&client, &opaque, false, "a").as_deref(),
+        Some("local")
+    );
+    assert_eq!(storage_value(&client, &opaque, true, "a"), None);
+    assert_eq!(
+        storage_value(&client, &OriginValue::new_opaque(), false, "a"),
+        None
+    );
     let site = OriginValue::parse("https://site.test").expect("site");
     assert!(matches!(
         access(&client, &site, false, set("a", "new")),
@@ -230,7 +242,7 @@ fn site_lock_denies_cross_origin_cookies_and_storage_from_compromised_renderer()
     let victim_client = connect(profile.clone().for_tab(), victim_url.as_str());
     access(&victim_client, &victim_origin, false, set("secret", "42"));
     assert_eq!(
-        get(&victim_client, &victim_origin, false, "secret").as_deref(),
+        storage_value(&victim_client, &victim_origin, false, "secret").as_deref(),
         Some("42")
     );
 
@@ -240,7 +252,10 @@ fn site_lock_denies_cross_origin_cookies_and_storage_from_compromised_renderer()
     evil_client.set(victim_url.as_str(), "token=pwned; Path=/");
     assert_eq!(victim_client.get(victim_url.as_str()), "token=secret");
 
-    assert_eq!(get(&evil_client, &victim_origin, false, "secret"), None);
+    assert_eq!(
+        storage_value(&evil_client, &victim_origin, false, "secret"),
+        None
+    );
     assert!(matches!(
         access(
             &evil_client,
@@ -259,7 +274,7 @@ fn site_lock_denies_cross_origin_cookies_and_storage_from_compromised_renderer()
         StorageReply::Flag(false)
     ));
     assert_eq!(
-        get(&victim_client, &victim_origin, false, "secret").as_deref(),
+        storage_value(&victim_client, &victim_origin, false, "secret").as_deref(),
         Some("42")
     );
 
@@ -269,7 +284,10 @@ fn site_lock_denies_cross_origin_cookies_and_storage_from_compromised_renderer()
         "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html",
     );
     assert!(ext_client.get(victim_url.as_str()).is_empty());
-    assert_eq!(get(&ext_client, &victim_origin, false, "secret"), None);
+    assert_eq!(
+        storage_value(&ext_client, &victim_origin, false, "secret"),
+        None
+    );
 
     // Legitimate subdomain cookie setting (same origin) still works.
     let app_url = Url::parse("https://app.victim.example/home").expect("sub URL");
@@ -399,9 +417,28 @@ fn indexeddb_host_broker_shares_same_origin_enforces_site_lock_and_clears_site_d
     assert!(b.list(&app).is_empty());
 }
 
+fn record_window_events(client: &Client) -> Arc<Mutex<Vec<WindowEvent>>> {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    client.set_window_sink(Some(Arc::new(move |event| {
+        sink.lock().expect("lock").push(event);
+    })));
+    events
+}
+
+fn track_window_close(profile: &BrowserCookies, id: u64) -> Arc<std::sync::atomic::AtomicBool> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let closed = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&closed);
+    profile
+        .windows()
+        .register_close_hook(id, Arc::new(move || flag.store(true, Ordering::Release)));
+    closed
+}
+
 #[test]
 fn window_broker_enforces_opener_link_host_origin_and_close_permissions() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
     let profile = BrowserCookies::new();
     let opener_id = profile.windows().allocate_window();
@@ -429,34 +466,19 @@ fn window_broker_enforces_opener_link_host_origin_and_close_permissions() {
     );
 
     // Stranger cannot post to child or close child.
-    let child_closed_hook = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&child_closed_hook);
-    profile.windows().register_close_hook(
-        child_id,
-        Arc::new(move || flag.store(true, Ordering::Release)),
-    );
+    let child_closed_hook = track_window_close(&profile, child_id);
     stranger.post_message(child_id, None, b"spoof".to_vec());
     stranger.close_window(child_id);
     assert!(!child_closed_hook.load(Ordering::Acquire));
 
-    // Attach child: it must receive only the opener's buffered message with host-stamped origin.
-    let child_events = Arc::new(Mutex::new(Vec::new()));
-    let ce = Arc::clone(&child_events);
+    // The buffered message is delivered during attachment, before the sink is installed.
     let child = connect_window(
         profile.clone().for_tab(),
         child_id,
         "https://auth.example/oauth",
     );
-    child.set_window_sink(Some(Arc::new(move |ev| {
-        ce.lock().expect("lock").push(ev);
-    })));
-    // Wait: buffered message fired during Server::new -> connect_window before sink was set;
-    // verify post-attach roundtrip and close permissions.
-    let opener_events = Arc::new(Mutex::new(Vec::new()));
-    let oe = Arc::clone(&opener_events);
-    opener.set_window_sink(Some(Arc::new(move |ev| {
-        oe.lock().expect("lock").push(ev);
-    })));
+    let child_events = record_window_events(&child);
+    let opener_events = record_window_events(&opener);
     opener.post_message(
         child_id,
         Some("https://auth.example".into()),
@@ -479,12 +501,7 @@ fn window_broker_enforces_opener_link_host_origin_and_close_permissions() {
     drop(got_child);
 
     // Child cannot close its opener, but CAN close itself (target == 0).
-    let opener_close_hook = Arc::new(AtomicBool::new(false));
-    let oflag = Arc::clone(&opener_close_hook);
-    profile.windows().register_close_hook(
-        opener_id,
-        Arc::new(move || oflag.store(true, Ordering::Release)),
-    );
+    let opener_close_hook = track_window_close(&profile, opener_id);
     child.close_window(opener_id);
     assert!(!opener_close_hook.load(Ordering::Acquire));
     child.close_window(0);

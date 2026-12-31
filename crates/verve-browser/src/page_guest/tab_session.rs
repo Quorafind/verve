@@ -1113,6 +1113,22 @@ impl TabSession {
             #[cfg(feature = "renderer-process")]
             zoom: f32::from(self.zoom) / 100.,
         };
+        self.start_renderer(
+            load,
+            config,
+            wake,
+            #[cfg(feature = "renderer-process")]
+            is_builtin,
+        );
+    }
+
+    fn start_renderer(
+        &mut self,
+        load: Load,
+        config: PageConfig,
+        wake: verve::Waker,
+        #[cfg(feature = "renderer-process")] is_builtin: bool,
+    ) {
         #[cfg(feature = "renderer-process")]
         if !is_builtin && let Some(settings) = super::process::settings() {
             let initial_url = load.url.clone();

@@ -250,22 +250,9 @@ impl HostSnapshot {
             if depths.len() >= MAX_NODES {
                 break;
             }
-            let mut at = snapshot.pseudo_source(id).map_or(id, |(source, _)| source);
-            path.clear();
-            // 父节点先于子节点。只走真实的平面树，跳过已移除、不可见的孤立子树。
-            while !depths.contains_key(&at) && path.len() < MAX_DEPTH {
-                let Some(parent) = dom.flat_parent(at) else {
-                    break;
-                };
-                path.push((at, parent));
-                at = parent;
-            }
-            let Some(&depth) = depths.get(&at) else {
+            let Some(depth) = Self::capture_path(snapshot, id, &depths, &mut path) else {
                 continue;
             };
-            if depth + path.len() > MAX_DEPTH || depths.len() + path.len() > MAX_NODES {
-                continue;
-            }
             for (level, &(id, parent)) in path.iter().rev().enumerate() {
                 let Some(node) = dom.get(id) else { break };
                 if node.is_text()
@@ -304,10 +291,51 @@ impl HostSnapshot {
                 depths.insert(id, depth + level + 1);
             }
         }
+        let mut current = Self::capture_header(snapshot, &depths, nodes);
+        if current.nodes.is_empty() {
+            if old.len() == depths.len() && previous.is_some_and(|p| current.same_header(p)) {
+                return None;
+            }
+            current.nodes.extend_from_slice(&old[..depths.len()]);
+        }
+        Some(current)
+    }
+
+    fn capture_path(
+        snapshot: &Snapshot,
+        id: NodeId,
+        depths: &HashMap<NodeId, usize>,
+        path: &mut Vec<(NodeId, NodeId)>,
+    ) -> Option<usize> {
+        let dom = &snapshot.dom;
+        let mut at = snapshot.pseudo_source(id).map_or(id, |(source, _)| source);
+        path.clear();
+        // 父节点先于子节点。只走真实的平面树，跳过已移除、不可见的孤立子树。
+        while !depths.contains_key(&at) && path.len() < MAX_DEPTH {
+            let Some(parent) = dom.flat_parent(at) else {
+                break;
+            };
+            path.push((at, parent));
+            at = parent;
+        }
+        let depth = *depths.get(&at)?;
+        if depth + path.len() > MAX_DEPTH || depths.len() + path.len() > MAX_NODES {
+            return None;
+        }
+        Some(depth)
+    }
+
+    fn capture_header(
+        snapshot: &Snapshot,
+        depths: &HashMap<NodeId, usize>,
+        nodes: Vec<HostNode>,
+    ) -> Self {
+        let dom = &snapshot.dom;
+        let roots = [dom.html, dom.head, dom.body];
         let focused = dom
             .focused
             .filter(|id| depths.contains_key(id) && dom.get(*id).is_some_and(Node::is_element));
-        let mut current = Self {
+        Self {
             revision: snapshot.revision,
             viewport: snapshot.viewport,
             dpr: snapshot.device_pixel_ratio,
@@ -324,14 +352,7 @@ impl HostSnapshot {
             focused,
             field: focused.and_then(|id| Field::capture(dom.get(id)?)),
             nodes,
-        };
-        if current.nodes.is_empty() {
-            if old.len() == depths.len() && previous.is_some_and(|p| current.same_header(p)) {
-                return None;
-            }
-            current.nodes.extend_from_slice(&old[..depths.len()]);
         }
-        Some(current)
     }
 
     // 输入编号可能稀疏、跨代或伪造。只允许指向已验证的父节点，整个过程无需递归。

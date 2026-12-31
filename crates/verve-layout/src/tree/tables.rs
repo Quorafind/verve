@@ -70,24 +70,8 @@ impl Builder<'_> {
         mut parts: TableParts,
         out: &mut Vec<usize>,
     ) {
-        let mut rows = parts.header_rows;
-        let heads = rows.len();
-        rows.append(&mut parts.body_rows);
-        let bodies = heads..rows.len();
-        rows.append(&mut parts.footer_rows);
-
         let units = Units::new(16., self.root_font_size, self.snapshot.viewport);
-        let (mut kept, mut heights) = (Vec::with_capacity(rows.len()), Vec::new());
-        for (at, row) in rows.into_iter().enumerate() {
-            let height = RowHeight {
-                is_body: bodies.contains(&at),
-                ..self.row_height(&row, &units)
-            };
-            if !row.cells.is_empty() || height.least.is_some() {
-                kept.push(row);
-                heights.push(height);
-            }
-        }
+        let (kept, heights) = self.table_rows(&mut parts, &units);
         let body_rows = u16::try_from(kept.len()).unwrap_or(0);
 
         let has_captions = !parts.top_captions.is_empty() || !parts.bottom_captions.is_empty();
@@ -136,6 +120,72 @@ impl Builder<'_> {
             &heights,
         );
 
+        let placed_boxes = self.build_table_cells(table, table_box_index, placed, grid_out);
+        for aside in parts.asides {
+            self.visit(aside, Some(table_box_index), None, grid_out);
+        }
+        crate::table::finalize_table(
+            self.snapshot,
+            table,
+            table_box_index,
+            body_rows,
+            columns,
+            &parts.cols,
+            &placed_boxes,
+            &units,
+            &mut self.boxes,
+        );
+        propagate_table_sticky(
+            self.snapshot,
+            &placed_boxes,
+            self.root_font_size,
+            &mut self.boxes,
+        );
+
+        if has_captions {
+            for caption in parts.top_captions {
+                self.visit_caption_in_wrapper(caption, index, out);
+            }
+            self.box_children[table_box_index] = grid_children_storage;
+            out.push(table_box_index);
+            for caption in parts.bottom_captions {
+                self.visit_caption_in_wrapper(caption, index, out);
+            }
+        }
+    }
+
+    fn table_rows(
+        &self,
+        parts: &mut TableParts,
+        units: &Units,
+    ) -> (Vec<TableRowEntry>, Vec<RowHeight>) {
+        let mut rows = std::mem::take(&mut parts.header_rows);
+        let heads = rows.len();
+        rows.append(&mut parts.body_rows);
+        let bodies = heads..rows.len();
+        rows.append(&mut parts.footer_rows);
+
+        let (mut kept, mut heights) = (Vec::with_capacity(rows.len()), Vec::new());
+        for (at, row) in rows.into_iter().enumerate() {
+            let height = RowHeight {
+                is_body: bodies.contains(&at),
+                ..self.row_height(&row, units)
+            };
+            if !row.cells.is_empty() || height.least.is_some() {
+                kept.push(row);
+                heights.push(height);
+            }
+        }
+        (kept, heights)
+    }
+
+    fn build_table_cells(
+        &mut self,
+        table: Option<NodeId>,
+        table_box_index: usize,
+        placed: Vec<PlacedCell>,
+        grid_out: &mut Vec<usize>,
+    ) -> Vec<crate::table::PlacedCellBox> {
         let fill_width = table.is_some_and(|node| {
             self.snapshot
                 .style(node, "width")
@@ -172,37 +222,7 @@ impl Builder<'_> {
                 });
             }
         }
-        for aside in parts.asides {
-            self.visit(aside, Some(table_box_index), None, grid_out);
-        }
-        crate::table::finalize_table(
-            self.snapshot,
-            table,
-            table_box_index,
-            body_rows,
-            columns,
-            &parts.cols,
-            &placed_boxes,
-            &units,
-            &mut self.boxes,
-        );
-        propagate_table_sticky(
-            self.snapshot,
-            &placed_boxes,
-            self.root_font_size,
-            &mut self.boxes,
-        );
-
-        if has_captions {
-            for caption in parts.top_captions {
-                self.visit_caption_in_wrapper(caption, index, out);
-            }
-            self.box_children[table_box_index] = grid_children_storage;
-            out.push(table_box_index);
-            for caption in parts.bottom_captions {
-                self.visit_caption_in_wrapper(caption, index, out);
-            }
-        }
+        placed_boxes
     }
 
     /// Makes the anonymous cell that holds `nodes`, which are in a table and in no cell.

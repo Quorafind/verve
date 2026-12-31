@@ -163,45 +163,10 @@ pub(super) fn physical(
     if !maybe_logical(name) {
         return None;
     }
-    let one = |name: &str| Some(vec![(name.to_owned(), value.to_owned())]);
-    let vert = wm.is_vertical();
+    if let Some(physical) = axis_property(name, wm.is_vertical()) {
+        return Some(vec![(physical.to_owned(), value.to_owned())]);
+    }
     match name {
-        "inline-size" => return one(if vert { "height" } else { "width" }),
-        "block-size" => return one(if vert { "width" } else { "height" }),
-        "min-inline-size" => return one(if vert { "min-height" } else { "min-width" }),
-        "min-block-size" => return one(if vert { "min-width" } else { "min-height" }),
-        "max-inline-size" => return one(if vert { "max-height" } else { "max-width" }),
-        "max-block-size" => return one(if vert { "max-width" } else { "max-height" }),
-        "overflow-inline" => return one(if vert { "overflow-y" } else { "overflow-x" }),
-        "overflow-block" => return one(if vert { "overflow-x" } else { "overflow-y" }),
-        "overscroll-behavior-inline" => {
-            return one(if vert {
-                "overscroll-behavior-y"
-            } else {
-                "overscroll-behavior-x"
-            });
-        }
-        "overscroll-behavior-block" => {
-            return one(if vert {
-                "overscroll-behavior-x"
-            } else {
-                "overscroll-behavior-y"
-            });
-        }
-        "contain-intrinsic-inline-size" => {
-            return one(if vert {
-                "contain-intrinsic-height"
-            } else {
-                "contain-intrinsic-width"
-            });
-        }
-        "contain-intrinsic-block-size" => {
-            return one(if vert {
-                "contain-intrinsic-width"
-            } else {
-                "contain-intrinsic-height"
-            });
-        }
         "border-start-start-radius"
         | "border-start-end-radius"
         | "border-end-start-radius"
@@ -219,65 +184,25 @@ pub(super) fn physical(
         }
         _ => {}
     }
-    if let Some(rest) = name.strip_prefix("scroll-margin-") {
-        let (inline, edge) = axis(rest)?;
-        return Some(match edge {
-            Some(start) => vec![(
-                format!("scroll-margin-{}", side(inline, start, rtl, wm)),
-                value.to_owned(),
-            )],
-            None => {
-                let Some((first, second)) = pair(value) else {
-                    return Some(Vec::new());
-                };
-                vec![
-                    (
-                        format!("scroll-margin-{}", side(inline, true, rtl, wm)),
-                        first,
-                    ),
-                    (
-                        format!("scroll-margin-{}", side(inline, false, rtl, wm)),
-                        second,
-                    ),
-                ]
-            }
-        });
-    }
-    if let Some(rest) = name.strip_prefix("scroll-padding-") {
-        let (inline, edge) = axis(rest)?;
-        return Some(match edge {
-            Some(start) => vec![(
-                format!("scroll-padding-{}", side(inline, start, rtl, wm)),
-                value.to_owned(),
-            )],
-            None => {
-                let Some((first, second)) = pair(value) else {
-                    return Some(Vec::new());
-                };
-                vec![
-                    (
-                        format!("scroll-padding-{}", side(inline, true, rtl, wm)),
-                        first,
-                    ),
-                    (
-                        format!("scroll-padding-{}", side(inline, false, rtl, wm)),
-                        second,
-                    ),
-                ]
-            }
-        });
-    }
-    let (family, rest) = name.split_once('-')?;
-    if family == "border" {
-        return border(rest, value, rtl, wm);
-    }
-    let named = |side: &str| match family {
-        "margin" | "padding" => format!("{family}-{side}"),
-        _ => side.to_owned(),
+    let (family, rest) = if let Some(rest) = name.strip_prefix("scroll-margin-") {
+        ("scroll-margin", rest)
+    } else if let Some(rest) = name.strip_prefix("scroll-padding-") {
+        ("scroll-padding", rest)
+    } else {
+        name.split_once('-')?
     };
-    if !matches!(family, "margin" | "padding" | "inset") {
-        return None;
+    match family {
+        "border" => return border(rest, value, rtl, wm),
+        "margin" | "padding" | "inset" | "scroll-margin" | "scroll-padding" => {}
+        _ => return None,
     }
+    let named = |side: &str| {
+        if family == "inset" {
+            side.to_owned()
+        } else {
+            format!("{family}-{side}")
+        }
+    };
     let (inline, edge) = axis(rest)?;
     Some(match edge {
         Some(start) => vec![(named(side(inline, start, rtl, wm)), value.to_owned())],
@@ -290,6 +215,29 @@ pub(super) fn physical(
                 (named(side(inline, false, rtl, wm)), second),
             ]
         }
+    })
+}
+
+fn axis_property(name: &str, vertical: bool) -> Option<&'static str> {
+    let (horizontal_name, vertical_name) = match name {
+        "inline-size" => ("width", "height"),
+        "block-size" => ("height", "width"),
+        "min-inline-size" => ("min-width", "min-height"),
+        "min-block-size" => ("min-height", "min-width"),
+        "max-inline-size" => ("max-width", "max-height"),
+        "max-block-size" => ("max-height", "max-width"),
+        "overflow-inline" => ("overflow-x", "overflow-y"),
+        "overflow-block" => ("overflow-y", "overflow-x"),
+        "overscroll-behavior-inline" => ("overscroll-behavior-x", "overscroll-behavior-y"),
+        "overscroll-behavior-block" => ("overscroll-behavior-y", "overscroll-behavior-x"),
+        "contain-intrinsic-inline-size" => ("contain-intrinsic-width", "contain-intrinsic-height"),
+        "contain-intrinsic-block-size" => ("contain-intrinsic-height", "contain-intrinsic-width"),
+        _ => return None,
+    };
+    Some(if vertical {
+        vertical_name
+    } else {
+        horizontal_name
     })
 }
 

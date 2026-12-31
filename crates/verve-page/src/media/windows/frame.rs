@@ -332,7 +332,9 @@ fn nv12_limited_black_and_white_are_opaque() {
         let mut bgra = Vec::new();
         nv12_row(&mut bgra, &[y, y], &[u, 240], bt601);
         assert!(
-            bgra.chunks_exact(4)
+            bgra.as_chunks::<4>()
+                .0
+                .iter()
                 .all(|p| p[0] <= 1 && p[1] <= 1 && p[2] >= 254 && p[3] == 255)
         );
     }

@@ -451,7 +451,7 @@ mod tests {
         let root = Arc::new(RuneFonts::new().expect("system text"));
         let page = root.clone().for_page();
         let descriptor = FaceDescriptors {
-            unicode_range: vec![65..=65],
+            unicode_range: std::iter::once(65..=65).collect(),
             ..Default::default()
         };
         assert!(page.add_face("limited", &descriptor, unpack(MONO)));

@@ -112,13 +112,7 @@ impl BrowserWindow {
         self.sidebar_choice(choice, window, cx);
     }
 
-    pub(super) fn render_sidebar_menu(
-        &self,
-        window: &Window,
-        theme: BrowserTheme,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let menu = self.sidebar_menu.as_ref()?;
+    fn sidebar_menu_bounds(&self, menu: &SidebarMenu, window: &Window) -> [f32; 4] {
         let size = window.viewport_size();
         // 主题入口属于固定区，资源库和新增按钮跟随空间栏。两者可以独立停靠。
         let source = match menu.kind {
@@ -134,7 +128,17 @@ impl BrowserWindow {
             Dock::Right => panes.right.unwrap_or(config.right_width),
             Dock::Top => DEFAULT_SIDEBAR_WIDTH,
         };
-        let [x, y, w, h] = menu.docked_bounds(width, size, dock);
+        menu.docked_bounds(width, size, dock)
+    }
+
+    pub(super) fn render_sidebar_menu(
+        &self,
+        window: &Window,
+        theme: BrowserTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.sidebar_menu.as_ref()?;
+        let [x, y, w, h] = self.sidebar_menu_bounds(menu, window);
         let (key, title, role) = match menu.kind {
             MenuKind::Create => ("sidebar-create-menu", "Create", Role::Menu),
             MenuKind::Library => ("sidebar-library-menu", "Library", Role::Menu),

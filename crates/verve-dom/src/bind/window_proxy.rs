@@ -828,39 +828,44 @@ fn window_steps(
                 Ok(seen_by(context, viewer(context), parent))
             }
         },
-        ("postMessage", _) => {
-            if let Browsing::Remote(token) = browsing {
-                super::remote_window::post_remote_frame_message(
-                    context,
-                    crate::RemoteFrameTarget::Frame(token),
-                    args,
-                )?;
-                return Ok(JsValue::undefined());
-            }
-            if let Browsing::Frame(iframe) = browsing
-                && read_dom(context, |dom| dom.is_remote_iframe(iframe))
-            {
-                super::remote_window::post_remote_frame_message(
-                    context,
-                    crate::RemoteFrameTarget::Child(iframe),
-                    args,
-                )?;
-                return Ok(JsValue::undefined());
-            }
-            let target = match (browsing, doc) {
-                (Browsing::Top, _) => Some(MAIN_WORLD),
-                (Browsing::Frame(_), Some(doc)) => {
-                    shared(context).borrow().load.frames.world_of(doc)
-                }
-                (Browsing::Frame(_), None) | (Browsing::Remote(_), _) => None,
-            };
-            super::messages::post_across(context, target, args)?;
-            Ok(JsValue::undefined())
-        }
+        ("postMessage", _) => post_window_message(context, browsing, doc, args),
         // `close`, `focus`, `blur`: a frame is not a window a script opened, and a page is not
         // focused by a frame of another origin.
         _ => Ok(JsValue::undefined()),
     }
+}
+
+fn post_window_message(
+    context: &mut Context,
+    browsing: Browsing,
+    doc: Option<NodeId>,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    if let Browsing::Remote(token) = browsing {
+        super::remote_window::post_remote_frame_message(
+            context,
+            crate::RemoteFrameTarget::Frame(token),
+            args,
+        )?;
+        return Ok(JsValue::undefined());
+    }
+    if let Browsing::Frame(iframe) = browsing
+        && read_dom(context, |dom| dom.is_remote_iframe(iframe))
+    {
+        super::remote_window::post_remote_frame_message(
+            context,
+            crate::RemoteFrameTarget::Child(iframe),
+            args,
+        )?;
+        return Ok(JsValue::undefined());
+    }
+    let target = match (browsing, doc) {
+        (Browsing::Top, _) => Some(MAIN_WORLD),
+        (Browsing::Frame(_), Some(doc)) => shared(context).borrow().load.frames.world_of(doc),
+        (Browsing::Frame(_), None) | (Browsing::Remote(_), _) => None,
+    };
+    super::messages::post_across(context, target, args)?;
+    Ok(JsValue::undefined())
 }
 
 /// Sends the browsing context of `window` (a `WindowProxy`) to `href`, as code of another origin

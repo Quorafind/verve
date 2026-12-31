@@ -156,7 +156,7 @@ fn read(frames: image::Frames<'_>) -> Option<ImageFrames> {
         let image = frame.into_buffer();
         (width, height) = image.dimensions();
         let mut pixels = image.into_raw();
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         held += pixels.len();

@@ -1180,87 +1180,17 @@ fn canonicalize_cssom_tokens(property: &str, value: &str) -> String {
     let mut i = 0usize;
     let quote_single = !matches!(property, "font-family" | "font");
     while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&trimmed[start..i]);
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            if quote_single && i > start + 1 && bytes[i - 1] == b'\'' {
-                let inner = &trimmed[start + 1..i - 1];
-                out.push('"');
-                for ch in inner.chars() {
-                    if ch == '"' {
-                        out.push_str("\\\"");
-                    } else {
-                        out.push(ch);
-                    }
-                }
-                out.push('"');
-            } else {
-                out.push_str(&trimmed[start..i]);
-            }
+        if matches!(bytes[i], b'"' | b'\'') {
+            i = append_cssom_string(trimmed, i, quote_single, &mut out);
             continue;
         }
         if crate::css::stands_at(trimmed, i, "url(")
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
             && let Some(end) = find_matching_paren(trimmed, i + 4)
+            && append_cssom_url(trimmed[i + 4..end].trim(), &mut out)
         {
-            let inner = trimmed[i + 4..end].trim();
-            // Leave `url("..." <url-modifier>...)` intact; only re-quote plain single-token
-            // URLs or single-quoted URLs without trailing modifiers.
-            let plain_quoted = inner.len() >= 2
-                && ((inner.starts_with('"')
-                    && inner.ends_with('"')
-                    && !inner[1..inner.len() - 1].contains('"'))
-                    || (inner.starts_with('\'')
-                        && inner.ends_with('\'')
-                        && !inner[1..inner.len() - 1].contains('\'')));
-            let plain_unquoted =
-                !inner.starts_with(['"', '\'']) && !inner.contains([' ', '\t', '(', ')']);
-            if plain_quoted || plain_unquoted {
-                let unquoted = if plain_quoted {
-                    &inner[1..inner.len() - 1]
-                } else {
-                    inner
-                };
-                out.push_str("url(\"");
-                for ch in unquoted.chars() {
-                    if ch == '"' {
-                        out.push_str("\\\"");
-                    } else {
-                        out.push(ch);
-                    }
-                }
-                out.push_str("\")");
-                i = end + 1;
-                continue;
-            }
+            i = end + 1;
+            continue;
         }
         if crate::css::stands_at(trimmed, i, "counter(")
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
@@ -1278,43 +1208,112 @@ fn canonicalize_cssom_tokens(property: &str, value: &str) -> String {
             }
         }
         // Leading-dot number (`.5%` -> `0.5%`, `-.5%` -> `-0.5%`) or negative zero (`-0px` -> `0px`, `-0` -> `0`).
-        let at_token_start = i == 0
-            || matches!(
-                bytes[i - 1],
-                b' ' | b'\t' | b',' | b'(' | b'/' | b'\n' | b'\r'
-            );
-        if at_token_start {
-            if bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-                out.push('0');
-                out.push('.');
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'-'
-                && i + 2 < bytes.len()
-                && bytes[i + 1] == b'.'
-                && bytes[i + 2].is_ascii_digit()
-            {
-                out.push_str("-0.");
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'0' {
-                let after_zero = i + 2;
-                let followed_by_dot_or_digit = after_zero < bytes.len()
-                    && (bytes[after_zero].is_ascii_digit() || bytes[after_zero] == b'.');
-                if !followed_by_dot_or_digit {
-                    out.push('0');
-                    i += 2;
-                    continue;
-                }
-            }
+        if let Some(next) = append_cssom_number_prefix(bytes, i, &mut out) {
+            i = next;
+            continue;
         }
         let ch = trimmed[i..].chars().next().unwrap_or(' ');
         out.push(ch);
         i += ch.len_utf8();
     }
     out
+}
+
+fn append_cssom_string(trimmed: &str, start: usize, quote_single: bool, out: &mut String) -> usize {
+    let bytes = trimmed.as_bytes();
+    let quote = bytes[start];
+    let mut i = start;
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            i += 1;
+            break;
+        }
+        i += 1;
+    }
+    if quote == b'\'' && quote_single && i > start + 1 && bytes[i - 1] == b'\'' {
+        let inner = &trimmed[start + 1..i - 1];
+        out.push('"');
+        for ch in inner.chars() {
+            if ch == '"' {
+                out.push_str("\\\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+    } else {
+        out.push_str(&trimmed[start..i]);
+    }
+    i
+}
+
+fn append_cssom_url(inner: &str, out: &mut String) -> bool {
+    // Leave `url("..." <url-modifier>...)` intact; only re-quote plain single-token
+    // URLs or single-quoted URLs without trailing modifiers.
+    let plain_quoted = inner.len() >= 2
+        && ((inner.starts_with('"')
+            && inner.ends_with('"')
+            && !inner[1..inner.len() - 1].contains('"'))
+            || (inner.starts_with('\'')
+                && inner.ends_with('\'')
+                && !inner[1..inner.len() - 1].contains('\'')));
+    let plain_unquoted = !inner.starts_with(['"', '\'']) && !inner.contains([' ', '\t', '(', ')']);
+    if plain_quoted || plain_unquoted {
+        let unquoted = if plain_quoted {
+            &inner[1..inner.len() - 1]
+        } else {
+            inner
+        };
+        out.push_str("url(\"");
+        for ch in unquoted.chars() {
+            if ch == '"' {
+                out.push_str("\\\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push_str("\")");
+        return true;
+    }
+    false
+}
+
+fn append_cssom_number_prefix(bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+    let at_token_start = i == 0
+        || matches!(
+            bytes[i - 1],
+            b' ' | b'\t' | b',' | b'(' | b'/' | b'\n' | b'\r'
+        );
+    if at_token_start {
+        if bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            out.push('0');
+            out.push('.');
+            return Some(i + 1);
+        }
+        if bytes[i] == b'-'
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b'.'
+            && bytes[i + 2].is_ascii_digit()
+        {
+            out.push_str("-0.");
+            return Some(i + 2);
+        }
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'0' {
+            let after_zero = i + 2;
+            let followed_by_dot_or_digit = after_zero < bytes.len()
+                && (bytes[after_zero].is_ascii_digit() || bytes[after_zero] == b'.');
+            if !followed_by_dot_or_digit {
+                out.push('0');
+                return Some(i + 2);
+            }
+        }
+    }
+    None
 }
 
 fn find_matching_paren(text: &str, from: usize) -> Option<usize> {

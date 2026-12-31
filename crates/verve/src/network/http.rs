@@ -128,7 +128,7 @@ fn write_head(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<Js
     if let Some(values) = values.as_object() {
         if values.is_array() {
             let list = list_of(&values.into(), cx)?;
-            for pair in list.chunks_exact(2) {
+            for pair in list.as_chunks::<2>().0 {
                 set_header(this, pair, cx)?;
             }
         } else {

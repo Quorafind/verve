@@ -376,7 +376,8 @@ pub(super) fn upload_pixels(
             if !flip
                 && (src_row_stride == row_bytes || src_row_stride.is_multiple_of(dst_bpp))
                 && let Ok(bytes_per_row) = u32::try_from(src_row_stride)
-                && (!multiply || (dst_bpp == 4 && rows.chunks_exact(4).all(|p| p[3] == 255)))
+                && (!multiply
+                    || (dst_bpp == 4 && rows.as_chunks::<4>().0.iter().all(|p| p[3] == 255)))
             {
                 return PixelUpload {
                     bytes: Cow::Borrowed(rows),
@@ -573,7 +574,7 @@ fn convert_row(
 }
 
 fn premultiply_rgba8(pixels: &mut [u8]) {
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         let a = u32::from(px[3]);
         for ch in &mut px[..3] {
             *ch = ((u32::from(*ch) * a + 127) / 255) as u8;

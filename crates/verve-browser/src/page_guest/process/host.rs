@@ -63,6 +63,17 @@ struct Incoming {
     file_bytes: usize,
 }
 
+struct FrameServices {
+    partition: crate::net::Partition,
+    net: network::Server,
+    profile: profile::Server,
+    ext_bridge: extensions::HostExtensionBridge,
+    initial_extensions: BoundedExtBytes,
+    remote_frame_ctx: Option<verve_dom::RemoteFrameContext>,
+    slot_base: u32,
+    sandbox: verve_dom::SandboxFlags,
+}
+
 struct Pipes {
     pid: u32,
     input: ChildStdin,
@@ -572,26 +583,7 @@ impl Connection {
         verve_page::surface::windows::duplicate_dxgi_from_child(child, texture, ready, release)
     }
 
-    fn run(
-        self: &Arc<Self>,
-        settings: &'static Settings,
-        generation: u64,
-        load: Load,
-        config: PageConfig,
-        subframe: Option<SubframeConfig>,
-    ) -> Result<(), (Source, io::Error)> {
-        let id = load.tab_id;
-        let Some(Pipes {
-            pid,
-            mut input,
-            mut output,
-        }) = self
-            .launch(settings, id, generation)
-            .map_err(|e| (Source::Launch, e))?
-        else {
-            return Ok(());
-        };
-        let (mut frame_shm, frame_shm_desc) = self.create_frame_shm(settings.mode).unzip();
+    fn configure_live_videos(self: &Arc<Self>, config: &PageConfig) -> Arc<LiveVideoFrames> {
         let live_videos = Arc::new(LiveVideoFrames::new());
         let live_waker = config
             .frame_waker
@@ -609,48 +601,50 @@ impl Connection {
         if let Some(slot) = &config.live_videos {
             *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&live_videos));
         }
-        let url = load.url.clone();
-        let zoom = load.zoom;
-        let partition = config.cookies.partition();
-        let (remote_frame_ctx, slot_base, is_subframe, sandbox, net_security, on_swap) =
-            match subframe {
-                Some(sf) => {
-                    if let Some(top_site) = &sf.security.top_level_site {
-                        partition.set(top_site);
-                    } else {
-                        partition.set(&url);
-                    }
-                    let sandbox = sf.context.sandbox;
-                    (
-                        Some(sf.context),
-                        sf.slot_base,
-                        true,
-                        sandbox,
-                        sf.security,
-                        sf.on_cross_origin_redirect,
-                    )
+        live_videos
+    }
+
+    fn frame_services(
+        self: &Arc<Self>,
+        load: &Load,
+        cookies: crate::cookies::BrowserCookies,
+        subframe: Option<SubframeConfig>,
+    ) -> FrameServices {
+        let id = load.tab_id;
+        let url = &load.url;
+        let partition = cookies.partition();
+        let is_subframe = subframe.is_some();
+        let (remote_frame_ctx, slot_base, net_security, on_swap) = match subframe {
+            Some(sf) => {
+                if let Some(top_site) = &sf.security.top_level_site {
+                    partition.set(top_site);
+                } else {
+                    partition.set(url);
                 }
-                None => {
-                    partition.set(&url);
-                    (
-                        None,
-                        0,
-                        false,
-                        verve_dom::SandboxFlags::NONE,
-                        FrameSecurityContext::top_level(&url),
-                        None,
-                    )
-                }
-            };
-        let third_party = net_security.is_third_party(&url);
+                (
+                    Some(sf.context),
+                    sf.slot_base,
+                    sf.security,
+                    sf.on_cross_origin_redirect,
+                )
+            }
+            None => {
+                partition.set(url);
+                (None, 0, FrameSecurityContext::top_level(url), None)
+            }
+        };
+        let sandbox = remote_frame_ctx
+            .as_ref()
+            .map_or(verve_dom::SandboxFlags::NONE, |ctx| ctx.sandbox);
+        let third_party = net_security.is_third_party(url);
         let frame_id = remote_frame_ctx.as_ref().map_or(0, |c| c.frame_id);
         let (ext_bridge, initial_extensions) =
             extensions::HostExtensionBridge::prepare_start_for_frame(
                 id,
                 frame_id,
-                &url,
+                url,
                 sandbox,
-                config.cookies.extensions().clone(),
+                cookies.extensions().clone(),
                 Arc::clone(&self.allowed_extensions),
             );
         let tx = Arc::clone(self);
@@ -660,21 +654,58 @@ impl Connection {
             net_security,
             on_swap,
             partition.clone(),
-            config.cookies.clone(),
+            cookies.clone(),
             Arc::new(move |reply| tx.send(ToPage::Network(reply))),
         );
         if !is_subframe && let Some(source) = load.form_source() {
             net.set_form_source(source);
         }
         let tx = Arc::clone(self);
-        let mut profile = profile::Server::new_with_security(
-            config.cookies,
+        let profile = profile::Server::new_with_security(
+            cookies,
             load.window_id,
-            &url,
+            url,
             sandbox,
             third_party,
             Arc::new(move |rules| tx.send(ToPage::Profile(0, rules))),
         );
+        FrameServices {
+            partition,
+            net,
+            profile,
+            ext_bridge,
+            initial_extensions,
+            remote_frame_ctx,
+            slot_base,
+            sandbox,
+        }
+    }
+
+    fn prepare_renderer(
+        self: &Arc<Self>,
+        settings: &Settings,
+        pid: u32,
+        generation: u64,
+        load: Load,
+        config: PageConfig,
+        subframe: Option<SubframeConfig>,
+    ) -> (Start, receive::Inbox) {
+        let id = load.tab_id;
+        let (frame_shm, frame_shm_desc) = self.create_frame_shm(settings.mode).unzip();
+        let live_videos = self.configure_live_videos(&config);
+        let url = load.url.clone();
+        let zoom = load.zoom;
+        let is_subframe = subframe.is_some();
+        let FrameServices {
+            partition,
+            net,
+            mut profile,
+            ext_bridge,
+            initial_extensions,
+            remote_frame_ctx,
+            slot_base,
+            sandbox,
+        } = self.frame_services(&load, config.cookies, subframe);
         let direct_surfaces = supports_direct_surfaces(
             settings.mode,
             is_subframe,
@@ -704,37 +735,7 @@ impl Connection {
             direct_surfaces,
             remote_frame: remote_frame_ctx,
         };
-        wire::write(&mut input, &ToPage::Start(Box::new(start)))
-            .map_err(|e| (Source::HandshakeWrite, e))?;
-        match wire::read::<ToHost>(&mut output).map_err(|e| (Source::HandshakeRead, e))? {
-            ToHost::Ready {
-                id: tab,
-                generation: gen_id,
-                pid: process,
-            } if (tab, gen_id, process) == (id, generation, pid) => {}
-            _ => return Err((Source::HandshakeRead, invalid("invalid renderer handshake"))),
-        }
-        let _ = self.feedback.ready.set(());
-        // 子进程已在 Ready 前完成共享内存映射并关闭描述符，宿主立即移除系统命名/临时链接。
-        if let Some(shm) = &mut frame_shm {
-            shm.unlink();
-        }
-        crate::diag::emit_lifecycle(
-            id,
-            &url,
-            "renderer_ready",
-            &format!("pid={pid} generation={generation}"),
-        );
-        let tx = Arc::clone(self);
-        #[cfg(windows)]
-        writer::start(tx, input).map_err(|e| (Source::WriterStart, e))?;
-        #[cfg(not(windows))]
-        thread::Builder::new()
-            .name(format!("tab-{id}-writer"))
-            .stack_size(2 * 1024 * 1024)
-            .spawn(move || tx.write_packets(input))
-            .map_err(|e| (Source::WriterStart, e))?;
-        receive::Inbox::new(
+        let inbox = receive::Inbox::new(
             id,
             pid,
             settings.mode,
@@ -749,9 +750,53 @@ impl Connection {
             slot_base,
             is_subframe,
             sandbox,
-        )
-        .read(self, output)
-        .map_err(|e| (Source::Receive, e))
+        );
+        (start, inbox)
+    }
+
+    fn run(
+        self: &Arc<Self>,
+        settings: &'static Settings,
+        generation: u64,
+        load: Load,
+        config: PageConfig,
+        subframe: Option<SubframeConfig>,
+    ) -> Result<(), (Source, io::Error)> {
+        let id = load.tab_id;
+        let Some(Pipes {
+            pid,
+            mut input,
+            mut output,
+        }) = self
+            .launch(settings, id, generation)
+            .map_err(|e| (Source::Launch, e))?
+        else {
+            return Ok(());
+        };
+        let (start, mut inbox) =
+            self.prepare_renderer(settings, pid, generation, load, config, subframe);
+        wire::write(&mut input, &ToPage::Start(Box::new(start)))
+            .map_err(|e| (Source::HandshakeWrite, e))?;
+        match wire::read::<ToHost>(&mut output).map_err(|e| (Source::HandshakeRead, e))? {
+            ToHost::Ready {
+                id: tab,
+                generation: gen_id,
+                pid: process,
+            } if (tab, gen_id, process) == (id, generation, pid) => {}
+            _ => return Err((Source::HandshakeRead, invalid("invalid renderer handshake"))),
+        }
+        let _ = self.feedback.ready.set(());
+        inbox.renderer_ready(id, generation);
+        let tx = Arc::clone(self);
+        #[cfg(windows)]
+        writer::start(tx, input).map_err(|e| (Source::WriterStart, e))?;
+        #[cfg(not(windows))]
+        thread::Builder::new()
+            .name(format!("tab-{id}-writer"))
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || tx.write_packets(input))
+            .map_err(|e| (Source::WriterStart, e))?;
+        inbox.read(self, output).map_err(|e| (Source::Receive, e))
     }
 
     fn write_packets(self: Arc<Self>, mut input: ChildStdin) {

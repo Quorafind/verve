@@ -283,15 +283,20 @@ impl GpuStore {
     /// stale frames for disconnected elements.
     pub fn commit(&mut self, connected: impl Fn(NodeId) -> bool) -> Vec<NodeId> {
         let mut repaints = Vec::new();
-        let writer = self.direct_writer.clone();
-        let remover = self.direct_remover.clone();
+        self.detach_disconnected_canvases(&connected);
+        self.commit_webgpu(&connected, &mut repaints);
+        self.commit_webgl(&connected, &mut repaints);
+        repaints
+    }
+
+    fn detach_disconnected_canvases(&mut self, connected: &impl Fn(NodeId) -> bool) {
         // WebGPU 的脏列表不包含已停止绘制的元素。移出 DOM 也应归还其宿主表面。
         for (&id, entry) in &mut self.entries {
             if entry.frame.is_some()
                 && let CanvasOwner::Element(node) = entry.owner
                 && !connected(node)
             {
-                entry.detach(&remover);
+                entry.detach(&self.direct_remover);
                 entry.frame = None;
                 if let Some(gl) = self.webgl.get_mut(&id) {
                     gl.detach_presentation();
@@ -300,6 +305,9 @@ impl GpuStore {
                 }
             }
         }
+    }
+
+    fn commit_webgpu(&mut self, connected: &impl Fn(NodeId) -> bool, repaints: &mut Vec<NodeId>) {
         for (id, w, h) in self.webgpu.dirty_canvas_sizes() {
             let Some(entry) = self.entries.get_mut(&id) else {
                 continue;
@@ -315,7 +323,7 @@ impl GpuStore {
                         }
                         continue;
                     }
-                    if let Some(ref direct) = writer
+                    if let Some(direct) = &self.direct_writer
                         && direct(node, w, h, &mut |dst, stride| {
                             self.webgpu
                                 .readback_canvas_into_bgra_strided(id, dst, stride)
@@ -329,7 +337,7 @@ impl GpuStore {
                         }
                     } else if let Ok(Some((rw, rh, pixels))) = self.webgpu.readback_canvas(id, true)
                     {
-                        entry.detach(&remover);
+                        entry.detach(&self.direct_remover);
                         entry.publish_pixels(rw, rh, pixels);
                         repaints.push(node);
                     }
@@ -340,6 +348,9 @@ impl GpuStore {
                 CanvasOwner::Offscreen => {}
             }
         }
+    }
+
+    fn commit_webgl(&mut self, connected: &impl Fn(NodeId) -> bool, repaints: &mut Vec<NodeId>) {
         for (&id, gl) in &mut self.webgl {
             let Some(entry) = self.entries.get_mut(&id) else {
                 continue;
@@ -363,7 +374,7 @@ impl GpuStore {
                 }
                 continue;
             }
-            if let Some(direct) = &writer
+            if let Some(direct) = &self.direct_writer
                 && direct(node, w, h, &mut |dst, stride| {
                     gl.readback_into_bgra_strided(dst, stride)
                         .ok()
@@ -381,13 +392,12 @@ impl GpuStore {
                 if let Some(t) = t {
                     super::webgl::trace::record(t, id, "readback", "canvas", pixels.len());
                 }
-                entry.detach(&remover);
+                entry.detach(&self.direct_remover);
                 if let Some(node) = entry.publish_pixels(w, h, pixels) {
                     repaints.push(node);
                 }
             }
         }
-        repaints
     }
 
     /// Reclaims idle staging buffers or unused devices without discarding live WebGL framebuffers.

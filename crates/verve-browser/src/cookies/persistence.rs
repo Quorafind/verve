@@ -33,7 +33,7 @@ impl BrowserCookies {
     /// 此平台能否加密保存站点数据（Windows DPAPI / macOS Keychain / Linux Secret Service & KWallet）。
     pub const CAN_PERSIST: bool = cfg!(any(windows, target_os = "macos", target_os = "linux"));
 
-    #[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
+    #[cfg(all(test, any(windows, target_os = "macos")))]
     pub(crate) const SAVED_FILE: &str = vault::FILE_NAME;
 
     /// 显式打开用户选择的 Profile 目录。identity 是工作区保存的随机身份，和展示名无关。

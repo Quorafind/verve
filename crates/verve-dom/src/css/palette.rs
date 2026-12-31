@@ -284,6 +284,31 @@ fn format_palette_mix(mix: &PaletteMix) -> String {
         out.push_str(", ");
     }
 
+    let resolved = resolved_percentages(mix);
+
+    for (idx, (item, pct)) in mix.items.iter().zip(&resolved).enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&item.palette);
+        match pct {
+            PalettePct::None => {}
+            PalettePct::Static(p) => {
+                out.push(' ');
+                out.push_str(&number_text(*p));
+                out.push('%');
+            }
+            PalettePct::Math(expr) => {
+                out.push(' ');
+                out.push_str(expr);
+            }
+        }
+    }
+    out.push(')');
+    out
+}
+
+fn resolved_percentages(mix: &PaletteMix) -> Vec<PalettePct> {
     let n = mix.items.len();
     let has_math = mix
         .items
@@ -301,7 +326,7 @@ fn format_palette_mix(mix: &PaletteMix) -> String {
         .count();
 
     // Derive normalized percentages when all specified percentages are static numbers.
-    let resolved: Vec<PalettePct> = if !has_math {
+    if !has_math {
         if n == 1 {
             match mix.items[0].pct {
                 PalettePct::None => vec![PalettePct::None],
@@ -348,28 +373,7 @@ fn format_palette_mix(mix: &PaletteMix) -> String {
         }
     } else {
         mix.items.iter().map(|it| it.pct.clone()).collect()
-    };
-
-    for (idx, (item, pct)) in mix.items.iter().zip(&resolved).enumerate() {
-        if idx > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&item.palette);
-        match pct {
-            PalettePct::None => {}
-            PalettePct::Static(p) => {
-                out.push(' ');
-                out.push_str(&number_text(*p));
-                out.push('%');
-            }
-            PalettePct::Math(expr) => {
-                out.push(' ');
-                out.push_str(expr);
-            }
-        }
     }
-    out.push(')');
-    out
 }
 
 #[cfg(test)]

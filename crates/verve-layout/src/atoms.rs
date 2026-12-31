@@ -617,7 +617,7 @@ impl BoxTree {
         }
         let mut any_changed = false;
         // `self.atoms` is maintained in deepest-first order (`Reverse(depth)`).
-        for at in 0..self.atoms.len() {
+        for (at, known_size) in known[..self.atoms.len()].iter_mut().enumerate() {
             let (box_index, holder, slot) = {
                 let atom = &self.atoms[at];
                 (atom.box_index, atom.holder, atom.slot)
@@ -649,7 +649,7 @@ impl BoxTree {
             else {
                 continue;
             };
-            let sized = self.size_atom((box_index, holder), before, &mut known[at], measurer);
+            let sized = self.size_atom((box_index, holder), before, known_size, measurer);
             self.atom_sized[at] = Some((avail, avail_h));
             let changed = self
                 .taffy

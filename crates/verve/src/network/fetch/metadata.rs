@@ -11,7 +11,7 @@ use crate::origin::OriginValue;
 const DOCUMENT_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
 /// 跨源和跨站信息只能累积，不能在返回原站时消失。
-enum Site {
+enum SiteContext {
     Unknown,
     Direct,
     Page {
@@ -21,7 +21,7 @@ enum Site {
     CrossSite,
 }
 
-impl Site {
+impl SiteContext {
     fn visit(&mut self, target: &Url) -> Option<&'static str> {
         match self {
             Self::Unknown => None,
@@ -50,7 +50,7 @@ impl Site {
 pub(super) struct Metadata {
     mode: &'static str,
     destination: Option<&'static str>,
-    site: Site,
+    site: SiteContext,
     user_activated: bool,
 }
 
@@ -89,14 +89,14 @@ impl Metadata {
             .or(how.initiator.as_deref());
         let site = match origin {
             Some(value) => match OriginValue::parse(value) {
-                Some(origin) => Site::Page {
+                Some(origin) => SiteContext::Page {
                     origin,
                     same_origin: true,
                 },
-                None => Site::CrossSite,
+                None => SiteContext::CrossSite,
             },
-            None if user_activated && how.resource_type == MainFrame => Site::Direct,
-            None => Site::Unknown,
+            None if user_activated && how.resource_type == MainFrame => SiteContext::Direct,
+            None => SiteContext::Unknown,
         };
         Self {
             mode,
@@ -177,7 +177,9 @@ impl Hop {
             // 导航没有 CORS 客户端。逐跳生成 Origin，POST 转为 GET 后不再携带。
             if metadata.mode == "navigate" && self.method == "POST" && !self.preflight {
                 let origin = match &metadata.site {
-                    Site::Page { origin, .. } if !self.cross_origin_redirect => origin.serialize(),
+                    SiteContext::Page { origin, .. } if !self.cross_origin_redirect => {
+                        origin.serialize()
+                    }
                     _ => "null".to_owned(),
                 };
                 let downgrade = !trustworthy(&self.url)

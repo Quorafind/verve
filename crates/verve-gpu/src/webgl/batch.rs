@@ -232,6 +232,15 @@ impl PendingPass {
     }
 }
 
+fn blend_constant([r, g, b, a]: [f32; 4]) -> wgpu::Color {
+    wgpu::Color {
+        r: f64::from(r),
+        g: f64::from(g),
+        b: f64::from(b),
+        a: f64::from(a),
+    }
+}
+
 /// Replays a batch of recorded draws into a single `wgpu::RenderPass`, skipping redundant state
 /// transitions between consecutive draws.
 pub fn replay_recorded_draws(pass: &mut wgpu::RenderPass<'_>, draws: &[RecordedDraw]) {
@@ -266,12 +275,7 @@ pub fn replay_recorded_draws(pass: &mut wgpu::RenderPass<'_>, draws: &[RecordedD
             last_scissor = Some(draw.scissor);
         }
         if last_blend != Some(draw.blend_color) {
-            pass.set_blend_constant(wgpu::Color {
-                r: f64::from(draw.blend_color[0]),
-                g: f64::from(draw.blend_color[1]),
-                b: f64::from(draw.blend_color[2]),
-                a: f64::from(draw.blend_color[3]),
-            });
+            pass.set_blend_constant(blend_constant(draw.blend_color));
             last_blend = Some(draw.blend_color);
         }
         if last_stencil != Some(draw.stencil_ref) {

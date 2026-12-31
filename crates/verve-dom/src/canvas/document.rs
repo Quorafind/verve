@@ -13,70 +13,8 @@ impl Document {
     /// Reads what the images this frame's changes name: an `<img>` whose `src` moved is a load,
     /// and images no element names any more are dropped.
     pub(crate) fn sync_images(&self) {
-        let (mut imgs, wanted) = {
-            let state = self.state.borrow();
-            let view = self.view.borrow();
-            if view.changed.is_empty() && view.restyled.is_empty() {
-                return;
-            }
-            let mut imgs = Vec::new();
-            let mut wanted = Vec::new();
-            let base = std::cell::LazyCell::new(|| state.base_url());
-            let dpr = state.env.device_pixel_ratio;
-            let add_css = |wanted: &mut Vec<String>, value: &str| {
-                wanted.extend(
-                    sources::css_image_candidates(value, dpr)
-                        .filter_map(|raw| img::resolve(&base, &raw)),
-                );
-            };
-            // 同一节点的属性与样式可能同时变化。保留首次遇到的请求顺序。
-            for &id in view
-                .changed
-                .iter()
-                .chain(view.restyled.difference(&view.changed))
-            {
-                let Some(node) = state.dom.get(id) else {
-                    continue;
-                };
-                match node.tag() {
-                    Some("img") => imgs.push(id),
-                    Some("picture") => push_picture_imgs(&state.dom, id, &mut imgs),
-                    Some("source") => {
-                        if let Some(parent) = state
-                            .dom
-                            .parent(id)
-                            .filter(|p| state.dom.get(*p).and_then(|n| n.tag()) == Some("picture"))
-                        {
-                            push_picture_imgs(&state.dom, parent, &mut imgs);
-                        }
-                    }
-                    _ => {}
-                }
-                for property in [
-                    "background-image",
-                    "list-style-image",
-                    "mask-image",
-                    "border-image-source",
-                ] {
-                    let value = view.computed.get(id, property).unwrap_or_default();
-                    add_css(&mut wanted, value);
-                }
-                // The pictures of a generated box (Obsidian's icons are masks on `::before`).
-                for part in [PseudoElement::Before, PseudoElement::After] {
-                    if let Some(made) = view.computed.pseudo().get(&(id, part)) {
-                        for property in ["background-image", "mask-image", "border-image-source"] {
-                            let value = made.style.get(property).map_or("", String::as_str);
-                            add_css(&mut wanted, value);
-                        }
-                    }
-                }
-                if node.tag() == Some("video")
-                    && let Some(poster) = node.attr("poster")
-                {
-                    wanted.extend(img::resolve(&base, poster));
-                }
-            }
-            (imgs, wanted)
+        let Some((mut imgs, wanted)) = self.changed_images() else {
+            return;
         };
         if imgs.is_empty() && wanted.is_empty() {
             return;
@@ -100,6 +38,72 @@ impl Document {
             }
         }
         state.images.retain_referenced();
+    }
+
+    fn changed_images(&self) -> Option<(Vec<NodeId>, Vec<String>)> {
+        let state = self.state.borrow();
+        let view = self.view.borrow();
+        if view.changed.is_empty() && view.restyled.is_empty() {
+            return None;
+        }
+        let mut imgs = Vec::new();
+        let mut wanted = Vec::new();
+        let base = std::cell::LazyCell::new(|| state.base_url());
+        let dpr = state.env.device_pixel_ratio;
+        let add_css = |wanted: &mut Vec<String>, value: &str| {
+            wanted.extend(
+                sources::css_image_candidates(value, dpr)
+                    .filter_map(|raw| img::resolve(&base, &raw)),
+            );
+        };
+        // 同一节点的属性与样式可能同时变化。保留首次遇到的请求顺序。
+        for &id in view
+            .changed
+            .iter()
+            .chain(view.restyled.difference(&view.changed))
+        {
+            let Some(node) = state.dom.get(id) else {
+                continue;
+            };
+            match node.tag() {
+                Some("img") => imgs.push(id),
+                Some("picture") => push_picture_imgs(&state.dom, id, &mut imgs),
+                Some("source") => {
+                    if let Some(parent) = state
+                        .dom
+                        .parent(id)
+                        .filter(|p| state.dom.get(*p).and_then(|n| n.tag()) == Some("picture"))
+                    {
+                        push_picture_imgs(&state.dom, parent, &mut imgs);
+                    }
+                }
+                _ => {}
+            }
+            for property in [
+                "background-image",
+                "list-style-image",
+                "mask-image",
+                "border-image-source",
+            ] {
+                let value = view.computed.get(id, property).unwrap_or_default();
+                add_css(&mut wanted, value);
+            }
+            // The pictures of a generated box (Obsidian's icons are masks on `::before`).
+            for part in [PseudoElement::Before, PseudoElement::After] {
+                if let Some(made) = view.computed.pseudo().get(&(id, part)) {
+                    for property in ["background-image", "mask-image", "border-image-source"] {
+                        let value = made.style.get(property).map_or("", String::as_str);
+                        add_css(&mut wanted, value);
+                    }
+                }
+            }
+            if node.tag() == Some("video")
+                && let Some(poster) = node.attr("poster")
+            {
+                wanted.extend(img::resolve(&base, poster));
+            }
+        }
+        Some((imgs, wanted))
     }
 
     /// 仅在布局或滚动位置有变化时检查尚未发出的图片。读几何可能触发布局，

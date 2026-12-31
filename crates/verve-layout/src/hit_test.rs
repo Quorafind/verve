@@ -81,32 +81,7 @@ impl<'a> HitWalk<'a> {
                     self.top = Some(*node);
                 }
             }
-            PaintItem::Glyphs {
-                node,
-                origin,
-                size,
-                glyphs,
-                orientation,
-                ..
-            } => {
-                let Some(resolve_text) = self.resolve_text else {
-                    return;
-                };
-                let (Some((px, py)), Some(end)) = (self.query_pt, glyphs.last()) else {
-                    return;
-                };
-                let at = [origin[0] - self.shift[0], origin[1] - self.shift[1]];
-                let seen = glyph_hit_rect(at, *size, end.x, *orientation);
-                let seen = self.clip.map_or(seen, |clip| meet(clip, seen));
-                if seen.width > 0.
-                    && seen.height > 0.
-                    && seen.contains(px, py)
-                    && !is_shadow_glyph(*node, glyphs, next_items)
-                    && let Some(target) = resolve_text(*node)
-                {
-                    self.top = Some(target);
-                }
-            }
+            PaintItem::Glyphs { .. } => self.visit_glyphs(item, next_items),
             PaintItem::PushClip { bounds, .. } => {
                 self.clips.push(self.clip);
                 let seen = Rect::new(
@@ -157,6 +132,37 @@ impl<'a> HitWalk<'a> {
                     .unwrap_or((None, Some((self.x, self.y))));
             }
             _ => {}
+        }
+    }
+
+    fn visit_glyphs(&mut self, item: &PaintItem, next_items: &[PaintItem]) {
+        let PaintItem::Glyphs {
+            node,
+            origin,
+            size,
+            glyphs,
+            orientation,
+            ..
+        } = item
+        else {
+            return;
+        };
+        let Some(resolve_text) = self.resolve_text else {
+            return;
+        };
+        let (Some((px, py)), Some(end)) = (self.query_pt, glyphs.last()) else {
+            return;
+        };
+        let at = [origin[0] - self.shift[0], origin[1] - self.shift[1]];
+        let seen = glyph_hit_rect(at, *size, end.x, *orientation);
+        let seen = self.clip.map_or(seen, |clip| meet(clip, seen));
+        if seen.width > 0.
+            && seen.height > 0.
+            && seen.contains(px, py)
+            && !is_shadow_glyph(*node, glyphs, next_items)
+            && let Some(target) = resolve_text(*node)
+        {
+            self.top = Some(target);
         }
     }
 }
@@ -337,12 +343,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn text_hit_test_resolves_inline_elements_and_skips_shadows_and_covered_runs() {
-        use crate::measure::{GlyphBuf, Glyphs, PlacedGlyph};
-        use crate::{FontKey, GlyphOrientation};
-
-        let run: Glyphs = GlyphBuf::from_placed(&[
+    fn sample_run() -> crate::Glyphs {
+        use crate::FontKey;
+        use crate::measure::{GlyphBuf, PlacedGlyph};
+        GlyphBuf::from_placed(&[
             PlacedGlyph {
                 id: 1,
                 x: 0.,
@@ -358,7 +362,13 @@ mod tests {
                 font: FontKey(0),
             },
         ])
-        .into();
+        .into()
+    }
+
+    #[test]
+    fn text_hit_test_resolves_inline_elements_and_skips_shadows_and_covered_runs() {
+        use crate::{FontKey, GlyphOrientation};
+        let run = sample_run();
         let list = DisplayList {
             items: PaintItems::from_segments(vec![Arc::from(vec![
                 PaintItem::Hitbox {

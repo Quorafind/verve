@@ -181,6 +181,56 @@ fn len3(v: [f64; 3]) -> f64 {
     dot3(v, v).sqrt()
 }
 
+fn rotation_quaternion(row: [[f64; 3]; 3]) -> [f64; 4] {
+    // Extract unit quaternion matching `quat_to_mat4` (`row[col][r] = m[col * 4 + r]`).
+    let trace = row[0][0] + row[1][1] + row[2][2];
+    let quat = if trace > 0. {
+        let s = (trace + 1.).sqrt() * 2.;
+        [
+            (row[1][2] - row[2][1]) / s,
+            (row[2][0] - row[0][2]) / s,
+            (row[0][1] - row[1][0]) / s,
+            0.25 * s,
+        ]
+    } else if row[0][0] > row[1][1] && row[0][0] > row[2][2] {
+        let s = (1. + row[0][0] - row[1][1] - row[2][2]).max(0.).sqrt() * 2.;
+        [
+            0.25 * s,
+            (row[0][1] + row[1][0]) / s,
+            (row[2][0] + row[0][2]) / s,
+            (row[1][2] - row[2][1]) / s,
+        ]
+    } else if row[1][1] > row[2][2] {
+        let s = (1. + row[1][1] - row[0][0] - row[2][2]).max(0.).sqrt() * 2.;
+        [
+            (row[0][1] + row[1][0]) / s,
+            0.25 * s,
+            (row[1][2] + row[2][1]) / s,
+            (row[2][0] - row[0][2]) / s,
+        ]
+    } else {
+        let s = (1. + row[2][2] - row[0][0] - row[1][1]).max(0.).sqrt() * 2.;
+        [
+            (row[2][0] + row[0][2]) / s,
+            (row[1][2] + row[2][1]) / s,
+            0.25 * s,
+            (row[0][1] - row[1][0]) / s,
+        ]
+    };
+    let qlen =
+        (quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3]).sqrt();
+    if qlen > 1e-12 {
+        [
+            quat[0] / qlen,
+            quat[1] / qlen,
+            quat[2] / qlen,
+            quat[3] / qlen,
+        ]
+    } else {
+        [0., 0., 0., 1.]
+    }
+}
+
 /// Decomposes a 4×4 column-major CSS transform matrix (CSS Transforms 2 §11.1).
 pub(crate) fn decompose_3d(mut m: Mat4) -> Option<Decomposed3D> {
     if m[15].abs() < 1e-12 {
@@ -250,53 +300,7 @@ pub(crate) fn decompose_3d(mut m: Mat4) -> Option<Decomposed3D> {
             *r = [-r[0], -r[1], -r[2]];
         }
     }
-    // Extract unit quaternion matching `quat_to_mat4` (`row[col][r] = m[col * 4 + r]`).
-    let trace = row[0][0] + row[1][1] + row[2][2];
-    let quat = if trace > 0. {
-        let s = (trace + 1.).sqrt() * 2.;
-        [
-            (row[1][2] - row[2][1]) / s,
-            (row[2][0] - row[0][2]) / s,
-            (row[0][1] - row[1][0]) / s,
-            0.25 * s,
-        ]
-    } else if row[0][0] > row[1][1] && row[0][0] > row[2][2] {
-        let s = (1. + row[0][0] - row[1][1] - row[2][2]).max(0.).sqrt() * 2.;
-        [
-            0.25 * s,
-            (row[0][1] + row[1][0]) / s,
-            (row[2][0] + row[0][2]) / s,
-            (row[1][2] - row[2][1]) / s,
-        ]
-    } else if row[1][1] > row[2][2] {
-        let s = (1. + row[1][1] - row[0][0] - row[2][2]).max(0.).sqrt() * 2.;
-        [
-            (row[0][1] + row[1][0]) / s,
-            0.25 * s,
-            (row[1][2] + row[2][1]) / s,
-            (row[2][0] - row[0][2]) / s,
-        ]
-    } else {
-        let s = (1. + row[2][2] - row[0][0] - row[1][1]).max(0.).sqrt() * 2.;
-        [
-            (row[2][0] + row[0][2]) / s,
-            (row[1][2] + row[2][1]) / s,
-            0.25 * s,
-            (row[0][1] - row[1][0]) / s,
-        ]
-    };
-    let qlen =
-        (quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3]).sqrt();
-    let quat = if qlen > 1e-12 {
-        [
-            quat[0] / qlen,
-            quat[1] / qlen,
-            quat[2] / qlen,
-            quat[3] / qlen,
-        ]
-    } else {
-        [0., 0., 0., 1.]
-    };
+    let quat = rotation_quaternion(row);
     Some(Decomposed3D {
         translate,
         scale: [sx, sy, sz],
@@ -456,28 +460,19 @@ fn parse_angle_rad_f64(text: &str) -> Option<f64> {
     }
 }
 
-fn eval_fn_4x4(
+fn translation_or_scale_matrix(
     name: &str,
     args: &[String],
     box_size: Option<[f64; 2]>,
     font_size: f32,
     root_font: f32,
 ) -> Option<Mat4> {
-    let lower = name.to_ascii_lowercase();
-    let num = |i: usize| {
-        args.get(i)?
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
-    };
-    let ang = |i: usize| parse_angle_rad_f64(args.get(i)?);
     let lx = |i: usize| parse_len(args.get(i)?, box_size.map(|s| s[0]), font_size, root_font);
     let ly = |i: usize| parse_len(args.get(i)?, box_size.map(|s| s[1]), font_size, root_font);
     let lz = |i: usize| parse_len(args.get(i)?, None, font_size, root_font);
     let sc = |i: usize| parse_scale(args.get(i)?);
     let mut m = IDENTITY;
-    match lower.as_str() {
+    match name {
         "translate" => {
             m[12] = lx(0)?;
             m[13] = if args.len() > 1 { ly(1)? } else { 0. };
@@ -504,6 +499,30 @@ fn eval_fn_4x4(
             m[5] = sc(1)?;
             m[10] = sc(2)?;
         }
+        _ => return None,
+    }
+    Some(m)
+}
+
+fn eval_fn_4x4(
+    name: &str,
+    args: &[String],
+    box_size: Option<[f64; 2]>,
+    font_size: f32,
+    root_font: f32,
+) -> Option<Mat4> {
+    let lower = name.to_ascii_lowercase();
+    let num = |i: usize| {
+        args.get(i)?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+    };
+    let ang = |i: usize| parse_angle_rad_f64(args.get(i)?);
+    let lz = |i: usize| parse_len(args.get(i)?, None, font_size, root_font);
+    let mut m = IDENTITY;
+    match lower.as_str() {
         "rotate" | "rotatez" => {
             let (s, c) = ang(0)?.sin_cos();
             m[0] = c;
@@ -560,7 +579,7 @@ fn eval_fn_4x4(
                 *slot = num(i)?;
             }
         }
-        _ => return None,
+        _ => return translation_or_scale_matrix(&lower, args, box_size, font_size, root_font),
     }
     Some(m)
 }

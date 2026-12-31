@@ -238,7 +238,9 @@ pub fn encode(pixmap: &Pixmap, kind: ImageType, quality: f32) -> Option<Encoded>
                 // Premultiplied pixels are already composited over black, as JPEG needs.
                 let rgb: Vec<u8> = pixmap
                     .data()
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .flat_map(|pixel| pixel[..3].iter().copied())
                     .collect();
                 let percent = match quality.is_finite() {

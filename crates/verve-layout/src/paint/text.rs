@@ -86,21 +86,15 @@ impl Painter<'_> {
         });
         let selected = own
             .as_ref()
-            .or_else(|| self.text.selection.selected.get(&index));
-        let found = self.text.selection.found.get(&index);
-        let owner_paint = &tree.boxes[owner].props.paint;
-        let text_clip_fills = if owner_paint.clip_text {
-            let owner_rect = self.placed.paint_rect[owner];
-            let fills = owner_paint.fills(
-                [owner_rect.width, owner_rect.height],
-                self.laid.padding[owner],
-                self.tree.viewport,
-                &mut self.rasters,
-            );
-            (!fills.is_empty()).then_some((owner_rect, fills))
-        } else {
-            None
-        };
+            .or_else(|| self.text.selection.selected.get(&index))
+            .map_or(&[][..], Vec::as_slice);
+        let found = self
+            .text
+            .selection
+            .found
+            .get(&index)
+            .map_or(&[][..], Vec::as_slice);
+        let mut text_clip = self.text_clip_item(owner);
         let mut opened = false;
         let mut pushed_text_clip = false;
         let around_slice = if use_cached {
@@ -121,76 +115,12 @@ impl Painter<'_> {
             if !opened {
                 self.enter(&wanted);
                 opened = true;
-                if let Some((bounds, fills)) = &text_clip_fills {
-                    self.items.push(PaintItem::PushTextClip {
-                        bounds: *bounds,
-                        fills: fills.clone(),
-                    });
+                if let Some(item) = text_clip.take() {
+                    self.items.push(item);
                     pushed_text_clip = true;
                 }
             }
-            for span in &line.spans {
-                if let Some(paint) = &span.paint
-                    && let Some(item) = span_box(span, paint, origin, &axes)
-                {
-                    self.items.push(item);
-                }
-            }
-            let on_line = |part: &Rect| {
-                part.y >= line.rect.y - 0.01 && part.y < line.rect.y + line.rect.height - 0.01
-            };
-            let line_parts: Vec<Rect> = selected
-                .into_iter()
-                .flatten()
-                .filter(|part| on_line(part))
-                .copied()
-                .collect();
-            let owner_node = tree.boxes[owner].node;
-            for part in &line_parts {
-                let target = line
-                    .fragments
-                    .iter()
-                    .find_map(|f| match f {
-                        Fragment::Text(t)
-                            if t.x + t.width > part.x + 0.01
-                                && t.x < part.x + part.width - 0.01 =>
-                        {
-                            Some(selection_host(self.text.snapshot, t.node, owner_node))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or(owner_node);
-                let (sel_bg, _) = selection_colors(self.text.snapshot, target);
-                self.selection(
-                    shifted(axes.on_page(*part), origin),
-                    sel_bg.unwrap_or(SELECTION),
-                );
-            }
-            let mut found_tints: Vec<Tint> = Vec::new();
-            for part in found.into_iter().flatten().filter(|p| on_line(&p.rect)) {
-                let color = if part.active { FOUND_ACTIVE } else { FOUND };
-                self.selection(
-                    whole_pixels(shifted(axes.on_page(part.rect), origin)),
-                    color,
-                );
-                let Rect { x, width, .. } = part.rect;
-                found_tints.push((x, x + width, FOUND_TEXT));
-            }
-            for fragment in &line.fragments {
-                if let Fragment::Text(text) = fragment {
-                    let tints = self.tints(text, &line_parts, &found_tints, owner_node);
-                    let orientation = glyph_orientation(axes.mode, text.sideways);
-                    self.glyphs_in_line(text, origin, &axes, orientation, line, &tints);
-                }
-            }
-            for span in &line.spans {
-                if let Some(paint) = &span.paint
-                    && let Some(outline) = &paint.outline
-                {
-                    self.items
-                        .push(span_outline(span, paint, outline, origin, &axes));
-                }
-            }
+            self.paint_inline_line(line, origin, &axes, tree.boxes[owner].node, selected, found);
         }
         if pushed_text_clip {
             self.items.push(PaintItem::PopTextClip);
@@ -201,6 +131,95 @@ impl Painter<'_> {
         }
         self.editable_caret(index, Some(&wanted));
         self.wanted_buf = wanted;
+    }
+
+    fn text_clip_item(&mut self, owner: usize) -> Option<PaintItem> {
+        let owner_paint = &self.tree.boxes[owner].props.paint;
+        if owner_paint.clip_text {
+            let owner_rect = self.placed.paint_rect[owner];
+            let fills = owner_paint.fills(
+                [owner_rect.width, owner_rect.height],
+                self.laid.padding[owner],
+                self.tree.viewport,
+                &mut self.rasters,
+            );
+            (!fills.is_empty()).then_some(PaintItem::PushTextClip {
+                bounds: owner_rect,
+                fills,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn paint_inline_line(
+        &mut self,
+        line: &LineBox,
+        origin: [f32; 2],
+        axes: &LineAxes,
+        owner_node: NodeId,
+        selected: &[Rect],
+        found: &[crate::find::FoundBox],
+    ) {
+        for span in &line.spans {
+            if let Some(paint) = &span.paint
+                && let Some(item) = span_box(span, paint, origin, axes)
+            {
+                self.items.push(item);
+            }
+        }
+        let on_line = |part: &Rect| {
+            part.y >= line.rect.y - 0.01 && part.y < line.rect.y + line.rect.height - 0.01
+        };
+        let line_parts: Vec<Rect> = selected
+            .iter()
+            .filter(|part| on_line(part))
+            .copied()
+            .collect();
+        for part in &line_parts {
+            let target = line
+                .fragments
+                .iter()
+                .find_map(|f| match f {
+                    Fragment::Text(t)
+                        if t.x + t.width > part.x + 0.01 && t.x < part.x + part.width - 0.01 =>
+                    {
+                        Some(selection_host(self.text.snapshot, t.node, owner_node))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(owner_node);
+            let (sel_bg, _) = selection_colors(self.text.snapshot, target);
+            self.selection(
+                shifted(axes.on_page(*part), origin),
+                sel_bg.unwrap_or(SELECTION),
+            );
+        }
+        let mut found_tints: Vec<Tint> = Vec::new();
+        for part in found.iter().filter(|p| on_line(&p.rect)) {
+            let color = if part.active { FOUND_ACTIVE } else { FOUND };
+            self.selection(
+                whole_pixels(shifted(axes.on_page(part.rect), origin)),
+                color,
+            );
+            let Rect { x, width, .. } = part.rect;
+            found_tints.push((x, x + width, FOUND_TEXT));
+        }
+        for fragment in &line.fragments {
+            if let Fragment::Text(text) = fragment {
+                let tints = self.tints(text, &line_parts, &found_tints, owner_node);
+                let orientation = glyph_orientation(axes.mode, text.sideways);
+                self.glyphs_in_line(text, origin, axes, orientation, line, &tints);
+            }
+        }
+        for span in &line.spans {
+            if let Some(paint) = &span.paint
+                && let Some(outline) = &paint.outline
+            {
+                self.items
+                    .push(span_outline(span, paint, outline, origin, axes));
+            }
+        }
     }
 
     /// Emits a native blinking caret item for a focused `contenteditable` host when its collapsed

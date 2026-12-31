@@ -23,18 +23,7 @@ impl Dom {
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         let name = self.attr_name(id, name).into_owned();
         let observed = self.record_mutations || self.watch_attrs;
-        // 同值仍通知观察者和自定义元素。class 还要核对词序列，
-        // 因为 Rust 调用方可以直接设置含空白的词。
-        if (name == "class" || name.starts_with("aria-") || name.starts_with("data-"))
-            && let Some(node) = self.get(id)
-            && node.attr(&name) == Some(value)
-            && (name != "class"
-                || node
-                    .classes()
-                    .iter()
-                    .map(AsRef::as_ref)
-                    .eq(class_words(value)))
-        {
+        if self.can_skip_attr_update(id, &name, value) {
             if observed {
                 self.record_attr_write(id, name, value, Some(value.to_owned()));
             }
@@ -103,26 +92,45 @@ impl Dom {
         if let Some(old_popover) = old_popover {
             self.popover_attr_changed(id, old_popover);
         }
-        if name == "nonce" && self.get(id).is_some_and(|n| n.is_element()) {
-            self.nonces.insert(id, value.to_owned());
-        }
-        if name == "selected" {
-            self.option_selected_attr_changed(id, true);
-        }
-        if matches!(name.as_str(), "src" | "srcdoc") && !self.is_blank_iframe(id) {
-            // A `javascript:` address runs in the document the frame shows, which stays.
-            if !self.is_javascript_iframe(id) {
-                self.detach_iframe_document(id);
-            }
-            self.note_iframe_navigation(id);
-        }
-        self.note_slot_input(Some(&name));
+        self.update_attr_dependents(id, &name, value);
         if let Some(change) = class_change {
             self.mark_touched(id, change);
         } else {
             self.mark_attr(id, &name);
         }
         self.record_attr_write(id, name, value, old);
+    }
+
+    // 同值仍通知观察者和自定义元素。class 还要核对词序列，
+    // 因为 Rust 调用方可以直接设置含空白的词。
+    fn can_skip_attr_update(&self, id: NodeId, name: &str, value: &str) -> bool {
+        (name == "class" || name.starts_with("aria-") || name.starts_with("data-"))
+            && self.get(id).is_some_and(|node| {
+                node.attr(name) == Some(value)
+                    && (name != "class"
+                        || node
+                            .classes()
+                            .iter()
+                            .map(AsRef::as_ref)
+                            .eq(class_words(value)))
+            })
+    }
+
+    fn update_attr_dependents(&mut self, id: NodeId, name: &str, value: &str) {
+        if name == "nonce" && self.get(id).is_some_and(|n| n.is_element()) {
+            self.nonces.insert(id, value.to_owned());
+        }
+        if name == "selected" {
+            self.option_selected_attr_changed(id, true);
+        }
+        if matches!(name, "src" | "srcdoc") && !self.is_blank_iframe(id) {
+            // A `javascript:` address runs in the document the frame shows, which stays.
+            if !self.is_javascript_iframe(id) {
+                self.detach_iframe_document(id);
+            }
+            self.note_iframe_navigation(id);
+        }
+        self.note_slot_input(Some(name));
     }
 
     fn record_attr_write(&mut self, id: NodeId, name: String, value: &str, old: Option<String>) {

@@ -129,56 +129,56 @@ fn preload_consumed_as_a_stylesheet_is_counted_once() {
     });
 }
 
+struct MultiOriginLoader;
+impl Loader for MultiOriginLoader {
+    fn fetch(&self, request: LoadRequest, done: Box<dyn FnOnce(LoadResult)>) {
+        let url = request.url.clone();
+        let (status, mime, headers, body): (u16, &str, Vec<(String, String)>, &str) =
+            match (url.host_str(), url.path()) {
+                (Some("a.test"), "/index.html") => (
+                    200,
+                    "text/html",
+                    vec![],
+                    "<!doctype html><head></head><body></body>",
+                ),
+                (Some("a.test"), "/same.js") => (
+                    200,
+                    "text/javascript",
+                    vec![("Content-Length".into(), "14".into())],
+                    "window.ok = 1;",
+                ),
+                (Some("b.test"), "/blocked.js") => (
+                    200,
+                    "text/javascript",
+                    vec![("Content-Length".into(), "14".into())],
+                    "window.x1 = 1;",
+                ),
+                (Some("b.test"), "/allowed.js") => (
+                    200,
+                    "text/javascript",
+                    vec![
+                        ("Content-Length".into(), "14".into()),
+                        ("Timing-Allow-Origin".into(), "*".into()),
+                    ],
+                    "window.x2 = 1;",
+                ),
+                _ => (404, "text/plain", vec![], "nope"),
+            };
+        done(LoadResult {
+            status,
+            url,
+            mime: Some(mime.to_owned()),
+            headers,
+            body: Ok(body.as_bytes().to_vec()),
+        });
+    }
+    fn handles(&self, scheme: &str) -> bool {
+        scheme == "https"
+    }
+}
+
 #[test]
 fn resource_timing_exposes_status_and_sizes_with_timing_allow_origin_guard() {
-    struct MultiOriginLoader;
-    impl Loader for MultiOriginLoader {
-        fn fetch(&self, request: LoadRequest, done: Box<dyn FnOnce(LoadResult)>) {
-            let url = request.url.clone();
-            let (status, mime, headers, body): (u16, &str, Vec<(String, String)>, &str) =
-                match (url.host_str(), url.path()) {
-                    (Some("a.test"), "/index.html") => (
-                        200,
-                        "text/html",
-                        vec![],
-                        "<!doctype html><head></head><body></body>",
-                    ),
-                    (Some("a.test"), "/same.js") => (
-                        200,
-                        "text/javascript",
-                        vec![("Content-Length".into(), "14".into())],
-                        "window.ok = 1;",
-                    ),
-                    (Some("b.test"), "/blocked.js") => (
-                        200,
-                        "text/javascript",
-                        vec![("Content-Length".into(), "14".into())],
-                        "window.x1 = 1;",
-                    ),
-                    (Some("b.test"), "/allowed.js") => (
-                        200,
-                        "text/javascript",
-                        vec![
-                            ("Content-Length".into(), "14".into()),
-                            ("Timing-Allow-Origin".into(), "*".into()),
-                        ],
-                        "window.x2 = 1;",
-                    ),
-                    _ => (404, "text/plain", vec![], "nope"),
-                };
-            done(LoadResult {
-                status,
-                url,
-                mime: Some(mime.to_owned()),
-                headers,
-                body: Ok(body.as_bytes().to_vec()),
-            });
-        }
-        fn handles(&self, scheme: &str) -> bool {
-            scheme == "https"
-        }
-    }
-
     on_page(|| {
         let mut page = Page::new(Options {
             loader: Some(Box::new(MultiOriginLoader)),

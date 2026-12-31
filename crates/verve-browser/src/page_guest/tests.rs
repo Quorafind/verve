@@ -1,94 +1,23 @@
-use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use verve_layout::HeadlessMeasurer;
 
 use super::*;
+use gestures::{click_node, drag_node, press_key_once};
+use servers::{start_delayed_css_server, start_test_server, wait_until_loaded};
 
 mod downloads;
 mod files;
 mod forms;
+mod gestures;
 mod idle_sweep;
 mod navigation;
+mod servers;
 
 #[cfg(feature = "jit")]
 use crate::sandbox::{
     TAB_JIT_MAX_COMPILED_FUNCS, TAB_JIT_MAX_LIVE_BYTES, TAB_JIT_MAX_TOTAL_BYTES, TAB_JIT_THRESHOLD,
 };
-
-fn start_test_server() -> (String, Arc<AtomicBool>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
-    listener.set_nonblocking(true).expect("nonblocking");
-    let addr = listener.local_addr().expect("local addr");
-    let stop = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&stop);
-    std::thread::spawn(move || {
-        while !flag.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let mut buf = [0u8; 2048];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req
-                        .lines()
-                        .next()
-                        .and_then(|line| line.split_whitespace().nth(1))
-                        .unwrap_or("/");
-                    let body = match path {
-                        "/profile" => {
-                            if req
-                                .lines()
-                                .any(|line| line.eq_ignore_ascii_case("Cookie: sid=work"))
-                            {
-                                "<!doctype html><title>Work</title>"
-                            } else {
-                                "<!doctype html><title>Guest</title>"
-                            }
-                        }
-                        "/page2" => {
-                            "<!DOCTYPE html><html><head><title>Page Two</title></head><body><h1>Second</h1></body></html>"
-                        }
-                        _ => {
-                            "<!DOCTYPE html><html><head><title>Page One</title></head><body><a id='go' href='/page2'>Next</a><script>window.__ok = (typeof process === 'undefined' && typeof require === 'undefined' && typeof Buffer === 'undefined'); document.title = window.__ok ? 'Sandbox OK' : 'Sandbox FAIL';</script></body></html>"
-                        }
-                    };
-                    let cache = if path == "/profile" {
-                        "Cache-Control: private, max-age=600\r\n"
-                    } else {
-                        ""
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\n{cache}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-    (format!("http://127.0.0.1:{}", addr.port()), stop)
-}
-
-fn wait_until_loaded(tab: &mut TabSession, timeout: Duration) -> Vec<TabAction> {
-    let start = Instant::now();
-    let mut all_actions = Vec::new();
-    while start.elapsed() < timeout {
-        let (_view, actions) = tab.poll();
-        all_actions.extend(actions);
-        if !tab.is_loading() && tab.title() != "127.0.0.1" && !tab.title().is_empty() {
-            return all_actions;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    all_actions
-}
 
 #[test]
 fn profiles_isolate_http_and_dom_state_across_live_tabs() {
@@ -459,69 +388,6 @@ fn native_media_backend_decodes_data_wav_in_browser_guest() {
         .parse()
         .expect("f64");
     assert!(dur > 0.1 && dur < 0.5, "duration={dur}");
-}
-
-fn click_node(g: &mut WebPageGuest, node: verve_dom::NodeId, x: f32, y: f32) {
-    let p = verve_dom::Pointer {
-        x,
-        y,
-        button: 0,
-        buttons: 1,
-        ..Default::default()
-    };
-    g.apply_input(PageInput::Pointer {
-        kind: verve_page::PointerKind::Down,
-        pointer: p,
-        target: Some(node),
-    });
-    g.apply_input(PageInput::Pointer {
-        kind: verve_page::PointerKind::Up,
-        pointer: verve_dom::Pointer { buttons: 0, ..p },
-        target: Some(node),
-    });
-    g.tick();
-}
-
-fn press_key_once(g: &mut WebPageGuest, key: &str) {
-    g.apply_input(PageInput::Key {
-        down: true,
-        key: verve_dom::Key {
-            key: key.into(),
-            code: key.into(),
-            ..Default::default()
-        },
-    });
-    g.tick();
-}
-
-fn drag_node(g: &mut WebPageGuest, node: verve_dom::NodeId, from: (f32, f32), to_x: f32) {
-    let p = verve_dom::Pointer {
-        x: from.0,
-        y: from.1,
-        button: 0,
-        buttons: 1,
-        ..Default::default()
-    };
-    g.apply_input(PageInput::Pointer {
-        kind: verve_page::PointerKind::Down,
-        pointer: p,
-        target: Some(node),
-    });
-    g.apply_input(PageInput::Pointer {
-        kind: verve_page::PointerKind::Move,
-        pointer: verve_dom::Pointer { x: to_x, ..p },
-        target: Some(node),
-    });
-    g.apply_input(PageInput::Pointer {
-        kind: verve_page::PointerKind::Up,
-        pointer: verve_dom::Pointer {
-            x: to_x,
-            buttons: 0,
-            ..p
-        },
-        target: Some(node),
-    });
-    g.tick();
 }
 
 #[test]
@@ -1265,53 +1131,6 @@ fn media_controls_answer_where_they_are_drawn_on_a_padded_bordered_video() {
         .expect("f64");
     assert!((6.0..=8.0).contains(&t), "seeked to {t}");
     assert_eq!(guest.eval_string("v.paused").as_deref(), Ok("true"));
-}
-
-fn start_delayed_css_server() -> (String, Arc<AtomicBool>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stylesheet test server");
-    listener.set_nonblocking(true).expect("nonblocking");
-    let addr = listener.local_addr().expect("local addr");
-    let stop = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&stop);
-    std::thread::spawn(move || {
-        while !flag.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let mut buf = [0u8; 2048];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .unwrap_or("/");
-                    let (ct, body) = if path == "/news.css" {
-                        std::thread::sleep(Duration::from_millis(160));
-                        (
-                            "text/css; charset=utf-8",
-                            "body{font-family:Verdana,sans-serif;font-size:10pt} a:link{color:#000000;text-decoration:none}",
-                        )
-                    } else {
-                        (
-                            "text/html; charset=utf-8",
-                            "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/news.css\"><title>HN Ready</title></head><body><a id=\"lnk\" href=\"/news\">Hacker News</a><a href=\"/h\"><font id=\"f\" size=\"-2\" color=\"#AFAFAF\">help</font></a></body></html>",
-                        )
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-    (format!("http://127.0.0.1:{}", addr.port()), stop)
 }
 
 #[test]

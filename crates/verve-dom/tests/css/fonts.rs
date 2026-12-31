@@ -444,6 +444,67 @@ fn dynamic_faces_reuse_only_successful_sources_with_their_own_descriptors() {
     });
 }
 
+fn check_appended_font_layers(
+    page: &mut Page,
+    active: &std::cell::RefCell<Vec<u8>>,
+    ahem_bytes: Vec<u8>,
+    noto_bytes: Vec<u8>,
+) {
+    // Case 2: appended lower-priority @layer base sheet must not clobber @layer override.
+    page.eval("s1.remove();");
+    page.eval(
+            r#"window.s2 = document.createElement('style');
+               s2.textContent = `
+                 @layer base, override;
+                 @layer override {
+                   @font-face { font-family: custom-font; src: url('https://site.example/Ahem2.ttf'); }
+                 }
+               `;
+               document.head.append(s2);
+               document.fonts.load('20px/1 custom-font');"#,
+        );
+    let reqs = page.document.take_requests();
+    let [
+        Request::LoadFont {
+            face: override_face,
+            ..
+        },
+    ] = &reqs[..]
+    else {
+        panic!("expected single override font request: {reqs:?}");
+    };
+    page.document
+        .settle_font_bytes(&mut page.runtime, *override_face, ahem_bytes.clone());
+    assert_eq!(*active.borrow(), ahem_bytes);
+
+    page.eval(
+            r#"window.s3 = document.createElement('style');
+               s3.textContent = `
+                 @layer base {
+                   @font-face { font-family: custom-font; src: url('https://site.example/Noto2.ttf'); }
+                 }
+               `;
+               document.head.append(s3);
+               document.fonts.load('20px/1 custom-font');"#,
+        );
+    let reqs = page.document.take_requests();
+    let [
+        Request::LoadFont {
+            face: base_face, ..
+        },
+    ] = &reqs[..]
+    else {
+        panic!("expected single base font request: {reqs:?}");
+    };
+    page.document
+        .settle_font_bytes(&mut page.runtime, *base_face, noto_bytes);
+    assert_eq!(
+        *active.borrow(),
+        ahem_bytes,
+        "appended @layer base @font-face must not override @layer override"
+    );
+}
+
 #[test]
 fn layered_font_face_precedence_survives_out_of_order_loads_and_appended_sheets() {
     on_page(|| {
@@ -494,59 +555,7 @@ fn layered_font_face_precedence_survives_out_of_order_loads_and_appended_sheets(
             "unlayered @font-face must stay active after late lower-layer load"
         );
 
-        // Case 2: appended lower-priority @layer base sheet must not clobber @layer override.
-        page.eval("s1.remove();");
-        page.eval(
-            r#"window.s2 = document.createElement('style');
-               s2.textContent = `
-                 @layer base, override;
-                 @layer override {
-                   @font-face { font-family: custom-font; src: url('https://site.example/Ahem2.ttf'); }
-                 }
-               `;
-               document.head.append(s2);
-               document.fonts.load('20px/1 custom-font');"#,
-        );
-        let reqs = page.document.take_requests();
-        let [
-            Request::LoadFont {
-                face: override_face,
-                ..
-            },
-        ] = &reqs[..]
-        else {
-            panic!("expected single override font request: {reqs:?}");
-        };
-        page.document
-            .settle_font_bytes(&mut page.runtime, *override_face, ahem_bytes.clone());
-        assert_eq!(*active.borrow(), ahem_bytes);
-
-        page.eval(
-            r#"window.s3 = document.createElement('style');
-               s3.textContent = `
-                 @layer base {
-                   @font-face { font-family: custom-font; src: url('https://site.example/Noto2.ttf'); }
-                 }
-               `;
-               document.head.append(s3);
-               document.fonts.load('20px/1 custom-font');"#,
-        );
-        let reqs = page.document.take_requests();
-        let [
-            Request::LoadFont {
-                face: base_face, ..
-            },
-        ] = &reqs[..]
-        else {
-            panic!("expected single base font request: {reqs:?}");
-        };
-        page.document
-            .settle_font_bytes(&mut page.runtime, *base_face, noto_bytes);
-        assert_eq!(
-            *active.borrow(),
-            ahem_bytes,
-            "appended @layer base @font-face must not override @layer override"
-        );
+        check_appended_font_layers(&mut page, &active, ahem_bytes, noto_bytes);
     });
 }
 

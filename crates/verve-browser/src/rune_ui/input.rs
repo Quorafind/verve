@@ -418,8 +418,10 @@ mod tests {
 
     #[test]
     fn shortcuts_use_logical_names_and_repeat_only_on_keydown() {
-        let mut tx = Tx::default();
-        tx.key_repeat = true;
+        let tx = Tx {
+            key_repeat: true,
+            ..Tx::default()
+        };
         let mut e = KeyEvent {
             key: Key::Left,
             mods: Mods::NONE,

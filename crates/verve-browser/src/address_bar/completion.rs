@@ -103,7 +103,7 @@ impl AddressCandidates {
             if found.is_empty() {
                 // 省略协议时，地址栏按原有规则推断的地址必须和预览的来源一致。
                 if explicit.is_none()
-                    && crate::url_bar::normalize_input(origin) != &url[..Position::BeforePath]
+                    && crate::url_bar::normalize_input(origin) != url[..Position::BeforePath]
                 {
                     continue;
                 }

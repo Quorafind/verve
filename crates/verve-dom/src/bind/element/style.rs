@@ -217,33 +217,7 @@ fn value_of(context: &Context, block: Block, name: &str) -> Option<String> {
                 dom.get(id).is_some_and(|n| n.style_value("all").is_some())
             });
         if !has_all && !shorthand {
-            let direct = read_dom(context, |dom| {
-                dom.get(id)
-                    .and_then(|n| n.style_value(name))
-                    .map(str::to_owned)
-            });
-            if direct.is_some() {
-                return direct;
-            }
-            let parents = parent_shorthands(name);
-            if parents.is_empty() {
-                return None;
-            }
-            return read_dom(context, |dom| {
-                if !dom.has_raw_inline_style() {
-                    return None;
-                }
-                let node = dom.get(id)?;
-                for &p in parents {
-                    if let Some(raw) = node.style_value(p)
-                        && let Some(pairs) = expand_shorthand(p, raw)
-                        && let Some((_, val)) = pairs.into_iter().find(|(lh, _)| *lh == name)
-                    {
-                        return Some(val);
-                    }
-                }
-                None
-            });
+            return inline_longhand(context, id, name);
         }
     }
     let list = entries(context, block);
@@ -260,31 +234,7 @@ fn value_of(context: &Context, block: Block, name: &str) -> Option<String> {
         return (!overridden).then(|| all_decl.value.clone());
     }
     if shorthand {
-        // Any declaration before the last `all` is overridden by that `all` declaration.
-        if let Some((all_idx, all_decl)) =
-            list.iter().enumerate().rev().find(|(_, d)| d.name == "all")
-            && affected_by_all(name)
-        {
-            let tail = &list[all_idx + 1..];
-            if let Some(direct) = tail.iter().rev().find(|d| d.name == name) {
-                return Some(direct.value.clone());
-            }
-            let mut effective: Vec<Decl> = tail.to_vec();
-            for &lh in shorthand_longhands(name) {
-                if !effective.iter().any(|d| d.name == lh) {
-                    effective.push(Decl {
-                        name: lh.to_owned(),
-                        value: all_decl.value.clone(),
-                        important: all_decl.important,
-                    });
-                }
-            }
-            return serialize_shorthand(name, &effective).map(|(text, _)| text);
-        }
-        if let Some(direct) = list.iter().rev().find(|d| d.name == name) {
-            return Some(direct.value.clone());
-        }
-        return serialize_shorthand(name, &list).map(|(text, _)| text);
+        return shorthand_value(&list, name);
     }
     if affected_by_all(name)
         && let Some(d) = list
@@ -309,6 +259,63 @@ fn value_of(context: &Context, block: Block, name: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn inline_longhand(context: &Context, id: NodeId, name: &str) -> Option<String> {
+    let direct = read_dom(context, |dom| {
+        dom.get(id)
+            .and_then(|n| n.style_value(name))
+            .map(str::to_owned)
+    });
+    if direct.is_some() {
+        return direct;
+    }
+    let parents = parent_shorthands(name);
+    if parents.is_empty() {
+        return None;
+    }
+    read_dom(context, |dom| {
+        if !dom.has_raw_inline_style() {
+            return None;
+        }
+        let node = dom.get(id)?;
+        for &p in parents {
+            if let Some(raw) = node.style_value(p)
+                && let Some(pairs) = expand_shorthand(p, raw)
+                && let Some((_, val)) = pairs.into_iter().find(|(lh, _)| *lh == name)
+            {
+                return Some(val);
+            }
+        }
+        None
+    })
+}
+
+fn shorthand_value(list: &[Decl], name: &str) -> Option<String> {
+    // Any declaration before the last `all` is overridden by that `all` declaration.
+    if let Some((all_idx, all_decl)) = list.iter().enumerate().rev().find(|(_, d)| d.name == "all")
+        && affected_by_all(name)
+    {
+        let tail = &list[all_idx + 1..];
+        if let Some(direct) = tail.iter().rev().find(|d| d.name == name) {
+            return Some(direct.value.clone());
+        }
+        let mut effective: Vec<Decl> = tail.to_vec();
+        for &lh in shorthand_longhands(name) {
+            if !effective.iter().any(|d| d.name == lh) {
+                effective.push(Decl {
+                    name: lh.to_owned(),
+                    value: all_decl.value.clone(),
+                    important: all_decl.important,
+                });
+            }
+        }
+        return serialize_shorthand(name, &effective).map(|(text, _)| text);
+    }
+    if let Some(direct) = list.iter().rev().find(|d| d.name == name) {
+        return Some(direct.value.clone());
+    }
+    serialize_shorthand(name, list).map(|(text, _)| text)
 }
 
 /// Lazily expands any unexpanded parent shorthand in a CSSOM rule before a child longhand is written.
@@ -352,117 +359,11 @@ fn expand_existing_rule_parent_shorthands(context: &mut Context, id: u32, longha
 fn put(context: &mut Context, block: Block, name: &str, value: &str, important: bool) {
     let name = crate::css::unaliased(name);
     if name == "all" {
-        if !value.is_empty() && !is_css_wide_keyword(value) {
-            return;
-        }
-        let lower = value.trim().to_ascii_lowercase();
-        match block {
-            Block::Inline(id) => {
-                let to_remove: Vec<String> = read_dom(context, |dom| {
-                    dom.get(id)
-                        .map(|n| {
-                            n.style()
-                                .iter()
-                                .filter(|(k, _)| k.as_ref() == "all" || affected_by_all(k))
-                                .map(|(k, _)| k.to_string())
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                });
-                with_dom(context, |dom| {
-                    for prop in &to_remove {
-                        dom.set_style_important(id, prop, "", false);
-                    }
-                    if !lower.is_empty() {
-                        dom.set_style_important(id, "all", &lower, important);
-                    }
-                });
-            }
-            Block::Rule(id) => {
-                let state = shared(context);
-                let mut state = state.borrow_mut();
-                state.cssom.change_decls(id, |decls| {
-                    decls.retain(|d| d.name != "all" && !affected_by_all(&d.name));
-                    if !lower.is_empty() {
-                        decls.push(Decl {
-                            name: "all".to_owned(),
-                            value: lower.clone(),
-                            important,
-                        });
-                    }
-                });
-                state.touch();
-            }
-            Block::Computed(..) => {}
-        }
+        put_all(context, block, value, important);
         return;
     }
     if is_cssom_shorthand(name) {
-        let lhs = shorthand_longhands(name);
-        if value.is_empty() {
-            match block {
-                Block::Inline(id) => with_dom(context, |dom| {
-                    let mut remove = Vec::with_capacity(lhs.len() + 1);
-                    remove.push(name);
-                    remove.extend_from_slice(lhs);
-                    dom.set_style_batch(id, &remove, &[], false);
-                }),
-                Block::Rule(id) => {
-                    let state = shared(context);
-                    let mut state = state.borrow_mut();
-                    state.cssom.change_decls(id, |decls| {
-                        decls.retain(|d| d.name != name && !lhs.contains(&d.name.as_str()));
-                    });
-                    state.touch();
-                }
-                Block::Computed(..) => {}
-            }
-            return;
-        }
-        if let Some(pairs) = expand_shorthand(name, value) {
-            match block {
-                Block::Inline(id) => with_dom(context, |dom| {
-                    dom.set_style_batch(id, &[name], &pairs, important);
-                }),
-                Block::Rule(id) => {
-                    let state = shared(context);
-                    let mut state = state.borrow_mut();
-                    state.cssom.change_decls(id, |decls| {
-                        decls.retain(|d| d.name != name && !lhs.contains(&d.name.as_str()));
-                        for (lh, lv) in &pairs {
-                            decls.push(Decl {
-                                name: (*lh).to_owned(),
-                                value: lv.clone(),
-                                important,
-                            });
-                        }
-                    });
-                    state.touch();
-                }
-                Block::Computed(..) => {}
-            }
-            return;
-        }
-        // Unexpanded shorthand (e.g. `var()` or system font keyword): clear old longhands and keep shorthand.
-        match block {
-            Block::Inline(id) => with_dom(context, |dom| {
-                dom.set_style_batch(id, lhs, &[(name, value.to_owned())], important);
-            }),
-            Block::Rule(id) => {
-                let state = shared(context);
-                let mut state = state.borrow_mut();
-                state.cssom.change_decls(id, |decls| {
-                    decls.retain(|d| d.name != name && !lhs.contains(&d.name.as_str()));
-                    decls.push(Decl {
-                        name: name.to_owned(),
-                        value: value.to_owned(),
-                        important,
-                    });
-                });
-                state.touch();
-            }
-            Block::Computed(..) => {}
-        }
+        put_shorthand(context, block, name, value, important);
         return;
     }
     match block {
@@ -505,6 +406,120 @@ fn put(context: &mut Context, block: Block, name: &str, value: &str, important: 
                         important,
                     });
                 }
+            });
+            state.touch();
+        }
+        Block::Computed(..) => {}
+    }
+}
+
+fn put_all(context: &mut Context, block: Block, value: &str, important: bool) {
+    if !value.is_empty() && !is_css_wide_keyword(value) {
+        return;
+    }
+    let lower = value.trim().to_ascii_lowercase();
+    match block {
+        Block::Inline(id) => {
+            let to_remove: Vec<String> = read_dom(context, |dom| {
+                dom.get(id)
+                    .map(|n| {
+                        n.style()
+                            .iter()
+                            .filter(|(k, _)| k.as_ref() == "all" || affected_by_all(k))
+                            .map(|(k, _)| k.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            with_dom(context, |dom| {
+                for prop in &to_remove {
+                    dom.set_style_important(id, prop, "", false);
+                }
+                if !lower.is_empty() {
+                    dom.set_style_important(id, "all", &lower, important);
+                }
+            });
+        }
+        Block::Rule(id) => {
+            let state = shared(context);
+            let mut state = state.borrow_mut();
+            state.cssom.change_decls(id, |decls| {
+                decls.retain(|d| d.name != "all" && !affected_by_all(&d.name));
+                if !lower.is_empty() {
+                    decls.push(Decl {
+                        name: "all".to_owned(),
+                        value: lower.clone(),
+                        important,
+                    });
+                }
+            });
+            state.touch();
+        }
+        Block::Computed(..) => {}
+    }
+}
+
+fn put_shorthand(context: &mut Context, block: Block, name: &str, value: &str, important: bool) {
+    let lhs = shorthand_longhands(name);
+    if value.is_empty() {
+        match block {
+            Block::Inline(id) => with_dom(context, |dom| {
+                let mut remove = Vec::with_capacity(lhs.len() + 1);
+                remove.push(name);
+                remove.extend_from_slice(lhs);
+                dom.set_style_batch(id, &remove, &[], false);
+            }),
+            Block::Rule(id) => {
+                let state = shared(context);
+                let mut state = state.borrow_mut();
+                state.cssom.change_decls(id, |decls| {
+                    decls.retain(|d| d.name != name && !lhs.contains(&d.name.as_str()));
+                });
+                state.touch();
+            }
+            Block::Computed(..) => {}
+        }
+        return;
+    }
+    if let Some(pairs) = expand_shorthand(name, value) {
+        match block {
+            Block::Inline(id) => with_dom(context, |dom| {
+                dom.set_style_batch(id, &[name], &pairs, important);
+            }),
+            Block::Rule(id) => {
+                let state = shared(context);
+                let mut state = state.borrow_mut();
+                state.cssom.change_decls(id, |decls| {
+                    decls.retain(|d| d.name != name && !lhs.contains(&d.name.as_str()));
+                    for (lh, lv) in &pairs {
+                        decls.push(Decl {
+                            name: (*lh).to_owned(),
+                            value: lv.clone(),
+                            important,
+                        });
+                    }
+                });
+                state.touch();
+            }
+            Block::Computed(..) => {}
+        }
+        return;
+    }
+    // Unexpanded shorthand (e.g. `var()` or system font keyword): clear old longhands and keep shorthand.
+    match block {
+        Block::Inline(id) => with_dom(context, |dom| {
+            dom.set_style_batch(id, lhs, &[(name, value.to_owned())], important);
+        }),
+        Block::Rule(id) => {
+            let state = shared(context);
+            let mut state = state.borrow_mut();
+            state.cssom.change_decls(id, |decls| {
+                decls.retain(|d| d.name != name && !lhs.contains(&d.name.as_str()));
+                decls.push(Decl {
+                    name: name.to_owned(),
+                    value: value.to_owned(),
+                    important,
+                });
             });
             state.touch();
         }

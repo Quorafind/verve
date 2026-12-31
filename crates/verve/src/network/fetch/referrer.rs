@@ -31,7 +31,7 @@ pub fn policy_of_headers(headers: &[(String, String)]) -> Option<String> {
         .filter(|(name, _)| name.eq_ignore_ascii_case("referrer-policy"))
         .flat_map(|(_, value)| value.split(','))
         .filter_map(policy_named)
-        .last()
+        .next_back()
         .map(str::to_owned)
 }
 

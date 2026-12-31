@@ -136,9 +136,18 @@ fn import_frame(
         } else {
             VideoOutput::Bgra
         },
-        frame.texture_handle().try_clone_to_owned().unwrap(),
-        frame.ready_handle().try_clone_to_owned().unwrap(),
-        frame.release_handle().try_clone_to_owned().unwrap(),
+        frame
+            .texture_handle()
+            .try_clone_to_owned()
+            .expect("duplicate the video texture handle for GPU import"),
+        frame
+            .ready_handle()
+            .try_clone_to_owned()
+            .expect("duplicate the video ready handle for GPU import"),
+        frame
+            .release_handle()
+            .try_clone_to_owned()
+            .expect("duplicate the video release handle for GPU import"),
         frame.ready_value(),
         frame.release_value(),
         Some(Arc::new(|| panic!("GPUI rejected the imported texture"))),
@@ -150,6 +159,29 @@ fn import_frame(
         })),
     );
     VideoFrameTable::from_samples([(VIDEO, VideoSample::Texture(imported))].into())
+}
+
+fn open_video_window(
+    app: &mut HeadlessAppContext,
+    frames: VideoFrameTable,
+) -> gpui::WindowHandle<DomView> {
+    let window = app
+        .open_window(size(px(160.), px(128.)), |_, cx| {
+            cx.new(|_| {
+                let mut view = DomView::new(Some(verve_webview::white()));
+                view.show(page());
+                assert!(view.show_live_videos(frames, &[]));
+                view
+            })
+        })
+        .expect("open GPUI D3D11 window");
+    app.update_window(window.into(), |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    })
+    .expect("draw video");
+    app.run_until_parked();
+    window
 }
 
 fn draw_video(format: VideoOutput, imported: bool) {
@@ -177,22 +209,7 @@ fn draw_video(format: VideoOutput, imported: bool) {
         Arc::new(()),
         gpui_platform::current_headless_renderer,
     );
-    let window = app
-        .open_window(size(px(160.), px(128.)), |_, cx| {
-            cx.new(|_| {
-                let mut view = DomView::new(Some(verve_webview::white()));
-                view.show(page());
-                assert!(view.show_live_videos(frames, &[]));
-                view
-            })
-        })
-        .expect("open GPUI D3D11 window");
-    app.update_window(window.into(), |_, window, cx| {
-        window.refresh();
-        window.draw(cx).clear(cx);
-    })
-    .expect("draw video");
-    app.run_until_parked();
+    let window = open_video_window(&mut app, frames);
     let image = app.capture_screenshot(window.into()).expect("D3D11 output");
     assert!(
         !texture.was_read_back(),

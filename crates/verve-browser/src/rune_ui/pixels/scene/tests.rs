@@ -162,6 +162,19 @@ fn projected_scene_reuses_layers_only_for_matching_geometry_and_environment() {
 }
 
 #[cfg(feature = "renderer-process")]
+fn tile_picture(image: verve_layout::ImageKey, x: f32) -> Command {
+    let bounds = Rect::new(x, 0., 8., 8.);
+    command(Shape::Picture {
+        bounds,
+        visible: bounds,
+        radii: [0.; 4],
+        image,
+        frame: 0,
+        alpha: 1.,
+    })
+}
+
+#[cfg(feature = "renderer-process")]
 #[test]
 fn memoized_tile_layers_show_partial_updates_on_the_next_frame() {
     use rune::render::cpu_boot::{CpuPainter, Scene as CpuScene, Target};
@@ -178,17 +191,7 @@ fn memoized_tile_layers_show_partial_updates_on_the_next_frame() {
             (keys[1], 8, 8, right.repeat(64).into()),
         ])
     };
-    let commands = [0, 1].map(|i| {
-        let bounds = Rect::new(i as f32 * 8., 0., 8., 8.);
-        command(Shape::Picture {
-            bounds,
-            visible: bounds,
-            radii: [0.; 4],
-            image: keys[i],
-            frame: 0,
-            alpha: 1.,
-        })
-    });
+    let commands = [tile_picture(keys[0], 0.), tile_picture(keys[1], 8.)];
     for scale in [1u32, 2] {
         let raster = LayerRaster {
             list: &DisplayList::default(),
@@ -349,11 +352,7 @@ fn gpu_reuses_translated_text_but_repaints_changed_ink() {
     let changed = build(40., [0., 0., 1., 1.], Some(&scrolled));
     assert_eq!(glyphs.0.get(), 2);
     let pixels = changed.baked.values().next().unwrap().to_rgba().unwrap().2;
-    assert!(
-        pixels
-            .chunks_exact(4)
-            .any(|pixel| pixel == [0, 0, 255, 128])
-    );
+    assert!(pixels.as_chunks::<4>().0.contains(&[0, 0, 255, 128]));
 }
 
 #[test]

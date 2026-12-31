@@ -928,7 +928,6 @@ fn parse_transform_primitive(word: &str) -> Option<TransformPrimitive> {
     let (name, args_str) = function_parts(word)?;
     let args = split_outside(args_str, ',');
     let lower = name.to_ascii_lowercase();
-    let arg_s = |i: usize| args.get(i).map(|s| s.trim().to_owned());
     let arg_deg = |i: usize| parse_angle_deg_f64(args.get(i)?);
     let arg_f64 = |i: usize| {
         args.get(i)?
@@ -938,58 +937,6 @@ fn parse_transform_primitive(word: &str) -> Option<TransformPrimitive> {
             .filter(|v| v.is_finite())
     };
     match lower.as_str() {
-        "translate" => Some(TransformPrimitive::Translate(
-            [
-                arg_s(0)?,
-                arg_s(1).unwrap_or_else(|| "0px".to_owned()),
-                "0px".to_owned(),
-            ],
-            AxisKind::TwoD,
-        )),
-        "translatex" => Some(TransformPrimitive::Translate(
-            [arg_s(0)?, "0px".to_owned(), "0px".to_owned()],
-            AxisKind::X,
-        )),
-        "translatey" => Some(TransformPrimitive::Translate(
-            ["0px".to_owned(), arg_s(0)?, "0px".to_owned()],
-            AxisKind::Y,
-        )),
-        "translatez" => Some(TransformPrimitive::Translate(
-            ["0px".to_owned(), "0px".to_owned(), arg_s(0)?],
-            AxisKind::Z,
-        )),
-        "translate3d" => Some(TransformPrimitive::Translate(
-            [arg_s(0)?, arg_s(1)?, arg_s(2)?],
-            AxisKind::ThreeD,
-        )),
-        "scale" => {
-            let sx = parse_scale_factor(args.first()?.trim())?;
-            let sy = match args.get(1) {
-                Some(s) => parse_scale_factor(s.trim())?,
-                None => sx,
-            };
-            Some(TransformPrimitive::Scale([sx, sy, 1.], AxisKind::TwoD))
-        }
-        "scalex" => Some(TransformPrimitive::Scale(
-            [parse_scale_factor(args.first()?.trim())?, 1., 1.],
-            AxisKind::X,
-        )),
-        "scaley" => Some(TransformPrimitive::Scale(
-            [1., parse_scale_factor(args.first()?.trim())?, 1.],
-            AxisKind::Y,
-        )),
-        "scalez" => Some(TransformPrimitive::Scale(
-            [1., 1., parse_scale_factor(args.first()?.trim())?],
-            AxisKind::Z,
-        )),
-        "scale3d" => Some(TransformPrimitive::Scale(
-            [
-                parse_scale_factor(args.first()?.trim())?,
-                parse_scale_factor(args.get(1)?.trim())?,
-                parse_scale_factor(args.get(2)?.trim())?,
-            ],
-            AxisKind::ThreeD,
-        )),
         "rotate" => Some(TransformPrimitive::Rotate(
             [0., 0., 1.],
             arg_deg(0)?,
@@ -1047,6 +994,65 @@ fn parse_transform_primitive(word: &str) -> Option<TransformPrimitive> {
         "matrix" | "matrix3d" => Some(TransformPrimitive::Matrix(eval_transform_4x4(
             word, None, 16., 16.,
         )?)),
+        _ => parse_translation_or_scale(&lower, &args),
+    }
+}
+
+fn parse_translation_or_scale(name: &str, args: &[String]) -> Option<TransformPrimitive> {
+    let arg_s = |i: usize| args.get(i).map(|s| s.trim().to_owned());
+    match name {
+        "translate" => Some(TransformPrimitive::Translate(
+            [
+                arg_s(0)?,
+                arg_s(1).unwrap_or_else(|| "0px".to_owned()),
+                "0px".to_owned(),
+            ],
+            AxisKind::TwoD,
+        )),
+        "translatex" => Some(TransformPrimitive::Translate(
+            [arg_s(0)?, "0px".to_owned(), "0px".to_owned()],
+            AxisKind::X,
+        )),
+        "translatey" => Some(TransformPrimitive::Translate(
+            ["0px".to_owned(), arg_s(0)?, "0px".to_owned()],
+            AxisKind::Y,
+        )),
+        "translatez" => Some(TransformPrimitive::Translate(
+            ["0px".to_owned(), "0px".to_owned(), arg_s(0)?],
+            AxisKind::Z,
+        )),
+        "translate3d" => Some(TransformPrimitive::Translate(
+            [arg_s(0)?, arg_s(1)?, arg_s(2)?],
+            AxisKind::ThreeD,
+        )),
+        "scale" => {
+            let sx = parse_scale_factor(args.first()?.trim())?;
+            let sy = match args.get(1) {
+                Some(s) => parse_scale_factor(s.trim())?,
+                None => sx,
+            };
+            Some(TransformPrimitive::Scale([sx, sy, 1.], AxisKind::TwoD))
+        }
+        "scalex" => Some(TransformPrimitive::Scale(
+            [parse_scale_factor(args.first()?.trim())?, 1., 1.],
+            AxisKind::X,
+        )),
+        "scaley" => Some(TransformPrimitive::Scale(
+            [1., parse_scale_factor(args.first()?.trim())?, 1.],
+            AxisKind::Y,
+        )),
+        "scalez" => Some(TransformPrimitive::Scale(
+            [1., 1., parse_scale_factor(args.first()?.trim())?],
+            AxisKind::Z,
+        )),
+        "scale3d" => Some(TransformPrimitive::Scale(
+            [
+                parse_scale_factor(args.first()?.trim())?,
+                parse_scale_factor(args.get(1)?.trim())?,
+                parse_scale_factor(args.get(2)?.trim())?,
+            ],
+            AxisKind::ThreeD,
+        )),
         _ => None,
     }
 }
@@ -1067,31 +1073,95 @@ fn identity_primitive(p: &TransformPrimitive) -> TransformPrimitive {
     }
 }
 
+fn lerp_rotation(
+    (ax_a, deg_a, ka): (&[f64; 3], &f64, &RotateKind),
+    (ax_b, deg_b, kb): (&[f64; 3], &f64, &RotateKind),
+    tf: f64,
+) -> Option<String> {
+    let dot = ax_a[0] * ax_b[0] + ax_a[1] * ax_b[1] + ax_a[2] * ax_b[2];
+    let is_z = |ax: [f64; 3]| ax[0].abs() < 1e-5 && ax[1].abs() < 1e-5 && (ax[2] - 1.).abs() < 1e-5;
+    let same_axis = (dot - 1.).abs() < 1e-4;
+    let opposite_axis = (dot + 1.).abs() < 1e-4;
+    if same_axis || opposite_axis || deg_a.abs() < 1e-6 || deg_b.abs() < 1e-6 {
+        let (axis, a_deg, b_deg) = if deg_a.abs() < 1e-6 {
+            (*ax_b, 0., *deg_b)
+        } else if deg_b.abs() < 1e-6 {
+            (*ax_a, *deg_a, 0.)
+        } else if opposite_axis {
+            (*ax_a, *deg_a, -*deg_b)
+        } else {
+            (*ax_a, *deg_a, *deg_b)
+        };
+        let deg = a_deg + (b_deg - a_deg) * tf;
+        if *ka == *kb {
+            match ka {
+                RotateKind::Plain => {
+                    return Some(format!("rotate({}deg)", fmt_f64_trim(deg)));
+                }
+                RotateKind::X => return Some(format!("rotateX({}deg)", fmt_f64_trim(deg))),
+                RotateKind::Y => return Some(format!("rotateY({}deg)", fmt_f64_trim(deg))),
+                RotateKind::Z => return Some(format!("rotateZ({}deg)", fmt_f64_trim(deg))),
+                RotateKind::ThreeD => {}
+            }
+        }
+        if is_z(axis) && *ka == RotateKind::Plain && *kb == RotateKind::Plain {
+            return Some(format!("rotate({}deg)", fmt_f64_trim(deg)));
+        }
+        return Some(format!(
+            "rotate3d({}, {}, {}, {}deg)",
+            fmt_f64_trim(axis[0]),
+            fmt_f64_trim(axis[1]),
+            fmt_f64_trim(axis[2]),
+            fmt_f64_trim(deg)
+        ));
+    }
+    let qa = quat_from_axis_angle(*ax_a, deg_a.to_radians());
+    let qb = quat_from_axis_angle(*ax_b, deg_b.to_radians());
+    let (axis, rad) = quat_to_axis_angle(quat_slerp(qa, qb, tf));
+    Some(format!(
+        "rotate3d({}, {}, {}, {}deg)",
+        fmt_f64_trim(axis[0]),
+        fmt_f64_trim(axis[1]),
+        fmt_f64_trim(axis[2]),
+        fmt_f64_trim(rad.to_degrees())
+    ))
+}
+
+fn lerp_translation(
+    va: &[String; 3],
+    ka: &AxisKind,
+    vb: &[String; 3],
+    kb: &AxisKind,
+    t: f32,
+) -> Option<String> {
+    let x = lerp_len(&va[0], &vb[0], t)?;
+    let y = lerp_len(&va[1], &vb[1], t)?;
+    let z = lerp_len(&va[2], &vb[2], t)?;
+    if *ka == AxisKind::Z && *kb == AxisKind::Z {
+        Some(format!("translateZ({z})"))
+    } else if *ka == AxisKind::ThreeD
+        || *kb == AxisKind::ThreeD
+        || *ka == AxisKind::Z
+        || *kb == AxisKind::Z
+        || !is_zero_px(&z)
+    {
+        Some(format!("translate3d({x}, {y}, {z})"))
+    } else if *ka == AxisKind::X && *kb == AxisKind::X {
+        Some(format!("translateX({x})"))
+    } else if *ka == AxisKind::Y && *kb == AxisKind::Y {
+        Some(format!("translateY({y})"))
+    } else if is_zero_px(&y) {
+        Some(format!("translate({x})"))
+    } else {
+        Some(format!("translate({x}, {y})"))
+    }
+}
+
 fn lerp_primitive_pair(a: &TransformPrimitive, b: &TransformPrimitive, t: f32) -> Option<String> {
     let tf = f64::from(t);
     match (a, b) {
         (TransformPrimitive::Translate(va, ka), TransformPrimitive::Translate(vb, kb)) => {
-            let x = lerp_len(&va[0], &vb[0], t)?;
-            let y = lerp_len(&va[1], &vb[1], t)?;
-            let z = lerp_len(&va[2], &vb[2], t)?;
-            if *ka == AxisKind::Z && *kb == AxisKind::Z {
-                Some(format!("translateZ({z})"))
-            } else if *ka == AxisKind::ThreeD
-                || *kb == AxisKind::ThreeD
-                || *ka == AxisKind::Z
-                || *kb == AxisKind::Z
-                || !is_zero_px(&z)
-            {
-                Some(format!("translate3d({x}, {y}, {z})"))
-            } else if *ka == AxisKind::X && *kb == AxisKind::X {
-                Some(format!("translateX({x})"))
-            } else if *ka == AxisKind::Y && *kb == AxisKind::Y {
-                Some(format!("translateY({y})"))
-            } else if is_zero_px(&y) {
-                Some(format!("translate({x})"))
-            } else {
-                Some(format!("translate({x}, {y})"))
-            }
+            lerp_translation(va, ka, vb, kb, t)
         }
         (TransformPrimitive::Scale(va, ka), TransformPrimitive::Scale(vb, kb)) => {
             let sx = va[0] + (vb[0] - va[0]) * t;
@@ -1124,57 +1194,7 @@ fn lerp_primitive_pair(a: &TransformPrimitive, b: &TransformPrimitive, t: f32) -
         (
             TransformPrimitive::Rotate(ax_a, deg_a, ka),
             TransformPrimitive::Rotate(ax_b, deg_b, kb),
-        ) => {
-            let dot = ax_a[0] * ax_b[0] + ax_a[1] * ax_b[1] + ax_a[2] * ax_b[2];
-            let is_z = |ax: [f64; 3]| {
-                ax[0].abs() < 1e-5 && ax[1].abs() < 1e-5 && (ax[2] - 1.).abs() < 1e-5
-            };
-            let same_axis = (dot - 1.).abs() < 1e-4;
-            let opposite_axis = (dot + 1.).abs() < 1e-4;
-            if same_axis || opposite_axis || deg_a.abs() < 1e-6 || deg_b.abs() < 1e-6 {
-                let (axis, a_deg, b_deg) = if deg_a.abs() < 1e-6 {
-                    (*ax_b, 0., *deg_b)
-                } else if deg_b.abs() < 1e-6 {
-                    (*ax_a, *deg_a, 0.)
-                } else if opposite_axis {
-                    (*ax_a, *deg_a, -*deg_b)
-                } else {
-                    (*ax_a, *deg_a, *deg_b)
-                };
-                let deg = a_deg + (b_deg - a_deg) * tf;
-                if *ka == *kb {
-                    match ka {
-                        RotateKind::Plain => {
-                            return Some(format!("rotate({}deg)", fmt_f64_trim(deg)));
-                        }
-                        RotateKind::X => return Some(format!("rotateX({}deg)", fmt_f64_trim(deg))),
-                        RotateKind::Y => return Some(format!("rotateY({}deg)", fmt_f64_trim(deg))),
-                        RotateKind::Z => return Some(format!("rotateZ({}deg)", fmt_f64_trim(deg))),
-                        RotateKind::ThreeD => {}
-                    }
-                }
-                if is_z(axis) && *ka == RotateKind::Plain && *kb == RotateKind::Plain {
-                    return Some(format!("rotate({}deg)", fmt_f64_trim(deg)));
-                }
-                return Some(format!(
-                    "rotate3d({}, {}, {}, {}deg)",
-                    fmt_f64_trim(axis[0]),
-                    fmt_f64_trim(axis[1]),
-                    fmt_f64_trim(axis[2]),
-                    fmt_f64_trim(deg)
-                ));
-            }
-            let qa = quat_from_axis_angle(*ax_a, deg_a.to_radians());
-            let qb = quat_from_axis_angle(*ax_b, deg_b.to_radians());
-            let (axis, rad) = quat_to_axis_angle(quat_slerp(qa, qb, tf));
-            Some(format!(
-                "rotate3d({}, {}, {}, {}deg)",
-                fmt_f64_trim(axis[0]),
-                fmt_f64_trim(axis[1]),
-                fmt_f64_trim(axis[2]),
-                fmt_f64_trim(rad.to_degrees())
-            ))
-        }
+        ) => lerp_rotation((ax_a, deg_a, ka), (ax_b, deg_b, kb), tf),
         (TransformPrimitive::SkewX(a), TransformPrimitive::SkewX(b)) => {
             Some(format!("skewX({}deg)", fmt_f64_trim(a + (b - a) * tf)))
         }

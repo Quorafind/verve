@@ -809,10 +809,7 @@ fn determine_flex_base_size(
         // https://github.com/w3c/csswg-drafts/issues/10997
         let cross_axis_margin_sum = child.margin.cross_axis_sum(dir);
         let transferred_min_size = child.min_size.maybe_apply_aspect_ratio(child.aspect_ratio);
-        let max_size = child.max_size.with_cross(
-            dir,
-            child.max_size.cross(dir).maybe_max(child.min_size.cross(dir)),
-        );
+        let max_size = child.max_size.with_cross(dir, child.max_size.cross(dir).maybe_max(child.min_size.cross(dir)));
         let transferred_max_size = max_size.maybe_apply_aspect_ratio(child.aspect_ratio);
         let child_min_cross = transferred_min_size.cross(dir).maybe_add(cross_axis_margin_sum);
         let child_max_cross = transferred_max_size.cross(dir).maybe_add(cross_axis_margin_sum);
@@ -871,7 +868,9 @@ fn determine_flex_base_size(
             basis.maybe_resolve(container_width, |val, basis| tree.calc(val, basis))
         };
         let content_basis = basis.is_content() || (!basis.is_auto() && resolved_basis.is_none());
-        let content_height = content_basis && constants.is_column && child_style.is_block()
+        let content_height = content_basis
+            && constants.is_column
+            && child_style.is_block()
             && !child_style.is_compressible_replaced()
             && !child_style.writing_mode().is_vertical();
         let flex_basis = resolved_basis.maybe_add(box_sizing_adjustment);
@@ -941,11 +940,7 @@ fn determine_flex_base_size(
                 child_known_dimensions,
                 child_parent_size,
                 child_available_space,
-                if content_height {
-                    SizingMode::ContentSizeIndefiniteHeight
-                } else {
-                    SizingMode::ContentSize
-                },
+                if content_height { SizingMode::ContentSizeIndefiniteHeight } else { SizingMode::ContentSize },
                 dir.main_axis(),
                 Line::FALSE,
             );
@@ -989,11 +984,7 @@ fn determine_flex_base_size(
                     child_known_dimensions,
                     child_parent_size,
                     child_available_space,
-                    if content_height {
-                        SizingMode::ContentSizeIndefiniteHeight
-                    } else {
-                        SizingMode::ContentSize
-                    },
+                    if content_height { SizingMode::ContentSizeIndefiniteHeight } else { SizingMode::ContentSize },
                     dir.main_axis(),
                     Line::FALSE,
                 )
@@ -2147,8 +2138,7 @@ fn calculate_flex_item(
     let child_style = tree.get_flexbox_child_style(item.node);
     let basis = child_style.flex_basis();
     let content_basis = basis.is_content()
-        || (!basis.is_auto()
-            && basis.maybe_resolve(initial_main_size, |val, basis| tree.calc(val, basis)).is_none());
+        || (!basis.is_auto() && basis.maybe_resolve(initial_main_size, |val, basis| tree.calc(val, basis)).is_none());
     let indefinite_height = constants.is_column
         && initial_main_size.is_none()
         && content_basis

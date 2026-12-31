@@ -67,13 +67,13 @@
 use std::any::Any;
 
 pub mod config;
-pub mod fragment;
-pub mod seek;
 mod context;
 mod cursor;
 mod error_handler;
+pub mod fragment;
 mod modifiers;
 mod module_record;
+pub mod seek;
 mod state;
 
 mod js;
@@ -462,12 +462,19 @@ mod parser_parse {
     // ===========================================================================
     impl<'a> Parser<'a> {
         /// 仅供已经校验的函数片段使用。校验原文终点，返回实际采用的跳转。
-        pub fn parse_fragment(self, form: fragment::Form, strict: bool, cursor: Option<seek::Cursor>)
-            -> (ParserReturn<'a>, Vec<Span>)
-        {
+        pub fn parse_fragment(
+            self,
+            form: fragment::Form,
+            strict: bool,
+            cursor: Option<seek::Cursor>,
+        ) -> (ParserReturn<'a>, Vec<Span>) {
             let mut parser = ParserImpl::<NoTokensParserConfig>::new(
-                self.allocator, self.source_text, self.source_type, self.options,
-                self.config, UniquePromise::new(),
+                self.allocator,
+                self.source_text,
+                self.source_type,
+                self.options,
+                self.config,
+                UniquePromise::new(),
             );
             parser.known = cursor.map(Box::new);
             let mut hits = Vec::new();
@@ -709,7 +716,11 @@ impl<'a, C: ParserConfig> ParserImpl<'a, C> {
         self.parse_inner(None, &mut Vec::new())
     }
 
-    fn parse_inner(mut self, fragment: Option<(fragment::Form, bool)>, hits: &mut Vec<Span>) -> ParserReturn<'a> {
+    fn parse_inner(
+        mut self,
+        fragment: Option<(fragment::Form, bool)>,
+        hits: &mut Vec<Span>,
+    ) -> ParserReturn<'a> {
         let mut program = match fragment {
             Some((form, strict)) => self.verve_fragment(form, strict),
             None => self.parse_program(),

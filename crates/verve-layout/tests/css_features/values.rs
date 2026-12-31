@@ -183,12 +183,9 @@ fn resolved_element_lang_reaches_font_request_for_locl_shaping() {
         }));
         engine.update(&update.snapshot, &update.changes);
         let tags = seen.lock().expect("lock");
-        assert!(tags.contains(&*b"JAN "), "missing JAN tag: {tags:?}");
-        assert!(tags.contains(&*b"ZHS "), "missing ZHS tag: {tags:?}");
-        assert!(tags.contains(&*b"ZHT "), "missing ZHT tag: {tags:?}");
-        assert!(
-            tags.contains(&*b"SRB "),
-            "missing SRB override tag: {tags:?}"
-        );
+        assert!(tags.contains(b"JAN "), "missing JAN tag: {tags:?}");
+        assert!(tags.contains(b"ZHS "), "missing ZHS tag: {tags:?}");
+        assert!(tags.contains(b"ZHT "), "missing ZHT tag: {tags:?}");
+        assert!(tags.contains(b"SRB "), "missing SRB override tag: {tags:?}");
     });
 }

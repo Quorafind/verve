@@ -70,6 +70,10 @@ pub(crate) fn parent_shorthands(longhand: &str) -> &'static [&'static str] {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the reverse shorthand index in a single byte-dispatched lookup table"
+)]
 fn physical_parents(longhand: &str) -> &'static [&'static str] {
     let Some(&first) = longhand.as_bytes().first() else {
         return &[];
@@ -313,6 +317,10 @@ const GRID_TEMPLATE_LONGHANDS: &[&str] = &[
 ];
 
 /// Every longhand owned by `shorthand`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the shorthand expansion order in one table shared by parsing and serialization"
+)]
 pub(crate) fn shorthand_longhands(shorthand: &str) -> &'static [&'static str] {
     match shorthand {
         "margin" => &["margin-top", "margin-right", "margin-bottom", "margin-left"],
@@ -444,28 +452,7 @@ pub(crate) fn expand_shorthand(name: &str, value: &str) -> Option<Vec<(&'static 
             ])
         }
         "border-image" => Some(expand_border_image(trimmed)),
-        "border" => {
-            let (w, s, c) = parse_border_triple(trimmed);
-            Some(vec![
-                ("border-top-width", w.clone()),
-                ("border-right-width", w.clone()),
-                ("border-bottom-width", w.clone()),
-                ("border-left-width", w),
-                ("border-top-style", s.clone()),
-                ("border-right-style", s.clone()),
-                ("border-bottom-style", s.clone()),
-                ("border-left-style", s),
-                ("border-top-color", c.clone()),
-                ("border-right-color", c.clone()),
-                ("border-bottom-color", c.clone()),
-                ("border-left-color", c),
-                ("border-image-source", "none".to_owned()),
-                ("border-image-slice", "100%".to_owned()),
-                ("border-image-width", "1".to_owned()),
-                ("border-image-outset", "0".to_owned()),
-                ("border-image-repeat", "stretch".to_owned()),
-            ])
-        }
+        "border" => Some(expand_border_sides(trimmed)),
         "border-radius" => Some(expand_border_radius(trimmed)),
         "gap" => {
             let parts = words(trimmed);
@@ -511,6 +498,29 @@ pub(crate) fn expand_shorthand(name: &str, value: &str) -> Option<Vec<(&'static 
         "font" => expand_font(trimmed),
         _ => groups::expand(name, trimmed),
     }
+}
+
+fn expand_border_sides(trimmed: &str) -> Vec<(&'static str, String)> {
+    let (w, s, c) = parse_border_triple(trimmed);
+    vec![
+        ("border-top-width", w.clone()),
+        ("border-right-width", w.clone()),
+        ("border-bottom-width", w.clone()),
+        ("border-left-width", w),
+        ("border-top-style", s.clone()),
+        ("border-right-style", s.clone()),
+        ("border-bottom-style", s.clone()),
+        ("border-left-style", s),
+        ("border-top-color", c.clone()),
+        ("border-right-color", c.clone()),
+        ("border-bottom-color", c.clone()),
+        ("border-left-color", c),
+        ("border-image-source", "none".to_owned()),
+        ("border-image-slice", "100%".to_owned()),
+        ("border-image-width", "1".to_owned()),
+        ("border-image-outset", "0".to_owned()),
+        ("border-image-repeat", "stretch".to_owned()),
+    ]
 }
 
 fn expand_box_4(value: &str) -> [String; 4] {

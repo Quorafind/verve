@@ -31,215 +31,6 @@ impl PastePosition {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Browser, BrowserShortcut, Component, Dock, PastePosition};
-    use rune::{Env, Runtime};
-    use verve_browser::address_bar::UrlEditor;
-    use verve_browser::workspace::Tier;
-
-    #[test]
-    fn paste_requires_unchanged_address_selection_and_caret() {
-        let mut editor = UrlEditor::new("https://example.org");
-        editor.focus_select_all("https://example.org");
-        let selected = PastePosition::address(&editor);
-        editor.edit().select_at(usize::MAX, false, 1);
-        let end = PastePosition::address(&editor);
-        assert!(selected != end);
-        editor.edit().select_at(3, false, 1);
-        assert!(end != PastePosition::address(&editor));
-    }
-
-    fn last_address_row(height: f32) -> Browser {
-        let mut browser = Browser::new(None, false, None).expect("Rune window");
-        browser.window_size = (900., height);
-        browser.push_deferred("verve://settings".into(), Tier::Today);
-        let mut config = browser.workspace.component_config();
-        for item in [
-            Component::Navigation,
-            Component::Favorites,
-            Component::Pinned,
-            Component::Tabs,
-            Component::Spaces,
-            Component::TabBar,
-            Component::Address,
-        ] {
-            config.place(item, Dock::Top, None);
-        }
-        browser.workspace.set_component_config(config);
-        browser
-    }
-
-    #[test]
-    fn native_paste_only_edits_the_focused_address() {
-        let mut browser = last_address_row(360.);
-        browser.focus_address();
-        let mut rt = Runtime::new(
-            browser,
-            crate::rune_ui::view::window,
-            (900., 360.),
-            Env::new(false, 1.),
-        );
-        rt.frame(0.);
-        rt.paste("https://例子.test/\r\n");
-        rt.frame(0.);
-        assert_eq!(rt.state.address.text(), "https://例子.test/");
-        assert!(rt.take_clipboard_read_requests().is_empty());
-        rt.update(|b, _| {
-            let _ = b.address.edit().mark_utf16(None, "输", None);
-        });
-        rt.paste("ignored");
-        rt.frame(0.);
-        assert_eq!(rt.state.address.text(), "https://例子.test/输");
-        rt.update(|b, _| b.focus_page());
-        rt.paste("ignored");
-        rt.frame(0.);
-        assert_eq!(rt.state.address.text(), "verve://settings");
-    }
-
-    #[test]
-    fn address_paste_from_menu_and_keyboard_checks_selection_before_delivery() {
-        use rune::{ClipboardContent, Key, KeyEvent, Mods};
-        use verve_browser::shell::components::Edit;
-
-        let mut rt = Runtime::new(
-            last_address_row(360.),
-            crate::rune_ui::view::window,
-            (900., 360.),
-            Env::new(false, 1.),
-        );
-        rt.frame(0.);
-        rt.update(|b, tx| {
-            b.open_layout_menu(Some(Component::Address), (32., 60.));
-            assert_eq!(b.layout_editor.key("enter"), Some(Edit::PasteAddress));
-            b.choose_layout_item(Edit::PasteAddress, tx);
-            assert!(b.editing && !b.layout_open());
-        });
-        let reads = rt.take_clipboard_read_requests();
-        assert_eq!(reads.len(), 1);
-        assert!(rt.complete_clipboard_read(reads[0].id, ClipboardContent::new("例子.test")));
-        rt.frame(0.);
-        assert_eq!(rt.state.address.text(), "例子.test");
-        rt.update(|b, tx| {
-            assert!(b.key_down(
-                &KeyEvent {
-                    key: Key::Command('v'),
-                    mods: if cfg!(target_os = "macos") {
-                        Mods::LOGO | Mods::CMD
-                    } else {
-                        Mods::CTRL | Mods::CMD
-                    }
-                },
-                tx
-            ));
-            b.address.edit().select_at(0, false, 1);
-        });
-        let reads = rt.take_clipboard_read_requests();
-        assert_eq!(reads.len(), 1);
-        assert!(rt.complete_clipboard_read(reads[0].id, ClipboardContent::new("ignored")));
-        rt.frame(0.);
-        assert_eq!(rt.state.address.text(), "例子.test");
-    }
-
-    #[test]
-    fn address_completion_previews_and_accepts_a_local_link() {
-        use rune::{Key, KeyEvent, Mods, Tx};
-
-        let mut browser = last_address_row(360.);
-        browser.focus_address();
-        let mut tx = Tx::default();
-        let mut event = KeyEvent {
-            key: Key::Text("git".into()),
-            mods: Mods::NONE,
-        };
-        assert!(browser.key_down(&event, &mut tx));
-        assert_eq!(browser.address.text(), "git");
-        assert_eq!(browser.address.completion(), "hub.com");
-        event.key = Key::Tab;
-        assert!(browser.key_down(&event, &mut tx));
-        assert_eq!(browser.address.text(), "github.com");
-        assert!(browser.address.completion().is_empty());
-        browser.push_deferred(verve_browser::url_bar::START_URL.into(), Tier::Today);
-        browser.activate(1);
-        assert_eq!(browser.address.text(), "");
-        assert!(browser.address.completion().is_empty());
-    }
-
-    #[test]
-    fn held_enter_after_done_cannot_submit_the_address() {
-        use rune::{Key, KeyEvent, Mods, Tx};
-        use verve_browser::shell::components::Edit;
-
-        let mut browser = last_address_row(360.);
-        browser.focus_address();
-        browser.apply_layout(Edit::Start);
-        assert!(browser.layout_open());
-        let enter = KeyEvent {
-            key: Key::Enter,
-            mods: Mods::NONE,
-        };
-        let mut tx = Tx::default();
-        assert!(browser.key_down(&enter, &mut tx));
-        assert!(!browser.layout_open());
-        tx.key_repeat = true;
-        assert!(browser.key_down(&enter, &mut tx));
-        assert!(browser.editing);
-        assert!(browser.key_up(&enter, &mut tx));
-        assert!(browser.layout_ui.consumed_key.is_none());
-    }
-
-    #[test]
-    fn address_shortcut_reveals_the_last_top_row_before_typing() {
-        // 360px 窗高可显示五行，底部工具面板占用 162px 时只剩一行。
-        for height in [360., 198.] {
-            let browser = last_address_row(height);
-            let size = browser.window_size;
-            let mut rt = Runtime::new(
-                browser,
-                crate::rune_ui::view::window,
-                size,
-                Env::new(false, 1.),
-            );
-            rt.frame(0.);
-            rt.update(|b, tx| {
-                assert!(b.shortcut(BrowserShortcut::FocusAddress, tx));
-                assert!(b.editing);
-            });
-            rt.frame(1. / 60.);
-            let ([_, top, _, area], _) = rt.presented("top-components").expect("top viewport");
-            let ([_, y, _, h], _) = rt.presented("address").expect("address field");
-            assert!(
-                y >= top && y + h <= top + area,
-                "address {y}+{h} outside {top}+{area}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_short_or_missing_toolbar_falls_back_without_rewriting_the_dock() {
-        for height in [146., 160.] {
-            let browser = last_address_row(height);
-            assert!(!browser.component_visible(Component::Address));
-            assert_eq!(
-                browser.component_config().dock(Component::Address),
-                Dock::Top
-            );
-            let mut rt = Runtime::new(
-                browser,
-                crate::rune_ui::view::window,
-                (900., height),
-                Env::new(false, 1.),
-            );
-            rt.frame(0.);
-            rt.update(|b, tx| {
-                assert!(b.shortcut(BrowserShortcut::FocusAddress, tx));
-            });
-            rt.frame(1. / 60.);
-            assert!(rt.presented("top-address").is_some());
-        }
-    }
-}
-
 impl TextClipboard for Clipboard<'_> {
     // Rune 的读取是异步的，粘贴快捷键在调用单行编辑器之前单独处理。
     fn read_text(&mut self) -> Option<String> {
@@ -311,6 +102,15 @@ impl Browser {
         if self.little_key(e, tx) {
             return true;
         }
+        self.route_browser_key(e, key, tx)
+    }
+
+    fn route_browser_key(
+        &mut self,
+        e: &KeyEvent,
+        key: verve_browser::shell::keys::KeyInput<'_>,
+        tx: &mut Tx,
+    ) -> bool {
         let desk = if self.is_little() {
             None
         } else {
@@ -683,5 +483,214 @@ impl Browser {
         };
         tab.frames.wait_for_input(serial);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Browser, BrowserShortcut, Component, Dock, PastePosition};
+    use rune::{Env, Runtime};
+    use verve_browser::address_bar::UrlEditor;
+    use verve_browser::workspace::Tier;
+
+    #[test]
+    fn paste_requires_unchanged_address_selection_and_caret() {
+        let mut editor = UrlEditor::new("https://example.org");
+        editor.focus_select_all("https://example.org");
+        let selected = PastePosition::address(&editor);
+        editor.edit().select_at(usize::MAX, false, 1);
+        let end = PastePosition::address(&editor);
+        assert!(selected != end);
+        editor.edit().select_at(3, false, 1);
+        assert!(end != PastePosition::address(&editor));
+    }
+
+    fn last_address_row(height: f32) -> Browser {
+        let mut browser = Browser::new(None, false, None).expect("Rune window");
+        browser.window_size = (900., height);
+        browser.push_deferred("verve://settings".into(), Tier::Today);
+        let mut config = browser.workspace.component_config();
+        for item in [
+            Component::Navigation,
+            Component::Favorites,
+            Component::Pinned,
+            Component::Tabs,
+            Component::Spaces,
+            Component::TabBar,
+            Component::Address,
+        ] {
+            config.place(item, Dock::Top, None);
+        }
+        browser.workspace.set_component_config(config);
+        browser
+    }
+
+    #[test]
+    fn native_paste_only_edits_the_focused_address() {
+        let mut browser = last_address_row(360.);
+        browser.focus_address();
+        let mut rt = Runtime::new(
+            browser,
+            crate::rune_ui::view::window,
+            (900., 360.),
+            Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        rt.paste("https://例子.test/\r\n");
+        rt.frame(0.);
+        assert_eq!(rt.state.address.text(), "https://例子.test/");
+        assert!(rt.take_clipboard_read_requests().is_empty());
+        rt.update(|b, _| {
+            let _ = b.address.edit().mark_utf16(None, "输", None);
+        });
+        rt.paste("ignored");
+        rt.frame(0.);
+        assert_eq!(rt.state.address.text(), "https://例子.test/输");
+        rt.update(|b, _| b.focus_page());
+        rt.paste("ignored");
+        rt.frame(0.);
+        assert_eq!(rt.state.address.text(), "verve://settings");
+    }
+
+    #[test]
+    fn address_paste_from_menu_and_keyboard_checks_selection_before_delivery() {
+        use rune::{ClipboardContent, Key, KeyEvent, Mods};
+        use verve_browser::shell::components::Edit;
+
+        let mut rt = Runtime::new(
+            last_address_row(360.),
+            crate::rune_ui::view::window,
+            (900., 360.),
+            Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        rt.update(|b, tx| {
+            b.open_layout_menu(Some(Component::Address), (32., 60.));
+            assert_eq!(b.layout_editor.key("enter"), Some(Edit::PasteAddress));
+            b.choose_layout_item(Edit::PasteAddress, tx);
+            assert!(b.editing && !b.layout_open());
+        });
+        let reads = rt.take_clipboard_read_requests();
+        assert_eq!(reads.len(), 1);
+        assert!(rt.complete_clipboard_read(reads[0].id, ClipboardContent::new("例子.test")));
+        rt.frame(0.);
+        assert_eq!(rt.state.address.text(), "例子.test");
+        rt.update(|b, tx| {
+            assert!(b.key_down(
+                &KeyEvent {
+                    key: Key::Command('v'),
+                    mods: if cfg!(target_os = "macos") {
+                        Mods::LOGO | Mods::CMD
+                    } else {
+                        Mods::CTRL | Mods::CMD
+                    }
+                },
+                tx
+            ));
+            b.address.edit().select_at(0, false, 1);
+        });
+        let reads = rt.take_clipboard_read_requests();
+        assert_eq!(reads.len(), 1);
+        assert!(rt.complete_clipboard_read(reads[0].id, ClipboardContent::new("ignored")));
+        rt.frame(0.);
+        assert_eq!(rt.state.address.text(), "例子.test");
+    }
+
+    #[test]
+    fn address_completion_previews_and_accepts_a_local_link() {
+        use rune::{Key, KeyEvent, Mods, Tx};
+
+        let mut browser = last_address_row(360.);
+        browser.focus_address();
+        let mut tx = Tx::default();
+        let mut event = KeyEvent {
+            key: Key::Text("git".into()),
+            mods: Mods::NONE,
+        };
+        assert!(browser.key_down(&event, &mut tx));
+        assert_eq!(browser.address.text(), "git");
+        assert_eq!(browser.address.completion(), "hub.com");
+        event.key = Key::Tab;
+        assert!(browser.key_down(&event, &mut tx));
+        assert_eq!(browser.address.text(), "github.com");
+        assert!(browser.address.completion().is_empty());
+        browser.push_deferred(verve_browser::url_bar::START_URL.into(), Tier::Today);
+        browser.activate(1);
+        assert_eq!(browser.address.text(), "");
+        assert!(browser.address.completion().is_empty());
+    }
+
+    #[test]
+    fn held_enter_after_done_cannot_submit_the_address() {
+        use rune::{Key, KeyEvent, Mods, Tx};
+        use verve_browser::shell::components::Edit;
+
+        let mut browser = last_address_row(360.);
+        browser.focus_address();
+        browser.apply_layout(Edit::Start);
+        assert!(browser.layout_open());
+        let enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods::NONE,
+        };
+        let mut tx = Tx::default();
+        assert!(browser.key_down(&enter, &mut tx));
+        assert!(!browser.layout_open());
+        tx.key_repeat = true;
+        assert!(browser.key_down(&enter, &mut tx));
+        assert!(browser.editing);
+        assert!(browser.key_up(&enter, &mut tx));
+        assert!(browser.layout_ui.consumed_key.is_none());
+    }
+
+    #[test]
+    fn address_shortcut_reveals_the_last_top_row_before_typing() {
+        // 360px 窗高可显示五行，底部工具面板占用 162px 时只剩一行。
+        for height in [360., 198.] {
+            let browser = last_address_row(height);
+            let size = browser.window_size;
+            let mut rt = Runtime::new(
+                browser,
+                crate::rune_ui::view::window,
+                size,
+                Env::new(false, 1.),
+            );
+            rt.frame(0.);
+            rt.update(|b, tx| {
+                assert!(b.shortcut(BrowserShortcut::FocusAddress, tx));
+                assert!(b.editing);
+            });
+            rt.frame(1. / 60.);
+            let ([_, top, _, area], _) = rt.presented("top-components").expect("top viewport");
+            let ([_, y, _, h], _) = rt.presented("address").expect("address field");
+            assert!(
+                y >= top && y + h <= top + area,
+                "address {y}+{h} outside {top}+{area}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_or_missing_toolbar_falls_back_without_rewriting_the_dock() {
+        for height in [146., 160.] {
+            let browser = last_address_row(height);
+            assert!(!browser.component_visible(Component::Address));
+            assert_eq!(
+                browser.component_config().dock(Component::Address),
+                Dock::Top
+            );
+            let mut rt = Runtime::new(
+                browser,
+                crate::rune_ui::view::window,
+                (900., height),
+                Env::new(false, 1.),
+            );
+            rt.frame(0.);
+            rt.update(|b, tx| {
+                assert!(b.shortcut(BrowserShortcut::FocusAddress, tx));
+            });
+            rt.frame(1. / 60.);
+            assert!(rt.presented("top-address").is_some());
+        }
     }
 }

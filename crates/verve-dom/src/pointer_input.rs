@@ -134,61 +134,7 @@ impl Document {
         }
         self.view.borrow_mut().pressed = Some(target);
         if allowed && pointer.button <= 2 {
-            let context = runtime.context();
-            let focus = {
-                let target_doc = self.state.borrow().dom.node_document(target);
-                let mut at = Some(target);
-                let mut found = None;
-                while let Some(node) = at {
-                    if bind::node::read_dom(context, |dom| bind::events::is_focusable(dom, node)) {
-                        found = Some(node);
-                        break;
-                    }
-                    let delegating_host =
-                        self.state.borrow().dom.shadow_root(node).is_some_and(|r| {
-                            self.state
-                                .borrow()
-                                .dom
-                                .shadow(r)
-                                .is_some_and(|s| s.delegates_focus)
-                        });
-                    if delegating_host {
-                        let delegated = bind::node::read_dom(context, |dom| {
-                            dom.focus_target(node, bind::events::is_focusable)
-                        });
-                        if delegated != node {
-                            found = Some(delegated);
-                            break;
-                        }
-                    }
-                    at = self
-                        .state
-                        .borrow()
-                        .dom
-                        .focus_flat_parent(node)
-                        .filter(|p| self.state.borrow().dom.node_document(*p) == target_doc);
-                }
-                found
-            };
-            if focus.is_none() {
-                self.pointer_missed();
-            }
-            if let Err(error) = bind::events::set_focus_from(context, focus, true) {
-                verve::report(context, &error);
-            }
-            if let Some(focus) = focus {
-                let field = self
-                    .state
-                    .borrow()
-                    .dom
-                    .get(focus)
-                    .is_some_and(|n| n.draft().is_some());
-                if field {
-                    bind::node::with_dom(runtime.context(), |dom| {
-                        bind::element::ensure_draft(dom, focus)
-                    });
-                }
-            }
+            self.focus_on_press(runtime, target);
         }
         // After the focus has moved: Chromium focuses before it selects.
         if allowed {
@@ -200,6 +146,63 @@ impl Document {
         }
         runtime.run_microtasks();
         allowed
+    }
+
+    fn focus_on_press(&self, runtime: &mut verve::Runtime, target: NodeId) {
+        let context = runtime.context();
+        let focus = {
+            let target_doc = self.state.borrow().dom.node_document(target);
+            let mut at = Some(target);
+            let mut found = None;
+            while let Some(node) = at {
+                if bind::node::read_dom(context, |dom| bind::events::is_focusable(dom, node)) {
+                    found = Some(node);
+                    break;
+                }
+                let delegating_host = self.state.borrow().dom.shadow_root(node).is_some_and(|r| {
+                    self.state
+                        .borrow()
+                        .dom
+                        .shadow(r)
+                        .is_some_and(|s| s.delegates_focus)
+                });
+                if delegating_host {
+                    let delegated = bind::node::read_dom(context, |dom| {
+                        dom.focus_target(node, bind::events::is_focusable)
+                    });
+                    if delegated != node {
+                        found = Some(delegated);
+                        break;
+                    }
+                }
+                at = self
+                    .state
+                    .borrow()
+                    .dom
+                    .focus_flat_parent(node)
+                    .filter(|p| self.state.borrow().dom.node_document(*p) == target_doc);
+            }
+            found
+        };
+        if focus.is_none() {
+            self.pointer_missed();
+        }
+        if let Err(error) = bind::events::set_focus_from(context, focus, true) {
+            verve::report(context, &error);
+        }
+        if let Some(focus) = focus {
+            let field = self
+                .state
+                .borrow()
+                .dom
+                .get(focus)
+                .is_some_and(|n| n.draft().is_some());
+            if field {
+                bind::node::with_dom(runtime.context(), |dom| {
+                    bind::element::ensure_draft(dom, focus)
+                });
+            }
+        }
     }
 
     /// The button let go at `pointer`: `pointerup` and `mouseup`, then what the button makes of

@@ -337,8 +337,7 @@ fn a_frame_loads_xml_with_the_xml_parser_and_runs_its_scripts() {
     });
 }
 
-#[test]
-fn top_level_svg_and_xhtml_documents_load_their_scripts() {
+fn xml_script_page(files: std::collections::HashMap<String, (Vec<u8>, &'static str)>) -> Page {
     use std::collections::HashMap;
     use verve_dom::{LoadRequest, LoadResult, Loader};
 
@@ -362,97 +361,96 @@ fn top_level_svg_and_xhtml_documents_load_their_scripts() {
             scheme == "http"
         }
     }
+    Page::new(Options {
+        loader: Some(Box::new(Served(files))),
+        ..Options::default()
+    })
+}
 
-    on_page(|| {
-        let mut files = HashMap::new();
-        files.insert(
-            "test.svg".to_owned(),
-            (
-                br#"<svg xmlns="http://www.w3.org/2000/svg"
+fn check_svg_document_scripts() {
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "test.svg".to_owned(),
+        (
+            br#"<svg xmlns="http://www.w3.org/2000/svg"
                      xmlns:h="http://www.w3.org/1999/xhtml">
                   <h:script src="/report.js"></h:script>
                   <h:script>globalThis.svgOrder.push('inline');</h:script>
                   <rect width="1" height="1"/>
                 </svg>"#
-                    .to_vec(),
-                "image/svg+xml",
-            ),
-        );
-        files.insert(
-            "report.js".to_owned(),
-            (
-                b"globalThis.svgScriptRan = true; globalThis.svgOrder.push('external');".to_vec(),
-                "text/javascript",
-            ),
-        );
-        let mut page = Page::new(Options {
-            loader: Some(Box::new(Served(files))),
-            ..Options::default()
-        });
-        page.eval(
-            "globalThis.svgScriptRan = false; globalThis.svgOrder = [];
+                .to_vec(),
+            "image/svg+xml",
+        ),
+    );
+    files.insert(
+        "report.js".to_owned(),
+        (
+            b"globalThis.svgScriptRan = true; globalThis.svgOrder.push('external');".to_vec(),
+            "text/javascript",
+        ),
+    );
+    let mut page = xml_script_page(files);
+    page.eval(
+        "globalThis.svgScriptRan = false; globalThis.svgOrder = [];
              document.addEventListener('DOMContentLoaded', () => svgOrder.push('dcl'));",
-        );
-        page.document
-            .navigate_initial(&mut page.runtime, "http://page/test.svg");
-        for _ in 0..50 {
-            page.document.pump_loads(&mut page.runtime);
-            page.settle();
-            if !page.document.is_loading() {
-                break;
-            }
+    );
+    page.document
+        .navigate_initial(&mut page.runtime, "http://page/test.svg");
+    for _ in 0..50 {
+        page.document.pump_loads(&mut page.runtime);
+        page.settle();
+        if !page.document.is_loading() {
+            break;
         }
-        assert_eq!(
-            page.eval(
-                "String(globalThis.svgScriptRan) + '|' + document.documentElement.localName
+    }
+    assert_eq!(
+        page.eval(
+            "String(globalThis.svgScriptRan) + '|' + document.documentElement.localName
                  + '|' + document.contentType + '|' + globalThis.svgOrder.join(',')"
-            ),
-            "true|svg|image/svg+xml|external,inline,dcl",
-            "console: {}, events: {:?}",
-            page.console(),
-            page.document.take_load_events()
-        );
-    });
+        ),
+        "true|svg|image/svg+xml|external,inline,dcl",
+        "console: {}, events: {:?}",
+        page.console(),
+        page.document.take_load_events()
+    );
+}
 
-    on_page(|| {
-        let mut files = HashMap::new();
-        files.insert(
-            "image.svg".to_owned(),
-            (
-                br#"<svg xmlns="http://www.w3.org/2000/svg"
+fn check_svg_image_scripts() {
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "image.svg".to_owned(),
+        (
+            br#"<svg xmlns="http://www.w3.org/2000/svg"
                      xmlns:h="http://www.w3.org/1999/xhtml">
                   <h:script>globalThis.svgImageScriptRan = true;</h:script>
                 </svg>"#
-                    .to_vec(),
-                "image/svg+xml",
-            ),
-        );
-        let mut page = Page::new(Options {
-            loader: Some(Box::new(Served(files))),
-            ..Options::default()
-        });
-        page.document.load_html(
-            &mut page.runtime,
-            "http://page/index.html",
-            "<script>globalThis.svgImageScriptRan = false;</script>\
+                .to_vec(),
+            "image/svg+xml",
+        ),
+    );
+    let mut page = xml_script_page(files);
+    page.document.load_html(
+        &mut page.runtime,
+        "http://page/index.html",
+        "<script>globalThis.svgImageScriptRan = false;</script>\
              <img src='http://page/image.svg'>",
-        );
-        for _ in 0..50 {
-            page.document.pump_loads(&mut page.runtime);
-            page.settle();
-            if !page.document.is_loading() {
-                break;
-            }
+    );
+    for _ in 0..50 {
+        page.document.pump_loads(&mut page.runtime);
+        page.settle();
+        if !page.document.is_loading() {
+            break;
         }
-        assert_eq!(page.eval("String(globalThis.svgImageScriptRan)"), "false");
-    });
+    }
+    assert_eq!(page.eval("String(globalThis.svgImageScriptRan)"), "false");
+}
 
-    on_page(|| {
-        let mut files = HashMap::new();
-        files.insert(
-            "test.xhtml".to_owned(),
-            (
-                br#"<?xml version="1.0"?>
+fn check_xhtml_document_scripts() {
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "test.xhtml".to_owned(),
+        (
+            br#"<?xml version="1.0"?>
                 <html xmlns="http://www.w3.org/1999/xhtml">
                   <head>
                     <style media="screen, print" id="test-style"></style>
@@ -461,51 +459,54 @@ fn top_level_svg_and_xhtml_documents_load_their_scripts() {
                   </head>
                   <body><div id="log"/></body>
                 </html>"#
-                    .to_vec(),
-                "application/xhtml+xml",
-            ),
-        );
-        files.insert(
-            "report.js".to_owned(),
-            (
-                b"globalThis.xhtmlOrder.push('external');".to_vec(),
-                "text/javascript",
-            ),
-        );
-        let mut page = Page::new(Options {
-            loader: Some(Box::new(Served(files))),
-            ..Options::default()
-        });
-        page.eval(
-            "globalThis.xhtmlOrder = [];
+                .to_vec(),
+            "application/xhtml+xml",
+        ),
+    );
+    files.insert(
+        "report.js".to_owned(),
+        (
+            b"globalThis.xhtmlOrder.push('external');".to_vec(),
+            "text/javascript",
+        ),
+    );
+    let mut page = xml_script_page(files);
+    page.eval(
+        "globalThis.xhtmlOrder = [];
              document.addEventListener('DOMContentLoaded', () => xhtmlOrder.push('dcl'));",
-        );
-        page.document
-            .navigate_initial(&mut page.runtime, "http://page/test.xhtml");
-        for _ in 0..50 {
-            page.document.pump_loads(&mut page.runtime);
-            page.settle();
-            if !page.document.is_loading() {
-                break;
-            }
+    );
+    page.document
+        .navigate_initial(&mut page.runtime, "http://page/test.xhtml");
+    for _ in 0..50 {
+        page.document.pump_loads(&mut page.runtime);
+        page.settle();
+        if !page.document.is_loading() {
+            break;
         }
-        {
-            let dom = page.document.dom();
-            assert!(dom.is_connected(dom.head));
-            assert!(dom.is_connected(dom.body));
-            assert_eq!(dom.parent(dom.head), Some(dom.html));
-            assert_eq!(dom.parent(dom.body), Some(dom.html));
-        }
-        assert_eq!(
-            page.eval(
-                "document.contentType + '|' + document.documentElement.localName
+    }
+    {
+        let dom = page.document.dom();
+        assert!(dom.is_connected(dom.head));
+        assert!(dom.is_connected(dom.body));
+        assert_eq!(dom.parent(dom.head), Some(dom.html));
+        assert_eq!(dom.parent(dom.body), Some(dom.html));
+    }
+    assert_eq!(
+        page.eval(
+            "document.contentType + '|' + document.documentElement.localName
                  + '|' + document.getElementById('test-style').media
                  + '|' + globalThis.xhtmlOrder.join(',')"
-            ),
-            "application/xhtml+xml|html|screen, print|external,inline,dcl",
-            "console: {}, events: {:?}",
-            page.console(),
-            page.document.take_load_events()
-        );
-    });
+        ),
+        "application/xhtml+xml|html|screen, print|external,inline,dcl",
+        "console: {}, events: {:?}",
+        page.console(),
+        page.document.take_load_events()
+    );
+}
+
+#[test]
+fn top_level_svg_and_xhtml_documents_load_their_scripts() {
+    on_page(check_svg_document_scripts);
+    on_page(check_svg_image_scripts);
+    on_page(check_xhtml_document_scripts);
 }

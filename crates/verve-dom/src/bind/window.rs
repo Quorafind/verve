@@ -6,6 +6,10 @@
 //! What only the embedder can do — navigate, open a window, show an alert — is a
 //! [`crate::Request`] it reads with [`crate::Document::take_requests`].
 
+mod media;
+
+pub use media::media_changed;
+
 use boa_engine::{
     Context, JsObject, JsResult, JsString, JsValue,
     heap::HeapVal,
@@ -15,7 +19,7 @@ use boa_engine::{
 };
 use verve::browser_net::RequestSource;
 use verve::native::{
-    self, arg, arg_text, closure, function, get, illegal_constructor, js_text, text_of, type_error,
+    self, arg, arg_text, closure, function, illegal_constructor, js_text, text_of, type_error,
 };
 
 use super::node::read_dom;
@@ -23,7 +27,6 @@ use super::{
     Accessor, Kind, Method, WebIdlClass, dom_error, extend_prototype, handle_of, native_instance,
     opt_string, set, webidl_class,
 };
-use crate::css::MediaQuery;
 use crate::dom::NodeId;
 use crate::state::{FrameClock, shared};
 use crate::storage::{StorageChange, StorageOperation, StorageRead, StorageReply};
@@ -1018,109 +1021,10 @@ pub(crate) fn flush_idle_callbacks(cx: &mut Context) {
     }
 }
 
-// ─── matchMedia ─────────────────────────────────────────────────────────────────────────────
-
-fn media_of(this: &JsValue, context: &mut Context) -> JsResult<String> {
-    text_of(&get(this, "media", context)?, context)
-}
-
-const MEDIA_QUERY_ACCESSORS: &[Accessor] = &[(
-    "matches",
-    Some(|this, _, cx| {
-        let media = media_of(this, cx)?;
-        let env = shared(cx).borrow().env.clone();
-        Ok(MediaQuery::new(&media).matches(&env).into())
-    }),
-    None,
-)];
-
-const MEDIA_QUERY_METHODS: &[Method] = &[
-    ("addListener", 1, |this, args, cx| {
-        let callback = arg(args, 0);
-        if callback.is_callable() {
-            super::call_method(this, "addEventListener", &[js_text("change"), callback], cx)?;
-        }
-        Ok(JsValue::undefined())
-    }),
-    ("removeListener", 1, |this, args, cx| {
-        super::call_method(
-            this,
-            "removeEventListener",
-            &[js_text("change"), arg(args, 0)],
-            cx,
-        )
-    }),
-];
-
-/// `matchMedia(query)`: a list whose `matches` follows the viewport and colour scheme, and
-/// which hears `change` when they move it.
-fn match_media(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let query = arg_text(args, 0, context)?;
-    let (target, list) = {
-        let class = |name| crate::state::class_of(context, name).expect("made").0;
-        (class("EventTarget"), class("MediaQueryList"))
-    };
-    let object = target.construct(&[], Some(&list), context)?;
-    object.define_property_or_throw(
-        js_string!("media"),
-        PropertyDescriptor::builder()
-            .value(js_text(&query))
-            .writable(false)
-            .enumerable(true)
-            .configurable(true),
-        context,
-    )?;
-    let env = shared(context).borrow().env.clone();
-    let media = MediaQuery::new(&query);
-    let matches = media.matches(&env);
-    shared(context)
-        .borrow_mut()
-        .media_lists
-        .push((object.downgrade(), media, matches));
-    Ok(object.into())
-}
-
-/// The lists whose answer the environment changed hear `change`.
-pub fn media_changed(context: &mut Context) -> JsResult<()> {
-    let changed: Vec<(JsObject, String, bool)> = {
-        let state = shared(context);
-        let mut state = state.borrow_mut();
-        let env = state.env.clone();
-        state.media_lists.retain(|(weak, ..)| weak.is_alive());
-        state
-            .media_lists
-            .iter_mut()
-            .filter_map(|(weak, media, last)| {
-                let now = media.matches(&env);
-                if now == *last {
-                    return None;
-                }
-                *last = now;
-                weak.upgrade().map(|o| (o, media.text().to_owned(), now))
-            })
-            .collect()
-    };
-    for (list, media, matches) in changed {
-        super::events::fire(
-            context,
-            &list.into(),
-            "MediaQueryListEvent",
-            "change",
-            &[
-                ("media", js_text(&media)),
-                ("matches", matches.into()),
-                ("bubbles", false.into()),
-                ("cancelable", false.into()),
-            ],
-        )?;
-    }
-    Ok(())
-}
-
 // ─── The window's functions ─────────────────────────────────────────────────────────────────
 
 const WINDOW_FUNCTIONS: &[Method] = &[
-    ("matchMedia", 1, match_media),
+    ("matchMedia", 1, media::match_media),
     ("getComputedStyle", 2, |_, args, cx| {
         let id = super::node_arg(args, 0, "getComputedStyle", "Window")?;
         let pseudo = super::opt_string(args, 1, cx)?;
@@ -1346,7 +1250,7 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     install_location_and_history(context)?;
     super::navigation::install(context)?;
     install_storage(context)?;
-    install_media_query_list(context)?;
+    media::install(context)?;
     install_screen(context)?;
     install_navigator(context)?;
     super::form_data::install(context)?;
@@ -1375,6 +1279,10 @@ fn install_window_global(context: &mut Context) -> JsResult<()> {
     let global = context.global_object();
     global.set_prototype_in(Some(window), context.heap_mut());
     super::named::install(context)?;
+    install_window_properties(context, &global)
+}
+
+fn install_window_properties(context: &mut Context, global: &JsObject) -> JsResult<()> {
     let remote_ctx = shared(context).borrow().remote_frame.clone();
     let parent_val: JsValue = match &remote_ctx {
         Some(ctx) => super::window_proxy::proxy(
@@ -1439,7 +1347,7 @@ fn install_window_global(context: &mut Context) -> JsResult<()> {
             .configurable(true),
         context,
     )?;
-    define_secure_context(context, &global)?;
+    define_secure_context(context, global)?;
     Ok(())
 }
 
@@ -1499,25 +1407,6 @@ fn install_storage(context: &mut Context) -> JsResult<()> {
     context.register_global_property(js_string!("localStorage"), local, Attribute::all())?;
     let session = storage(context, 1)?;
     context.register_global_property(js_string!("sessionStorage"), session, Attribute::all())?;
-    Ok(())
-}
-
-fn install_media_query_list(context: &mut Context) -> JsResult<()> {
-    webidl_class(
-        context,
-        WebIdlClass {
-            name: "MediaQueryList",
-            length: 0,
-            construct: illegal_constructor,
-            parent: Some("EventTarget"),
-            methods: MEDIA_QUERY_METHODS,
-            accessors: MEDIA_QUERY_ACCESSORS,
-            statics: &[],
-            global: true,
-        },
-    )?;
-    let media_proto = crate::state::class_prototype(context, "MediaQueryList");
-    verve::dom_events::handler_accessors(context, &media_proto, &["change"])?;
     Ok(())
 }
 

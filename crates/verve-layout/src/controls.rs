@@ -481,6 +481,25 @@ fn option_label(snapshot: &Snapshot, option: NodeId) -> String {
         .join(" ")
 }
 
+fn control_baseline(snapshot: &Snapshot, node: NodeId, sort: Sort) -> BaselineRule {
+    let list = matches!(sort, Sort::Select) && is_list(snapshot, node);
+    match sort {
+        Sort::Checkbox | Sort::Radio if is_plain(snapshot, node) => BaselineRule::MarginBottom,
+        Sort::Checkbox | Sort::Radio | Sort::Range => BaselineRule::BorderBottom,
+        // Observed in Electron 39.8.10: 21 of 27 for a colour well, whose swatch has 4px round it
+        // inside the content box, and the last row of a list box (67 of 70, 33 of 36 with
+        // `size=2`).
+        Sort::Color => BaselineRule::FromBottom(
+            4. + edge(snapshot, node, "border-bottom-width")
+                + edge(snapshot, node, "padding-bottom"),
+        ),
+        Sort::Select if list => BaselineRule::FromBottom(3.),
+        Sort::Push => BaselineRule::Content,
+        Sort::Text { .. } | Sort::Date(_) | Sort::Select | Sort::File => BaselineRule::Text,
+        _ => BaselineRule::Last,
+    }
+}
+
 /// Gives a control the sizes that follow its font and attributes, where its style has none. In
 /// a flex or grid container (`grows`) the style keeps `auto` and the sizes are the box's content
 /// size, so that the control stretches there as it does in Chromium and stays at its own size in
@@ -509,22 +528,7 @@ pub(crate) fn adjust(
     props.centre = centred_line(snapshot, measurer, node);
     let fits = fits_content(snapshot, node);
     let (mut width, mut height) = (None, None);
-    let list = matches!(sort, Sort::Select) && is_list(snapshot, node);
-    let rule = match sort {
-        Sort::Checkbox | Sort::Radio if is_plain(snapshot, node) => BaselineRule::MarginBottom,
-        Sort::Checkbox | Sort::Radio | Sort::Range => BaselineRule::BorderBottom,
-        // Observed in Electron 39.8.10: 21 of 27 for a colour well, whose swatch has 4px round it
-        // inside the content box, and the last row of a list box (67 of 70, 33 of 36 with
-        // `size=2`).
-        Sort::Color => BaselineRule::FromBottom(
-            4. + edge(snapshot, node, "border-bottom-width")
-                + edge(snapshot, node, "padding-bottom"),
-        ),
-        Sort::Select if list => BaselineRule::FromBottom(3.),
-        Sort::Push => BaselineRule::Content,
-        Sort::Text { .. } | Sort::Date(_) | Sort::Select | Sort::File => BaselineRule::Text,
-        _ => BaselineRule::Last,
-    };
+    let rule = control_baseline(snapshot, node, sort);
     // `baseline-source` has the last word on what the box stands on.
     if props.baseline == BaselineRule::Last {
         props.baseline = rule;
@@ -579,6 +583,18 @@ pub(crate) fn adjust(
         }
         _ => {}
     }
+    apply_control_size(snapshot, node, props, grows, sort, width, height);
+}
+
+fn apply_control_size(
+    snapshot: &Snapshot,
+    node: NodeId,
+    props: &mut BoxProps,
+    grows: bool,
+    sort: Sort,
+    mut width: Option<f32>,
+    mut height: Option<f32>,
+) {
     // What a control is by itself is as long along its lines and as thick across them.
     if props.writing_mode.is_vertical() {
         std::mem::swap(&mut width, &mut height);

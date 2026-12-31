@@ -146,16 +146,28 @@ pub struct TopFrameProps<V: 'static> {
     pub address: Option<gpui::AnyElement>,
 }
 
+pub(crate) struct SidebarHeader {
+    pub dock: crate::shell::components::Dock,
+    pub width: f32,
+    pub inset: f32,
+    pub brand: Logo,
+    pub theme: BrowserTheme,
+}
+
 pub(crate) fn render_sidebar_header<V: 'static>(
-    dock: crate::shell::components::Dock,
+    header: SidebarHeader,
     on_toggle_sidebar: TabActionCallback<V>,
     nav: NavButtons,
     config: &Config,
-    brand: Logo,
-    (width, inset): (f32, f32),
-    theme: BrowserTheme,
     cx: &mut Context<V>,
 ) -> impl IntoElement + use<V> {
+    let SidebarHeader {
+        dock,
+        width,
+        inset,
+        brand,
+        theme,
+    } = header;
     // 与红绿灯同排时省去标识。窄侧栏按优先级保留放得下的导航按钮。
     let room = width - inset - Bar::SIDEBAR_PADDING - Bar::BUTTON_SIZE;
     let limit = if inset > 0. {

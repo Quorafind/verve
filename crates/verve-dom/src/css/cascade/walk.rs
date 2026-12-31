@@ -188,6 +188,14 @@ struct Cascading {
     resolved_axes: Option<(bool, WritingMode)>,
 }
 
+struct AppliedDeclarations<'a> {
+    style: Style,
+    plan: Option<theme::Plan<'a>>,
+    mapped_axes: Option<(bool, WritingMode)>,
+    attr_taint: Option<crate::css::attr_fn::AttrTaint>,
+    said: Option<Vec<(Rank, Declaration)>>,
+}
+
 impl<'a> Walk<'a> {
     pub(super) fn new(dom: &'a Dom, styler: &'a Styler, root_metrics: (f32, f32)) -> Self {
         Self::new_with_memo(dom, styler, root_metrics, Memo::default(), Arc::default())
@@ -809,6 +817,73 @@ impl<'a> Walk<'a> {
             };
             return self.finish_values(replay.style, inherited, plan, container, sibling_pos);
         }
+        let AppliedDeclarations {
+            mut style,
+            plan,
+            mapped_axes,
+            attr_taint,
+            said,
+        } = self.apply_declarations(node, matched, inherited, cascading, registered);
+        if let Some(said) = said {
+            // Each time round one declaration more has no substitution left in it.
+            let said: Vec<_> = said.iter().map(|(rank, d)| (*rank, d)).collect();
+            let revert = cascading.revert || said.iter().any(|(_, d)| says_revert(d));
+            let cascading = Cascading {
+                template: false,
+                revert,
+                reads_attributes: said.iter().any(|(_, d)| has_attr_call(&d.value)),
+                resolved_axes: None,
+                ..cascading
+            };
+            return self.compute(node, &said, inherited, cascading, container, sibling_pos);
+        }
+        if let Some(taint) = attr_taint {
+            crate::css::attr_fn::enforce_attr_security(
+                &mut style,
+                inherited,
+                &self.styler.properties,
+                &taint,
+            );
+        }
+        if let Some(mapped) = mapped_axes
+            && cascading.resolved_axes.is_none()
+        {
+            let axes = computed_axes(&style);
+            if mapped != axes {
+                let cascading = Cascading {
+                    template: false,
+                    resolved_axes: Some(axes),
+                    ..cascading
+                };
+                return self.compute(node, matched, inherited, cascading, container, sibling_pos);
+            }
+        }
+        if let Some(theme::Plan::Remember(base)) = plan {
+            self.memo.root_theme = theme::finish(base, &style);
+        }
+        let style = self.normalize_declarations(
+            style,
+            inherited,
+            matched,
+            cascading.root,
+            template,
+            registered,
+        );
+        let plan = LengthPlan {
+            root: cascading.root,
+            scan_own_math: true,
+        };
+        self.finish_values(style, inherited, plan, container, sibling_pos)
+    }
+
+    fn apply_declarations<'d>(
+        &mut self,
+        node: Option<&Node>,
+        matched: &[(Rank, &'d Declaration)],
+        inherited: &Style,
+        cascading: Cascading,
+        registered: bool,
+    ) -> AppliedDeclarations<'d> {
         let mut style = {
             let _time = profile::time(Phase::Inheritance);
             inheritable(inherited)
@@ -871,43 +946,24 @@ impl<'a> Walk<'a> {
                 .then(|| self.substitute(&mut style, matched, inherited))
                 .flatten()
         };
-        if let Some(said) = said {
-            // Each time round one declaration more has no substitution left in it.
-            let said: Vec<_> = said.iter().map(|(rank, d)| (*rank, d)).collect();
-            let revert = cascading.revert || said.iter().any(|(_, d)| says_revert(d));
-            let cascading = Cascading {
-                template: false,
-                revert,
-                reads_attributes: said.iter().any(|(_, d)| has_attr_call(&d.value)),
-                resolved_axes: None,
-                ..cascading
-            };
-            return self.compute(node, &said, inherited, cascading, container, sibling_pos);
+        AppliedDeclarations {
+            style,
+            plan,
+            mapped_axes,
+            attr_taint,
+            said,
         }
-        if let Some(taint) = attr_taint {
-            crate::css::attr_fn::enforce_attr_security(
-                &mut style,
-                inherited,
-                &self.styler.properties,
-                &taint,
-            );
-        }
-        if let Some(mapped) = mapped_axes
-            && cascading.resolved_axes.is_none()
-        {
-            let axes = computed_axes(&style);
-            if mapped != axes {
-                let cascading = Cascading {
-                    template: false,
-                    resolved_axes: Some(axes),
-                    ..cascading
-                };
-                return self.compute(node, matched, inherited, cascading, container, sibling_pos);
-            }
-        }
-        if let Some(theme::Plan::Remember(base)) = plan {
-            self.memo.root_theme = theme::finish(base, &style);
-        }
+    }
+
+    fn normalize_declarations(
+        &mut self,
+        mut style: Style,
+        inherited: &Style,
+        matched: &[(Rank, &Declaration)],
+        root: bool,
+        template: bool,
+        registered: bool,
+    ) -> Style {
         if registered {
             self.validate_registered_properties(&mut style, inherited);
         }
@@ -919,10 +975,7 @@ impl<'a> Walk<'a> {
         let mut uses_scheme = false;
         {
             let _time = profile::time(Phase::Colors);
-            if cascading.root
-                && !style.contains_key("color")
-                && is_dark_scheme(&style, self.env.dark)
-            {
+            if root && !style.contains_key("color") && is_dark_scheme(&style, self.env.dark) {
                 style.insert("color".into(), "CanvasText".into());
             }
             normalize_colors(
@@ -934,7 +987,7 @@ impl<'a> Walk<'a> {
             );
             self.used_color_scheme |= uses_scheme;
         }
-        if cascading.root {
+        if root {
             let (vertical, gutter) = root_viewport_state(&style);
             self.root_vertical = vertical;
             self.viewport_gutter = gutter;
@@ -949,11 +1002,7 @@ impl<'a> Walk<'a> {
                 uses_scheme,
             );
         }
-        let plan = LengthPlan {
-            root: cascading.root,
-            scan_own_math: true,
-        };
-        self.finish_values(style, inherited, plan, container, sibling_pos)
+        style
     }
 
     fn finish_values(

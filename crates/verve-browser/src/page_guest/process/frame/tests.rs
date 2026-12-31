@@ -982,6 +982,25 @@ fn projected_scrollers_enable_safe_root_prediction_and_disable_on_fixed_headers(
     );
 }
 
+fn assert_covered_slot(mut covered: Vec<verve_webview::plan::Command>, window: Rect, inner: Rect) {
+    use verve_webview::plan::Shape;
+    let slots = Overlays::extract(
+        &mut covered,
+        &HashSet::from([7]),
+        &HashSet::new(),
+        window,
+        None,
+        None,
+    );
+    assert!(slots.underlay_holes.contains(&7));
+    assert_eq!(covered.len(), 1);
+    let Shape::Video { visible, radii, .. } = covered[0].shape else {
+        panic!("expected a top-level hole")
+    };
+    assert_eq!(visible, inner);
+    assert_eq!(radii, [6.; 4]);
+}
+
 #[test]
 fn remote_slot_preserves_rounding_and_disjoint_border_opacity() {
     use verve_webview::plan::{Command, Shape};
@@ -1022,42 +1041,24 @@ fn remote_slot_preserves_rounding_and_disjoint_border_opacity() {
     assert_eq!(slots[0].radii, [8.; 4]);
     assert!(rounded.is_empty());
     let inner = Rect::new(12., 2., 80., 50.);
-    let mut cropped = vec![
-        cmd(Shape::RoundedClipBegin {
-            bounds: inner,
-            radii: [6.; 4],
-        }),
-        video(),
-        cmd(Shape::RoundedClipEnd),
-    ];
+    let cropped_video = || {
+        vec![
+            cmd(Shape::RoundedClipBegin {
+                bounds: inner,
+                radii: [6.; 4],
+            }),
+            video(),
+            cmd(Shape::RoundedClipEnd),
+        ]
+    };
+    let mut cropped = cropped_video();
     let slots = extract(&mut cropped);
     assert_eq!(slots[0].bounds, bounds);
     assert_eq!(slots[0].visible, inner);
     assert_eq!(slots[0].radii, [6.; 4]);
-    let mut covered = vec![
-        cmd(Shape::RoundedClipBegin {
-            bounds: inner,
-            radii: [6.; 4],
-        }),
-        video(),
-        cmd(Shape::RoundedClipEnd),
-        video(),
-    ];
-    let slots = Overlays::extract(
-        &mut covered,
-        &HashSet::from([7]),
-        &HashSet::new(),
-        window,
-        None,
-        None,
-    );
-    assert!(slots.underlay_holes.contains(&7));
-    assert_eq!(covered.len(), 1);
-    let Shape::Video { visible, radii, .. } = covered[0].shape else {
-        panic!("expected a top-level hole")
-    };
-    assert_eq!(visible, inner);
-    assert_eq!(radii, [6.; 4]);
+    let mut covered = cropped_video();
+    covered.push(video());
+    assert_covered_slot(covered, window, inner);
 
     let opacity = |width| {
         vec![
@@ -1082,74 +1083,8 @@ fn remote_slot_preserves_rounding_and_disjoint_border_opacity() {
     assert_eq!(overlapping.len(), 4);
 }
 
-#[test]
-fn direct_overlay_skips_tile_raster_and_underlay_punches_transparent_hole() {
-    use verve_layout::{BoxItem, ObjectFit, canvas_key};
-    use verve_page::media::VideoFrame;
-
-    let video_node: NodeId = 42;
-    let video_rect = Rect::new(20., 20., 80., 60.);
-    let badge_rect = Rect::new(40., 30., 30., 20.);
-    let solid_box = |node: NodeId, bounds: Rect, color: [f32; 4]| {
-        PaintItem::Box(Box::new(BoxItem::solid(node, bounds, [0.; 4], color)))
-    };
-    let videos = Arc::new(VideoFrameTable::new(HashMap::from([(
-        video_node,
-        Arc::new(VideoFrame {
-            seq: 1,
-            width: 2,
-            height: 2,
-            // Pure blue in BGRA8: [B=255, G=0, R=0, A=255].
-            pixels: Arc::new(vec![
-                255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
-            ]),
-        }),
-    )])));
-    let make_view = |applied: u64, revision: u64, with_badge: bool, with_update: bool| {
-        let mut items = vec![
-            solid_box(1, Rect::new(0., 0., 160., 120.), [1., 0., 0., 1.]),
-            PaintItem::Video {
-                node: video_node,
-                bounds: video_rect,
-                clip: video_rect,
-                fit: ObjectFit::Fill,
-            },
-        ];
-        if with_badge {
-            items.push(solid_box(2, badge_rect, [0., 1., 0., 1.]));
-        }
-        PageView {
-            applied,
-            wants_frame: false,
-            gliding: vec![],
-            ime_rect: None,
-            drop_effect: None,
-            open_select: None,
-            update: with_update.then(|| Update {
-                snapshot: HostSnapshot::resized(&page().update.unwrap().snapshot, (160., 120.), 1.),
-                changes: Default::default(),
-            }),
-            display_list: Some(Arc::new(DisplayList {
-                revision,
-                items: items.into(),
-                ..Default::default()
-            })),
-            images: Arc::default(),
-            videos: Arc::clone(&videos),
-        }
-    };
-
-    let mut encoder = Encoder::default();
-    encoder.use_rgba_tiles();
-    encoder.set_direct_nodes(HashSet::from([video_node]));
-    let mut decoder = Decoder::default();
-    decoder.use_rgba_tiles();
-
-    // Case 1: unoccluded direct surface -> overlay emitted AFTER tiles, tiles stay pure red.
-    let f1 = encoder
-        .encode(make_view(1, 1, false, true), Some(&Glyphs), false)
-        .unwrap();
-    let v1 = decoder.decode(wire(&f1)).unwrap();
+fn assert_overlay(v1: PageView, video_node: NodeId) {
+    use verve_layout::canvas_key;
     let list1 = v1.display_list.unwrap();
     let video_pos1 = list1
         .items
@@ -1169,12 +1104,10 @@ fn direct_overlay_skips_tile_raster_and_underlay_punches_transparent_hole() {
         v1.images.rgba_tile(canvas_key(0, 0)).is_none(),
         "pure red tile compacts to solid box"
     );
+}
 
-    // Case 2: HTML green badge overlaps video -> underlay emitted BEFORE tiles + transparent hole.
-    let f2 = encoder
-        .encode(make_view(2, 2, true, false), Some(&Glyphs), false)
-        .unwrap();
-    let v2 = decoder.decode(wire(&f2)).unwrap();
+fn assert_underlay(v2: PageView, video_node: NodeId) {
+    use verve_layout::canvas_key;
     let list2 = v2.display_list.unwrap();
     let video_pos2 = list2
         .items
@@ -1214,13 +1147,10 @@ fn direct_overlay_skips_tile_raster_and_underlay_punches_transparent_hole() {
         [0, 255, 0, 255],
         "green HTML badge preserved on top of hole"
     );
+}
 
-    // Case 3: direct surface disabled -> falls back cleanly to CPU tile rasterization (blue video).
-    encoder.set_direct_nodes(HashSet::new());
-    let f3 = encoder
-        .encode(make_view(3, 2, true, false), Some(&Glyphs), false)
-        .unwrap();
-    let v3 = decoder.decode(wire(&f3)).unwrap();
+fn assert_cpu_fallback(v3: PageView, video_node: NodeId) {
+    use verve_layout::canvas_key;
     let list3 = v3.display_list.unwrap();
     assert!(
         !list3
@@ -1239,4 +1169,94 @@ fn direct_overlay_skips_tile_raster_and_underlay_punches_transparent_hole() {
         [0, 0, 255, 255],
         "CPU fallback video pixels rasterized into tile"
     );
+}
+
+fn video_views(video_node: NodeId) -> impl Fn(u64, u64, bool, bool) -> PageView {
+    use verve_layout::{BoxItem, ObjectFit};
+    use verve_page::media::VideoFrame;
+
+    let video_rect = Rect::new(20., 20., 80., 60.);
+    let badge_rect = Rect::new(40., 30., 30., 20.);
+    let solid_box = |node: NodeId, bounds: Rect, color: [f32; 4]| {
+        PaintItem::Box(Box::new(BoxItem::solid(node, bounds, [0.; 4], color)))
+    };
+    let videos = Arc::new(VideoFrameTable::new(HashMap::from([(
+        video_node,
+        Arc::new(VideoFrame {
+            seq: 1,
+            width: 2,
+            height: 2,
+            // Pure blue in BGRA8: [B=255, G=0, R=0, A=255].
+            pixels: Arc::new(vec![
+                255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+            ]),
+        }),
+    )])));
+    move |applied: u64, revision: u64, with_badge: bool, with_update: bool| {
+        let mut items = vec![
+            solid_box(1, Rect::new(0., 0., 160., 120.), [1., 0., 0., 1.]),
+            PaintItem::Video {
+                node: video_node,
+                bounds: video_rect,
+                clip: video_rect,
+                fit: ObjectFit::Fill,
+            },
+        ];
+        if with_badge {
+            items.push(solid_box(2, badge_rect, [0., 1., 0., 1.]));
+        }
+        PageView {
+            applied,
+            wants_frame: false,
+            gliding: vec![],
+            ime_rect: None,
+            drop_effect: None,
+            open_select: None,
+            update: with_update.then(|| Update {
+                snapshot: HostSnapshot::resized(&page().update.unwrap().snapshot, (160., 120.), 1.),
+                changes: Default::default(),
+            }),
+            display_list: Some(Arc::new(DisplayList {
+                revision,
+                items: items.into(),
+                ..Default::default()
+            })),
+            images: Arc::default(),
+            videos: Arc::clone(&videos),
+        }
+    }
+}
+
+#[test]
+fn direct_overlay_skips_tile_raster_and_underlay_punches_transparent_hole() {
+    let video_node: NodeId = 42;
+    let make_view = video_views(video_node);
+
+    let mut encoder = Encoder::default();
+    encoder.use_rgba_tiles();
+    encoder.set_direct_nodes(HashSet::from([video_node]));
+    let mut decoder = Decoder::default();
+    decoder.use_rgba_tiles();
+
+    // Case 1: unoccluded direct surface -> overlay emitted AFTER tiles, tiles stay pure red.
+    let f1 = encoder
+        .encode(make_view(1, 1, false, true), Some(&Glyphs), false)
+        .unwrap();
+    let v1 = decoder.decode(wire(&f1)).unwrap();
+    assert_overlay(v1, video_node);
+
+    // Case 2: HTML green badge overlaps video -> underlay emitted BEFORE tiles + transparent hole.
+    let f2 = encoder
+        .encode(make_view(2, 2, true, false), Some(&Glyphs), false)
+        .unwrap();
+    let v2 = decoder.decode(wire(&f2)).unwrap();
+    assert_underlay(v2, video_node);
+
+    // Case 3: direct surface disabled -> falls back cleanly to CPU tile rasterization (blue video).
+    encoder.set_direct_nodes(HashSet::new());
+    let f3 = encoder
+        .encode(make_view(3, 2, true, false), Some(&Glyphs), false)
+        .unwrap();
+    let v3 = decoder.decode(wire(&f3)).unwrap();
+    assert_cpu_fallback(v3, video_node);
 }

@@ -189,8 +189,7 @@ fn slant_rank(face: Slant, want: Slant) -> Rank {
             Slant::Italic => Rank::INSIDE,
             Slant::Oblique(low, high) if high >= 11. => Rank(1, (low - 11.).max(0.)),
             Slant::Oblique(_, high) if high > 0. => Rank(2, 11. - high),
-            Slant::Normal => Rank(3, 0.),
-            Slant::Oblique(_, high) if high == 0. => Rank(3, 0.),
+            Slant::Normal | Slant::Oblique(_, 0.) => Rank(3, 0.),
             Slant::Oblique(_, high) => Rank(4, -high),
         },
         Slant::Oblique(angle, _) => {
@@ -710,9 +709,9 @@ mod tests {
     fn faces_that_differ_only_in_their_characters_are_one_last_declared_first() {
         let n = Slant::Normal;
         let mut latin = face([400.; 2], n, [100.; 2]);
-        latin.unicode_range = vec![0..=0x7F];
+        latin.unicode_range = std::iter::once(0..=0x7F).collect();
         let mut greek = latin.clone();
-        greek.unicode_range = vec![0x370..=0x3FF];
+        greek.unicode_range = std::iter::once(0x370..=0x3FF).collect();
         let bold = face([700.; 2], n, [100.; 2]);
         let faces = [latin, bold, greek];
         assert_eq!(matched(&faces, request(400., n, 100.)), [2, 0]);

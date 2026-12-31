@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use verve_browser::address_bar::UrlEditor;
 use verve_browser::geometry;
-use verve_browser::page_guest::{Opening, TabInit};
+use verve_browser::page_guest::{Opening, TabInit, TabSession};
 use verve_browser::shell::frame::FrameScheduler;
 use verve_browser::shell::navigation::{ActiveTabSnapshot, Navigation, NavigationOutcome};
 use verve_browser::shell::surface::{SoftwareSurface, present};
@@ -30,11 +30,9 @@ fn a_host_can_convert_a_favorite_to_a_restorable_pin() {
     assert!(Pin::from_favorite(&favorite).is_none());
 }
 
-#[test]
-fn an_external_host_can_drive_a_document_and_match_its_displayed_geometry() {
+fn open_settings_tab(workspace: &Workspace) -> (TabSession, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::sync_channel(1);
-    let workspace = Workspace::default();
-    let mut tab = TabInit {
+    let tab = TabInit {
         id: 27,
         url: "verve://settings".into(),
         viewport: (640., 400., 1.),
@@ -48,12 +46,19 @@ fn an_external_host_can_drive_a_document_and_match_its_displayed_geometry() {
         }),
     }
     .open(
-        &workspace,
+        workspace,
         Tier::Today,
         String::new(),
         false,
         Opening::direct(true),
     );
+    (tab, rx)
+}
+
+#[test]
+fn an_external_host_can_drive_a_document_and_match_its_displayed_geometry() {
+    let workspace = Workspace::default();
+    let (mut tab, rx) = open_settings_tab(&workspace);
     let mut address = UrlEditor::new(tab.url());
     let html = r#"<!doctype html><title>Ready</title>
         <button style="width:160px;height:48px" onclick="document.title='Clicked'">Apply</button>"#;

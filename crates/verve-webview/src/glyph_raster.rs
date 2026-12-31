@@ -472,7 +472,9 @@ mod win {
                     .is_ok()
                 {
                     let alpha = rgb
-                        .chunks_exact(3)
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
                         .map(|c| {
                             ((u16::from(c[0]) + u16::from(c[1]) + u16::from(c[2]) + 1) / 3) as u8
                         })
@@ -566,10 +568,9 @@ mod win {
         let state = init_dwrite()?;
         let face = if let Some(font) = text_system.and_then(|ts| ts.get_font_for_id(font_id)) {
             match_font_face(&state.font_set, &font)?
-        } else if let Some(hint) = lookup_fallback_hint(font_id) {
-            resolve_fallback_face(&state.font_set, &hint)?
         } else {
-            return None;
+            let hint = lookup_fallback_hint(font_id)?;
+            resolve_fallback_face(&state.font_set, &hint)?
         };
         let head = DWriteTable::get(&face, b"head")?;
         let gpos = DWriteTable::get(&face, b"GPOS");

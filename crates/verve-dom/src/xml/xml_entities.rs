@@ -44,18 +44,7 @@ fn quoted<'a>(text: &'a str, at: &mut usize) -> Option<&'a str> {
 
 fn subset_position(text: &str) -> Option<(usize, bool)> {
     let bytes = text.as_bytes();
-    let mut at = usize::from(text.starts_with('\u{feff}')) * '\u{feff}'.len_utf8();
-    loop {
-        skip_space(bytes, &mut at);
-        let rest = text.get(at..)?;
-        if rest.starts_with("<!--") {
-            at += rest.find("-->")? + 3;
-        } else if rest.starts_with("<?") {
-            at += rest.find("?>")? + 2;
-        } else {
-            break;
-        }
-    }
+    let mut at = skip_prolog(text)?;
     if !text.get(at..)?.starts_with("<!DOCTYPE") {
         return None;
     }
@@ -168,4 +157,21 @@ pub(super) fn with_local_subset(text: &str) -> Cow<'_, str> {
     expanded.push_str(&declarations);
     expanded.push_str(&text[position..]);
     Cow::Owned(expanded)
+}
+
+fn skip_prolog(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut at = usize::from(text.starts_with('\u{feff}')) * '\u{feff}'.len_utf8();
+    loop {
+        skip_space(bytes, &mut at);
+        let rest = text.get(at..)?;
+        if rest.starts_with("<!--") {
+            at += rest.find("-->")? + 3;
+        } else if rest.starts_with("<?") {
+            at += rest.find("?>")? + 2;
+        } else {
+            break;
+        }
+    }
+    Some(at)
 }

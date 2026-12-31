@@ -10,18 +10,24 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod candidates;
 mod control;
 mod declared;
+mod display;
 mod events;
 mod keyframes;
 mod overlay;
 mod scroll;
 mod timing;
 
+#[cfg(test)]
+use candidates::idle_transition;
+use candidates::{pseudo_restart_hosts, restart_candidates};
 use declared::{
-    CssAnimation, animations, discrete_transition_value, dom_depth, has_font_relative_unit,
+    CssAnimation, animations, discrete_transition_value, has_font_relative_unit,
     inherits_transitioning_property, needs_starting_style, resolved_transition_value, transitions,
 };
+use display::{DisplayState, Visibility};
 pub(crate) use events::{Event, EventKind, Outcome};
 pub(crate) use keyframes::Keyframes;
 pub use scroll::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
@@ -337,165 +343,46 @@ pub(crate) struct AnimationStore {
     registered: crate::fxhash::FxHashMap<String, String>,
 }
 
-fn has_animation_name(style: &Style) -> bool {
-    style
-        .get("animation-name")
-        .is_some_and(|name| name.trim() != "none")
+struct RestartBatch {
+    ordered: Vec<NodeId>,
+    running_nodes: HashSet<NodeId>,
+    pseudo_nodes: HashSet<NodeId>,
 }
 
-/// 限于没有运行中目标、关键帧及伪元素的宿主。首次样式没有旧端点；
-/// 有起始样式时祖先显隐也可能触发过渡，仍需走完整判定。
-fn idle_transition(style: &Style, old: Option<&Style>, has_starting_style: bool) -> bool {
-    let properties = style.get("transition-property");
-    if properties.is_some_and(|p| p.trim() == "none") {
-        return true;
-    }
-    if has_starting_style {
-        return false;
-    }
-    let Some(old) = old else { return true };
-    // 显式自定义属性可能仅存储层不同，不能只比较普通属性。
-    if properties.is_some_and(|p| p.contains("--") || p.contains('\\')) {
-        return false;
-    }
-    if old.for_each_plain_diff(style, |_| false) {
-        return true;
-    }
-    same_explicit_endpoints(style, old)
-}
-
-/// 仅处理明确列出的长属性。resolved_transition_value 对这两项不读取
-/// currentColor；字体相同且共用 root_font 时，相同原值必得到相同端点。
-fn same_explicit_endpoints(style: &Style, old: &Style) -> bool {
-    style.get("transition-property").is_some_and(|list| {
-        list.split(',')
-            .map(str::trim)
-            .all(|name| matches!(name, "opacity" | "transform") && old.get(name) == style.get(name))
-            && old.get("font-size") == style.get("font-size")
-            && old.get("display") == style.get("display")
-    })
-}
-
-/// 只有新声明能启动动画。旧声明、伪元素消失时，运行中的目标仍要进入取消流程。
-fn pseudo_restart_hosts(
-    (before, before_pseudo, after): RestartInputs<'_>,
-    nodes: &[NodeId],
-    running: &[Running],
-    running_nodes: &HashSet<NodeId>,
-    has_starting_style: bool,
-) -> HashSet<NodeId> {
-    let mut hosts: HashSet<_> = running
+fn transition_properties<'a>(
+    wanted: &'a [(String, Timing, bool)],
+    previous: &'a Style,
+    base: &'a Style,
+) -> Vec<&'a str> {
+    // `all` moves whatever changed; a list moves the properties it names.
+    let mut properties: Vec<&str> = wanted
         .iter()
-        .filter(|r| r.pseudo.is_some())
-        .map(|r| r.node)
+        .map(|(p, _, _)| p.as_str())
+        .filter(|p| *p != "all")
         .collect();
-    let pseudos = after.cascaded_pseudo_map();
-    let needs_restart = |node, part, style: &Style| {
-        if has_animation_name(style) {
-            return true;
-        }
-        if style.get("transition-duration").is_none() {
-            return false;
-        }
-        if has_starting_style || running_nodes.contains(&node) {
-            return true;
-        }
-        let Some(old) = before_pseudo.get(&(node, part)).map(|b| &*b.style) else {
-            return true;
-        };
-        // 宿主的声明仍由 restart_candidates 独立处理。无起始样式、无活动目标时，
-        // 祖先显隐不能让相同的伪元素端点开始过渡，也没有待取消的事件。
-        if old.get("transition-duration").is_none()
-            || has_animation_name(old)
-            || !same_explicit_endpoints(style, old)
-        {
-            return true;
-        }
-        match (before.get(&node), after.cascaded_ref(node)) {
-            (Some(Some(prev)), Some(next)) => prev.get("display") != next.get("display"),
-            _ => true,
-        }
-    };
-    // 少量高度依赖节点刷新时，避免扫描整个文档的伪元素。
-    if nodes.len() < pseudos.len() / 2 {
-        for &node in nodes {
-            if [PseudoElement::Before, PseudoElement::After]
-                .into_iter()
-                .any(|part| {
-                    pseudos
-                        .get(&(node, part))
-                        .is_some_and(|b| needs_restart(node, part, &b.style))
-                })
-            {
-                hosts.insert(node);
-            }
-        }
-    } else {
-        for (&(node, part), pseudo) in pseudos.iter() {
-            if needs_restart(node, part, &pseudo.style) {
-                hosts.insert(node);
-            }
-        }
+    if wanted.iter().any(|(p, _, _)| p == "all") {
+        let font_changed = previous.get("font-size") != base.get("font-size");
+        // 两边都存在的属性只比较一次。先排除未变值，再查询简写展开表。
+        let changed = base
+            .plain_iter()
+            .filter(|&(p, value)| {
+                previous.get(p) != Some(value) || (font_changed && has_font_relative_unit(value))
+            })
+            .map(|(p, _)| p);
+        let removed = previous
+            .plain_iter()
+            .map(|(p, _)| p)
+            .filter(|p| base.get(*p).is_none());
+        properties.extend(
+            changed
+                .chain(removed)
+                .filter(|p| *p != "font" && shorthand_expansion(p).is_none())
+                .map(String::as_str),
+        );
     }
-    hosts
-}
-
-/// CSS 变量变化可能让整棵树重新计算样式。先筛出实际要处理的宿主，
-/// 再为它们计算深度，避免一个活动动画让所有节点都走两次祖先链。
-fn restart_candidates(
-    dom: &Dom,
-    (before, before_pseudo, after): RestartInputs<'_>,
-    nodes: &[NodeId],
-    running: &HashSet<NodeId>,
-    pseudos: &HashSet<NodeId>,
-    has_starting_style: bool,
-) -> Vec<NodeId> {
-    let mut ordered = Vec::new();
-    let mut seen = HashSet::new();
-    let mut needs_transition_order = !running.is_empty();
-    for &node in nodes {
-        let Some(style) = after.cascaded_ref(node) else {
-            continue;
-        };
-        let named = has_animation_name(style);
-        let declared = named || style.get("transition-duration").is_some();
-        needs_transition_order |= declared;
-        // 旧声明已移除时仍要处理取消，伪元素的宿主也可能没有任何动画声明。
-        // 即便未设置 duration，正延迟的离散 display 过渡也会影响后代可见性判定。
-        if !named && !running.contains(&node) && !pseudos.contains(&node) {
-            if declared {
-                let old = before.get(&node).and_then(Option::as_deref);
-                if idle_transition(style, old, has_starting_style) {
-                    continue;
-                }
-            } else if style.get("transition-delay").is_none()
-                || ![PseudoElement::Before, PseudoElement::After]
-                    .into_iter()
-                    .any(|part| {
-                        before_pseudo.contains_key(&(node, part))
-                            || after.cascaded_pseudo_map().contains_key(&(node, part))
-                    })
-            {
-                continue;
-            }
-        }
-        // 宿主和伪元素可能分别上报同一个节点。同深度的事件保留首次出现的顺序。
-        if seen.insert(node) {
-            ordered.push(node);
-        }
-    }
-    if ordered.len() > 1 && needs_transition_order {
-        ordered.sort_by_cached_key(|&node| {
-            let mut depth = 0;
-            let mut ancestor = dom.flat_parent(node);
-            while let Some(id) = ancestor {
-                depth += 1;
-                ancestor = dom.flat_parent(id);
-            }
-            (depth, dom_depth(dom, node))
-        });
-    }
-    ordered
+    properties.sort_unstable();
+    properties.dedup();
+    properties
 }
 
 impl AnimationStore {
@@ -932,143 +819,52 @@ impl AnimationStore {
         if ordered.is_empty() {
             return;
         }
+        self.restart_batch(
+            dom,
+            styler,
+            (before, before_pseudo, after),
+            RestartBatch {
+                ordered,
+                running_nodes,
+                pseudo_nodes,
+            },
+            parent,
+        );
+    }
+
+    fn restart_batch(
+        &mut self,
+        dom: &Dom,
+        styler: &Styler,
+        inputs: RestartInputs<'_>,
+        batch: RestartBatch,
+        parent: &dyn Fn(NodeId) -> Option<Arc<Style>>,
+    ) {
+        let (before, before_pseudo, after) = inputs;
+        let RestartBatch {
+            ordered,
+            running_nodes,
+            pseudo_nodes,
+        } = batch;
         let root = after.cascaded_ref(dom.html);
         let root_font = font_size_of(root.map(Arc::as_ref));
         let root = root.cloned().unwrap_or_default();
-        let drives_display = |running: &Running| {
-            running.pseudo.is_none()
-                && match &running.drives {
-                    Drives::Transition { property, .. } => property == "display",
-                    Drives::Animation { keyframes, .. } | Drives::Script { keyframes, .. } => {
-                        keyframes.declarations().any(|decl| decl.name == "display")
-                    }
-                }
-        };
-        let mut display_running: Vec<&Running> = self
-            .running
-            .iter()
-            .filter(|running| drives_display(running))
-            .collect();
-        display_running.sort_by_key(|running| (running.layer(), running.list_index(), running.id));
-        let display_targets: std::collections::HashSet<NodeId> =
-            display_running.iter().map(|running| running.node).collect();
-        let mut old_display = HashMap::new();
-        for running in display_running {
-            if let Some(value) = running
-                .values(self.now, &self.registered)
-                .and_then(|style| style.get("display").cloned())
-            {
-                old_display.insert(running.node, value);
-            }
-        }
-        let mut uncertain_display = display_targets;
-        let hidden_ancestor =
-            |node: NodeId, old: bool, uncertain: &std::collections::HashSet<NodeId>| {
-                let mut ancestor = dom.flat_parent(node);
-                while let Some(id) = ancestor {
-                    if !old && uncertain.contains(&id) {
-                        return None;
-                    }
-                    let base = if old {
-                        before
-                            .get(&id)
-                            .map(Option::as_deref)
-                            .unwrap_or_else(|| after.cascaded_ref(id).map(Arc::as_ref))
-                    } else {
-                        after.cascaded_ref(id).map(Arc::as_ref)
-                    };
-                    let display = if old { old_display.get(&id) } else { None }
-                        .or_else(|| base.and_then(|style| style.get("display")));
-                    if display.is_some_and(|value| value.trim().eq_ignore_ascii_case("none")) {
-                        return Some(true);
-                    }
-                    ancestor = dom.flat_parent(id);
-                }
-                Some(false)
-            };
+        let mut display = DisplayState::capture(self);
         for node in ordered {
             let Some(base) = after.cascaded_ref(node) else {
                 continue;
             };
             if running_nodes.contains(&node) {
-                let mut script_context = None;
-                for r in &mut self.running {
-                    if r.node == node
-                        && r.pseudo.is_none()
-                        && let Drives::Script { raw, keyframes } = &mut r.drives
-                    {
-                        let (parent_style, surroundings) =
-                            script_context.get_or_insert_with(|| {
-                                let viewport = after.frame_viewport(dom, node);
-                                (
-                                    parent(node),
-                                    Surroundings::new(styler, Arc::clone(&root), viewport),
-                                )
-                            });
-                        r.base = base.clone();
-                        *keyframes = raw.in_context(base, parent_style.as_deref(), surroundings);
-                    }
+                self.refresh_scripts(node, base, &root, (dom, styler, after), parent);
+            }
+            let known_visibility = match display.visibility(dom, styler, inputs, node, base) {
+                Visibility::Hidden { ancestor_hidden } => {
+                    self.cancel_hidden(node, ancestor_hidden);
+                    continue;
                 }
-            }
-            let own_hidden = base
-                .get("display")
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("none"));
-            let visibly_animated = old_display
-                .get(&node)
-                .is_some_and(|value| !value.trim().eq_ignore_ascii_case("none"));
-            let display_change = base.get("transition-behavior").is_some()
-                && before
-                    .get(&node)
-                    .and_then(Option::as_deref)
-                    .is_some_and(|old| old.get("display") != base.get("display"))
-                && transitions(base)
-                    .iter()
-                    .rfind(|(property, _, _)| property == "display" || property == "all")
-                    .is_some_and(|(_, timing, discrete)| {
-                        *discrete && timing.duration.max(0.) + timing.delay > 0.
-                    });
-            let display_exit = own_hidden
-                && display_change
-                && before
-                    .get(&node)
-                    .and_then(Option::as_deref)
-                    .is_some_and(|old| {
-                        old.get("display")
-                            .is_none_or(|value| !value.trim().eq_ignore_ascii_case("none"))
-                    });
-            let may_animate_display = base
-                .get("animation-name")
-                .is_some_and(|name| name.trim() != "none")
-                && animations(base).iter().any(|animation| {
-                    styler.keyframes(&animation.name).is_some_and(|keyframes| {
-                        keyframes.declarations().any(|decl| decl.name == "display")
-                    })
-                });
-            if display_change || may_animate_display {
-                uncertain_display.insert(node);
-            }
-            let ancestor_state = hidden_ancestor(node, false, &uncertain_display);
-            let ancestor_hidden = ancestor_state == Some(true);
-            if ancestor_hidden
-                || (ancestor_state.is_some()
-                    && own_hidden
-                    && !visibly_animated
-                    && !display_exit
-                    && !may_animate_display)
-            {
-                let gone: Vec<u32> = self
-                    .running
-                    .iter()
-                    .filter(|r| {
-                        r.node == node && !r.is_script() && (ancestor_hidden || r.is_transition())
-                    })
-                    .map(|r| r.id)
-                    .collect();
-                for id in gone {
-                    self.cancel(id);
-                }
-                continue;
-            }
+                Visibility::Visible => true,
+                Visibility::Uncertain => false,
+            };
             if running_nodes.contains(&node) || base.get("transition-duration").is_some() {
                 self.restart_transitions(
                     dom,
@@ -1079,8 +875,10 @@ impl AnimationStore {
                     before,
                     after,
                     root_font,
-                    ancestor_state.is_some()
-                        && hidden_ancestor(node, true, &uncertain_display).unwrap_or(false),
+                    known_visibility
+                        && display
+                            .hidden_ancestor(dom, inputs, node, true)
+                            .unwrap_or(false),
                 );
             }
             if running_nodes.contains(&node)
@@ -1114,6 +912,45 @@ impl AnimationStore {
                     );
                 }
             }
+        }
+    }
+
+    fn refresh_scripts(
+        &mut self,
+        node: NodeId,
+        base: &Arc<Style>,
+        root: &Arc<Style>,
+        (dom, styler, after): (&Dom, &Styler, &Computed),
+        parent: &dyn Fn(NodeId) -> Option<Arc<Style>>,
+    ) {
+        let mut script_context = None;
+        for r in &mut self.running {
+            if r.node == node
+                && r.pseudo.is_none()
+                && let Drives::Script { raw, keyframes } = &mut r.drives
+            {
+                let (parent_style, surroundings) = script_context.get_or_insert_with(|| {
+                    let viewport = after.frame_viewport(dom, node);
+                    (
+                        parent(node),
+                        Surroundings::new(styler, Arc::clone(root), viewport),
+                    )
+                });
+                r.base = base.clone();
+                *keyframes = raw.in_context(base, parent_style.as_deref(), surroundings);
+            }
+        }
+    }
+
+    fn cancel_hidden(&mut self, node: NodeId, ancestor_hidden: bool) {
+        let gone: Vec<u32> = self
+            .running
+            .iter()
+            .filter(|r| r.node == node && !r.is_script() && (ancestor_hidden || r.is_transition()))
+            .map(|r| r.id)
+            .collect();
+        for id in gone {
+            self.cancel(id);
         }
     }
 
@@ -1212,36 +1049,7 @@ impl AnimationStore {
             };
         // A node new to the document does not transition into it without `@starting-style`.
         let Some(previous) = previous else { return };
-        // `all` moves whatever changed; a list moves the properties it names.
-        let mut properties: Vec<&str> = wanted
-            .iter()
-            .map(|(p, _, _)| p.as_str())
-            .filter(|p| *p != "all")
-            .collect();
-        if wanted.iter().any(|(p, _, _)| p == "all") {
-            let font_changed = previous.get("font-size") != base.get("font-size");
-            // 两边都存在的属性只比较一次。先排除未变值，再查询简写展开表。
-            let changed = base
-                .plain_iter()
-                .filter(|&(p, value)| {
-                    previous.get(p) != Some(value)
-                        || (font_changed && has_font_relative_unit(value))
-                })
-                .map(|(p, _)| p);
-            let removed = previous
-                .plain_iter()
-                .map(|(p, _)| p)
-                .filter(|p| base.get(*p).is_none());
-            properties.extend(
-                changed
-                    .chain(removed)
-                    .filter(|p| *p != "font" && shorthand_expansion(p).is_none())
-                    .map(String::as_str),
-            );
-        }
-        properties.sort_unstable();
-        properties.dedup();
-        for property in properties {
+        for property in transition_properties(&wanted, previous, base) {
             if is_not_animatable(property) {
                 continue;
             }
@@ -1414,18 +1222,7 @@ impl AnimationStore {
         }
         let wanted = animations(base);
         if has_running {
-            let gone: Vec<u32> = self
-                .running
-                .iter()
-                .filter(|r| {
-                    (r.node, r.pseudo) == target
-                        && matches!(&r.drives, Drives::Animation { name, .. } if !wanted.iter().any(|w| w.name == *name))
-                })
-                .map(|r| r.id)
-                .collect();
-            for id in gone {
-                self.cancel(id);
-            }
+            self.cancel_removed_animations(target, &wanted);
         }
         for (
             list_index,
@@ -1491,6 +1288,25 @@ impl AnimationStore {
                     }
                 }
             }
+        }
+    }
+
+    fn cancel_removed_animations(
+        &mut self,
+        target: (NodeId, Option<PseudoElement>),
+        wanted: &[CssAnimation],
+    ) {
+        let gone: Vec<u32> = self
+                .running
+                .iter()
+                .filter(|r| {
+                    (r.node, r.pseudo) == target
+                        && matches!(&r.drives, Drives::Animation { name, .. } if !wanted.iter().any(|w| w.name == *name))
+                })
+                .map(|r| r.id)
+                .collect();
+        for id in gone {
+            self.cancel(id);
         }
     }
 

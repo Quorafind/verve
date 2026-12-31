@@ -415,6 +415,12 @@ fn basic(name: &str, token: &Token, range: Option<(f64, f64)>) -> Option<bool> {
             _ => false,
         },
         "flex" => matches!(token, Token::Dimension(v, unit) if unit == "fr" && within(*v)),
+        _ => return non_numeric_type(name, token),
+    })
+}
+
+fn non_numeric_type(name: &str, token: &Token) -> Option<bool> {
+    Some(match name {
         "string" => matches!(token, Token::String(_)),
         "url" => {
             matches!(token, Token::Url) || matches!(token, Token::Function(f, _, _) if f == "src")

@@ -865,7 +865,18 @@ impl LayoutEngine {
                 })
                 .collect();
         }
-        let new_end = old_start + new_len;
+        self.repaint_subtree(snapshot, key, state, container, old_start + new_len);
+        true
+    }
+
+    fn repaint_subtree(
+        &mut self,
+        snapshot: &Snapshot,
+        key: (u64, [u32; 2], u64),
+        state: &mut State,
+        container: usize,
+        new_end: usize,
+    ) {
         let mut ancestors = Vec::new();
         let mut cur = state.tree.boxes[container].flat_parent();
         while let Some(p) = cur {
@@ -917,7 +928,6 @@ impl LayoutEngine {
         state.list = Some(list);
         state.caret_box = caret.map(|c| c.box_index);
         state.pending_paint = None;
-        true
     }
 
     fn settled_reusing(&mut self, tree: &mut BoxTree) -> Laid {

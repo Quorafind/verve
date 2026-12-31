@@ -125,17 +125,7 @@ pub fn run_with(hub: Arc<Hub>, start: impl FnOnce(&Arc<Hub>, Control) + 'static)
     run_inner(hub, start, None, None)
 }
 
-fn run_inner(
-    hub: Arc<Hub>,
-    start: impl FnOnce(&Arc<Hub>, Control) + 'static,
-    screenshot: Option<PathBuf>,
-    early: Option<Program>,
-) -> i32 {
-    install_webview_hooks();
-    let failed = Arc::new(AtomicBool::new(false));
-    let capture_failed = Arc::clone(&failed);
-    let (wake, woken) = async_channel::bounded(1);
-    let inbox = Inbox::new(wake);
+fn connect_shell(hub: &Arc<Hub>, inbox: &Inbox) {
     // The system's own error box when no window exists, the user's clipboard and trash, unless the
     // environment says no (the tests of this crate do, so none reaches the desktop).
     if native::touches_desktop() {
@@ -147,8 +137,22 @@ fn run_inner(
     hub.show_inspector_in_window();
     hub.set_shell(Arc::new(Port {
         inbox: inbox.clone(),
-        hub: Arc::downgrade(&hub),
+        hub: Arc::downgrade(hub),
     }));
+}
+
+fn run_inner(
+    hub: Arc<Hub>,
+    start: impl FnOnce(&Arc<Hub>, Control) + 'static,
+    screenshot: Option<PathBuf>,
+    early: Option<Program>,
+) -> i32 {
+    install_webview_hooks();
+    let failed = Arc::new(AtomicBool::new(false));
+    let capture_failed = Arc::clone(&failed);
+    let (wake, woken) = async_channel::bounded(1);
+    let inbox = Inbox::new(wake);
+    connect_shell(&hub, &inbox);
     if let Some(program) = early {
         hub.start_isolate(program);
     }

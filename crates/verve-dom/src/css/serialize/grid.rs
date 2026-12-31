@@ -195,30 +195,7 @@ pub(super) fn grid_template_areas(value: &str) -> Option<String> {
         let end = end?;
         let row = string_value(&remaining[..end])?;
         remaining = &remaining[end..];
-        let mut cells = Vec::new();
-        let mut characters = row.chars().peekable();
-        while let Some(character) = characters.next() {
-            if matches!(character, ' ' | '\t' | '\n' | '\r' | '\x0c') {
-                continue;
-            }
-            if character == '.' {
-                while characters.next_if_eq(&'.').is_some() {}
-                cells.push(".".to_owned());
-            } else if character.is_ascii_alphanumeric()
-                || matches!(character, '-' | '_')
-                || !character.is_ascii()
-            {
-                let mut name = String::from(character);
-                while characters.peek().is_some_and(|next| {
-                    next.is_ascii_alphanumeric() || matches!(*next, '-' | '_') || !next.is_ascii()
-                }) {
-                    name.push(characters.next()?);
-                }
-                cells.push(name);
-            } else {
-                return None;
-            }
-        }
+        let cells = area_cells(&row)?;
         if cells.is_empty() || width.is_some_and(|width| width != cells.len()) {
             return None;
         }
@@ -245,4 +222,32 @@ pub(super) fn grid_template_areas(value: &str) -> Option<String> {
         return None;
     }
     (!rows.is_empty()).then(|| rows.join(" "))
+}
+
+fn area_cells(row: &str) -> Option<Vec<String>> {
+    let mut cells = Vec::new();
+    let mut characters = row.chars().peekable();
+    while let Some(character) = characters.next() {
+        if matches!(character, ' ' | '\t' | '\n' | '\r' | '\x0c') {
+            continue;
+        }
+        if character == '.' {
+            while characters.next_if_eq(&'.').is_some() {}
+            cells.push(".".to_owned());
+        } else if character.is_ascii_alphanumeric()
+            || matches!(character, '-' | '_')
+            || !character.is_ascii()
+        {
+            let mut name = String::from(character);
+            while characters.peek().is_some_and(|next| {
+                next.is_ascii_alphanumeric() || matches!(*next, '-' | '_') || !next.is_ascii()
+            }) {
+                name.push(characters.next()?);
+            }
+            cells.push(name);
+        } else {
+            return None;
+        }
+    }
+    Some(cells)
 }

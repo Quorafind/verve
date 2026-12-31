@@ -12,6 +12,13 @@ use super::clipboard;
 use super::dialogs::choose_files;
 use super::video::Videos;
 
+struct PolledTab {
+    i: usize,
+    source: (u64, u64),
+    active: bool,
+    visible: bool,
+}
+
 #[derive(Default)]
 struct PageUpdates {
     pending: Vec<((u64, u64), TabAction)>,
@@ -147,92 +154,112 @@ impl Browser {
                     tx.wake_after(delay);
                 }
             }
+            let polled = PolledTab {
+                i,
+                source,
+                active,
+                visible,
+            };
             for action in actions {
-                match action {
-                    #[cfg(feature = "renderer-process")]
-                    TabAction::RendererExited => updates.pending.push((source, action)),
-                    TabAction::CloseRequested => updates.pending.push((source, action)),
-                    TabAction::DocumentChanged(_) => {
-                        // 返回的显示清单属于前一代文档。
-                        self.tabs[i].new_document();
-                        if active {
-                            self.dismiss_popups();
-                            self.fullscreen = false;
-                        }
-                        updates.changed = true;
-                    }
-                    TabAction::MetaChanged => {
-                        updates.metadata = true;
-                        updates.changed = true;
-                        let tab = &mut self.tabs[i];
-                        if tab.session.internal_page().is_none() {
-                            tab.settings_site = None;
-                            tab.return_to = None;
-                        }
-                        if active {
-                            self.address.sync_from_navigation(tab.session.url());
-                        }
-                    }
-                    TabAction::Visit { kind, url, title } => {
-                        updates.metadata = true;
-                        self.record_visit(i, kind, &url, &title);
-                    }
-                    TabAction::Download { request, abandoned } => {
-                        self.page_download(*request);
-                        if abandoned && self.tabs.len() > 1 {
-                            updates.abandoned.push(source.0);
-                        }
-                    }
-                    TabAction::WriteClipboard(data) if active => {
-                        if let Some(content) = clipboard::content(*data) {
-                            tx.copy_rich(content);
-                        }
-                    }
-                    TabAction::ReadClipboard(asked) if active => {
-                        // 读取期间切走的标签不再接收粘贴，由会话核对。
-                        tx.read_clipboard(move |s: &mut Self, content, _| {
-                            let data = clipboard::data(content);
-                            s.current().session.answer_clipboard(asked, data);
-                        });
-                    }
-                    TabAction::ChooseFiles(choice) if active => choose_files(choice, tx),
-                    // 看不见的标签不弹选择框，但要回答页面，之后才能再选。
-                    TabAction::ChooseFiles(choice) => {
-                        self.tabs[i].session.answer_files(&choice, Vec::new());
-                    }
-                    TabAction::Dialog(call) if active => {
-                        self.open_dialog(call);
-                        updates.changed = true;
-                    }
-                    TabAction::Dialog(call) => {
-                        self.tabs[i].session.answer_dialog(
-                            &call,
-                            verve_dom::DialogAnswer::Cancel,
-                            false,
-                        );
-                    }
-                    TabAction::Notice(message) if active => {
-                        self.toast(message);
-                        updates.changed = true;
-                    }
-                    TabAction::FullscreenChanged(on) if active => {
-                        self.fullscreen = on;
-                        updates.changed = true;
-                    }
-                    TabAction::ContextMenu(_)
-                    | TabAction::OpenTab { .. }
-                    | TabAction::Peek { .. }
-                    | TabAction::CommandBar
-                    | TabAction::Zoom(_)
-                        if visible =>
-                    {
-                        updates.pending.push((source, action))
-                    }
-                    _ => {}
-                }
+                self.handle_page_action(&polled, action, &mut updates, tx);
             }
         }
         updates
+    }
+
+    fn sync_tab_metadata(&mut self, i: usize, active: bool) {
+        let tab = &mut self.tabs[i];
+        if tab.session.internal_page().is_none() {
+            tab.settings_site = None;
+            tab.return_to = None;
+        }
+        if active {
+            self.address.sync_from_navigation(tab.session.url());
+        }
+    }
+
+    fn handle_page_action(
+        &mut self,
+        tab: &PolledTab,
+        action: TabAction,
+        updates: &mut PageUpdates,
+        tx: &mut Tx,
+    ) {
+        match action {
+            #[cfg(feature = "renderer-process")]
+            TabAction::RendererExited => updates.pending.push((tab.source, action)),
+            TabAction::CloseRequested => updates.pending.push((tab.source, action)),
+            TabAction::DocumentChanged(_) => {
+                // 返回的显示清单属于前一代文档。
+                self.tabs[tab.i].new_document();
+                if tab.active {
+                    self.dismiss_popups();
+                    self.fullscreen = false;
+                }
+                updates.changed = true;
+            }
+            TabAction::MetaChanged => {
+                updates.metadata = true;
+                updates.changed = true;
+                self.sync_tab_metadata(tab.i, tab.active);
+            }
+            TabAction::Visit { kind, url, title } => {
+                updates.metadata = true;
+                self.record_visit(tab.i, kind, &url, &title);
+            }
+            TabAction::Download { request, abandoned } => {
+                self.page_download(*request);
+                if abandoned && self.tabs.len() > 1 {
+                    updates.abandoned.push(tab.source.0);
+                }
+            }
+            TabAction::WriteClipboard(data) if tab.active => {
+                if let Some(content) = clipboard::content(*data) {
+                    tx.copy_rich(content);
+                }
+            }
+            TabAction::ReadClipboard(asked) if tab.active => {
+                // 读取期间切走的标签不再接收粘贴，由会话核对。
+                tx.read_clipboard(move |s: &mut Self, content, _| {
+                    let data = clipboard::data(content);
+                    s.current().session.answer_clipboard(asked, data);
+                });
+            }
+            TabAction::ChooseFiles(choice) if tab.active => choose_files(choice, tx),
+            // 看不见的标签不弹选择框，但要回答页面，之后才能再选。
+            TabAction::ChooseFiles(choice) => {
+                self.tabs[tab.i].session.answer_files(&choice, Vec::new());
+            }
+            TabAction::Dialog(call) if tab.active => {
+                self.open_dialog(call);
+                updates.changed = true;
+            }
+            TabAction::Dialog(call) => {
+                self.tabs[tab.i].session.answer_dialog(
+                    &call,
+                    verve_dom::DialogAnswer::Cancel,
+                    false,
+                );
+            }
+            TabAction::Notice(message) if tab.active => {
+                self.toast(message);
+                updates.changed = true;
+            }
+            TabAction::FullscreenChanged(on) if tab.active => {
+                self.fullscreen = on;
+                updates.changed = true;
+            }
+            TabAction::ContextMenu(_)
+            | TabAction::OpenTab { .. }
+            | TabAction::Peek { .. }
+            | TabAction::CommandBar
+            | TabAction::Zoom(_)
+                if tab.visible =>
+            {
+                updates.pending.push((tab.source, action))
+            }
+            _ => {}
+        }
     }
 
     /// 前面的操作可能已切换空间、关闭预览或复用分栏，执行前重新确认原文档。

@@ -174,57 +174,8 @@ fn simplify_calc_sum_order(lower: &str) -> Option<String> {
     let mut raw_term_count = 0usize;
     let mut had_mul_div = false;
     while i < tokens.len() {
-        let mut factor = sign;
-        let mut unit_slot: Option<&str> = None;
-        loop {
-            let tok = *tokens.get(i)?;
-            i += 1;
-            if let Ok(num) = tok.parse::<f64>()
-                && num.is_finite()
-            {
-                factor *= num;
-            } else if let Some((val, unit)) = split_dim_token(tok) {
-                if unit_slot.is_some() {
-                    return None;
-                }
-                let (canonical_unit, scaled) = canonicalize_dim_unit(val, unit);
-                factor *= scaled;
-                unit_slot = Some(canonical_unit);
-            } else {
-                return None;
-            }
-            loop {
-                match tokens.get(i).copied() {
-                    Some("*") => {
-                        had_mul_div = true;
-                        i += 1;
-                        break;
-                    }
-                    Some("/") => {
-                        had_mul_div = true;
-                        i += 1;
-                        let denom = tokens
-                            .get(i)?
-                            .parse::<f64>()
-                            .ok()
-                            .filter(|v| v.is_finite())?;
-                        if denom == 0.0 {
-                            return None;
-                        }
-                        factor /= denom;
-                        i += 1;
-                    }
-                    _ => {
-                        // Done with this multiplicative term.
-                        break;
-                    }
-                }
-            }
-            if !matches!(tokens.get(i.saturating_sub(1)).copied(), Some("*")) {
-                break;
-            }
-        }
-        let unit = unit_slot?;
+        let (next, factor, unit) = calc_product(&tokens, i, sign, &mut had_mul_div)?;
+        i = next;
         raw_term_count += 1;
         if let Some(slot) = terms.iter_mut().find(|(u, _)| u == unit) {
             slot.1 += factor;
@@ -271,6 +222,65 @@ fn simplify_calc_sum_order(lower: &str) -> Option<String> {
     Some(out)
 }
 
+fn calc_product<'a>(
+    tokens: &[&'a str],
+    mut i: usize,
+    sign: f64,
+    had_mul_div: &mut bool,
+) -> Option<(usize, f64, &'a str)> {
+    let mut factor = sign;
+    let mut unit_slot: Option<&str> = None;
+    loop {
+        let tok = *tokens.get(i)?;
+        i += 1;
+        if let Ok(num) = tok.parse::<f64>()
+            && num.is_finite()
+        {
+            factor *= num;
+        } else if let Some((val, unit)) = split_dim_token(tok) {
+            if unit_slot.is_some() {
+                return None;
+            }
+            let (canonical_unit, scaled) = canonicalize_dim_unit(val, unit);
+            factor *= scaled;
+            unit_slot = Some(canonical_unit);
+        } else {
+            return None;
+        }
+        loop {
+            match tokens.get(i).copied() {
+                Some("*") => {
+                    *had_mul_div = true;
+                    i += 1;
+                    break;
+                }
+                Some("/") => {
+                    *had_mul_div = true;
+                    i += 1;
+                    let denom = tokens
+                        .get(i)?
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())?;
+                    if denom == 0.0 {
+                        return None;
+                    }
+                    factor /= denom;
+                    i += 1;
+                }
+                _ => {
+                    // Done with this multiplicative term.
+                    break;
+                }
+            }
+        }
+        if !matches!(tokens.get(i.saturating_sub(1)).copied(), Some("*")) {
+            break;
+        }
+    }
+    Some((i, factor, unit_slot?))
+}
+
 fn divided_parenthesized_sum(inner: &str) -> Option<String> {
     let inner = inner.strip_prefix('(')?;
     let mut depth = 1usize;
@@ -299,7 +309,7 @@ fn divided_parenthesized_sum(inner: &str) -> Option<String> {
         .filter(|value| value.is_finite() && *value != 0.)?;
     let words: Vec<&str> = sum.split_whitespace().collect();
     if words.is_empty()
-        || words.len() % 2 == 0
+        || words.len().is_multiple_of(2)
         || words.iter().enumerate().any(|(index, word)| {
             if index % 2 == 1 {
                 !matches!(*word, "+" | "-")
@@ -364,38 +374,7 @@ pub(crate) fn computed_position(
     if raw_words.is_empty() || raw_words.len() > 4 {
         return None;
     }
-    let rtl = direction.trim().eq_ignore_ascii_case("rtl");
-    let wm = writing_mode.trim().to_ascii_lowercase();
-    let (x_start, x_end, y_start, y_end) = match wm.as_str() {
-        "vertical-rl" | "sideways-rl" => {
-            if rtl {
-                ("right", "left", "bottom", "top")
-            } else {
-                ("right", "left", "top", "bottom")
-            }
-        }
-        "vertical-lr" => {
-            if rtl {
-                ("left", "right", "bottom", "top")
-            } else {
-                ("left", "right", "top", "bottom")
-            }
-        }
-        "sideways-lr" => {
-            if rtl {
-                ("left", "right", "top", "bottom")
-            } else {
-                ("left", "right", "bottom", "top")
-            }
-        }
-        _ => {
-            if rtl {
-                ("right", "left", "top", "bottom")
-            } else {
-                ("left", "right", "top", "bottom")
-            }
-        }
-    };
+    let (x_start, x_end, y_start, y_end) = position_edges(writing_mode, direction);
     let resolve_kw = |w: &str| -> String {
         match w.to_ascii_lowercase().as_str() {
             "x-start" => x_start.to_owned(),
@@ -450,6 +429,44 @@ pub(crate) fn computed_position(
         _ => return None,
     };
     Some(format!("{x} {y}"))
+}
+
+fn position_edges(
+    writing_mode: &str,
+    direction: &str,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    let rtl = direction.trim().eq_ignore_ascii_case("rtl");
+    let wm = writing_mode.trim().to_ascii_lowercase();
+    match wm.as_str() {
+        "vertical-rl" | "sideways-rl" => {
+            if rtl {
+                ("right", "left", "bottom", "top")
+            } else {
+                ("right", "left", "top", "bottom")
+            }
+        }
+        "vertical-lr" => {
+            if rtl {
+                ("left", "right", "bottom", "top")
+            } else {
+                ("left", "right", "top", "bottom")
+            }
+        }
+        "sideways-lr" => {
+            if rtl {
+                ("left", "right", "top", "bottom")
+            } else {
+                ("left", "right", "bottom", "top")
+            }
+        }
+        _ => {
+            if rtl {
+                ("right", "left", "top", "bottom")
+            } else {
+                ("left", "right", "top", "bottom")
+            }
+        }
+    }
 }
 
 /// [`computed_position`] for one axis of it, `x` or `y` (`background-position-x`): the other

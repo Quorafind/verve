@@ -168,7 +168,59 @@ impl BrowserWindow {
         } else {
             theme.muted
         };
-        let case = bar.match_case();
+        let mut card = self.find_input_card(width, theme, cx);
+        if !count.is_empty() {
+            card = card.child(
+                div()
+                    .id("find-count")
+                    .flex_shrink_0()
+                    .px(px(4.))
+                    .text_size(px(12.))
+                    .text_color(rgb(ink))
+                    .child(count),
+            );
+        }
+        let card = card
+            .child(Self::match_case_button(bar.match_case(), theme, cx))
+            .child(nav_button(
+                "find-previous",
+                ChromeIcon::ChevronUp,
+                any,
+                theme,
+                |this: &mut Self, _, window, cx| {
+                    this.run_action(Action::FindNext(false), "", window, cx);
+                },
+                cx,
+            ))
+            .child(nav_button(
+                "find-next",
+                ChromeIcon::ChevronDown,
+                any,
+                theme,
+                |this: &mut Self, _, window, cx| {
+                    this.run_action(Action::FindNext(true), "", window, cx);
+                },
+                cx,
+            ))
+            .child(nav_button(
+                "find-close",
+                ChromeIcon::Stop,
+                true,
+                theme,
+                |this: &mut Self, _, window, cx| {
+                    this.perform_find(FindAction::Close, window, cx);
+                },
+                cx,
+            ));
+        Some(card.into_any_element())
+    }
+
+    fn find_input_card(
+        &self,
+        width: f32,
+        theme: BrowserTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let style = LineStyle {
             size: 13.,
             height: 18.,
@@ -177,7 +229,7 @@ impl BrowserWindow {
             accent: theme.accent,
             placeholder: PLACEHOLDER.into(),
         };
-        let mut card = div()
+        div()
             .id("find-bar")
             .debug_selector(|| "find-bar".into())
             .role(gpui::Role::Search)
@@ -213,74 +265,36 @@ impl BrowserWindow {
                 &self.find.focus,
                 style,
                 cx,
-            ));
-        if !count.is_empty() {
-            card = card.child(
-                div()
-                    .id("find-count")
-                    .flex_shrink_0()
-                    .px(px(4.))
-                    .text_size(px(12.))
-                    .text_color(rgb(ink))
-                    .child(count),
-            );
-        }
-        let card = card
-            .child(
-                div()
-                    .id("find-case")
-                    .debug_selector(|| "find-case".into())
-                    .role(gpui::Role::Button)
-                    .aria_label(FindAction::MatchCase.label())
-                    .aria_selected(case)
-                    .size(px(28.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(7.))
-                    .text_size(px(12.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(if case { theme.accent } else { theme.muted }))
-                    .when(case, |d| d.bg(rgba((theme.accent << 8) | 0x21)))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(theme.tab_hover)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.perform_find(FindAction::MatchCase, window, cx);
-                    }))
-                    .child("Aa"),
-            )
-            .child(nav_button(
-                "find-previous",
-                ChromeIcon::ChevronUp,
-                any,
-                theme,
-                |this: &mut Self, _, window, cx| {
-                    this.run_action(Action::FindNext(false), "", window, cx);
-                },
-                cx,
             ))
-            .child(nav_button(
-                "find-next",
-                ChromeIcon::ChevronDown,
-                any,
-                theme,
-                |this: &mut Self, _, window, cx| {
-                    this.run_action(Action::FindNext(true), "", window, cx);
-                },
-                cx,
-            ))
-            .child(nav_button(
-                "find-close",
-                ChromeIcon::Stop,
-                true,
-                theme,
-                |this: &mut Self, _, window, cx| {
-                    this.perform_find(FindAction::Close, window, cx);
-                },
-                cx,
-            ));
-        Some(card.into_any_element())
+    }
+
+    fn match_case_button(
+        case: bool,
+        theme: BrowserTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id("find-case")
+            .debug_selector(|| "find-case".into())
+            .role(gpui::Role::Button)
+            .aria_label(FindAction::MatchCase.label())
+            .aria_selected(case)
+            .size(px(28.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .text_size(px(12.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(if case { theme.accent } else { theme.muted }))
+            .when(case, |d| d.bg(rgba((theme.accent << 8) | 0x21)))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(theme.tab_hover)))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.perform_find(FindAction::MatchCase, window, cx);
+            }))
+            .child("Aa")
     }
 }
 

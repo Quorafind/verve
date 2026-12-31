@@ -70,6 +70,12 @@ pub(super) fn specified(property: &str, parts: &[String]) -> Option<String> {
         "counter-reset" | "counter-set" => counters(parts, "0"),
         "counter-increment" => counters(parts, "1"),
         "offset-rotate" => offset_rotate(parts),
+        _ => specified_keywords(property, parts),
+    }
+}
+
+fn specified_keywords(property: &str, parts: &[String]) -> Option<String> {
+    match property {
         "scroll-snap-type" => Some(
             join(parts)
                 .to_ascii_lowercase()
@@ -459,27 +465,6 @@ fn filters(parts: &[String]) -> Option<String> {
         out.push(format!("{name}({text})"));
     }
     Some(out.join(" "))
-}
-
-#[cfg(test)]
-mod filter_tests {
-    use super::*;
-
-    #[test]
-    fn hue_rotate_serializes_decimal_degrees() {
-        assert_eq!(
-            filters(&["hue-rotate(10.0deg)".to_owned()]).as_deref(),
-            Some("hue-rotate(10deg)")
-        );
-        assert_eq!(
-            filters(&["hue-rotate(-10.0deg)".to_owned()]).as_deref(),
-            Some("hue-rotate(-10deg)")
-        );
-        assert_eq!(
-            filters(&["hue-rotate(0)".to_owned()]).as_deref(),
-            Some("hue-rotate(0deg)")
-        );
-    }
 }
 
 /// `clip`: `rect()` with its four sides set apart by commas, which it may also be written without.
@@ -1007,4 +992,25 @@ fn ending_shape(parts: &[String]) -> Option<String> {
     }
     out.extend(sizes.into_iter().filter(|size| size != "farthest-corner"));
     (!out.is_empty()).then(|| out.join(" "))
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn hue_rotate_serializes_decimal_degrees() {
+        assert_eq!(
+            filters(&["hue-rotate(10.0deg)".to_owned()]).as_deref(),
+            Some("hue-rotate(10deg)")
+        );
+        assert_eq!(
+            filters(&["hue-rotate(-10.0deg)".to_owned()]).as_deref(),
+            Some("hue-rotate(-10deg)")
+        );
+        assert_eq!(
+            filters(&["hue-rotate(0)".to_owned()]).as_deref(),
+            Some("hue-rotate(0deg)")
+        );
+    }
 }

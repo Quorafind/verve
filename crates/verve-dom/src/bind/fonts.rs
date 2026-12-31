@@ -298,6 +298,8 @@ fn css_face(context: &mut Context, rule: Arc<FontFaceRule>, base: Url) -> CssFac
     }
 }
 
+type RankedFace = ((Origin, u32, usize), Arc<FontFaceRule>, Url);
+
 /// Brings `document.fonts` in line with the `@font-face` rules of the page's sheets: each rule's
 /// face is in the set, ahead of those scripts add, while the rule is. A face loads once the page
 /// shows the fonts it declares ([`crate::Document::set_font_provider`]) and some text of the
@@ -316,7 +318,7 @@ pub fn sync_css_faces(context: &mut Context) -> JsResult<()> {
             state.active_sheets().map(|r| (r.tree, &r.sheet)).collect();
         let order = LayerOrder::new(&sheet_trees);
         let mut ordinal = 0usize;
-        let mut ranked: Vec<((Origin, u32, usize), Arc<FontFaceRule>, Url)> = Vec::new();
+        let mut ranked: Vec<RankedFace> = Vec::new();
         for (sheet_idx, record) in state.active_sheets().enumerate() {
             let origin = match record.owner {
                 SheetOwner::UserAgent | SheetOwner::Quirks => Origin::UserAgent,

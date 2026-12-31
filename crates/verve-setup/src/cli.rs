@@ -124,6 +124,18 @@ fn next_arg(iter: &mut impl Iterator<Item = String>, desc: &str) -> Result<Strin
     iter.next().ok_or_else(|| desc.to_owned())
 }
 
+fn parse_version(value: &str) -> Result<String, String> {
+    let clean = value
+        .trim()
+        .trim_start_matches("browser-v")
+        .trim_start_matches('v')
+        .to_owned();
+    if clean.is_empty() {
+        return Err("--version cannot be empty".to_owned());
+    }
+    Ok(clean)
+}
+
 impl CliOptions {
     pub fn parse<I, S>(args: I) -> Result<Self, String>
     where
@@ -157,15 +169,7 @@ impl CliOptions {
                 }
                 "--version" => {
                     let val = next_arg(&mut iter, "--version requires a value (e.g. 0.2.1)")?;
-                    let clean = val
-                        .trim()
-                        .trim_start_matches("browser-v")
-                        .trim_start_matches('v')
-                        .to_owned();
-                    if clean.is_empty() {
-                        return Err("--version cannot be empty".to_owned());
-                    }
-                    opts.version = Some(clean);
+                    opts.version = Some(parse_version(&val)?);
                 }
                 "--dir" => {
                     opts.install_dir = Some(PathBuf::from(next_arg(
@@ -212,6 +216,11 @@ impl CliOptions {
             opts.edition = standard;
         }
         Ok(opts)
+    }
+
+    /// A snapshot request must never start an installation or removal.
+    pub fn should_run_silent(&self) -> bool {
+        self.silent && self.snap_path.is_none()
     }
 
     pub fn help_text() -> &'static str {
@@ -279,6 +288,20 @@ mod tests {
         assert!(!opts.desktop_shortcut);
         assert!(opts.register_default_browser);
         assert_eq!(opts.lang, Some(Lang::Zh));
+    }
+
+    #[test]
+    fn snapshot_takes_precedence_over_silent_mode() {
+        for args in [
+            ["--silent", "--snap", "preview.png"],
+            ["--snap", "preview.png", "--silent"],
+        ] {
+            let opts = CliOptions::parse(args).expect("snapshot options");
+            assert!(!opts.should_run_silent());
+            assert_eq!(opts.snap_path, Some(PathBuf::from("preview.png")));
+        }
+        let silent = CliOptions::parse(["--silent"]).expect("silent installation");
+        assert!(silent.should_run_silent());
     }
 
     #[test]

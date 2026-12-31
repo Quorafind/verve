@@ -800,6 +800,10 @@ impl<T: CommandTab> Tabs<'_, T> {
                 );
             }
         }
+        self.page_results(list);
+    }
+
+    fn page_results(&self, list: &mut Results<'_>) {
         list.push(
             Icon::Search,
             "Find in page",

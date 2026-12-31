@@ -26,19 +26,7 @@ impl BrowserWindow {
         let ui = Painter { edit, theme };
         if let Section::Picker(pick) = edit.model.section() {
             let (hint, cancel) = panel::picker(pick);
-            let picker = row()
-                .absolute()
-                .top(px(3.))
-                .left(relative(0.26))
-                .gap(px(12.))
-                .text_xs()
-                .text_color(rgb(theme.text))
-                .bg(rgb(theme.toolbar))
-                .pl(px(12.))
-                .rounded(px(10.))
-                .shadow_sm()
-                .child(hint)
-                .child(ui.button(cancel, cx));
+            let picker = ui.picker(hint, cancel, cx);
             return Some(picker.track_focus(focus).into_any_element());
         }
         let profile = self.workspace.profile_name(edit.model.profile());
@@ -134,6 +122,22 @@ fn backdrop(cx: &mut Context<BrowserWindow>) -> Stateful<Div> {
 }
 
 impl Painter<'_> {
+    fn picker(&self, hint: &'static str, cancel: Button, cx: &mut Context<BrowserWindow>) -> Div {
+        row()
+            .absolute()
+            .top(px(3.))
+            .left(relative(0.26))
+            .gap(px(12.))
+            .text_xs()
+            .text_color(rgb(self.theme.text))
+            .bg(rgb(self.theme.toolbar))
+            .pl(px(12.))
+            .rounded(px(10.))
+            .shadow_sm()
+            .child(hint)
+            .child(self.button(cancel, cx))
+    }
+
     fn button(&self, button: Button, cx: &mut Context<BrowserWindow>) -> Stateful<Div> {
         let t = self.theme;
         let Button {

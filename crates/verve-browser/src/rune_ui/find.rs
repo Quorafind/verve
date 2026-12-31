@@ -267,6 +267,27 @@ pub(super) fn bar(s: &Browser, t: Theme, page_width: f32) -> Option<El> {
                 .role("status"),
         );
     }
+    Some(
+        bar.child(match_case_toggle(t, case))
+            .child(tool(
+                t,
+                "find-previous",
+                FindAction::Previous,
+                Icon::ChevronUp,
+                any,
+            ))
+            .child(tool(
+                t,
+                "find-next",
+                FindAction::Next,
+                Icon::ChevronDown,
+                any,
+            ))
+            .child(tool(t, "find-close", FindAction::Close, Icon::Stop, true)),
+    )
+}
+
+fn match_case_toggle(t: Theme, case: bool) -> El {
     let mut toggle = el()
         .key("find-case")
         .role("button")
@@ -288,22 +309,5 @@ pub(super) fn bar(s: &Browser, t: Theme, page_width: f32) -> Option<El> {
     if case {
         toggle = toggle.fill(Color::srgb(t.accent).alpha(0.13));
     }
-    Some(
-        bar.child(toggle)
-            .child(tool(
-                t,
-                "find-previous",
-                FindAction::Previous,
-                Icon::ChevronUp,
-                any,
-            ))
-            .child(tool(
-                t,
-                "find-next",
-                FindAction::Next,
-                Icon::ChevronDown,
-                any,
-            ))
-            .child(tool(t, "find-close", FindAction::Close, Icon::Stop, true)),
-    )
+    toggle
 }

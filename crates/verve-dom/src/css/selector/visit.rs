@@ -159,66 +159,7 @@ impl Selector {
             if !in_has && !covered_empty && compound.reads_self(|p| matches!(p, Pseudo::Empty)) {
                 f(Visit::EmptySubject(compound), in_has);
             }
-            for pseudo in &compound.pseudo {
-                f(Visit::Pseudo(pseudo), in_has);
-                if above
-                    && let Pseudo::Nth {
-                        last: false, of, ..
-                    } = pseudo
-                {
-                    f(
-                        Visit::AncestorNth {
-                            filtered: of.is_some(),
-                        },
-                        true,
-                    );
-                }
-                match pseudo {
-                    Pseudo::Has(list) => list.0.iter().for_each(|inner| {
-                        inner.visit_covered(true, true, Nesting::Other, (true, true), false, f)
-                    }),
-                    Pseudo::Not(list)
-                    | Pseudo::Is(list)
-                    | Pseudo::Where(list)
-                    | Pseudo::Host(Some(list))
-                    | Pseudo::Slotted(list) => {
-                        for inner in &list.0 {
-                            let same_element = !in_has && inner.parts.len() == 1;
-                            let nesting = if same_subject
-                                && same_element
-                                && matches!(
-                                    pseudo,
-                                    Pseudo::Not(_) | Pseudo::Is(_) | Pseudo::Where(_)
-                                ) {
-                                Nesting::SameSubject
-                            } else {
-                                Nesting::Other
-                            };
-                            inner.visit_covered(
-                                subject,
-                                in_has,
-                                nesting,
-                                (same_element, covered_empty || same_element),
-                                above,
-                                f,
-                            );
-                        }
-                    }
-                    Pseudo::Nth { of: Some(list), .. } | Pseudo::HostContext(list) => {
-                        for inner in &list.0 {
-                            inner.visit_covered(
-                                subject,
-                                in_has,
-                                Nesting::Other,
-                                (false, false),
-                                above,
-                                f,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            compound.visit_pseudos(subject, in_has, same_subject, covered_empty, above, f);
             // 相对分支本身只向外查找。仅其中的复杂选择器能从候选节点向上回读。
             above |= in_has
                 && self.relative.is_none()
@@ -250,6 +191,74 @@ fn has_sibling_branch(pseudo: &Pseudo) -> bool {
 }
 
 impl Compound {
+    fn visit_pseudos(
+        &self,
+        subject: bool,
+        in_has: bool,
+        same_subject: bool,
+        covered_empty: bool,
+        above: bool,
+        f: &mut dyn FnMut(Visit<'_>, bool),
+    ) {
+        for pseudo in &self.pseudo {
+            f(Visit::Pseudo(pseudo), in_has);
+            if above
+                && let Pseudo::Nth {
+                    last: false, of, ..
+                } = pseudo
+            {
+                f(
+                    Visit::AncestorNth {
+                        filtered: of.is_some(),
+                    },
+                    true,
+                );
+            }
+            match pseudo {
+                Pseudo::Has(list) => list.0.iter().for_each(|inner| {
+                    inner.visit_covered(true, true, Nesting::Other, (true, true), false, f)
+                }),
+                Pseudo::Not(list)
+                | Pseudo::Is(list)
+                | Pseudo::Where(list)
+                | Pseudo::Host(Some(list))
+                | Pseudo::Slotted(list) => {
+                    for inner in &list.0 {
+                        let same_element = !in_has && inner.parts.len() == 1;
+                        let nesting = if same_subject
+                            && same_element
+                            && matches!(pseudo, Pseudo::Not(_) | Pseudo::Is(_) | Pseudo::Where(_))
+                        {
+                            Nesting::SameSubject
+                        } else {
+                            Nesting::Other
+                        };
+                        inner.visit_covered(
+                            subject,
+                            in_has,
+                            nesting,
+                            (same_element, covered_empty || same_element),
+                            above,
+                            f,
+                        );
+                    }
+                }
+                Pseudo::Nth { of: Some(list), .. } | Pseudo::HostContext(list) => {
+                    for inner in &list.0 {
+                        inner.visit_covered(
+                            subject,
+                            in_has,
+                            Nesting::Other,
+                            (false, false),
+                            above,
+                            f,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     fn visit_has_subject(&self, subject: bool, nested: bool, f: &mut dyn FnMut(Visit<'_>, bool)) {
         if !self.reads_self(|p| matches!(p, Pseudo::Has(_))) {
             return;

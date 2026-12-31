@@ -64,45 +64,7 @@ impl Selector {
             Combinator::Next => dom
                 .sibling(anchor, 1, true)
                 .is_some_and(|at| target.matches_candidate(dom, at, matching, cache)),
-            Combinator::Subsequent => {
-                let Some(parent) = dom.parent(anchor) else {
-                    return false;
-                };
-                let Some(index) = dom.index_of(parent, anchor) else {
-                    return false;
-                };
-                if let Some((owner, run, found)) = cache.following.get(&key)
-                    && *owner == parent
-                    && run.contains(&index)
-                {
-                    return *found;
-                }
-                let rest = &dom.children(parent)[index + 1..];
-                let mut end = rest.len();
-                let mut found = false;
-                for (offset, &at) in rest.iter().enumerate() {
-                    if !dom.get(at).is_some_and(Node::is_element) {
-                        continue;
-                    }
-                    if target.matches_candidate(dom, at, matching, cache) {
-                        end = offset;
-                        found = true;
-                        break;
-                    }
-                    if let Some(&hit) = cache.relative.get(&(key, at)) {
-                        end = offset;
-                        found = hit;
-                        break;
-                    }
-                }
-                // 命中元素不能算作自己的后继。区间包含起点，排除命中元素。
-                if end != 0 {
-                    cache
-                        .following
-                        .insert(key, (parent, index..index + 1 + end, found));
-                }
-                found
-            }
+            Combinator::Subsequent => matches_following(key, target, dom, anchor, matching, cache),
             Combinator::Descendant | Combinator::None => {
                 if target
                     .classes
@@ -144,4 +106,51 @@ impl Selector {
             }
         }
     }
+}
+
+fn matches_following(
+    key: usize,
+    target: &Compound,
+    dom: &Dom,
+    anchor: NodeId,
+    matching: &MatchContext,
+    cache: &mut MatchMemo,
+) -> bool {
+    let Some(parent) = dom.parent(anchor) else {
+        return false;
+    };
+    let Some(index) = dom.index_of(parent, anchor) else {
+        return false;
+    };
+    if let Some((owner, run, found)) = cache.following.get(&key)
+        && *owner == parent
+        && run.contains(&index)
+    {
+        return *found;
+    }
+    let rest = &dom.children(parent)[index + 1..];
+    let mut end = rest.len();
+    let mut found = false;
+    for (offset, &at) in rest.iter().enumerate() {
+        if !dom.get(at).is_some_and(Node::is_element) {
+            continue;
+        }
+        if target.matches_candidate(dom, at, matching, cache) {
+            end = offset;
+            found = true;
+            break;
+        }
+        if let Some(&hit) = cache.relative.get(&(key, at)) {
+            end = offset;
+            found = hit;
+            break;
+        }
+    }
+    // 命中元素不能算作自己的后继。区间包含起点，排除命中元素。
+    if end != 0 {
+        cache
+            .following
+            .insert(key, (parent, index..index + 1 + end, found));
+    }
+    found
 }

@@ -398,7 +398,9 @@ fn check_symbol_colors(fill: &str) {
     for item in list.items.iter() {
         if let PaintItem::Image { image, .. } = item {
             let vector = list.vectors.iter().find(|v| v.key == *image).expect("SVG");
-            pixels.push(first_pixel(std::str::from_utf8(&vector.source).unwrap()));
+            pixels.push(first_pixel(
+                std::str::from_utf8(&vector.source).expect("UTF-8 SVG source"),
+            ));
         }
     }
     assert_eq!(pixels, [[195, 195, 50, 255], [255, 0, 0, 255]], "{fill}");

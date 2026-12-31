@@ -372,37 +372,25 @@ pub(crate) fn intrinsic_svg<'a>(
     let said = |name: &str| text(name).is_some();
     let css_w = style.size.width != Dimension::AUTO;
     let css_h = style.size.height != Dimension::AUTO;
-    let nat_w = dom_node
-        .and_then(|n| n.attr("width"))
-        .and_then(svg_natural_px);
-    let nat_h = dom_node
-        .and_then(|n| n.attr("height"))
-        .and_then(svg_natural_px);
+    let natural = |name: &str| dom_node.and_then(|n| n.attr(name)).and_then(svg_natural_px);
+    let nat_w = natural("width");
+    let nat_h = natural("height");
     // Unstyled `<svg>` uses presentation attributes (including `%` / font-relative units);
     // explicit CSS `width/height: auto` overrides presentation hints while retaining literal
     // absolute natural SVG dimensions (CSS Sizing 3 / csswg-drafts#14117).
-    let pres_w = (!css_w)
-        .then(|| {
-            if said("width") {
-                nat_w.map(length)
-            } else {
-                dom_node
-                    .and_then(|n| n.attr("width"))
-                    .and_then(|v| svg_attr_dim(v, units))
-            }
-        })
-        .flatten();
-    let pres_h = (!css_h)
-        .then(|| {
-            if said("height") {
-                nat_h.map(length)
-            } else {
-                dom_node
-                    .and_then(|n| n.attr("height"))
-                    .and_then(|v| svg_attr_dim(v, units))
-            }
-        })
-        .flatten();
+    let presentation = |name: &str, css: bool, natural: Option<f32>| {
+        if css {
+            None
+        } else if said(name) {
+            natural.map(length)
+        } else {
+            dom_node
+                .and_then(|n| n.attr(name))
+                .and_then(|v| svg_attr_dim(v, units))
+        }
+    };
+    let pres_w = presentation("width", css_w, nat_w);
+    let pres_h = presentation("height", css_h, nat_h);
     let ratio = dom_node
         .and_then(|n| n.attr("viewBox").or_else(|| n.attr("viewbox")))
         .and_then(parse_svg_viewbox)

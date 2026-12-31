@@ -166,7 +166,7 @@ impl Remote {
             frame_shm: frame_shm_desc,
         };
         let pid = child.id();
-        let mut input = child.stdin.take().expect("piped renderer input");
+        let input = child.stdin.take().expect("piped renderer input");
         let output = child.stdout.take().expect("piped renderer output");
         let child = Arc::new(ChildHandle::new(child));
         let (queue, commands) = mpsc::sync_channel(1024);
@@ -197,81 +197,10 @@ impl Remote {
         let (ready, started) = mpsc::channel();
         let (finished, exited) = mpsc::channel();
         thread("electron-renderer-write", move || {
-            // 新进程可并行启动，只有加载新文档必须等上一个进程释放存储。
-            if let Some(previous) = previous
-                && matches!(
-                    previous.recv_timeout(Duration::from_secs(6)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                )
-            {
-                if let Some(child) = writer_child.upgrade() {
-                    let _ = child.stop_request.set("previous_timeout");
-                }
-                return;
-            }
-            let mut stage = "boot_write";
-            let result = pipe::write(&mut input, &boot).and_then(|()| {
-                stage = "greeting_wait";
-                started
-                    .recv_timeout(Duration::from_secs(15))
-                    .map_err(|_| invalid("renderer did not start"))?;
-                stage = "command_write";
-                for cmd in commands {
-                    pipe::write(&mut input, &cmd)?;
-                }
-                // 释放最后一个发送端即正常退役。即使 JS 停滞也有独立控制线程接收 EOF。
-                drop(input);
-                stage = "exit_timeout";
-                if matches!(
-                    started.recv_timeout(Duration::from_secs(5)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    return Err(invalid("renderer did not exit"));
-                }
-                Ok(())
-            });
-            if result.is_err()
-                && let Some(child) = writer_child.upgrade()
-            {
-                child.stop(stage);
-            }
+            write_commands(input, boot, commands, previous, started, writer_child);
         })?;
         thread("electron-renderer-read", move || {
-            let mut reason = GoneReason::LaunchFailed;
-            let outcome = reader.receive(BufReader::new(output), &mut reason, &ready);
-            let mut pending_exit = false;
-            if let Some(hub) = reader.hub.upgrade()
-                && let Some(slot) = hub.slot(contents)
-            {
-                if let Err(error) = outcome
-                    && slot.generation() == generation
-                    && reader.out.strong_count() > 0
-                {
-                    // 输出管道可能先于进程句柄关闭。仅异常断开时在独立读线程
-                    // 给原生退出状态一次短暂的到达机会，不在 UI 线程或持锁等待。
-                    let status = child.status().or_else(|| {
-                        std::thread::sleep(Duration::from_millis(5));
-                        child.status()
-                    });
-                    pending_exit = status.is_none();
-                    let native = status.map(native_exit).unwrap_or_else(|| "pending".into());
-                    pipe::trace_line(format_args!(
-                        "electron: renderer {contents}/{generation}: {error} pid={pid} reason={reason:?} stop_request={} native_exit={native}",
-                        child.source()
-                    ));
-                }
-                slot.disconnected(generation, reason);
-            }
-            let result = child.reap();
-            if pending_exit || result.is_err() {
-                let native = result
-                    .map(native_exit)
-                    .unwrap_or_else(|e| format!("wait_failed({e})"));
-                pipe::trace_line(format_args!(
-                    "electron: renderer {contents}/{generation} reaped pid={pid} stop_request={} native_exit={native}",
-                    child.source()
-                ));
-            }
+            reader.run(output, &child, &ready);
             drop(ready);
             drop(finished);
         })?;
@@ -334,6 +263,54 @@ impl Remote {
     }
 }
 
+fn write_commands(
+    mut input: std::process::ChildStdin,
+    boot: Boot,
+    commands: mpsc::Receiver<Command>,
+    previous: Option<mpsc::Receiver<()>>,
+    started: mpsc::Receiver<()>,
+    writer_child: Weak<ChildHandle>,
+) {
+    // 新进程可并行启动，只有加载新文档必须等上一个进程释放存储。
+    if let Some(previous) = previous
+        && matches!(
+            previous.recv_timeout(Duration::from_secs(6)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        )
+    {
+        if let Some(child) = writer_child.upgrade() {
+            let _ = child.stop_request.set("previous_timeout");
+        }
+        return;
+    }
+    let mut stage = "boot_write";
+    let result = pipe::write(&mut input, &boot).and_then(|()| {
+        stage = "greeting_wait";
+        started
+            .recv_timeout(Duration::from_secs(15))
+            .map_err(|_| invalid("renderer did not start"))?;
+        stage = "command_write";
+        for cmd in commands {
+            pipe::write(&mut input, &cmd)?;
+        }
+        // 释放最后一个发送端即正常退役。即使 JS 停滞也有独立控制线程接收 EOF。
+        drop(input);
+        stage = "exit_timeout";
+        if matches!(
+            started.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            return Err(invalid("renderer did not exit"));
+        }
+        Ok(())
+    });
+    if result.is_err()
+        && let Some(child) = writer_child.upgrade()
+    {
+        child.stop(stage);
+    }
+}
+
 struct Reader {
     hub: Weak<Hub>,
     contents: ContentsId,
@@ -348,6 +325,50 @@ struct Reader {
 }
 
 impl Reader {
+    fn run(
+        &mut self,
+        output: std::process::ChildStdout,
+        child: &ChildHandle,
+        ready: &mpsc::Sender<()>,
+    ) {
+        let (contents, generation, pid) = (self.contents, self.generation, self.pid);
+        let mut reason = GoneReason::LaunchFailed;
+        let outcome = self.receive(BufReader::new(output), &mut reason, ready);
+        let mut pending_exit = false;
+        if let Some(hub) = self.hub.upgrade()
+            && let Some(slot) = hub.slot(contents)
+        {
+            if let Err(error) = outcome
+                && slot.generation() == generation
+                && self.out.strong_count() > 0
+            {
+                // 输出管道可能先于进程句柄关闭。仅异常断开时在独立读线程
+                // 给原生退出状态一次短暂的到达机会，不在 UI 线程或持锁等待。
+                let status = child.status().or_else(|| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    child.status()
+                });
+                pending_exit = status.is_none();
+                let native = status.map(native_exit).unwrap_or_else(|| "pending".into());
+                pipe::trace_line(format_args!(
+                    "electron: renderer {contents}/{generation}: {error} pid={pid} reason={reason:?} stop_request={} native_exit={native}",
+                    child.source()
+                ));
+            }
+            slot.disconnected(generation, reason);
+        }
+        let result = child.reap();
+        if pending_exit || result.is_err() {
+            let native = result
+                .map(native_exit)
+                .unwrap_or_else(|e| format!("wait_failed({e})"));
+            pipe::trace_line(format_args!(
+                "electron: renderer {contents}/{generation} reaped pid={pid} stop_request={} native_exit={native}",
+                child.source()
+            ));
+        }
+    }
+
     fn receive(
         &mut self,
         mut stream: impl io::Read,
@@ -425,22 +446,25 @@ impl Reader {
                         },
                     );
                 }
-                Event::Batch(batch) => {
-                    let events = batch
-                        .into_iter()
-                        .map(|transfer| self.accept(&hub, transfer))
-                        .collect::<io::Result<Vec<_>>>()?;
-                    let wake = events
-                        .iter()
-                        .any(|e| matches!(e, FromRenderer::Console { .. }))
-                        && hub.any_devtools.load(Ordering::Relaxed);
-                    hub.from_renderer_batch(self.contents, self.generation, events);
-                    if wake {
-                        hub.wake();
-                    }
-                }
+                Event::Batch(batch) => self.receive_batch(&hub, batch)?,
             }
         }
+    }
+
+    fn receive_batch(&self, hub: &Hub, batch: Vec<Transfer<FromRenderer>>) -> io::Result<()> {
+        let events = batch
+            .into_iter()
+            .map(|transfer| self.accept(hub, transfer))
+            .collect::<io::Result<Vec<_>>>()?;
+        let wake = events
+            .iter()
+            .any(|e| matches!(e, FromRenderer::Console { .. }))
+            && hub.any_devtools.load(Ordering::Relaxed);
+        hub.from_renderer_batch(self.contents, self.generation, events);
+        if wake {
+            hub.wake();
+        }
+        Ok(())
     }
 
     fn accept(&self, hub: &Hub, transfer: Transfer<FromRenderer>) -> io::Result<FromRenderer> {

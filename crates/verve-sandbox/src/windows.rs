@@ -100,6 +100,10 @@ pub fn create_job(config: JobConfig) -> io::Result<OwnedHandle> {
 }
 
 /// Applies strict Win32 UI isolation restrictions to an existing Job Object handle.
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Win32 checks the opaque job handle without dereferencing it"
+)]
 pub fn apply_ui_restrictions(job: HANDLE) -> io::Result<()> {
     let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
         UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
@@ -127,6 +131,10 @@ pub fn apply_ui_restrictions(job: HANDLE) -> io::Result<()> {
 }
 
 /// Assigns `process` (a valid process handle) to `job`.
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Win32 checks the opaque process handle without dereferencing it"
+)]
 pub fn assign_process(job: &OwnedHandle, process: HANDLE) -> io::Result<()> {
     // SAFETY: Caller passes valid Job and Process handles.
     if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
@@ -144,6 +152,10 @@ pub fn attach_current_process_job(config: JobConfig) -> io::Result<OwnedHandle> 
 }
 
 /// Verifies `handle` is a Job containing the current process and returns its `JobMemoryLimit`.
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Win32 checks the opaque job handle without dereferencing it"
+)]
 pub fn validate_pool_job(handle: HANDLE) -> Option<usize> {
     if handle.is_null() {
         return None;
@@ -169,6 +181,10 @@ pub fn validate_pool_job(handle: HANDLE) -> Option<usize> {
 }
 
 /// Queries live committed memory bytes for a Job handle.
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Win32 checks the opaque job handle without dereferencing it"
+)]
 pub fn query_job_memory_usage(handle: HANDLE) -> Option<usize> {
     let mut sample = MemoryUsage::default();
     let mut returned = 0;
@@ -309,16 +325,20 @@ pub fn drop_privileges_and_lower_integrity() -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
-    let result = (|| -> io::Result<()> {
-        // SAFETY: `DisableAllPrivileges = 1` disables every privilege on the token.
-        let _ = unsafe {
-            AdjustTokenPrivileges(token, 1, ptr::null(), 0, ptr::null_mut(), ptr::null_mut())
-        };
-        set_low_integrity(token)
-    })();
-    // SAFETY: `token` was opened by `OpenProcessToken`.
-    unsafe { CloseHandle(token) };
-    result
+    // SAFETY: A successful OpenProcessToken call transfers ownership to us.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    // SAFETY: `DisableAllPrivileges = 1` disables every privilege on the token.
+    let _ = unsafe {
+        AdjustTokenPrivileges(
+            token.as_raw_handle(),
+            1,
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    set_low_integrity(token.as_raw_handle())
 }
 
 pub(crate) fn harden_current_process(

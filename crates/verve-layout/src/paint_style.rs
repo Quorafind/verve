@@ -881,20 +881,7 @@ fn parse_scrollbar_style(
         dark: is_dark_color_scheme(snapshot, node),
         ..ScrollbarStyle::default()
     };
-    let mut has_std_color = false;
-    if let Some(raw) = style.get("scrollbar-color").map(String::as_str)
-        && !raw.trim().eq_ignore_ascii_case("auto")
-    {
-        let tokens = words(raw);
-        if tokens.len() == 2
-            && let (Some(thumb), Some(track)) =
-                (color_with(tokens[0], color), color_with(tokens[1], color))
-        {
-            out.thumb = Some(thumb);
-            out.track = Some(track);
-            has_std_color = true;
-        }
-    }
+    let has_std_color = apply_scrollbar_color(&mut out, style, color);
     // Read `::-webkit-scrollbar`, `::-webkit-scrollbar-thumb`, and `::-webkit-scrollbar-track`
     // when standard `scrollbar-width` / `scrollbar-color` do not override them.
     let std_active = out.width != ScrollbarWidth::Auto || has_std_color;
@@ -959,6 +946,23 @@ fn parse_scrollbar_style(
         }
     }
     out.is_custom().then_some(out)
+}
+
+fn apply_scrollbar_color(out: &mut ScrollbarStyle, style: &Style, color: Rgba) -> bool {
+    if let Some(raw) = style.get("scrollbar-color").map(String::as_str)
+        && !raw.trim().eq_ignore_ascii_case("auto")
+    {
+        let tokens = words(raw);
+        if tokens.len() == 2
+            && let (Some(thumb), Some(track)) =
+                (color_with(tokens[0], color), color_with(tokens[1], color))
+        {
+            out.thumb = Some(thumb);
+            out.track = Some(track);
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

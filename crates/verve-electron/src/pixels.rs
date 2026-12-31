@@ -84,7 +84,7 @@ impl NativeImage {
             .checked_mul(4)?;
         (size == bitmap.len()).then(|| {
             let mut rgba = bitmap.to_vec();
-            for pixel in rgba.chunks_exact_mut(4) {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
                 from_native_order(pixel);
             }
             unpremultiply(&mut rgba);
@@ -204,7 +204,7 @@ impl NativeImage {
         };
         let mut bitmap = rep.rgba.to_vec();
         premultiply(&mut bitmap);
-        for pixel in bitmap.chunks_exact_mut(4) {
+        for pixel in bitmap.as_chunks_mut::<4>().0 {
             to_native_order(pixel);
         }
         bitmap

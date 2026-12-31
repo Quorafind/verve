@@ -2,13 +2,16 @@
 //! Verve brand animations and Windows Default Browser registration.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(any(windows, test))]
 mod anim;
 mod archive;
 mod cli;
 mod install;
 mod net;
 mod payload;
+#[cfg(windows)]
 mod theme;
+#[cfg(windows)]
 mod ui;
 mod verify;
 mod windows_sys_ext;
@@ -18,8 +21,11 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
 use cli::CliOptions;
-use install::{InstallConfig, Stage};
+use install::InstallConfig;
+#[cfg(windows)]
+use install::Stage;
 use payload::EmbeddedPayload;
+#[cfg(windows)]
 use ui::layout::{Model, Screen};
 use windows_sys_ext as sys;
 
@@ -61,29 +67,32 @@ fn main() -> ExitCode {
         .map(|p| p.meta.parsed_edition())
         .unwrap_or(opts.edition);
 
-    if let Some(snap_path) = &opts.snap_path {
-        let lang = opts.lang.unwrap_or_else(sys::detect_language);
-        let dark = opts.dark_override.unwrap_or_else(sys::detect_dark_mode);
-        let model = build_snapshot_model(&opts, edition, install_dir, embedded, existing);
-        return match ui::render_snapshot_png(&model, dark, lang, snap_path) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                attach_console_if_needed();
-                eprintln!("verve-setup: {err}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-
-    if opts.silent {
+    if opts.should_run_silent() {
         attach_console_if_needed();
         return run_silent(&opts, self_exe, install_dir, edition, embedded);
     }
 
-    let lang = opts.lang.unwrap_or_else(sys::detect_language);
-    let model = build_gui_model(&opts, edition, install_dir, embedded, existing);
+    #[cfg(not(windows))]
+    let result: Result<(), &str> = if opts.snap_path.is_some() {
+        Err("PNG snapshot rendering with GDI ClearType is only available on Windows")
+    } else {
+        Err("Verve Setup GUI currently targets Windows; use --silent on other platforms")
+    };
 
-    match ui::run_gui(model, opts.dark_override, lang) {
+    #[cfg(windows)]
+    let result = {
+        let lang = opts.lang.unwrap_or_else(sys::detect_language);
+        if let Some(snap_path) = &opts.snap_path {
+            let dark = opts.dark_override.unwrap_or_else(sys::detect_dark_mode);
+            let model = build_snapshot_model(&opts, edition, install_dir, embedded, existing);
+            ui::render_snapshot_png(&model, dark, lang, snap_path)
+        } else {
+            let model = build_gui_model(&opts, edition, install_dir, embedded, existing);
+            ui::run_gui(model, opts.dark_override, lang)
+        }
+    };
+
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             attach_console_if_needed();
@@ -93,6 +102,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(windows)]
 fn build_gui_model(
     opts: &CliOptions,
     edition: cli::Edition,
@@ -135,6 +145,7 @@ fn build_gui_model(
     }
 }
 
+#[cfg(windows)]
 fn build_snapshot_model(
     opts: &CliOptions,
     edition: cli::Edition,

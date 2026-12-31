@@ -36,7 +36,9 @@ pub(crate) mod flexbox;
 #[cfg(feature = "grid")]
 pub(crate) mod grid;
 
-pub use leaf::{compute_leaf_layout, compute_leaf_layout_with_baselines, compute_leaf_layout_with_inline_basis, LeafOutput};
+pub use leaf::{
+    compute_leaf_layout, compute_leaf_layout_with_baselines, compute_leaf_layout_with_inline_basis, LeafOutput,
+};
 
 #[cfg(feature = "block_layout")]
 pub use self::common::alignment::block_content_offset;

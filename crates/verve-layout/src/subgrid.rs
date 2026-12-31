@@ -40,67 +40,12 @@ pub(crate) fn resolve_subgrids(tree: &mut BoxTree) -> bool {
         };
         let own_gap = tree.boxes[index].props.subgrid_own_gap();
         let mut style = current.clone();
-        let mut col_slice: Option<(usize, usize)> = None;
-        let mut row_slice: Option<(usize, usize)> = None;
-
-        if subgrid[0] {
-            let (tracks, parent_names) = expand_tracks_and_names(
-                &parent_style.grid_template_columns,
-                &parent_style.grid_template_column_names,
-            );
-            let (s, e) = subgrid_slice_range(
-                &current.grid_column,
-                tracks.len(),
-                &parent_names,
-                parent_style.grid_template_areas.as_ref(),
-                true,
-            );
-            if e > s {
-                col_slice = Some((s, e));
-                style.grid_template_columns = tracks[s..e]
-                    .iter()
-                    .copied()
-                    .map(GridTemplateComponent::Single)
-                    .collect();
-                let merged =
-                    merge_line_names(&parent_names, s, e, &current.grid_template_column_names);
-                if !merged.iter().all(Vec::is_empty) {
-                    style.grid_template_column_names = merged;
-                }
-                if !own_gap[0] {
-                    style.gap.width = parent_style.gap.width;
-                }
-            }
-        }
-        if subgrid[1] {
-            let (tracks, parent_names) = expand_tracks_and_names(
-                &parent_style.grid_template_rows,
-                &parent_style.grid_template_row_names,
-            );
-            let (s, e) = subgrid_slice_range(
-                &current.grid_row,
-                tracks.len(),
-                &parent_names,
-                parent_style.grid_template_areas.as_ref(),
-                false,
-            );
-            if e > s {
-                row_slice = Some((s, e));
-                style.grid_template_rows = tracks[s..e]
-                    .iter()
-                    .copied()
-                    .map(GridTemplateComponent::Single)
-                    .collect();
-                let merged =
-                    merge_line_names(&parent_names, s, e, &current.grid_template_row_names);
-                if !merged.iter().all(Vec::is_empty) {
-                    style.grid_template_row_names = merged;
-                }
-                if !own_gap[1] {
-                    style.gap.height = parent_style.gap.height;
-                }
-            }
-        }
+        let col_slice = subgrid[0]
+            .then(|| inherit_axis(&parent_style, &mut style, true, own_gap[0]))
+            .flatten();
+        let row_slice = subgrid[1]
+            .then(|| inherit_axis(&parent_style, &mut style, false, own_gap[1]))
+            .flatten();
         if style.grid_template_areas.is_none()
             && let Some(parent_areas) = parent_style.grid_template_areas.as_ref()
             && let Some(inherited) = slice_areas(parent_areas, col_slice, row_slice)
@@ -142,7 +87,6 @@ pub(crate) fn refine_subgrids(tree: &mut BoxTree, laid: &Laid) -> bool {
             continue;
         };
         let parent_wm = parent_style.writing_mode;
-        let parent_dir = parent_style.direction;
         let (phys_x_tracks, phys_y_tracks) = if parent_wm.is_vertical() {
             (logical_rows, logical_cols)
         } else {
@@ -158,87 +102,144 @@ pub(crate) fn refine_subgrids(tree: &mut BoxTree, laid: &Laid) -> bool {
         let [bt, br, bb, bl] = laid.border[index];
         let [pt, pr, pb, pl] = laid.padding[index];
         let m = sub_layout.margin;
-        let mut style = current.clone();
+        let mut style = current;
         let mut axis_changed = false;
-
         if subgrid[0] {
-            let (_, parent_names) = expand_tracks_and_names(
-                &parent_style.grid_template_columns,
-                &parent_style.grid_template_column_names,
-            );
-            let explicit_total = phys_x_tracks.explicit;
-            let (s, e) = subgrid_slice_range(
-                &current.grid_column,
-                explicit_total,
-                &parent_names,
-                parent_style.grid_template_areas.as_ref(),
+            axis_changed |= refine_axis(
+                &parent_style,
+                &mut style,
                 true,
+                &phys_x_tracks,
+                [m.left + bl + pl, m.right + br + pr],
             );
-            let start_idx = phys_x_tracks.explicit_start + s;
-            let end_idx = (phys_x_tracks.explicit_start + e).min(phys_x_tracks.sizes.len());
-            if end_idx > start_idx {
-                let reversed = parent_wm.physical_x_direction(parent_dir) == taffy::Direction::Rtl;
-                let (mbp_start, mbp_end) = if reversed {
-                    (m.right + br + pr, m.left + bl + pl)
-                } else {
-                    (m.left + bl + pl, m.right + br + pr)
-                };
-                let adjusted = adjust_subgrid_track_sizes(
-                    &phys_x_tracks.sizes[start_idx..end_idx],
-                    mbp_start,
-                    mbp_end,
-                );
-                if tracks_differ(&current.grid_template_columns, &adjusted) {
-                    style.grid_template_columns = adjusted
-                        .into_iter()
-                        .map(|sz| GridTemplateComponent::Single(length(sz)))
-                        .collect();
-                    axis_changed = true;
-                }
-            }
         }
         if subgrid[1] {
-            let (_, parent_names) = expand_tracks_and_names(
-                &parent_style.grid_template_rows,
-                &parent_style.grid_template_row_names,
-            );
-            let explicit_total = phys_y_tracks.explicit;
-            let (s, e) = subgrid_slice_range(
-                &current.grid_row,
-                explicit_total,
-                &parent_names,
-                parent_style.grid_template_areas.as_ref(),
+            axis_changed |= refine_axis(
+                &parent_style,
+                &mut style,
                 false,
+                &phys_y_tracks,
+                [m.top + bt + pt, m.bottom + bb + pb],
             );
-            let start_idx = phys_y_tracks.explicit_start + s;
-            let end_idx = (phys_y_tracks.explicit_start + e).min(phys_y_tracks.sizes.len());
-            if end_idx > start_idx {
-                let reversed = parent_wm.physical_y_direction(parent_dir) == taffy::Direction::Rtl;
-                let (mbp_start, mbp_end) = if reversed {
-                    (m.bottom + bb + pb, m.top + bt + pt)
-                } else {
-                    (m.top + bt + pt, m.bottom + bb + pb)
-                };
-                let adjusted = adjust_subgrid_track_sizes(
-                    &phys_y_tracks.sizes[start_idx..end_idx],
-                    mbp_start,
-                    mbp_end,
-                );
-                if tracks_differ(&current.grid_template_rows, &adjusted) {
-                    style.grid_template_rows = adjusted
-                        .into_iter()
-                        .map(|sz| GridTemplateComponent::Single(length(sz)))
-                        .collect();
-                    axis_changed = true;
-                }
-            }
         }
-
         if axis_changed && tree.taffy.set_style(taffy_node, style).is_ok() {
             changed = true;
         }
     }
     changed
+}
+
+fn inherit_axis(
+    parent: &taffy::Style,
+    style: &mut taffy::Style,
+    column: bool,
+    own_gap: bool,
+) -> Option<(usize, usize)> {
+    let (tracks, parent_names) = parent_axis(parent, column);
+    let (line, template, names, gap, parent_gap) = if column {
+        (
+            &style.grid_column,
+            &mut style.grid_template_columns,
+            &mut style.grid_template_column_names,
+            &mut style.gap.width,
+            parent.gap.width,
+        )
+    } else {
+        (
+            &style.grid_row,
+            &mut style.grid_template_rows,
+            &mut style.grid_template_row_names,
+            &mut style.gap.height,
+            parent.gap.height,
+        )
+    };
+    let (s, e) = subgrid_slice_range(
+        line,
+        tracks.len(),
+        &parent_names,
+        parent.grid_template_areas.as_ref(),
+        column,
+    );
+    if e <= s {
+        return None;
+    }
+    *template = tracks[s..e]
+        .iter()
+        .copied()
+        .map(GridTemplateComponent::Single)
+        .collect();
+    let merged = merge_line_names(&parent_names, s, e, names);
+    if !merged.iter().all(Vec::is_empty) {
+        *names = merged;
+    }
+    if !own_gap {
+        *gap = parent_gap;
+    }
+    Some((s, e))
+}
+
+fn parent_axis(
+    parent: &taffy::Style,
+    column: bool,
+) -> (Vec<TrackSizingFunction>, Vec<Vec<String>>) {
+    if column {
+        expand_tracks_and_names(
+            &parent.grid_template_columns,
+            &parent.grid_template_column_names,
+        )
+    } else {
+        expand_tracks_and_names(&parent.grid_template_rows, &parent.grid_template_row_names)
+    }
+}
+
+fn refine_axis(
+    parent: &taffy::Style,
+    style: &mut taffy::Style,
+    column: bool,
+    tracks: &taffy::ResolvedGridTracks,
+    [before, after]: [f32; 2],
+) -> bool {
+    let (_, parent_names) = parent_axis(parent, column);
+    let (line, template, dir) = if column {
+        (
+            &style.grid_column,
+            &mut style.grid_template_columns,
+            parent.writing_mode.physical_x_direction(parent.direction),
+        )
+    } else {
+        (
+            &style.grid_row,
+            &mut style.grid_template_rows,
+            parent.writing_mode.physical_y_direction(parent.direction),
+        )
+    };
+    let (s, e) = subgrid_slice_range(
+        line,
+        tracks.explicit,
+        &parent_names,
+        parent.grid_template_areas.as_ref(),
+        column,
+    );
+    let start_idx = tracks.explicit_start + s;
+    let end_idx = (tracks.explicit_start + e).min(tracks.sizes.len());
+    if end_idx <= start_idx {
+        return false;
+    }
+    let (mbp_start, mbp_end) = if dir == taffy::Direction::Rtl {
+        (after, before)
+    } else {
+        (before, after)
+    };
+    let adjusted =
+        adjust_subgrid_track_sizes(&tracks.sizes[start_idx..end_idx], mbp_start, mbp_end);
+    if !tracks_differ(template, &adjusted) {
+        return false;
+    }
+    *template = adjusted
+        .into_iter()
+        .map(|sz| GridTemplateComponent::Single(length(sz)))
+        .collect();
+    true
 }
 
 fn adjust_subgrid_track_sizes(parent_sizes: &[f32], mbp_start: f32, mbp_end: f32) -> Vec<f32> {

@@ -8,12 +8,12 @@
 //! 3. `kwallet-query` CLI (legacy KDE KWallet fallback), passing secrets strictly over `stdin`.
 
 use std::io;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
 use std::io::Write;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
 const APPLICATION: &str = "verve-browser";
 
 /// Error classification from a single Linux keyring backend.
@@ -135,12 +135,12 @@ fn resolve_with_backends(
 
 /// CLI fallback using `secret-tool` (from `libsecret-tools`), sharing the exact attribute schema
 /// used by `libsecret-1.so.0`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
 struct CliSecretTool {
     program: String,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
 impl Default for CliSecretTool {
     fn default() -> Self {
         Self {
@@ -149,7 +149,7 @@ impl Default for CliSecretTool {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
 impl SecretBackend for CliSecretTool {
     fn lookup(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, BackendError> {
         let output = Command::new(&self.program)
@@ -203,13 +203,13 @@ impl SecretBackend for CliSecretTool {
 }
 
 /// CLI fallback using `kwallet-query` (KDE Plasma KWallet).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
 struct CliKWallet {
     program: String,
     wallet: String,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
 impl Default for CliKWallet {
     fn default() -> Self {
         Self {
@@ -219,7 +219,7 @@ impl Default for CliKWallet {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
 impl SecretBackend for CliKWallet {
     fn lookup(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, BackendError> {
         let output = Command::new(&self.program)
@@ -258,7 +258,7 @@ impl SecretBackend for CliKWallet {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
 fn write_stdin_and_wait(
     mut child: std::process::Child,
     secret: &[u8],
@@ -285,7 +285,7 @@ fn write_stdin_and_wait(
     Err(classify_keyring_stderr(tool, &stderr))
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
 fn trim_trailing_newlines(mut bytes: Vec<u8>) -> Vec<u8> {
     while matches!(bytes.last(), Some(b'\n' | b'\r')) {
         bytes.pop();
@@ -293,7 +293,7 @@ fn trim_trailing_newlines(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
 fn classify_spawn_error(tool: &str, err: io::Error) -> BackendError {
     if err.kind() == io::ErrorKind::NotFound {
         BackendError::Unavailable(format!("{tool} not installed"))
@@ -302,7 +302,6 @@ fn classify_spawn_error(tool: &str, err: io::Error) -> BackendError {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn classify_keyring_stderr(tool: &str, stderr: &str) -> BackendError {
     let lower = stderr.to_ascii_lowercase();
     if lower.contains("denied")
@@ -691,6 +690,24 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
         }
+    }
+
+    #[test]
+    fn classifies_keyring_errors_before_choosing_a_fallback() {
+        for message in ["keyring locked", "user dismissed prompt"] {
+            assert!(matches!(
+                classify_keyring_stderr("secret-tool", message),
+                BackendError::Denied(_)
+            ));
+        }
+        assert!(matches!(
+            classify_keyring_stderr("secret-tool", "Cannot autolaunch D-Bus"),
+            BackendError::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify_keyring_stderr("secret-tool", "unexpected response"),
+            BackendError::Failed(_)
+        ));
     }
 
     #[cfg(unix)]

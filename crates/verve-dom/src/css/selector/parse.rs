@@ -156,6 +156,41 @@ impl<'a> Parser<'a> {
         if self.depth >= 64 {
             return Err(self.error());
         }
+        let pieces = self.selector_pieces();
+
+        let mut out = Vec::new();
+        for piece in pieces {
+            let trimmed = piece.trim();
+            let mut sub = Parser::new(trimmed);
+            sub.depth = self.depth + 1;
+            sub.argument = self.argument;
+            sub.in_has = self.in_has;
+            sub.strict = self.strict;
+            // CSSOM 按先序读回分支，失效的外层分支整段保留，不再展开其内部。
+            let branch = self.branches.as_deref_mut().map(|branches| {
+                branches.push(true);
+                branches.len() - 1
+            });
+            sub.branches = self.branches.as_deref_mut();
+            if let Ok(sel) = sub.complex(false) {
+                sub.skip_space();
+                if sub.done() && !sel.subject().is_pseudo_element() {
+                    out.push(sel);
+                    continue;
+                }
+            }
+            if self.strict {
+                return Err(self.error());
+            }
+            if let (Some(branches), Some(index)) = (&mut self.branches, branch) {
+                branches.truncate(index + 1);
+                branches[index] = false;
+            }
+        }
+        Ok(SelectorList(out))
+    }
+
+    fn selector_pieces(&mut self) -> Vec<String> {
         let mut pieces = Vec::new();
         let mut current = String::new();
         let mut paren = 0usize;
@@ -209,37 +244,7 @@ impl<'a> Parser<'a> {
             self.at += 1;
         }
         pieces.push(current);
-
-        let mut out = Vec::new();
-        for piece in pieces {
-            let trimmed = piece.trim();
-            let mut sub = Parser::new(trimmed);
-            sub.depth = self.depth + 1;
-            sub.argument = self.argument;
-            sub.in_has = self.in_has;
-            sub.strict = self.strict;
-            // CSSOM 按先序读回分支，失效的外层分支整段保留，不再展开其内部。
-            let branch = self.branches.as_deref_mut().map(|branches| {
-                branches.push(true);
-                branches.len() - 1
-            });
-            sub.branches = self.branches.as_deref_mut();
-            if let Ok(sel) = sub.complex(false) {
-                sub.skip_space();
-                if sub.done() && !sel.subject().is_pseudo_element() {
-                    out.push(sel);
-                    continue;
-                }
-            }
-            if self.strict {
-                return Err(self.error());
-            }
-            if let (Some(branches), Some(index)) = (&mut self.branches, branch) {
-                branches.truncate(index + 1);
-                branches[index] = false;
-            }
-        }
-        Ok(SelectorList(out))
+        pieces
     }
 
     fn combinator(&mut self) -> Option<Combinator> {
@@ -411,41 +416,7 @@ impl<'a> Parser<'a> {
             return Err(self.error());
         }
         let mut exposed = Reach::Own;
-        if self.peek() == Some('*') {
-            self.at += 1;
-            if self.peek() == Some('|') {
-                self.at += 1;
-                if self.peek() == Some('*') {
-                    self.at += 1;
-                } else {
-                    out.tag = Some(
-                        self.ident()
-                            .ok_or_else(|| self.error())?
-                            .to_ascii_lowercase(),
-                    );
-                }
-            }
-        } else if self.peek() == Some('|') && self.peek_at(1) != Some('|') {
-            self.at += 1;
-            if self.peek() == Some('*') {
-                self.at += 1;
-            } else {
-                out.tag = Some(
-                    self.ident()
-                        .ok_or_else(|| self.error())?
-                        .to_ascii_lowercase(),
-                );
-            }
-        } else if self
-            .peek()
-            .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '\\' || !c.is_ascii())
-        {
-            out.tag = Some(
-                self.ident()
-                    .ok_or_else(|| self.error())?
-                    .to_ascii_lowercase(),
-            );
-        }
+        self.type_selector(&mut out)?;
         loop {
             // Nothing but pseudo-classes may follow a pseudo-element: `p::before.foo` and
             // `p::before::after` are no selectors.
@@ -504,6 +475,45 @@ impl<'a> Parser<'a> {
         }
         out.reach = Reach::of(&out.pseudo);
         Ok(out)
+    }
+
+    fn type_selector(&mut self, out: &mut Compound) -> Result<(), SelectorError> {
+        if self.peek() == Some('*') {
+            self.at += 1;
+            if self.peek() == Some('|') {
+                self.at += 1;
+                if self.peek() == Some('*') {
+                    self.at += 1;
+                } else {
+                    out.tag = Some(
+                        self.ident()
+                            .ok_or_else(|| self.error())?
+                            .to_ascii_lowercase(),
+                    );
+                }
+            }
+        } else if self.peek() == Some('|') && self.peek_at(1) != Some('|') {
+            self.at += 1;
+            if self.peek() == Some('*') {
+                self.at += 1;
+            } else {
+                out.tag = Some(
+                    self.ident()
+                        .ok_or_else(|| self.error())?
+                        .to_ascii_lowercase(),
+                );
+            }
+        } else if self
+            .peek()
+            .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '\\' || !c.is_ascii())
+        {
+            out.tag = Some(
+                self.ident()
+                    .ok_or_else(|| self.error())?
+                    .to_ascii_lowercase(),
+            );
+        }
+        Ok(())
     }
 
     fn attribute(&mut self) -> Result<AttrSelector, SelectorError> {

@@ -96,6 +96,92 @@ fn settle_flags(state: &mut crate::state::State) -> u16 {
     flags
 }
 
+fn disconnect_animations(
+    state: &mut crate::state::State,
+    moved: &[(NodeId, bool)],
+) -> Vec<(u32, f64)> {
+    if !moved.iter().any(|(_, joined)| !joined) || !state.animations.has_css_animations() {
+        return Vec::new();
+    }
+    let roots: std::collections::HashSet<NodeId> = moved
+        .iter()
+        .filter(|(_, joined)| !joined)
+        .map(|(node, _)| *node)
+        .collect();
+    let dom = &state.dom;
+    if roots.len() == 1 {
+        let root = *roots.iter().next().expect("one disconnected root");
+        state
+            .animations
+            .disconnect(|node| dom.shadow_including_contains(root, node))
+    } else {
+        let mut known = std::collections::HashMap::new();
+        state.animations.disconnect(|node| {
+            let mut path = Vec::new();
+            let mut current = Some(node);
+            let found = loop {
+                let Some(id) = current else { break false };
+                if roots.contains(&id) {
+                    break true;
+                }
+                if let Some(found) = known.get(&id) {
+                    break *found;
+                }
+                path.push(id);
+                current = dom.parent(id).or_else(|| dom.shadow_host(id));
+            };
+            for id in path {
+                known.insert(id, found);
+            }
+            found
+        })
+    }
+}
+
+fn notify_tree_changes(
+    context: &mut Context,
+    state: &crate::state::Shared,
+    flags: u16,
+    connected_roots: &[NodeId],
+) {
+    let had_connected = !connected_roots.is_empty();
+    if had_connected {
+        super::iframe::on_connected(context, connected_roots);
+    }
+    if (flags & SETTLE_IFRAME_NAV) != 0 || had_connected {
+        let navigated = state.borrow_mut().dom.take_iframe_navigations();
+        if !navigated.is_empty() {
+            super::iframe::navigate(context, &navigated);
+        }
+    }
+    if (flags & SETTLE_RETIRE_FRAMES) != 0 || had_connected {
+        super::frames::retire(context);
+    }
+    if (flags & SETTLE_MEDIA) != 0
+        && let Err(error) = crate::media::sync(context)
+    {
+        verve::report(context, &error);
+    }
+    if (flags & SETTLE_MUTATIONS) != 0 {
+        super::observers::distribute(context);
+    }
+    if (flags & SETTLE_SELECTION) != 0 {
+        super::range::announce(context);
+    }
+    if (flags & SETTLE_RELINK) != 0 {
+        relink(context);
+    }
+    if (flags & SETTLE_SLOT) != 0 {
+        super::slot::slots_changed(context);
+    }
+    if (flags & SETTLE_WAKE) != 0 {
+        crate::animation::wake(context);
+    }
+    if (flags & SETTLE_QUEUE_MUTATION) != 0 {
+        super::observers::queue_delivery(context);
+    }
+}
+
 /// What a change to the tree sets going: the observers, the layout, the custom elements, the page
 /// loading.
 #[inline(never)]
@@ -122,45 +208,7 @@ fn settle(context: &mut Context) {
         } else {
             Vec::new()
         };
-        let cancelled =
-            if !moved.iter().any(|(_, joined)| !joined) || !state.animations.has_css_animations() {
-                Vec::new()
-            } else {
-                let roots: std::collections::HashSet<NodeId> = moved
-                    .iter()
-                    .filter(|(_, joined)| !joined)
-                    .map(|(node, _)| *node)
-                    .collect();
-                let state = &mut *state;
-                let dom = &state.dom;
-                if roots.len() == 1 {
-                    let root = *roots.iter().next().expect("one disconnected root");
-                    state
-                        .animations
-                        .disconnect(|node| dom.shadow_including_contains(root, node))
-                } else {
-                    let mut known = std::collections::HashMap::new();
-                    state.animations.disconnect(|node| {
-                        let mut path = Vec::new();
-                        let mut current = Some(node);
-                        let found = loop {
-                            let Some(id) = current else { break false };
-                            if roots.contains(&id) {
-                                break true;
-                            }
-                            if let Some(found) = known.get(&id) {
-                                break *found;
-                            }
-                            path.push(id);
-                            current = dom.parent(id).or_else(|| dom.shadow_host(id));
-                        };
-                        for id in path {
-                            known.insert(id, found);
-                        }
-                        found
-                    })
-                }
-            };
+        let cancelled = disconnect_animations(&mut state, &moved);
         if (state.load.blocking_sheets > 0 || !state.link_sources.is_empty())
             && moved.iter().any(|(_, joined)| !joined)
         {
@@ -197,42 +245,7 @@ fn settle(context: &mut Context) {
     };
 
     crate::animation::disconnected(context, cancelled);
-    let had_connected = !connected_roots.is_empty();
-    if had_connected {
-        super::iframe::on_connected(context, &connected_roots);
-    }
-    if (flags & SETTLE_IFRAME_NAV) != 0 || had_connected {
-        let navigated = state.borrow_mut().dom.take_iframe_navigations();
-        if !navigated.is_empty() {
-            super::iframe::navigate(context, &navigated);
-        }
-    }
-    if (flags & SETTLE_RETIRE_FRAMES) != 0 || had_connected {
-        super::frames::retire(context);
-    }
-    if (flags & SETTLE_MEDIA) != 0
-        && let Err(error) = crate::media::sync(context)
-    {
-        verve::report(context, &error);
-    }
-    if (flags & SETTLE_MUTATIONS) != 0 {
-        super::observers::distribute(context);
-    }
-    if (flags & SETTLE_SELECTION) != 0 {
-        super::range::announce(context);
-    }
-    if (flags & SETTLE_RELINK) != 0 {
-        relink(context);
-    }
-    if (flags & SETTLE_SLOT) != 0 {
-        super::slot::slots_changed(context);
-    }
-    if (flags & SETTLE_WAKE) != 0 {
-        crate::animation::wake(context);
-    }
-    if (flags & SETTLE_QUEUE_MUTATION) != 0 {
-        super::observers::queue_delivery(context);
-    }
+    notify_tree_changes(context, &state, flags, &connected_roots);
     if let Some((attrs, moved)) = reactions {
         super::custom::react(context, attrs, moved);
     }

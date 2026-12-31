@@ -127,50 +127,7 @@ impl LayoutEngine {
             .unwrap_or(16.);
         let units = crate::value::Units::new(font_size, root_fs, tree.viewport);
         let Some(index) = tree.box_of(node) else {
-            if !snapshot.is_rendered(node) {
-                return None;
-            }
-            let disp = snapshot.style(node, "display").unwrap_or("inline").trim();
-            if matches!(disp, "none" | "contents") {
-                return None;
-            }
-            // A row or a group of rows is as big as its cells (CSS 2.1 §17.5).
-            if matches!(
-                disp,
-                "table-row" | "table-row-group" | "table-header-group" | "table-footer-group"
-            ) && let Some(rect) = self.bounding_rect(node)
-            {
-                return Some(ResolvedLayout {
-                    border_box: rect,
-                    content_box: rect,
-                    ..ResolvedLayout::default()
-                });
-            }
-            // Rendered inline element without a dedicated taffy box.
-            let cb_box = self.nearest_box_parent(node);
-            let cb = cb_box.map_or([tree.viewport.0, tree.viewport.1], |p| {
-                let pad_sz = state.laid.client(p);
-                let p_pad = state.laid.padding[p];
-                [
-                    (pad_sz[0] - p_pad[3] - p_pad[1]).max(0.),
-                    (pad_sz[1] - p_pad[0] - p_pad[2]).max(0.),
-                ]
-            });
-            let pos = snapshot.style(node, "position").unwrap_or("static").trim();
-            let insets = if pos.eq_ignore_ascii_case("relative") {
-                Some(resolve_relative_insets(snapshot, node, cb, &units))
-            } else if pos.eq_ignore_ascii_case("sticky") {
-                let sticky_cb = sticky_scroll_container_content_size(tree, &state.laid, cb_box);
-                Some(resolve_sticky_insets(snapshot, node, sticky_cb, &units))
-            } else {
-                None
-            };
-            return Some(ResolvedLayout {
-                is_inline_non_replaced: true,
-                containing_block: cb,
-                insets,
-                ..ResolvedLayout::default()
-            });
+            return self.resolve_without_box(state, node, &units);
         };
         let box_node = &tree.boxes[index];
         let origin = state.laid.origin[index];
@@ -189,67 +146,7 @@ impl LayoutEngine {
         let margin = tree.taffy.layout(box_node.taffy).map_or([0.; 4], |l| {
             [l.margin.top, l.margin.right, l.margin.bottom, l.margin.left]
         });
-        let (cb_origin, cb_padding_size, cb_content_size) = match box_node.parent() {
-            Some(parent) => {
-                let p_origin = state.laid.origin[parent];
-                let p_border = state.laid.border[parent];
-                let p_pad = state.laid.padding[parent];
-                let pad_sz = state.laid.client(parent);
-                let content_sz = [
-                    (pad_sz[0] - p_pad[3] - p_pad[1]).max(0.),
-                    (pad_sz[1] - p_pad[0] - p_pad[2]).max(0.),
-                ];
-                (
-                    [p_origin[0] + p_border[3], p_origin[1] + p_border[0]],
-                    pad_sz,
-                    content_sz,
-                )
-            }
-            None => (
-                [0., 0.],
-                [tree.viewport.0, tree.viewport.1],
-                [tree.viewport.0, tree.viewport.1],
-            ),
-        };
-        let insets = match box_node.props.position {
-            crate::props::Position::Static => None,
-            crate::props::Position::Relative => Some(resolve_relative_insets(
-                snapshot,
-                node,
-                cb_content_size,
-                &units,
-            )),
-            crate::props::Position::Absolute | crate::props::Position::Fixed => {
-                // CSSOM §4.3.2: an explicitly specified `<length-percentage>` inset resolves as
-                // its own absolutized px value against the containing block's padding box even
-                // when overconstrained; only `auto` sides fall back to the used layout distance.
-                let used = [
-                    (origin[1] - margin[0]) - cb_origin[1],
-                    (cb_origin[0] + cb_padding_size[0]) - (origin[0] + size[0] + margin[1]),
-                    (cb_origin[1] + cb_padding_size[1]) - (origin[1] + size[1] + margin[2]),
-                    (origin[0] - margin[3]) - cb_origin[0],
-                ];
-                Some([
-                    resolve_inset_length(snapshot.style(node, "top"), cb_padding_size[1], &units)
-                        .unwrap_or(used[0]),
-                    resolve_inset_length(snapshot.style(node, "right"), cb_padding_size[0], &units)
-                        .unwrap_or(used[1]),
-                    resolve_inset_length(
-                        snapshot.style(node, "bottom"),
-                        cb_padding_size[1],
-                        &units,
-                    )
-                    .unwrap_or(used[2]),
-                    resolve_inset_length(snapshot.style(node, "left"), cb_padding_size[0], &units)
-                        .unwrap_or(used[3]),
-                ])
-            }
-            crate::props::Position::Sticky => {
-                let sticky_cb =
-                    sticky_scroll_container_content_size(tree, &state.laid, box_node.flat_parent());
-                Some(resolve_sticky_insets(snapshot, node, sticky_cb, &units))
-            }
-        };
+        let (cb_padding_size, insets) = Self::box_insets(state, node, index, margin, &units);
         let transform = snapshot.style(node, "transform").and_then(|raw| {
             crate::transform::resolve_transform_property(raw, size[0], size[1], &units)
         });
@@ -292,6 +189,132 @@ impl LayoutEngine {
             grid_columns,
             grid_rows,
         })
+    }
+
+    fn resolve_without_box(
+        &self,
+        state: &State,
+        node: NodeId,
+        units: &crate::value::Units,
+    ) -> Option<ResolvedLayout> {
+        let tree = &state.tree;
+        let snapshot = &state.snapshot;
+        if !snapshot.is_rendered(node) {
+            return None;
+        }
+        let disp = snapshot.style(node, "display").unwrap_or("inline").trim();
+        if matches!(disp, "none" | "contents") {
+            return None;
+        }
+        // A row or a group of rows is as big as its cells (CSS 2.1 §17.5).
+        if matches!(
+            disp,
+            "table-row" | "table-row-group" | "table-header-group" | "table-footer-group"
+        ) && let Some(rect) = self.bounding_rect(node)
+        {
+            return Some(ResolvedLayout {
+                border_box: rect,
+                content_box: rect,
+                ..ResolvedLayout::default()
+            });
+        }
+        // Rendered inline element without a dedicated taffy box.
+        let cb_box = self.nearest_box_parent(node);
+        let cb = cb_box.map_or([tree.viewport.0, tree.viewport.1], |p| {
+            let pad_sz = state.laid.client(p);
+            let p_pad = state.laid.padding[p];
+            [
+                (pad_sz[0] - p_pad[3] - p_pad[1]).max(0.),
+                (pad_sz[1] - p_pad[0] - p_pad[2]).max(0.),
+            ]
+        });
+        let pos = snapshot.style(node, "position").unwrap_or("static").trim();
+        let insets = if pos.eq_ignore_ascii_case("relative") {
+            Some(resolve_relative_insets(snapshot, node, cb, units))
+        } else if pos.eq_ignore_ascii_case("sticky") {
+            let sticky_cb = sticky_scroll_container_content_size(tree, &state.laid, cb_box);
+            Some(resolve_sticky_insets(snapshot, node, sticky_cb, units))
+        } else {
+            None
+        };
+        Some(ResolvedLayout {
+            is_inline_non_replaced: true,
+            containing_block: cb,
+            insets,
+            ..ResolvedLayout::default()
+        })
+    }
+
+    fn box_insets(
+        state: &State,
+        node: NodeId,
+        index: usize,
+        margin: [f32; 4],
+        units: &crate::value::Units,
+    ) -> ([f32; 2], Option<[f32; 4]>) {
+        let tree = &state.tree;
+        let snapshot = &state.snapshot;
+        let box_node = &tree.boxes[index];
+        let origin = state.laid.origin[index];
+        let size = state.laid.size[index];
+        let (cb_origin, cb_padding_size, cb_content_size) = match box_node.parent() {
+            Some(parent) => {
+                let p_origin = state.laid.origin[parent];
+                let p_border = state.laid.border[parent];
+                let p_pad = state.laid.padding[parent];
+                let pad_sz = state.laid.client(parent);
+                let content_sz = [
+                    (pad_sz[0] - p_pad[3] - p_pad[1]).max(0.),
+                    (pad_sz[1] - p_pad[0] - p_pad[2]).max(0.),
+                ];
+                (
+                    [p_origin[0] + p_border[3], p_origin[1] + p_border[0]],
+                    pad_sz,
+                    content_sz,
+                )
+            }
+            None => (
+                [0., 0.],
+                [tree.viewport.0, tree.viewport.1],
+                [tree.viewport.0, tree.viewport.1],
+            ),
+        };
+        let insets = match box_node.props.position {
+            crate::props::Position::Static => None,
+            crate::props::Position::Relative => Some(resolve_relative_insets(
+                snapshot,
+                node,
+                cb_content_size,
+                units,
+            )),
+            crate::props::Position::Absolute | crate::props::Position::Fixed => {
+                // CSSOM §4.3.2: an explicitly specified `<length-percentage>` inset resolves as
+                // its own absolutized px value against the containing block's padding box even
+                // when overconstrained; only `auto` sides fall back to the used layout distance.
+                let used = [
+                    (origin[1] - margin[0]) - cb_origin[1],
+                    (cb_origin[0] + cb_padding_size[0]) - (origin[0] + size[0] + margin[1]),
+                    (cb_origin[1] + cb_padding_size[1]) - (origin[1] + size[1] + margin[2]),
+                    (origin[0] - margin[3]) - cb_origin[0],
+                ];
+                Some([
+                    resolve_inset_length(snapshot.style(node, "top"), cb_padding_size[1], units)
+                        .unwrap_or(used[0]),
+                    resolve_inset_length(snapshot.style(node, "right"), cb_padding_size[0], units)
+                        .unwrap_or(used[1]),
+                    resolve_inset_length(snapshot.style(node, "bottom"), cb_padding_size[1], units)
+                        .unwrap_or(used[2]),
+                    resolve_inset_length(snapshot.style(node, "left"), cb_padding_size[0], units)
+                        .unwrap_or(used[3]),
+                ])
+            }
+            crate::props::Position::Sticky => {
+                let sticky_cb =
+                    sticky_scroll_container_content_size(tree, &state.laid, box_node.flat_parent());
+                Some(resolve_sticky_insets(snapshot, node, sticky_cb, units))
+            }
+        };
+        (cb_padding_size, insets)
     }
 
     fn nearest_box_parent(&self, node: NodeId) -> Option<usize> {

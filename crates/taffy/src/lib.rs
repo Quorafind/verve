@@ -84,9 +84,6 @@ mod readme_doctest {
 #[cfg(feature = "block_layout")]
 #[doc(inline)]
 pub use crate::compute::compute_block_layout;
-#[cfg(feature = "float_layout")]
-#[doc(inline)]
-pub use crate::compute::{FloatBand, PlacedFloatedBox};
 #[cfg(feature = "flexbox")]
 #[doc(inline)]
 pub use crate::compute::compute_flexbox_layout;
@@ -100,6 +97,9 @@ pub use crate::compute::{
     compute_cached_layout, compute_hidden_layout, compute_leaf_layout, compute_leaf_layout_with_baselines,
     compute_leaf_layout_with_inline_basis, compute_root_layout, round_layout, LeafOutput,
 };
+#[cfg(feature = "float_layout")]
+#[doc(inline)]
+pub use crate::compute::{FloatBand, PlacedFloatedBox};
 #[doc(inline)]
 pub use crate::style::Style;
 #[doc(inline)]

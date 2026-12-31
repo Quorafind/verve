@@ -437,30 +437,57 @@ fn a_frame_shows_the_blob_its_src_names_and_its_srcdoc() {
     });
 }
 
+fn check_dialog_requests(requests: &[verve_dom::DialogRequest]) {
+    use verve_dom::DialogKind;
+    assert_eq!(requests.len(), 8);
+    assert_eq!(requests[0].origin, "https://site.test");
+    assert_eq!(requests[0].message, "");
+    assert_eq!(requests[1].message, "null");
+    assert_eq!(
+        requests[4].kind,
+        DialogKind::Prompt {
+            default: "ada".into()
+        }
+    );
+    assert_eq!(
+        requests[5].kind,
+        DialogKind::Prompt {
+            default: String::new()
+        }
+    );
+    assert_eq!(requests[7].origin, "null");
+    assert_eq!(requests[7].message, "from-sandbox");
+}
+
+fn check_dialogs_without_handler() {
+    use verve_dom::Request;
+    // Without a handler they fall back to queuing Request::Alert and returning blocked values.
+    let mut plain = Page::new(Options {
+        url: "https://plain.test/".into(),
+        ..Options::default()
+    });
+    assert_eq!(
+        plain.eval("JSON.stringify([alert('a'), confirm('b'), prompt('c', 'd')])"),
+        "[null,false,null]"
+    );
+    assert_eq!(
+        plain.document.take_requests(),
+        vec![
+            Request::Alert("a".into()),
+            Request::Alert("b".into()),
+            Request::Alert("c".into()),
+        ]
+    );
+}
+
 #[test]
 fn alert_confirm_and_prompt_use_the_handler_and_respect_iframe_sandbox() {
     use std::cell::RefCell;
     use std::rc::Rc;
-    use verve_dom::{DialogAnswer, DialogKind, DialogRequest, Request};
+    use verve_dom::{DialogAnswer, DialogKind, DialogRequest};
 
     on_page(|| {
-        // Without a handler they fall back to queuing Request::Alert and returning blocked values.
-        let mut plain = Page::new(Options {
-            url: "https://plain.test/".into(),
-            ..Options::default()
-        });
-        assert_eq!(
-            plain.eval("JSON.stringify([alert('a'), confirm('b'), prompt('c', 'd')])"),
-            "[null,false,null]"
-        );
-        assert_eq!(
-            plain.document.take_requests(),
-            vec![
-                Request::Alert("a".into()),
-                Request::Alert("b".into()),
-                Request::Alert("c".into()),
-            ]
-        );
+        check_dialogs_without_handler();
 
         let mut page = Page::new(Options {
             url: "https://site.test/app".into(),
@@ -526,25 +553,7 @@ fn alert_confirm_and_prompt_use_the_handler_and_respect_iframe_sandbox() {
             page.runtime.run_microtasks();
         }
 
-        let requests = seen.borrow();
-        assert_eq!(requests.len(), 8);
-        assert_eq!(requests[0].origin, "https://site.test");
-        assert_eq!(requests[0].message, "");
-        assert_eq!(requests[1].message, "null");
-        assert_eq!(
-            requests[4].kind,
-            DialogKind::Prompt {
-                default: "ada".into()
-            }
-        );
-        assert_eq!(
-            requests[5].kind,
-            DialogKind::Prompt {
-                default: String::new()
-            }
-        );
-        assert_eq!(requests[7].origin, "null");
-        assert_eq!(requests[7].message, "from-sandbox");
+        check_dialog_requests(&seen.borrow());
         assert!(page.document.take_requests().is_empty());
     });
 }

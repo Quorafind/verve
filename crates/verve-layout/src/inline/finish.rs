@@ -96,6 +96,52 @@ fn clamp(ifc: &Ifc, lines: &mut Vec<Acc>) -> bool {
     true
 }
 
+fn prepare_line_widths(
+    ifc: &Ifc,
+    measurer: &dyn TextMeasurer,
+    acc: &mut Acc,
+    fl_style: Option<&TextStyle>,
+    start: f32,
+    (block_width, slot_width): (f32, f32),
+    clamped: bool,
+) -> LineTrims {
+    let fl_metrics_differ = fl_style.is_some_and(|fl| {
+        fl.font != ifc.root.font
+            || (fl.size - ifc.root.size).abs() > 0.01
+            || fl.transform != ifc.root.transform
+    });
+    trim(ifc, acc, start, slot_width);
+    if fl_metrics_differ && let Some(fl) = fl_style {
+        let mut x = start;
+        for placed in &mut acc.placed {
+            placed.width =
+                super::lines::piece_width_for(ifc, measurer, &placed.piece, block_width, Some(fl));
+            placed.x = x;
+            x += placed.width;
+        }
+        acc.x = x;
+    }
+    let mut line_trims = if !fl_metrics_differ && ifc.has_cjk_punct {
+        compute_line_trims(ifc, measurer, acc, start)
+    } else {
+        LineTrims::default()
+    };
+    let overflow = acc.x > slot_width + EPSILON && slot_width.is_finite();
+    if clamped || (overflow && ifc.clips && ifc.root.ellipsis) {
+        ellipsize(ifc, measurer, acc, slot_width, start, clamped);
+        if line_trims.has_any() {
+            line_trims.per_placed.truncate(acc.placed.len());
+            if let (Some(last_placed), Some(last_trims)) =
+                (acc.placed.last(), line_trims.per_placed.last_mut())
+                && let Piece::Text { b, .. } = last_placed.piece
+            {
+                last_trims.retain(|t| t.byte < b);
+            }
+        }
+    }
+    line_trims
+}
+
 /// One line as a box, and how far its content reaches from its slot start.
 #[allow(clippy::too_many_arguments)]
 fn one(
@@ -120,40 +166,15 @@ fn one(
         .then(|| ifc.first_line())
         .flatten()
         .map(Arc::as_ref);
-    let fl_metrics_differ = fl_style.is_some_and(|fl| {
-        fl.font != ifc.root.font
-            || (fl.size - ifc.root.size).abs() > 0.01
-            || fl.transform != ifc.root.transform
-    });
-    trim(ifc, &mut acc, start, slot_width);
-    if fl_metrics_differ && let Some(fl) = fl_style {
-        let mut x = start;
-        for placed in &mut acc.placed {
-            placed.width =
-                super::lines::piece_width_for(ifc, measurer, &placed.piece, block_width, Some(fl));
-            placed.x = x;
-            x += placed.width;
-        }
-        acc.x = x;
-    }
-    let mut line_trims = if !fl_metrics_differ && ifc.has_cjk_punct {
-        compute_line_trims(ifc, measurer, &mut acc, start)
-    } else {
-        LineTrims::default()
-    };
-    let overflow = acc.x > slot_width + EPSILON && slot_width.is_finite();
-    if clamped || (overflow && ifc.clips && ifc.root.ellipsis) {
-        ellipsize(ifc, measurer, &mut acc, slot_width, start, clamped);
-        if line_trims.has_any() {
-            line_trims.per_placed.truncate(acc.placed.len());
-            if let (Some(last_placed), Some(last_trims)) =
-                (acc.placed.last(), line_trims.per_placed.last_mut())
-                && let Piece::Text { b, .. } = last_placed.piece
-            {
-                last_trims.retain(|t| t.byte < b);
-            }
-        }
-    }
+    let line_trims = prepare_line_widths(
+        ifc,
+        measurer,
+        &mut acc,
+        fl_style,
+        start,
+        (block_width, slot_width),
+        clamped,
+    );
     let align = align_of(ifc, &acc, slot_width, last);
     let (widths, end) = widths_of(ifc, &acc, &align, geometry);
     let basis = super::lines::basis(block_width);
@@ -876,40 +897,30 @@ fn first_line_fragment(
     }
 }
 
-/// The fragment for processed UTF-8 bytes `range` of a text item: its glyphs and caret positions
-/// from the fragment's own left edge.
-fn text_fragment(
+fn fragment_glyphs(
     text: &TextItem,
     range: Range<usize>,
-    char_trims: &[CharTrim],
+    base: f32,
     align: &Align,
-    x: f32,
-    baseline: f32,
-) -> TextFragment {
+    prefix: Option<&[(u32, u32)]>,
+    char_trims: &[CharTrim],
+) -> Glyphs {
     let (a, b) = (range.start, range.end);
-    let slice = &text.processed.text[a..b];
-    let base = text.x_at_byte(a);
     let first_byte = a as u32;
     let justify = align.extra != 0.;
     let has_trims = !char_trims.is_empty();
-    let prefix = justify.then(|| gap_prefix_bytes(align.gap, slice, a));
-    let total_gaps = prefix
-        .as_deref()
-        .and_then(|p| p.last())
-        .map_or(0, |&(_, g)| g);
-    let trim_total: f32 = char_trims.iter().map(|t| t.halt.advance_delta).sum();
     // Text without spacing, justification, or punctuation trims is placed as it was shaped: the
     // fragment reads its part of the run's glyphs, moved to its own left edge.
     let shared = (!text.has_shifts() && !justify && !has_trims)
         .then(|| text.glyph_range(a, b))
         .flatten();
-    let glyphs = match shared {
+    match shared {
         Some(range) => Glyphs::part(&text.run.glyphs, range, -base, first_byte),
         None => text
             .glyphs_of(a, b)
             .into_iter()
             .map(|glyph| {
-                let grown = prefix.as_deref().map_or(0., |p| {
+                let grown = prefix.map_or(0., |p| {
                     let idx = p.partition_point(|&(byte, _)| byte <= glyph.byte);
                     align.extra * p[idx.saturating_sub(1)].1 as f32
                 });
@@ -943,7 +954,31 @@ fn text_fragment(
                 }
             })
             .collect(),
-    };
+    }
+}
+
+/// The fragment for processed UTF-8 bytes `range` of a text item: its glyphs and caret positions
+/// from the fragment's own left edge.
+fn text_fragment(
+    text: &TextItem,
+    range: Range<usize>,
+    char_trims: &[CharTrim],
+    align: &Align,
+    x: f32,
+    baseline: f32,
+) -> TextFragment {
+    let (a, b) = (range.start, range.end);
+    let slice = &text.processed.text[a..b];
+    let base = text.x_at_byte(a);
+    let justify = align.extra != 0.;
+    let has_trims = !char_trims.is_empty();
+    let prefix = justify.then(|| gap_prefix_bytes(align.gap, slice, a));
+    let total_gaps = prefix
+        .as_deref()
+        .and_then(|p| p.last())
+        .map_or(0, |&(_, g)| g);
+    let trim_total: f32 = char_trims.iter().map(|t| t.halt.advance_delta).sum();
+    let glyphs = fragment_glyphs(text, range, base, align, prefix.as_deref(), char_trims);
     let width = (text.width(a, b) + trim_total + align.extra * total_gaps as f32).max(0.);
     let bullet = text.bullet();
     let is_marker =

@@ -164,6 +164,15 @@ mod tests {
     use crate::shell::tabs::TabMeta;
     use crate::workspace::Workspace;
 
+    fn tab_scope<'a>(workspace: &'a Workspace, tabs: &'a [TabMeta]) -> Tabs<'a, TabMeta> {
+        Tabs {
+            workspace,
+            tabs,
+            active: 0,
+            fullscreen: false,
+        }
+    }
+
     #[test]
     fn recent_order_filters_scope_and_resolves_after_reorder() {
         let mut workspace = Workspace::default();
@@ -209,12 +218,7 @@ mod tests {
         recent.activated(2);
         recent.activated(6);
         recent.activated(1);
-        let scope = || Tabs {
-            workspace: &workspace,
-            tabs: &tabs,
-            active: 0,
-            fullscreen: false,
-        };
+        let scope = || tab_scope(&workspace, &tabs);
         let mut cycle = recent.begin(&scope()).expect("three tabs");
         assert_eq!(cycle.ids(), [1, 6, 2]);
         cycle.step(true);
@@ -223,31 +227,9 @@ mod tests {
         cycle.step(false);
         assert_eq!(cycle.resolve(&scope(), None), Some(5));
         tabs.swap(1, 5);
-        assert_eq!(
-            cycle.resolve(
-                &Tabs {
-                    workspace: &workspace,
-                    tabs: &tabs,
-                    active: 0,
-                    fullscreen: false
-                },
-                None
-            ),
-            Some(1)
-        );
+        assert_eq!(cycle.resolve(&tab_scope(&workspace, &tabs), None), Some(1));
         workspace.active = other;
-        assert_eq!(
-            cycle.resolve(
-                &Tabs {
-                    workspace: &workspace,
-                    tabs: &tabs,
-                    active: 0,
-                    fullscreen: false
-                },
-                None
-            ),
-            None
-        );
+        assert_eq!(cycle.resolve(&tab_scope(&workspace, &tabs), None), None);
     }
 
     #[test]

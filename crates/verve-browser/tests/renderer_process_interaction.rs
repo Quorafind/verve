@@ -297,9 +297,7 @@ fn with_server(
     });
 }
 
-#[test]
-fn discourse_hidden_login_form_posts_and_redirects() {
-    const LOGIN: &str = r#"<!doctype html><title>Login</title>
+const DISCOURSE_LOGIN: &str = r#"<!doctype html><title>Login</title>
         <button id="google" type="button">Sign in with Google</button>
         <script>
         document.getElementById('google').onclick = async () => {
@@ -318,12 +316,17 @@ fn discourse_hidden_login_form_posts_and_redirects() {
             form.submit();
         };
         </script>"#;
+
+#[test]
+fn discourse_hidden_login_form_posts_and_redirects() {
     let end = deadline();
     for status in ["302 Found", "303 See Other"] {
         let (tx, rx) = mpsc::channel();
         with_server(
             move |request, mut stream| match request.path() {
-                "/login" => write_response(stream, "text/html", LOGIN.as_bytes()).unwrap(),
+                "/login" => {
+                    write_response(stream, "text/html", DISCOURSE_LOGIN.as_bytes()).unwrap()
+                }
                 "/prepare" => {
                     // 预备请求和文档 POST 分属不同渲染进程，必须沿用同一份站点状态。
                     let data = "sample +/=&";
@@ -458,6 +461,28 @@ document.getElementById('submit').addEventListener('click', function () {
 </body>
 </html>"#;
 
+fn assert_inline_hit_targets(page: &LiveTab) {
+    // 1. 顶部表格导航栏、嵌套 <b><a>、行内 JS 控件与 pointer-events: none 下方链接
+    //    均须被 document.elementFromPoint 精确命中，绝不能穿透落到 TD/DIV/BODY。
+    for (id, expected_closest) in [
+        ("brand", "brand"),
+        ("newest", "newest"),
+        ("login", "login"),
+        ("inline-btn", "inline-btn"),
+        ("js-link", "js-link"),
+        ("under-overlay", "under-overlay"),
+    ] {
+        let (cx, cy) = page.center_of(id);
+        let hit = page.eval(&format!(
+                    "(() => {{ const el = document.elementFromPoint({cx}, {cy}); return el ? (el.closest('#{expected_closest}') ? '{expected_closest}' : el.tagName + '#' + el.id) : 'null'; }})()"
+                ));
+        assert_eq!(
+            hit, expected_closest,
+            "elementFromPoint missed inline target #{id} at ({cx:.1}, {cy:.1})"
+        );
+    }
+}
+
 #[test]
 fn inline_links_js_controls_and_scroll_remain_interactive_in_renderer_process() {
     let end = deadline();
@@ -474,25 +499,7 @@ fn inline_links_js_controls_and_scroll_remain_interactive_in_renderer_process() 
             let mut page = LiveTab::open(1, format!("{site}/item"), (760., 420.), end);
             page.wait_loaded("HN Ready");
 
-            // 1. 顶部表格导航栏、嵌套 <b><a>、行内 JS 控件与 pointer-events: none 下方链接
-            //    均须被 document.elementFromPoint 精确命中，绝不能穿透落到 TD/DIV/BODY。
-            for (id, expected_closest) in [
-                ("brand", "brand"),
-                ("newest", "newest"),
-                ("login", "login"),
-                ("inline-btn", "inline-btn"),
-                ("js-link", "js-link"),
-                ("under-overlay", "under-overlay"),
-            ] {
-                let (cx, cy) = page.center_of(id);
-                let hit = page.eval(&format!(
-                    "(() => {{ const el = document.elementFromPoint({cx}, {cy}); return el ? (el.closest('#{expected_closest}') ? '{expected_closest}' : el.tagName + '#' + el.id) : 'null'; }})()"
-                ));
-                assert_eq!(
-                    hit, expected_closest,
-                    "elementFromPoint missed inline target #{id} at ({cx:.1}, {cy:.1})"
-                );
-            }
+            assert_inline_hit_targets(&page);
 
             // 2. 跨进程宿主投影必须包含行内链接与原子盒链接的命中框、手型光标与解析后完整 URL。
             let (nx, ny) = page.center_of("newest");
@@ -576,6 +583,46 @@ impl Drop for Gate {
     }
 }
 
+// 最小合法 1×1 PNG，确保图片子资源正常结束 load。
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0,
+    0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+fn assert_connecting_pill(page: &LiveTab) {
+    assert_eq!(page.tab.load_stage(), LoadStage::Connecting);
+    let connecting =
+        StatusPill::from_state("", page.tab.url(), page.tab.load_stage()).expect("pill");
+    assert_eq!(
+        connecting.kind,
+        StatusPillKind::Loading(LoadStage::Connecting)
+    );
+    assert!(
+        connecting.text.starts_with("Waiting for 127.0.0.1:"),
+        "unexpected connecting label: {}",
+        connecting.text
+    );
+    assert_eq!(connecting.progress(), Some(0.25));
+}
+
+fn assert_finishing_pill(page: &LiveTab) {
+    let finishing =
+        StatusPill::from_state("", page.tab.url(), page.tab.load_stage()).expect("pill");
+    assert_eq!(
+        finishing.kind,
+        StatusPillKind::Loading(LoadStage::Finishing)
+    );
+    assert!(
+        finishing.text.starts_with("Finishing 127.0.0.1:"),
+        "unexpected finishing label: {}",
+        finishing.text
+    );
+    assert_eq!(finishing.progress(), Some(0.85));
+}
+
 #[test]
 fn loading_status_milestones_and_hover_overlay_transition_cleanly() {
     let end = deadline();
@@ -587,15 +634,6 @@ fn loading_status_milestones_and_hover_overlay_transition_cleanly() {
     let img_go_rx = Arc::new(std::sync::Mutex::new(img_go_rx));
     let doc_gate = Gate { tx: doc_go_tx };
     let img_gate = Gate { tx: img_go_tx };
-
-    // 最小合法 1×1 PNG，确保图片子资源正常结束 load。
-    const TINY_PNG: &[u8] = &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
-        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
-        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
-        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-    ];
 
     with_server(
         move |request, stream| match request.path() {
@@ -628,19 +666,7 @@ fn loading_status_milestones_and_hover_overlay_transition_cleanly() {
                 .expect("renderer requested /slow");
 
             // 1. 响应尚未提交：左下角显示等待目标主机响应。
-            assert_eq!(page.tab.load_stage(), LoadStage::Connecting);
-            let connecting =
-                StatusPill::from_state("", page.tab.url(), page.tab.load_stage()).expect("pill");
-            assert_eq!(
-                connecting.kind,
-                StatusPillKind::Loading(LoadStage::Connecting)
-            );
-            assert!(
-                connecting.text.starts_with("Waiting for 127.0.0.1:"),
-                "unexpected connecting label: {}",
-                connecting.text
-            );
-            assert_eq!(connecting.progress(), Some(0.25));
+            assert_connecting_pill(&page);
 
             // 2. 放行主文档但挂起图片：DOMContentLoaded 到达后进入 Finishing，且悬停链接优先覆盖。
             doc_gate.release();
@@ -652,18 +678,7 @@ fn loading_status_milestones_and_hover_overlay_transition_cleanly() {
                     && this.list.is_some()
                     && this.snapshot.is_some()
             });
-            let finishing =
-                StatusPill::from_state("", page.tab.url(), page.tab.load_stage()).expect("pill");
-            assert_eq!(
-                finishing.kind,
-                StatusPillKind::Loading(LoadStage::Finishing)
-            );
-            assert!(
-                finishing.text.starts_with("Finishing 127.0.0.1:"),
-                "unexpected finishing label: {}",
-                finishing.text
-            );
-            assert_eq!(finishing.progress(), Some(0.85));
+            assert_finishing_pill(&page);
 
             let (dx, dy) = page.center_of("dest");
             let target_url = format!("{site}/target");

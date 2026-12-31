@@ -90,42 +90,48 @@ pub(crate) fn specified(property: &str, value: &str) -> Option<String> {
         ),
         "text-spacing" => Some(super::shorthand::text_spacing_text(value)),
         "text-indent" => text_indent(&parts),
-        "flex" => flex(&parts),
-        "white-space" => white_space(&parts),
-        "text-wrap" => text_wrap(&parts),
-        "display" => display(&parts),
-        "rotate" => rotate(&parts),
-        "scale" => scale(&parts),
-        "translate" => translate(&parts),
-        "transform" => transform(&parts),
-        "aspect-ratio" => aspect_ratio(&parts),
+        _ => specified_layout(property, value, &parts),
+    }
+}
+
+fn specified_layout(property: &str, value: &str, parts: &[String]) -> Option<String> {
+    match property {
+        "flex" => flex(parts),
+        "white-space" => white_space(parts),
+        "text-wrap" => text_wrap(parts),
+        "display" => display(parts),
+        "rotate" => rotate(parts),
+        "scale" => scale(parts),
+        "translate" => translate(parts),
+        "transform" => transform(parts),
+        "aspect-ratio" => aspect_ratio(parts),
         "object-position" | "perspective-origin" | "offset-anchor" | "offset-position" => {
-            position(&parts)
+            position(parts)
         }
-        "grid-row" | "grid-column" => grid::grid_lines(&parts, 2),
-        "grid-area" => grid::grid_lines(&parts, 4),
+        "grid-row" | "grid-column" => grid::grid_lines(parts, 2),
+        "grid-area" => grid::grid_lines(parts, 4),
         "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end" => {
-            grid::grid_line(&parts)
+            grid::grid_line(parts)
         }
         "grid-template"
         | "grid"
         | "grid-template-rows"
         | "grid-template-columns"
         | "grid-auto-rows"
-        | "grid-auto-columns" => grid::grid_template(&parts),
+        | "grid-auto-columns" => grid::grid_template(parts),
         "grid-template-areas" => grid_template_areas(value),
-        "animation-range" => animation_range(&parts),
-        "animation-range-start" => range_list(&parts, "0%"),
-        "animation-range-end" => range_list(&parts, "100%"),
-        "animation-name" => animation_name(&parts),
-        "transition-timing-function" | "animation-timing-function" => timing_list(&parts),
-        "transition" => transition(&parts),
-        _ if LENGTH_PROPERTIES.contains(&property) => lengths(&parts),
+        "animation-range" => animation_range(parts),
+        "animation-range-start" => range_list(parts, "0%"),
+        "animation-range-end" => range_list(parts, "100%"),
+        "animation-name" => animation_name(parts),
+        "transition-timing-function" | "animation-timing-function" => timing_list(parts),
+        "transition" => transition(parts),
+        _ if LENGTH_PROPERTIES.contains(&property) => lengths(parts),
         // Keywords are written in lower case (`NoWrap` is `nowrap`), and the first baseline as
         // the baseline.
-        _ if super::grammar::is_keywords(property) => painting::specified(property, &parts)
-            .or_else(|| {
-                let text = join(&parts).to_ascii_lowercase();
+        _ if super::grammar::is_keywords(property) => {
+            painting::specified(property, parts).or_else(|| {
+                let text = join(parts).to_ascii_lowercase();
                 Some(match text.as_str() {
                     "first baseline" => "baseline".to_owned(),
                     // `legacy` is said before the side it keeps to.
@@ -134,9 +140,10 @@ pub(crate) fn specified(property: &str, value: &str) -> Option<String> {
                     "center legacy" => "legacy center".to_owned(),
                     _ => text,
                 })
-            }),
-        _ => painting::specified(property, &parts).or_else(|| {
-            let [one] = parts.as_slice() else {
+            })
+        }
+        _ => painting::specified(property, parts).or_else(|| {
+            let [one] = parts else {
                 return None;
             };
             math(one)

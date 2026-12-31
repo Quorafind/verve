@@ -219,6 +219,15 @@ fn block(edit: &Edit, t: Theme, epoch: u64, block: Block) -> El {
     }
 }
 
+fn section_tabs(t: Theme, sections: Vec<Button>) -> El {
+    let tabs = sections.into_iter().map(Cell::Button).collect();
+    cells(t, tabs)
+        .gap(2.)
+        .padding(3.)
+        .radius(11.)
+        .fill(Color::srgb(t.address))
+}
+
 pub(crate) fn overlay(s: &Browser, t: Theme, (w, h): (f32, f32)) -> Option<El> {
     let edit = s.current_edit()?;
     if let Section::Picker(pick) = edit.model.section() {
@@ -272,14 +281,7 @@ pub(crate) fn overlay(s: &Browser, t: Theme, (w, h): (f32, f32)) -> Option<El> {
         .on_background_press(|_: &mut Browser| {})
         .child(header.child(button(t, content.close)));
     if !content.sections.is_empty() {
-        let tabs = content.sections.into_iter().map(Cell::Button).collect();
-        panel = panel.child(
-            cells(t, tabs)
-                .gap(2.)
-                .padding(3.)
-                .radius(11.)
-                .fill(Color::srgb(t.address)),
-        );
+        panel = panel.child(section_tabs(t, content.sections));
     }
     let mut body = col().w_full().gap(10.);
     for item in content.body {
@@ -297,19 +299,21 @@ pub(crate) fn overlay(s: &Browser, t: Theme, (w, h): (f32, f32)) -> Option<El> {
                 .child(body),
         )
         .child(cells(t, content.footer));
-    let scrim = el()
-        .key("boosts-scrim")
+    Some(
+        el().absolute(0., 0.)
+            .w_full()
+            .h_full()
+            .child(scrim())
+            .child(panel),
+    )
+}
+
+fn scrim() -> El {
+    el().key("boosts-scrim")
         .absolute(0., 0.)
         .w_full()
         .h_full()
         .hit()
         .no_window_drag()
-        .on_background_press(|s: &mut Browser, tx: &mut Tx| s.boost_action(Action::Cancel, tx));
-    Some(
-        el().absolute(0., 0.)
-            .w_full()
-            .h_full()
-            .child(scrim)
-            .child(panel),
-    )
+        .on_background_press(|s: &mut Browser, tx: &mut Tx| s.boost_action(Action::Cancel, tx))
 }

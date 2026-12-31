@@ -696,11 +696,10 @@ mod platform {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn host_child_roundtrip_unlink_and_bounds_check() {
         let (mut host, desc) = ShmHost::create(4096).expect("create shm");
@@ -730,7 +729,6 @@ mod tests {
         assert!(host.copy_to_arc(4000, 100).is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn rejects_zero_and_oversized_shm() {
         assert!(ShmHost::create(0).is_err());

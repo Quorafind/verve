@@ -250,7 +250,7 @@ impl Control {
                         .unwrap_or_else(PoisonError::into_inner)
                         .interrupt();
                 }
-                ToPage::Job { serial, mut job } => {
+                ToPage::Job { serial, job } => {
                     // 只记录显隐、随后第一次脚本及慢脚本，不记录页面内容。
                     let timing = if trace {
                         let action = match &job {
@@ -269,86 +269,103 @@ impl Control {
                     } else {
                         None
                     };
-                    let page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
-                    if serial != expected_serial {
-                        return Err(invalid("out-of-order renderer job"));
-                    }
-                    expected_serial += 1;
-                    let next_applied = page.last_sent() + 1;
-                    if matches!(job, Job::Zoom(factor) if !Zoom::valid(factor)) {
-                        return Err(invalid("invalid page zoom"));
-                    }
-                    let display = Arc::clone(&self.display);
-                    let wake = Arc::clone(&self.wake);
-                    page.send(move |guest, _| {
-                        let started = timing.map(|_| std::time::Instant::now());
-                        // 只在文档线程应用对应命令时更新绘制参数，不能抢跑到旧帧前面。
-                        match &mut job {
-                            Job::Input(PageInput::Viewport {
-                                width,
-                                height,
-                                scale,
-                            }) => {
-                                let mut state =
-                                    display.lock().unwrap_or_else(PoisonError::into_inner);
-                                state.zoom.window = (*width, *height);
-                                state.zoom.density = *scale;
-                                job = Job::Input(state.zoom.input());
-                            }
-                            Job::Zoom(factor) => {
-                                let mut state =
-                                    display.lock().unwrap_or_else(PoisonError::into_inner);
-                                state.zoom.factor = *factor;
-                                // 按旧比例排好的画面不能用新比例换算，等页面重新布局。
-                                state.generation_start = next_applied;
-                                job = Job::Input(state.zoom.input());
-                            }
-                            Job::Input(PageInput::ColorScheme { dark }) => {
-                                display.lock().unwrap_or_else(PoisonError::into_inner).dark = *dark;
-                            }
-                            Job::Visibility { visible, .. }
-                            | Job::Input(PageInput::Visibility(visible)) => {
-                                let mut state =
-                                    display.lock().unwrap_or_else(PoisonError::into_inner);
-                                if state.visible != *visible {
-                                    state.visible = *visible;
-                                    state.generation_start = next_applied;
-                                    wake();
-                                }
-                            }
-                            Job::Input(
-                                PageInput::Pointer { target, .. } | PageInput::Wheel { target, .. },
-                            ) if *target != Some(guest.document.dom().document) => {
-                                // UI 只持有裁剪过的投影。真实命中要尊重完整布局的变换与滚动。
-                                *target = None;
-                            }
-                            _ => {}
-                        }
-                        let zoom = display.lock().unwrap_or_else(PoisonError::into_inner).zoom;
-                        zoom.enter(&mut job);
-                        let flush = matches!(job, Job::Flush);
-                        let result = job.apply(guest);
-                        if flush {
-                            verve::js_profile::flush();
-                        }
-                        let finished = timing.map(|_| std::time::Instant::now());
-                        send(ToHost::Reply(serial, result));
-                        if let (Some((action, queued)), Some(start), Some(end)) =
-                            (timing, started, finished)
-                            && (action != "eval" || queued.elapsed().as_millis() >= 8)
-                        {
-                            eprintln!(
-                                "[tab-job] pid={} serial={serial} action={action} queue_us={} apply_us={} reply_us={}",
-                                std::process::id(),
-                                start.duration_since(queued).as_micros(),
-                                end.duration_since(start).as_micros(),
-                                end.elapsed().as_micros(),
-                            );
-                        }
-                    });
+                    self.queue_job(serial, &mut expected_serial, job, timing)?;
                 }
             }
         }
+    }
+
+    fn queue_job(
+        &self,
+        serial: u64,
+        expected_serial: &mut u64,
+        mut job: Job,
+        timing: Option<(&'static str, std::time::Instant)>,
+    ) -> io::Result<()> {
+        let page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
+        if serial != *expected_serial {
+            return Err(invalid("out-of-order renderer job"));
+        }
+        *expected_serial += 1;
+        let next_applied = page.last_sent() + 1;
+        if matches!(job, Job::Zoom(factor) if !Zoom::valid(factor)) {
+            return Err(invalid("invalid page zoom"));
+        }
+        let display = Arc::clone(&self.display);
+        let wake = Arc::clone(&self.wake);
+        page.send(move |guest, _| {
+            let started = timing.map(|_| std::time::Instant::now());
+            Self::prepare_job(&display, &wake, next_applied, guest, &mut job);
+            let flush = matches!(job, Job::Flush);
+            let result = job.apply(guest);
+            if flush {
+                verve::js_profile::flush();
+            }
+            let finished = timing.map(|_| std::time::Instant::now());
+            send(ToHost::Reply(serial, result));
+            if let (Some((action, queued)), Some(start), Some(end)) =
+                (timing, started, finished)
+                && (action != "eval" || queued.elapsed().as_millis() >= 8)
+            {
+                eprintln!(
+                    "[tab-job] pid={} serial={serial} action={action} queue_us={} apply_us={} reply_us={}",
+                    std::process::id(),
+                    start.duration_since(queued).as_micros(),
+                    end.duration_since(start).as_micros(),
+                    end.elapsed().as_micros(),
+                );
+            }
+        });
+        Ok(())
+    }
+
+    fn prepare_job(
+        display: &Mutex<Presentation>,
+        wake: &verve::Waker,
+        next_applied: u64,
+        guest: &WebPageGuest,
+        job: &mut Job,
+    ) {
+        // 只在文档线程应用对应命令时更新绘制参数，不能抢跑到旧帧前面。
+        match job {
+            Job::Input(PageInput::Viewport {
+                width,
+                height,
+                scale,
+            }) => {
+                let mut state = display.lock().unwrap_or_else(PoisonError::into_inner);
+                state.zoom.window = (*width, *height);
+                state.zoom.density = *scale;
+                *job = Job::Input(state.zoom.input());
+            }
+            Job::Zoom(factor) => {
+                let mut state = display.lock().unwrap_or_else(PoisonError::into_inner);
+                state.zoom.factor = *factor;
+                // 按旧比例排好的画面不能用新比例换算，等页面重新布局。
+                state.generation_start = next_applied;
+                *job = Job::Input(state.zoom.input());
+            }
+            Job::Input(PageInput::ColorScheme { dark }) => {
+                display.lock().unwrap_or_else(PoisonError::into_inner).dark = *dark;
+            }
+            Job::Visibility { visible, .. } | Job::Input(PageInput::Visibility(visible)) => {
+                let mut state = display.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.visible != *visible {
+                    state.visible = *visible;
+                    state.generation_start = next_applied;
+                    wake();
+                }
+            }
+            Job::Input(PageInput::Pointer { target, .. } | PageInput::Wheel { target, .. })
+                if *target != Some(guest.document.dom().document) =>
+            {
+                // UI 只持有裁剪过的投影。真实命中要尊重完整布局的变换与滚动。
+                *target = None;
+            }
+            _ => {}
+        }
+        let zoom = display.lock().unwrap_or_else(PoisonError::into_inner).zoom;
+        zoom.enter(job);
     }
 
     fn handle_surface_control(&self, ctrl: verve_page::surface::LiveSurfaceControl) {
@@ -525,49 +542,8 @@ impl Control {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn make_guest(
-    config: PageConfig,
-    profile: Arc<profile::Client>,
-    network: Option<Arc<network::Client>>,
-    dialogs: Arc<Dialogs>,
-    ext_calls: Arc<extensions::ExtensionCalls>,
-    surfaces: Arc<surfaces::LiveSurfaceManager>,
-    frames: Arc<frames::RemoteFrameClient>,
-    initial_extensions: Option<crate::extensions::InitialExtensions>,
-    remote_frame: Option<verve_dom::RemoteFrameContext>,
-    lookup_proxy: bool,
-    #[cfg(feature = "devtools")] diagnostics: Arc<AtomicBool>,
-) -> WebPageGuest {
-    let partition = config.cookies.partition();
-    let shared = network.is_some();
-    let mut runtime = sandbox_runtime(
-        network.map(|transport| transport as Arc<dyn verve::transport::Transport>),
-        (lookup_proxy && !shared)
-            .then(crate::proxy::detect)
-            .flatten(),
-    );
-    // 共享网络启用时，HTTP 与 WebSocket 全部经宿主代理与选路，渲染进程不再探测系统代理或直连网络。
-    // 当存在已启用的 DNR 扩展规则时，将拦截评估交由宿主 `net/renderer/intercept.rs` 统一仲裁，
-    // 以便扩展的本地 surrogate 重定向优先于内置 Protection 拦截生效。
-    let defer_filter_to_host = shared
-        && initial_extensions
-            .as_ref()
-            .is_some_and(|init| init.has_active_dnr);
-    if !defer_filter_to_host {
-        runtime.set_request_filter(Some(profile.clone()));
-    }
-    runtime.set_broadcast_relay(Some(profile.clone()));
-    runtime.set_idb_backend(Some(profile.clone()));
-    let cookies: Box<dyn verve_dom::CookieBackend> = if shared {
-        // HTTP Cookie 由宿主按请求附加，只有 document.cookie 可走脚本接口。
-        Box::new((*profile).clone())
-    } else {
-        eprintln!("verve renderer: shared network disabled, using temporary cookies");
-        runtime.set_cookie_jar(Some(Arc::new(config.cookies.clone())));
-        Box::new(config.cookies.clone())
-    };
-    #[cfg(feature = "devtools")]
+#[cfg(feature = "devtools")]
+fn install_console_sink(runtime: &mut verve::Runtime, diagnostics: Arc<AtomicBool>) {
     runtime.set_console_sink(Some(Box::new(move |level, message, position| {
         if diagnostics.load(Ordering::Acquire) {
             use verve::Level;
@@ -584,52 +560,112 @@ fn make_guest(
             });
         }
     })));
-    #[cfg(all(windows, feature = "media"))]
-    let media = surfaces.media();
-    #[cfg(all(windows, not(feature = "media")))]
-    let media = media::deferred();
-    #[cfg(not(windows))]
-    let media = verve_page::default_media_backend();
-    let ext_loader = initial_extensions
-        .as_ref()
-        .and_then(|init| init.extension_page.as_ref())
-        .map(|page| {
-            ext_calls.set_vfs_extension(page.extension_id.clone());
-            if !page.is_sandboxed {
-                ext_calls
-                    .set_privileged_extension(page.extension_id.clone(), page.ui_locale.clone());
-            }
-            crate::extensions::BrowserExtensions::remote_dom_loader(
-                page.extension_id.clone(),
-                Arc::clone(&ext_calls) as Arc<dyn verve_extensions::RemoteVfsClient>,
-            )
-        });
-    let remote_ext_apis = super::super::extensions::RemoteExtensionApis {
-        content: Arc::clone(&ext_calls) as Arc<dyn verve_extensions::ContentIpcClient>,
-        vfs: Arc::clone(&ext_calls) as Arc<dyn verve_extensions::RemoteVfsClient>,
-        host: Arc::clone(&ext_calls) as Arc<dyn verve_extensions::ExtensionHost>,
-        dnr: ext_calls as Arc<dyn verve_extensions::RemoteDnrClient>,
-    };
-    let mut guest = WebPageGuest::install_with_extensions(
-        config,
-        media,
-        partition,
-        runtime,
-        Box::new((*profile).clone()),
-        cookies,
-        ext_loader,
-        Some(remote_ext_apis),
-        initial_extensions,
-        remote_frame,
-    );
-    guest
-        .document
-        .set_dialog_handler(move |request| dialogs.ask(request));
-    guest.document.set_window_bridge(Some(profile));
-    guest.document.set_remote_frame_bridge(Some(frames));
-    surfaces.install_gpu_canvas_hooks(&mut guest.document);
-    guest.lifecycle.release_hidden_early = true;
-    guest
+}
+
+struct GuestSetup {
+    config: PageConfig,
+    profile: Arc<profile::Client>,
+    network: Option<Arc<network::Client>>,
+    dialogs: Arc<Dialogs>,
+    ext_calls: Arc<extensions::ExtensionCalls>,
+    surfaces: Arc<surfaces::LiveSurfaceManager>,
+    frames: Arc<frames::RemoteFrameClient>,
+    initial_extensions: Option<crate::extensions::InitialExtensions>,
+    remote_frame: Option<verve_dom::RemoteFrameContext>,
+    lookup_proxy: bool,
+    #[cfg(feature = "devtools")]
+    diagnostics: Arc<AtomicBool>,
+}
+
+impl GuestSetup {
+    fn extension_loader(
+        initial: Option<&crate::extensions::InitialExtensions>,
+        ext_calls: &Arc<extensions::ExtensionCalls>,
+    ) -> Option<Box<dyn verve_dom::Loader>> {
+        initial
+            .and_then(|init| init.extension_page.as_ref())
+            .map(|page| {
+                ext_calls.set_vfs_extension(page.extension_id.clone());
+                if !page.is_sandboxed {
+                    ext_calls.set_privileged_extension(
+                        page.extension_id.clone(),
+                        page.ui_locale.clone(),
+                    );
+                }
+                crate::extensions::BrowserExtensions::remote_dom_loader(
+                    page.extension_id.clone(),
+                    Arc::clone(ext_calls) as Arc<dyn verve_extensions::RemoteVfsClient>,
+                )
+            })
+    }
+
+    fn make_guest(self) -> WebPageGuest {
+        let partition = self.config.cookies.partition();
+        let shared = self.network.is_some();
+        let mut runtime = sandbox_runtime(
+            self.network
+                .map(|transport| transport as Arc<dyn verve::transport::Transport>),
+            (self.lookup_proxy && !shared)
+                .then(crate::proxy::detect)
+                .flatten(),
+        );
+        // 共享网络启用时，HTTP 与 WebSocket 全部经宿主代理与选路，渲染进程不再探测系统代理或直连网络。
+        // 当存在已启用的 DNR 扩展规则时，将拦截评估交由宿主 `net/renderer/intercept.rs` 统一仲裁，
+        // 以便扩展的本地 surrogate 重定向优先于内置 Protection 拦截生效。
+        let defer_filter_to_host = shared
+            && self
+                .initial_extensions
+                .as_ref()
+                .is_some_and(|init| init.has_active_dnr);
+        if !defer_filter_to_host {
+            runtime.set_request_filter(Some(self.profile.clone()));
+        }
+        runtime.set_broadcast_relay(Some(self.profile.clone()));
+        runtime.set_idb_backend(Some(self.profile.clone()));
+        let cookies: Box<dyn verve_dom::CookieBackend> = if shared {
+            // HTTP Cookie 由宿主按请求附加，只有 document.cookie 可走脚本接口。
+            Box::new((*self.profile).clone())
+        } else {
+            eprintln!("verve renderer: shared network disabled, using temporary cookies");
+            runtime.set_cookie_jar(Some(Arc::new(self.config.cookies.clone())));
+            Box::new(self.config.cookies.clone())
+        };
+        #[cfg(feature = "devtools")]
+        install_console_sink(&mut runtime, self.diagnostics);
+        #[cfg(all(windows, feature = "media"))]
+        let media = self.surfaces.media();
+        #[cfg(all(windows, not(feature = "media")))]
+        let media = media::deferred();
+        #[cfg(not(windows))]
+        let media = verve_page::default_media_backend();
+        let ext_loader = Self::extension_loader(self.initial_extensions.as_ref(), &self.ext_calls);
+        let remote_ext_apis = super::super::extensions::RemoteExtensionApis {
+            content: Arc::clone(&self.ext_calls) as Arc<dyn verve_extensions::ContentIpcClient>,
+            vfs: Arc::clone(&self.ext_calls) as Arc<dyn verve_extensions::RemoteVfsClient>,
+            host: Arc::clone(&self.ext_calls) as Arc<dyn verve_extensions::ExtensionHost>,
+            dnr: self.ext_calls as Arc<dyn verve_extensions::RemoteDnrClient>,
+        };
+        let mut guest = WebPageGuest::install_with_extensions(
+            self.config,
+            media,
+            partition,
+            runtime,
+            Box::new((*self.profile).clone()),
+            cookies,
+            ext_loader,
+            Some(remote_ext_apis),
+            self.initial_extensions,
+            self.remote_frame,
+        );
+        guest
+            .document
+            .set_dialog_handler(move |request| self.dialogs.ask(request));
+        guest.document.set_window_bridge(Some(self.profile));
+        guest.document.set_remote_frame_bridge(Some(self.frames));
+        self.surfaces.install_gpu_canvas_hooks(&mut guest.document);
+        guest.lifecycle.release_hidden_early = true;
+        guest
+    }
 }
 
 pub(super) fn run(
@@ -654,16 +690,11 @@ pub(super) fn run_spare(fonts: impl FnOnce() -> Result<super::Fonts, String>) ->
     })
 }
 
-fn run_inner(
+fn read_start(
+    reader: &mut impl io::BufRead,
     expected_identity: Option<(u64, u64)>,
-    preloaded_fonts: Option<super::Fonts>,
-    fonts: impl FnOnce() -> Result<super::Fonts, String>,
-) -> io::Result<()> {
-    #[cfg(windows)]
-    let mut reader = BufReader::with_capacity(PIPE_READ_CAPACITY, input_pipe()?);
-    #[cfg(not(windows))]
-    let mut reader = BufReader::new(io::stdin());
-    let ToPage::Start(start) = wire::read::<ToPage>(&mut reader)? else {
+) -> io::Result<Box<Start>> {
+    let ToPage::Start(start) = wire::read::<ToPage>(reader)? else {
         return Err(invalid("expected renderer startup"));
     };
     let (id, generation) = (start.load.tab_id, start.generation);
@@ -684,6 +715,20 @@ fn run_inner(
     if !verve::set_default_languages(&start.languages) {
         return Err(invalid("page languages"));
     }
+    Ok(start)
+}
+
+fn run_inner(
+    expected_identity: Option<(u64, u64)>,
+    preloaded_fonts: Option<super::Fonts>,
+    fonts: impl FnOnce() -> Result<super::Fonts, String>,
+) -> io::Result<()> {
+    #[cfg(windows)]
+    let mut reader = BufReader::with_capacity(PIPE_READ_CAPACITY, input_pipe()?);
+    #[cfg(not(windows))]
+    let mut reader = BufReader::new(io::stdin());
+    let start = read_start(&mut reader, expected_identity)?;
+    let (id, generation) = (start.load.tab_id, start.generation);
     let Start {
         mode,
         viewport,
@@ -735,25 +780,7 @@ fn run_inner(
         pid: std::process::id(),
     })?;
     let (control, signal) = Control::spawn(*start, measurer)?;
-    let input = Arc::clone(&control);
-    thread::Builder::new()
-        .name("renderer-control".into())
-        .stack_size(2 * 1024 * 1024)
-        .spawn(move || {
-            // 输入端独立于脚本和绘制。父进程消失、断管或读取异常都不能留下孤儿。
-            let status =
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| input.read(reader)))
-                {
-                    Ok(Ok(())) => 0,
-                    Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => 0,
-                    Ok(Err(error)) => {
-                        eprintln!("renderer input: {error}");
-                        1
-                    }
-                    Err(_) => 1,
-                };
-            std::process::exit(status);
-        })?;
+    control.start_input(reader)?;
     control.present(
         signal,
         glyphs.as_deref(),
@@ -764,46 +791,38 @@ fn run_inner(
 }
 
 impl Control {
-    fn spawn(
-        start: Start,
+    fn start_input(self: &Arc<Self>, reader: impl io::BufRead + Send + 'static) -> io::Result<()> {
+        let input = Arc::clone(self);
+        thread::Builder::new()
+            .name("renderer-control".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                // 输入端独立于脚本和绘制。父进程消失、断管或读取异常都不能留下孤儿。
+                let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    input.read(reader)
+                })) {
+                    Ok(Ok(())) => 0,
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => 0,
+                    Ok(Err(error)) => {
+                        eprintln!("renderer input: {error}");
+                        1
+                    }
+                    Err(_) => 1,
+                };
+                std::process::exit(status);
+            })?;
+        Ok(())
+    }
+
+    fn page_config(
+        zoom: f32,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        visible: bool,
+        remote_fonts: bool,
         measurer: Arc<dyn verve_layout::TextMeasurer>,
-    ) -> io::Result<(Arc<Self>, mpsc::Receiver<()>)> {
-        let Start {
-            load,
-            viewport,
-            scale,
-            zoom,
-            dark,
-            visible,
-            remote_fonts,
-            network,
-            lookup_proxy,
-            rules,
-            diagnostics,
-            generation,
-            initial_extensions,
-            remote_frame,
-            ..
-        } = start;
-        let initial_ext = if initial_extensions.0.is_empty() {
-            None
-        } else {
-            verve_extensions::decode_bounded_ipc::<crate::extensions::InitialExtensions>(
-                &initial_extensions.0,
-            )
-            .ok()
-        };
-        let calls = Arc::<Calls>::default();
-        let dialogs = Arc::<Dialogs>::default();
-        let ext_calls = Arc::<extensions::ExtensionCalls>::default();
-        let caller = Arc::clone(&calls);
-        let profile = profile::Client::new(
-            Arc::new(move |request| caller.request(request)),
-            Arc::new(|request| send(ToHost::Profile(0, request))),
-        );
-        profile.receive(rules)?;
-        let net = network::Client::new(Arc::new(|request| send(ToHost::Network(request))));
-        let diagnostics = Arc::new(AtomicBool::new(diagnostics));
+    ) -> io::Result<(Zoom, PageConfig)> {
         if !Zoom::valid(zoom) {
             return Err(invalid("invalid page zoom"));
         }
@@ -823,39 +842,66 @@ impl Control {
             frame_waker: None,
             live_videos: None,
         };
+        Ok((zoom, config))
+    }
+
+    fn decode_extensions(bytes: &[u8]) -> Option<crate::extensions::InitialExtensions> {
+        if bytes.is_empty() {
+            return None;
+        }
+        verve_extensions::decode_bounded_ipc(bytes).ok()
+    }
+
+    fn spawn(
+        start: Start,
+        measurer: Arc<dyn verve_layout::TextMeasurer>,
+    ) -> io::Result<(Arc<Self>, mpsc::Receiver<()>)> {
+        let load = start.load;
+        let initial_ext = Self::decode_extensions(&start.initial_extensions.0);
+        let calls = Arc::<Calls>::default();
+        let dialogs = Arc::<Dialogs>::default();
+        let ext_calls = Arc::<extensions::ExtensionCalls>::default();
+        let caller = Arc::clone(&calls);
+        let profile = profile::Client::new(
+            Arc::new(move |request| caller.request(request)),
+            Arc::new(|request| send(ToHost::Profile(0, request))),
+        );
+        profile.receive(start.rules)?;
+        let net = network::Client::new(Arc::new(|request| send(ToHost::Network(request))));
+        let diagnostics = Arc::new(AtomicBool::new(start.diagnostics));
+        let (zoom, config) = Self::page_config(
+            start.zoom,
+            start.viewport,
+            start.scale,
+            start.dark,
+            start.visible,
+            start.remote_fonts,
+            measurer,
+        )?;
         let (tx, signal) = mpsc::sync_channel(1);
         let wake: verve::Waker = Arc::new(move || {
             let _ = tx.try_send(());
         });
         let surfaces = surfaces::LiveSurfaceManager::new(Arc::clone(&wake), start.direct_surfaces);
         let frames = frames::RemoteFrameClient::new(Arc::clone(&wake));
-        let client = Arc::clone(&profile);
-        let dialog_client = Arc::clone(&dialogs);
-        let ext_client = Arc::clone(&ext_calls);
-        let surface_mgr = Arc::clone(&surfaces);
-        let frame_mgr = Arc::clone(&frames);
-        let transport = network.then(|| Arc::clone(&net));
-        #[cfg(feature = "devtools")]
-        let diag = Arc::clone(&diagnostics);
+        let setup = GuestSetup {
+            config,
+            profile: Arc::clone(&profile),
+            network: start.network.then(|| Arc::clone(&net)),
+            dialogs: Arc::clone(&dialogs),
+            ext_calls: Arc::clone(&ext_calls),
+            surfaces: Arc::clone(&surfaces),
+            frames: Arc::clone(&frames),
+            initial_extensions: initial_ext,
+            remote_frame: start.remote_frame,
+            lookup_proxy: start.lookup_proxy,
+            #[cfg(feature = "devtools")]
+            diagnostics: Arc::clone(&diagnostics),
+        };
         let changed = Arc::clone(&wake);
         let page = Isolate::spawn(
-            load.options(generation),
-            move || {
-                make_guest(
-                    config,
-                    client,
-                    transport,
-                    dialog_client,
-                    ext_client,
-                    surface_mgr,
-                    frame_mgr,
-                    initial_ext,
-                    remote_frame,
-                    lookup_proxy,
-                    #[cfg(feature = "devtools")]
-                    diag,
-                )
-            },
+            load.options(start.generation),
+            move || setup.make_guest(),
             move || changed(),
         )?;
         let poker = page.poker();
@@ -876,9 +922,9 @@ impl Control {
             net,
             diagnostics,
             display: Arc::new(Mutex::new(Presentation {
-                visible,
+                visible: start.visible,
                 generation_start: 1,
-                dark,
+                dark: start.dark,
                 zoom,
             })),
             credit: FrameCredit::new(),

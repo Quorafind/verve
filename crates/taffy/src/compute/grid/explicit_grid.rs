@@ -179,7 +179,8 @@ pub(crate) fn compute_explicit_grid_size_in_axis(
                     // Avoid `0.0 / 0.0 = NaN`; huge count clamps to `max_repetitions` below.
                     u32::MAX
                 } else {
-                    let remaining = (inner_container_size - first_repetition_and_non_repeating_tracks_used_space).max(0.0);
+                    let remaining =
+                        (inner_container_size - first_repetition_and_non_repeating_tracks_used_space).max(0.0);
                     let num_repetition_that_fit = remaining / per_repetition_used_space;
 
                     // If the container size is a preferred or maximum size:

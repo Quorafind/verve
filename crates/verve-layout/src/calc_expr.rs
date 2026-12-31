@@ -309,7 +309,7 @@ fn parse_hypot(args: &str, units: &Units) -> Option<Term> {
     let mut scalars = Vec::with_capacity(parts.len());
     let mut all_scalar = true;
     for part in parts {
-        match parse_sum(&part, units)? {
+        match parse_sum(part, units)? {
             Term::Scalar(v) => {
                 scalars.push(v);
                 if !all_scalar {

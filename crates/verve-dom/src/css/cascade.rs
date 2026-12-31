@@ -541,13 +541,7 @@ impl Computed {
                 if styler.has_container_queries || self.has_containers() {
                     seed_ancestor_containers(&mut pass.walk, root, &self.styles);
                 }
-                let inherited = if dom.is_iframe_document_root(root) {
-                    Arc::clone(&empty)
-                } else {
-                    dom.flat_parent(root)
-                        .and_then(|parent| self.styles.get(parent).cloned())
-                        .unwrap_or_else(|| Arc::clone(&empty))
-                };
+                let inherited = self.inherited_at_root(dom, root, &empty);
                 self.subtree(
                     &mut pass,
                     dom,
@@ -778,6 +772,28 @@ impl Computed {
         }
     }
 
+    fn inherited_at_root(&self, dom: &Dom, root: NodeId, empty: &Arc<Style>) -> Arc<Style> {
+        if dom.is_iframe_document_root(root) {
+            Arc::clone(empty)
+        } else {
+            dom.flat_parent(root)
+                .and_then(|parent| self.styles.get(parent).cloned())
+                .unwrap_or_else(|| Arc::clone(empty))
+        }
+    }
+
+    fn style_text(pass: &mut Pass<'_>, inherited: &Arc<Style>) -> Styled {
+        let (_, shared) = pass
+            .texts
+            .entry(Arc::as_ptr(inherited))
+            .or_insert_with(|| (Arc::clone(inherited), Arc::new(inheritable(inherited))));
+        Styled {
+            style: Arc::clone(shared),
+            pointer: false,
+            parts: Vec::new(),
+        }
+    }
+
     /// Works out `root` and what is below it from `inherited`, sharing `pass` caches across roots.
     /// `mode` controls whether descendants can be pruned when `root`'s style (or only its
     /// inheritable subset for inline-style-only mutations) did not change.
@@ -808,18 +824,7 @@ impl Computed {
             ) = if is_element {
                 self.style_element(pass, dom, id, &inherited, old.as_ref(), before.as_deref())
             } else {
-                let (_, shared) = pass
-                    .texts
-                    .entry(Arc::as_ptr(&inherited))
-                    .or_insert_with(|| (Arc::clone(&inherited), Arc::new(inheritable(&inherited))));
-                (
-                    Styled {
-                        style: Arc::clone(shared),
-                        pointer: false,
-                        parts: Vec::new(),
-                    },
-                    false,
-                )
+                (Self::style_text(pass, &inherited), false)
             };
             if updated && (id == dom.html || pass.inline_root == Some(id)) {
                 self.prepare_variables(pass, dom, styler, id, old.as_deref(), &style);

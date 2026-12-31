@@ -531,6 +531,15 @@ impl Drop for WebPageGuest {
 }
 
 impl WebPageGuest {
+    fn create_images(scale: f32, visible: bool) -> PageImages {
+        let mut images = PageImages::new();
+        images.set_scale(scale);
+        if !visible {
+            images.set_hidden(true, Instant::now());
+        }
+        images
+    }
+
     #[inline]
     fn begin_phase(&self, phase: Phase) -> PhaseTimer {
         PhaseTimer {
@@ -647,11 +656,7 @@ impl WebPageGuest {
             config.measurer.for_page(),
             config.remote_fonts,
         );
-        let mut images = PageImages::new();
-        images.set_scale(config.scale);
-        if !config.visible {
-            images.set_hidden(true, Instant::now());
-        }
+        let images = Self::create_images(config.scale, config.visible);
         Self {
             runtime,
             document,

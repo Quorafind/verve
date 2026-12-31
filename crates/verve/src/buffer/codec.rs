@@ -211,7 +211,7 @@ fn decode_base64_utf16_to_aligned(units: &[u16]) -> AlignedVec<u8> {
 
 fn decode_hex_latin1_to_aligned(bytes: &[u8]) -> AlignedVec<u8> {
     let mut out = AlignedVec::<u8>::with_capacity(0, bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = HEX_DEC_LUT[pair[0] as usize];
         let lo = HEX_DEC_LUT[pair[1] as usize];
         if (hi | lo) >= 16 {
@@ -224,7 +224,7 @@ fn decode_hex_latin1_to_aligned(bytes: &[u8]) -> AlignedVec<u8> {
 
 fn decode_hex_utf16_to_aligned(units: &[u16]) -> AlignedVec<u8> {
     let mut out = AlignedVec::<u8>::with_capacity(0, units.len() / 2);
-    for pair in units.chunks_exact(2) {
+    for pair in units.as_chunks::<2>().0 {
         if (pair[0] | pair[1]) > 0x7f {
             break;
         }
@@ -310,8 +310,11 @@ pub(crate) fn bytes_string(data: &[u8], encoding: &str) -> JsString {
     match encoding {
         "ucs2" => {
             let units: Vec<u16> = data
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .collect();
             JsString::from(units.as_slice())
         }

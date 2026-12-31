@@ -186,15 +186,7 @@ impl Keyframes {
 
     /// Script keyframes from a property-indexed object where offsets are already spaced per
     /// property, preserving each frame's `specified_offset` and `computed_offset`.
-    pub(crate) fn from_indexed_frames(
-        input: Vec<(
-            Option<f64>,
-            f64,
-            Vec<Declaration>,
-            Option<Easing>,
-            Option<Composite>,
-        )>,
-    ) -> Self {
+    pub(crate) fn from_indexed_frames(input: Vec<IndexedFrame>) -> Self {
         let mut frames: Vec<Frame> = input
             .into_iter()
             .map(
@@ -221,20 +213,6 @@ impl Keyframes {
         parent: Option<&Style>,
         surroundings: &Surroundings,
     ) -> Arc<Self> {
-        let needs_resolve = |d: &Declaration| {
-            d.value.contains("var(")
-                || css_wide(&d.value).is_some()
-                || d.value.to_ascii_lowercase().contains("calc(")
-                || crate::css::calc_size::has_calc_size(&d.value)
-                || maybe_logical(&d.name)
-                || mentions_cascade_unit(&d.value)
-                || d.name == "font-size"
-                || is_color_property(&d.name)
-                || matches!(
-                    d.name.as_str(),
-                    "text-shadow" | "box-shadow" | "filter" | "backdrop-filter"
-                )
-        };
         if !self
             .frames
             .iter()
@@ -259,23 +237,8 @@ impl Keyframes {
         let mut frames = self.frames.clone();
         for frame in &mut frames {
             let mut mapped_decls: Vec<Declaration> = Vec::with_capacity(frame.declarations.len());
-            for mut declaration in frame.declarations.drain(..) {
-                if declaration.value.contains("var(") {
-                    // 按需查询层叠后的变量，不为每个关键帧目标复制整份继承变量表。
-                    declaration.value = substitute(&declaration.value, base, 0).unwrap_or_default();
-                }
-                if declaration.value.is_empty() {
-                    continue;
-                }
-                // Map logical properties (`block-size`, `inline-size`, `min/max-*`, etc.) to their
-                // physical equivalents under the element's `direction` and `writing-mode`.
-                let expanded: Vec<(String, String)> = if maybe_logical(&declaration.name)
-                    && let Some(pairs) = physical(&declaration.name, &declaration.value, rtl, wm)
-                {
-                    pairs
-                } else {
-                    vec![(declaration.name, declaration.value)]
-                };
+            for declaration in frame.declarations.drain(..) {
+                let expanded = expand_frame_declaration(declaration, base, rtl, wm);
                 for (name, mut value) in expanded {
                     let measured = if name == "font-size" {
                         parent
@@ -299,39 +262,14 @@ impl Keyframes {
                         };
                         value = fold_keyframe_calcs(&value, calc_font, root_font);
                     }
-                    // `initial`, `inherit` and `unset` are the values they stand for on this
-                    // element: the initial value, or the parent's.
-                    if css_wide(&value).is_some_and(|word| word != "inherit")
-                        && matches!(name.as_str(), "outline-width" | "column-rule-width")
-                    {
-                        value = MEDIUM.to_owned();
-                    } else if let Some(word) = css_wide(&value) {
-                        let inherit = word == "inherit" || (word == "unset" && is_inherited(&name));
-                        let from_parent = parent.filter(|_| inherit).and_then(|p| p.get(&name));
-                        let resolved = from_parent
-                            .map(String::as_str)
-                            .or_else(|| initial_value(&name, None))
-                            .or_else(|| starts_at_current_color(&name).then_some(current_color));
-                        if let Some(resolved) = resolved {
-                            value = resolved.to_owned();
-                        }
-                    }
-                    if name == "font-size" && !value.is_empty() {
-                        if let Some(px) = resolve_keyframe_font_size(&value, parent_font, root_font)
-                        {
-                            value = format!("{}px", decimal(px));
-                        }
-                    } else if name != "color" && is_color_property(&name) {
-                        if let Some(color) = color_text_with_current(&value, current_color, dark) {
-                            value = color;
-                        }
-                    } else if let Some(shadows) = computed_shadows(
+                    let value = resolve_frame_value(
                         &name,
-                        &computed_length_value(&name, &value, font_size, || root_font),
+                        value,
+                        parent,
+                        (font_size, parent_font, root_font),
                         current_color,
-                    ) {
-                        value = shadows;
-                    }
+                        dark,
+                    );
                     if !value.is_empty() {
                         mapped_decls.push(Declaration {
                             name,
@@ -759,4 +697,95 @@ fn sample(
         return if along < 0.5 { from } else { to }.to_owned();
     }
     interpolate_property_ex(property, from, to, along, allow_keywords)
+}
+
+type IndexedFrame = (
+    Option<f64>,
+    f64,
+    Vec<Declaration>,
+    Option<Easing>,
+    Option<Composite>,
+);
+
+fn needs_resolve(d: &Declaration) -> bool {
+    d.value.contains("var(")
+        || css_wide(&d.value).is_some()
+        || d.value.to_ascii_lowercase().contains("calc(")
+        || crate::css::calc_size::has_calc_size(&d.value)
+        || maybe_logical(&d.name)
+        || mentions_cascade_unit(&d.value)
+        || d.name == "font-size"
+        || is_color_property(&d.name)
+        || matches!(
+            d.name.as_str(),
+            "text-shadow" | "box-shadow" | "filter" | "backdrop-filter"
+        )
+}
+
+fn resolve_frame_value(
+    name: &str,
+    mut value: String,
+    parent: Option<&Style>,
+    fonts: (f32, f32, f32),
+    current_color: &str,
+    dark: bool,
+) -> String {
+    let (font_size, parent_font, root_font) = fonts;
+    // `initial`, `inherit` and `unset` are the values they stand for on this
+    // element: the initial value, or the parent's.
+    if css_wide(&value).is_some_and(|word| word != "inherit")
+        && matches!(name, "outline-width" | "column-rule-width")
+    {
+        value = MEDIUM.to_owned();
+    } else if let Some(word) = css_wide(&value) {
+        let inherit = word == "inherit" || (word == "unset" && is_inherited(name));
+        let from_parent = parent.filter(|_| inherit).and_then(|p| p.get(name));
+        let resolved = from_parent
+            .map(String::as_str)
+            .or_else(|| initial_value(name, None))
+            .or_else(|| starts_at_current_color(name).then_some(current_color));
+        if let Some(resolved) = resolved {
+            value = resolved.to_owned();
+        }
+    }
+    if name == "font-size" && !value.is_empty() {
+        if let Some(px) = resolve_keyframe_font_size(&value, parent_font, root_font) {
+            value = format!("{}px", decimal(px));
+        }
+    } else if name != "color" && is_color_property(name) {
+        if let Some(color) = color_text_with_current(&value, current_color, dark) {
+            value = color;
+        }
+    } else if let Some(shadows) = computed_shadows(
+        name,
+        &computed_length_value(name, &value, font_size, || root_font),
+        current_color,
+    ) {
+        value = shadows;
+    }
+    value
+}
+
+fn expand_frame_declaration(
+    mut declaration: Declaration,
+    base: &Style,
+    rtl: bool,
+    wm: WritingMode,
+) -> Vec<(String, String)> {
+    if declaration.value.contains("var(") {
+        // 按需查询层叠后的变量，不为每个关键帧目标复制整份继承变量表。
+        declaration.value = substitute(&declaration.value, base, 0).unwrap_or_default();
+    }
+    if declaration.value.is_empty() {
+        return Vec::new();
+    }
+    // Map logical properties (`block-size`, `inline-size`, `min/max-*`, etc.) to their
+    // physical equivalents under the element's `direction` and `writing-mode`.
+    if maybe_logical(&declaration.name)
+        && let Some(pairs) = physical(&declaration.name, &declaration.value, rtl, wm)
+    {
+        pairs
+    } else {
+        vec![(declaration.name, declaration.value)]
+    }
 }

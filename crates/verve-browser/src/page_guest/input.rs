@@ -35,26 +35,7 @@ impl WebPageGuest {
     /// Applies one shell input message to this page.
     pub fn apply_input(&mut self, input: PageInput) {
         if self.lifecycle.frozen {
-            match input {
-                PageInput::Visibility(visible) => {
-                    self.set_tab_visibility(visible, self.lifecycle.visibility_epoch);
-                }
-                PageInput::Viewport {
-                    width,
-                    height,
-                    scale,
-                } => {
-                    self.publish.pending_viewport = Some((width, height, scale));
-                }
-                PageInput::ColorScheme { dark } => {
-                    self.lifecycle.deferred_color_scheme = Some(dark);
-                }
-                input @ (PageInput::ClipboardContents { .. }
-                | PageInput::Files { .. }
-                | PageInput::Pick { .. }
-                | PageInput::Choose { .. }) => self.lifecycle.deferred_inputs.push(input),
-                _ => {}
-            }
+            self.apply_frozen_input(input);
             return;
         }
         if !matches!(input, PageInput::Visibility(false)) {
@@ -117,6 +98,29 @@ impl WebPageGuest {
                     .settle_clipboard(&mut self.runtime, call, &data);
             }
             other => self.handle_person_input(other),
+        }
+    }
+
+    fn apply_frozen_input(&mut self, input: PageInput) {
+        match input {
+            PageInput::Visibility(visible) => {
+                self.set_tab_visibility(visible, self.lifecycle.visibility_epoch);
+            }
+            PageInput::Viewport {
+                width,
+                height,
+                scale,
+            } => {
+                self.publish.pending_viewport = Some((width, height, scale));
+            }
+            PageInput::ColorScheme { dark } => {
+                self.lifecycle.deferred_color_scheme = Some(dark);
+            }
+            input @ (PageInput::ClipboardContents { .. }
+            | PageInput::Files { .. }
+            | PageInput::Pick { .. }
+            | PageInput::Choose { .. }) => self.lifecycle.deferred_inputs.push(input),
+            _ => {}
         }
     }
 
@@ -353,96 +357,7 @@ impl WebPageGuest {
         for (req, source) in self.document.take_requests_with_sources() {
             match req {
                 Request::Scroll(scroll) => scrolls.push(scroll),
-                Request::Preview { url } => self.pending_events.push(TabEvent::Peek {
-                    url,
-                    opening: source.into(),
-                }),
-                Request::Navigate { url, replace } => {
-                    self.pending_events.push(TabEvent::NavigateRequest {
-                        url,
-                        replace,
-                        opening: source.into(),
-                    });
-                }
-                Request::Reload => self.pending_events.push(TabEvent::ReloadRequest { source }),
-                Request::Open { url, .. } => {
-                    self.pending_events.push(TabEvent::OpenTab {
-                        url,
-                        opening: source.into(),
-                    });
-                }
-                Request::OpenLinked { url, handle, .. } => {
-                    self.pending_events.push(TabEvent::OpenTab {
-                        url,
-                        opening: Opening {
-                            source,
-                            body: None,
-                            window_handle: Some(handle),
-                            opener_window: None,
-                        },
-                    });
-                }
-                Request::Submit { body, .. } if body.bytes.len() > MAX_FORM => {
-                    self.pending_events
-                        .push(TabEvent::FormProblem(FORM_TOO_LARGE.to_owned()));
-                }
-                Request::Submit { url, window, body } => {
-                    let opening = Opening {
-                        source,
-                        body: Some(body),
-                        window_handle: None,
-                        opener_window: None,
-                    };
-                    self.pending_events.push(match window {
-                        Some(_) => TabEvent::OpenTab { url, opening },
-                        None => TabEvent::NavigateRequest {
-                            url,
-                            replace: false,
-                            opening,
-                        },
-                    });
-                }
-                Request::InvalidField { message } => {
-                    self.pending_events.push(TabEvent::FormProblem(message));
-                }
-                Request::Download {
-                    url,
-                    filename,
-                    disposition,
-                    blob,
-                } => {
-                    let filename =
-                        filename.or_else(|| file_name::from_disposition(disposition.as_deref()?));
-                    let file = blob
-                        .filter(|(bytes, _)| bytes.len() <= MAX_PAGE_FILE)
-                        .map(|(bytes, mime)| PageFile { mime, bytes });
-                    self.pending_events
-                        .push(TabEvent::Download(Box::new(PageDownload {
-                            url,
-                            filename,
-                            file,
-                            source,
-                            navigation: false,
-                        })));
-                }
-                Request::WriteClipboard { text, html, custom } => {
-                    let copied = super::clipboard::copied(text, html, custom);
-                    self.pending_events
-                        .extend(copied.map(|data| TabEvent::WriteClipboard(Box::new(data))));
-                }
-                Request::ReadClipboard { call } => {
-                    self.pending_events.push(TabEvent::ReadClipboard { call });
-                }
-                Request::ChooseFiles(request) => {
-                    self.pending_events.push(TabEvent::ChooseFiles(request));
-                }
-                Request::Title(title) => {
-                    self.pending_events.push(TabEvent::TitleChanged(title));
-                }
-                Request::Fullscreen(_) => {
-                    self.publish.needs_publish = true;
-                }
-                _ => {}
+                other => self.handle_page_request(other, source),
             }
         }
         let fullscreen = self.document.is_fullscreen();
@@ -462,5 +377,112 @@ impl WebPageGuest {
         }
         self.layout
             .reveal(&mut self.runtime, &self.document, scrolls);
+    }
+
+    fn handle_page_request(&mut self, req: Request, source: super::RequestSource) {
+        match req {
+            Request::Preview { url } => self.pending_events.push(TabEvent::Peek {
+                url,
+                opening: source.into(),
+            }),
+            Request::Navigate { url, replace } => {
+                self.pending_events.push(TabEvent::NavigateRequest {
+                    url,
+                    replace,
+                    opening: source.into(),
+                });
+            }
+            Request::Reload => self.pending_events.push(TabEvent::ReloadRequest { source }),
+            Request::Open { url, .. } => {
+                self.pending_events.push(TabEvent::OpenTab {
+                    url,
+                    opening: source.into(),
+                });
+            }
+            Request::OpenLinked { url, handle, .. } => {
+                self.pending_events.push(TabEvent::OpenTab {
+                    url,
+                    opening: Opening {
+                        source,
+                        body: None,
+                        window_handle: Some(handle),
+                        opener_window: None,
+                    },
+                });
+            }
+            Request::Submit { url, window, body } => {
+                self.queue_form_submission(url, window.is_some(), body, source)
+            }
+            Request::InvalidField { message } => {
+                self.pending_events.push(TabEvent::FormProblem(message));
+            }
+            Request::Download {
+                url,
+                filename,
+                disposition,
+                blob,
+            } => {
+                let filename =
+                    filename.or_else(|| file_name::from_disposition(disposition.as_deref()?));
+                let file = blob
+                    .filter(|(bytes, _)| bytes.len() <= MAX_PAGE_FILE)
+                    .map(|(bytes, mime)| PageFile { mime, bytes });
+                self.pending_events
+                    .push(TabEvent::Download(Box::new(PageDownload {
+                        url,
+                        filename,
+                        file,
+                        source,
+                        navigation: false,
+                    })));
+            }
+            Request::WriteClipboard { text, html, custom } => {
+                let copied = super::clipboard::copied(text, html, custom);
+                self.pending_events
+                    .extend(copied.map(|data| TabEvent::WriteClipboard(Box::new(data))));
+            }
+            Request::ReadClipboard { call } => {
+                self.pending_events.push(TabEvent::ReadClipboard { call });
+            }
+            Request::ChooseFiles(request) => {
+                self.pending_events.push(TabEvent::ChooseFiles(request));
+            }
+            Request::Title(title) => {
+                self.pending_events.push(TabEvent::TitleChanged(title));
+            }
+            Request::Fullscreen(_) => {
+                self.publish.needs_publish = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn queue_form_submission(
+        &mut self,
+        url: String,
+        new_window: bool,
+        body: verve_dom::FormBody,
+        source: super::RequestSource,
+    ) {
+        if body.bytes.len() > MAX_FORM {
+            self.pending_events
+                .push(TabEvent::FormProblem(FORM_TOO_LARGE.to_owned()));
+            return;
+        }
+        let opening = Opening {
+            source,
+            body: Some(body),
+            window_handle: None,
+            opener_window: None,
+        };
+        self.pending_events.push(if new_window {
+            TabEvent::OpenTab { url, opening }
+        } else {
+            TabEvent::NavigateRequest {
+                url,
+                replace: false,
+                opening,
+            }
+        });
     }
 }

@@ -106,11 +106,13 @@ mod tests {
         }
     }
 
+    type PostedMessage = (RemoteFrameTarget, Option<String>, Vec<u8>);
+
     #[derive(Default)]
     struct MockBridge {
         navigated: Mutex<Vec<RemoteFrameRequest>>,
         removed: Mutex<Vec<NodeId>>,
-        messages: Mutex<Vec<(RemoteFrameTarget, Option<String>, Vec<u8>)>>,
+        messages: Mutex<Vec<PostedMessage>>,
         top_navs: Mutex<Vec<(String, bool)>>,
     }
 
@@ -138,6 +140,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "One frame tree tracks delegation and local fetches across sandbox changes"
+    )]
     fn cross_origin_and_opaque_sandbox_iframes_delegate_without_local_fetch() {
         const STACK: usize = 16 << 20;
         std::thread::Builder::new()

@@ -260,11 +260,8 @@ impl<S: CheapCloneStr> NamedLineResolver<S> {
         };
         let mut remaining = count.max(1) as i64;
         // OriginZero coordinate of anchor: explicit lines occupy `0..=explicit`.
-        let anchor_oz: i64 = if anchor.as_i16() > 0 {
-            anchor.as_i16() as i64 - 1
-        } else {
-            anchor.as_i16() as i64 + explicit + 1
-        };
+        let anchor_oz: i64 =
+            if anchor.as_i16() > 0 { anchor.as_i16() as i64 - 1 } else { anchor.as_i16() as i64 + explicit + 1 };
 
         let line_lookup = match axis {
             GridAreaAxis::Row => &self.row_lines,
@@ -307,11 +304,7 @@ impl<S: CheapCloneStr> NamedLineResolver<S> {
         };
 
         // Convert OriginZero coordinate back to CSS GridLine (`>= 0` => `+1`, `< 0` => `-(explicit + 1)`).
-        let css_line = if target_oz >= 0 {
-            target_oz + 1
-        } else {
-            target_oz - (explicit + 1)
-        };
+        let css_line = if target_oz >= 0 { target_oz + 1 } else { target_oz - (explicit + 1) };
         GridLine::from(css_line.clamp(i16::MIN as i64, i16::MAX as i64) as i16)
     }
 

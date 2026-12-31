@@ -754,33 +754,10 @@ pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, re
             Ok(_) => Ok(result.status),
             Err(error) => Err((error.code, error.description.clone())),
         };
-        let last_modified = result
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("last-modified"))
-            .and_then(|(_, value)| crate::cookies::parse_http_date(value))
-            .map(|secs| secs as f64 * 1000.0);
+        let last_modified = frame_last_modified(&result);
         save = (result.body.is_ok() && net::is_attachment(&result.headers))
             .then(|| net::save_request(url.to_string(), result.clone()));
-        let (markup, xml_type, encoding) = match &result.body {
-            // What is to be saved, or did not come, shows an empty document.
-            Ok(bytes) if save.is_none() => {
-                let mime = result.mime.as_deref();
-                let kind = Kind::of(mime);
-                // A document that says no encoding is in its parent's, when they share an origin.
-                let parent_doc = state.dom.node_document(iframe);
-                let parent = state
-                    .shares_origin(&url, parent_doc)
-                    .then(|| state.dom.document_encoding(parent_doc));
-                let (markup, encoding) = markup_of(kind, bytes, mime, &url, parent);
-                let xml_type = (kind == Kind::Xml).then(|| {
-                    mime.map(mime_essence)
-                        .unwrap_or_else(|| "application/xml".into())
-                });
-                (markup, xml_type, encoding)
-            }
-            _ => (String::new(), None, UTF_8),
-        };
+        let (markup, xml_type, encoding) = frame_markup(&state, iframe, &result, save.is_some());
         (
             markup,
             xml_type,
@@ -800,13 +777,7 @@ pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, re
         let failure = (*code, description.as_str());
         state.borrow_mut().frame_failed(iframe, failure, &address);
     }
-    {
-        let state = shared(context);
-        let frames = &mut state.borrow_mut().load.frames;
-        let asked = frames.asked.remove(&iframe);
-        let referral = Referral::new(&headers, &url, asked.as_ref());
-        frames.arriving.insert(iframe, referral);
-    }
+    record_frame_referral(context, iframe, &headers, &url);
     // Its own parser reads it, and fires its `load` when it is in.
     let (doc, reads) = match xml_type {
         Some(content_type) => {
@@ -825,6 +796,56 @@ pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, re
     }
     if !reads {
         fire_load(context, iframe);
+    }
+}
+
+fn record_frame_referral(
+    context: &mut Context,
+    iframe: NodeId,
+    headers: &[(String, String)],
+    url: &Url,
+) {
+    let state = shared(context);
+    let frames = &mut state.borrow_mut().load.frames;
+    let asked = frames.asked.remove(&iframe);
+    let referral = Referral::new(headers, url, asked.as_ref());
+    frames.arriving.insert(iframe, referral);
+}
+
+fn frame_last_modified(result: &LoadResult) -> Option<f64> {
+    result
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("last-modified"))
+        .and_then(|(_, value)| crate::cookies::parse_http_date(value))
+        .map(|secs| secs as f64 * 1000.0)
+}
+
+fn frame_markup(
+    state: &State,
+    iframe: NodeId,
+    result: &LoadResult,
+    attachment: bool,
+) -> (String, Option<String>, &'static Encoding) {
+    let url = &result.url;
+    match &result.body {
+        // What is to be saved, or did not come, shows an empty document.
+        Ok(bytes) if !attachment => {
+            let mime = result.mime.as_deref();
+            let kind = Kind::of(mime);
+            // A document that says no encoding is in its parent's, when they share an origin.
+            let parent_doc = state.dom.node_document(iframe);
+            let parent = state
+                .shares_origin(url, parent_doc)
+                .then(|| state.dom.document_encoding(parent_doc));
+            let (markup, encoding) = markup_of(kind, bytes, mime, url, parent);
+            let xml_type = (kind == Kind::Xml).then(|| {
+                mime.map(mime_essence)
+                    .unwrap_or_else(|| "application/xml".into())
+            });
+            (markup, xml_type, encoding)
+        }
+        _ => (String::new(), None, UTF_8),
     }
 }
 

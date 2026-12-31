@@ -4,14 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::cli::{Edition, Lang};
-
-pub const APP_NAME: &str = "Verve Browser";
-pub const PUBLISHER: &str = "Verve";
-pub const REG_CLIENT_NAME: &str = "VerveBrowser";
-pub const APP_USER_MODEL_ID: &str = "Quorafind.VerveBrowser";
-pub const PROGID_URL: &str = "VerveBrowserURL";
-pub const PROGID_HTML: &str = "VerveBrowserHTML";
+use crate::cli::Edition;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExistingInstall {
@@ -20,6 +13,13 @@ pub struct ExistingInstall {
     pub edition: Edition,
 }
 
+#[cfg_attr(
+    not(windows),
+    expect(
+        dead_code,
+        reason = "Only the Windows registry backend reads the installation metadata"
+    )
+)]
 pub struct RegisterSpec<'a> {
     pub install_dir: &'a Path,
     pub exe_path: &'a Path,
@@ -50,15 +50,6 @@ pub fn user_data_dir() -> Option<PathBuf> {
 mod stub {
     use super::*;
 
-    pub fn detect_dark_mode() -> bool {
-        false
-    }
-    pub fn detect_language() -> Lang {
-        Lang::En
-    }
-    pub fn animations_enabled() -> bool {
-        true
-    }
     pub fn detect_existing_install() -> Option<ExistingInstall> {
         None
     }
@@ -66,13 +57,9 @@ mod stub {
         Ok(())
     }
     pub fn unregister_installation(_install_dir: &Path) {}
-    pub fn open_default_browser_settings() -> Result<(), String> {
-        Err("Windows Default Apps settings are only available on Windows".to_owned())
-    }
     pub fn launch_browser(_exe_path: &Path) -> Result<(), String> {
         Err("launch is only implemented on Windows".to_owned())
     }
-    pub fn open_folder(_dir: &Path) {}
     pub fn schedule_self_delete(_dir: &Path) {}
 }
 
@@ -110,6 +97,14 @@ mod win {
     };
 
     use super::*;
+    use crate::cli::Lang;
+
+    const APP_NAME: &str = "Verve Browser";
+    const PUBLISHER: &str = "Verve";
+    const REG_CLIENT_NAME: &str = "VerveBrowser";
+    const APP_USER_MODEL_ID: &str = "Quorafind.VerveBrowser";
+    const PROGID_URL: &str = "VerveBrowserURL";
+    const PROGID_HTML: &str = "VerveBrowserHTML";
 
     const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\VerveBrowser";
     const CLIENT_KEY: &str = r"Software\Clients\StartMenuInternet\VerveBrowser";

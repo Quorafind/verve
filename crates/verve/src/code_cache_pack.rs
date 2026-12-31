@@ -394,7 +394,7 @@ pub(super) fn read_index(file: &mut fs::File) -> Option<(HashMap<Key, Located>, 
     file.read_exact(&mut bytes).ok()?;
     let code_len = len - code_start;
     let mut index = HashMap::with_capacity(count);
-    for entry in bytes.chunks_exact(INDEX_ENTRY) {
+    for entry in bytes.as_chunks::<INDEX_ENTRY>().0 {
         let (key, rest) = entry.split_at(KEY_LEN);
         let (offset, rest) = rest.split_at(8);
         let (code, tag) = rest.split_at(8);
@@ -466,7 +466,7 @@ pub(super) fn parse_pack(bytes: &[u8]) -> OnDisk<'_> {
         return pack;
     }
     let (index, code) = rest.split_at(index_len);
-    for entry in index.chunks_exact(INDEX_ENTRY) {
+    for entry in index.as_chunks::<INDEX_ENTRY>().0 {
         let (key, rest) = entry.split_at(KEY_LEN);
         let (offset, rest) = rest.split_at(8);
         let (len, tag) = rest.split_at(8);

@@ -585,8 +585,10 @@ impl Gcm {
         let whole = self.pending.len() / 16 * 16;
         if whole > 0 {
             let blocks: Vec<_> = self.pending[..whole]
-                .chunks_exact(16)
-                .map(GenericArray::clone_from_slice)
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .map(|block| GenericArray::clone_from_slice(block))
                 .collect();
             self.ghash.update(&blocks);
             self.pending.drain(..whole);
@@ -685,8 +687,7 @@ pub(super) fn unpad(mut data: Vec<u8>) -> Option<Vec<u8>> {
 pub(super) fn cbc_blocks(aes: &Aes, iv: Option<&mut Block>, data: &[u8], encrypt: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut chain = iv;
-    for chunk in data.chunks_exact(16) {
-        let mut block: Block = chunk.try_into().expect("a whole block");
+    for mut block in data.as_chunks::<16>().0.iter().copied() {
         if encrypt {
             if let Some(prev) = chain.as_deref() {
                 for i in 0..16 {
@@ -720,10 +721,7 @@ pub(super) fn key_wrap(kek: &[u8], plain: &[u8]) -> Option<Vec<u8>> {
     }
     let n = plain.len() / 8;
     let mut a = [0xa6u8; 8];
-    let mut r: Vec<[u8; 8]> = plain
-        .chunks_exact(8)
-        .map(|c| c.try_into().expect("eight bytes"))
-        .collect();
+    let mut r: Vec<[u8; 8]> = plain.as_chunks::<8>().0.to_vec();
     for j in 0..6 {
         for (i, half) in r.iter_mut().enumerate() {
             let mut b = [0u8; 16];
@@ -752,10 +750,7 @@ pub(super) fn key_unwrap(kek: &[u8], wrapped: &[u8]) -> Option<Vec<u8>> {
     }
     let n = wrapped.len() / 8 - 1;
     let mut a: [u8; 8] = wrapped[..8].try_into().ok()?;
-    let mut r: Vec<[u8; 8]> = wrapped[8..]
-        .chunks_exact(8)
-        .map(|c| c.try_into().expect("eight bytes"))
-        .collect();
+    let mut r: Vec<[u8; 8]> = wrapped[8..].as_chunks::<8>().0.to_vec();
     for j in (0..6).rev() {
         for i in (0..n).rev() {
             let t = (n * j + i + 1) as u64;

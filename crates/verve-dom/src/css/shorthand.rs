@@ -19,16 +19,7 @@ pub(crate) fn font_longhands(value: &str) -> Option<Vec<(&'static str, String)>>
             "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar"
         )
     {
-        return Some(vec![
-            ("font-style", "normal".into()),
-            ("font-variant", "normal".into()),
-            ("font-variant-caps", "normal".into()),
-            ("font-weight", "400".into()),
-            ("font-stretch", "100%".into()),
-            ("font-size", "16px".into()),
-            ("line-height", "normal".into()),
-            ("font-family", "sans-serif".into()),
-        ]);
+        return Some(system_font_longhands());
     }
     let mut style = "normal".to_owned();
     let mut variant = "normal".to_owned();
@@ -102,6 +93,19 @@ pub(crate) fn font_longhands(value: &str) -> Option<Vec<(&'static str, String)>>
         ("line-height", line_height),
         ("font-family", family),
     ])
+}
+
+fn system_font_longhands() -> Vec<(&'static str, String)> {
+    vec![
+        ("font-style", "normal".into()),
+        ("font-variant", "normal".into()),
+        ("font-variant-caps", "normal".into()),
+        ("font-weight", "400".into()),
+        ("font-stretch", "100%".into()),
+        ("font-size", "16px".into()),
+        ("line-height", "normal".into()),
+        ("font-family", "sans-serif".into()),
+    ]
 }
 
 /// Opens one shorthand: writes its longhands and itself into the style.
@@ -870,26 +874,7 @@ fn grid(style: &mut Style, key: &str, value: &str) {
     }
     let parts = split_outside(value, '/');
     let has_auto_flow = |s: &str| words(s).iter().any(|w| w.eq_ignore_ascii_case("auto-flow"));
-    let extract_auto = |s: &str| -> (bool, String) {
-        let mut dense = false;
-        let mut tracks = Vec::new();
-        for tok in words(s) {
-            if tok.eq_ignore_ascii_case("auto-flow") {
-                continue;
-            }
-            if tok.eq_ignore_ascii_case("dense") {
-                dense = true;
-            } else {
-                tracks.push(tok);
-            }
-        }
-        let track_str = if tracks.is_empty() {
-            "auto".to_owned()
-        } else {
-            tracks.join(" ")
-        };
-        (dense, track_str)
-    };
+
     if parts.len() == 2 && has_auto_flow(&parts[0]) {
         let (dense, auto_rows) = extract_auto(&parts[0]);
         let cols = parts[1].trim();
@@ -931,6 +916,27 @@ fn grid(style: &mut Style, key: &str, value: &str) {
     style.insert("grid-auto-columns".into(), "auto".into());
     style.insert("grid-auto-flow".into(), "row".into());
     style.insert(key.to_owned(), value.to_owned());
+}
+
+fn extract_auto(s: &str) -> (bool, String) {
+    let mut dense = false;
+    let mut tracks = Vec::new();
+    for tok in words(s) {
+        if tok.eq_ignore_ascii_case("auto-flow") {
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("dense") {
+            dense = true;
+        } else {
+            tracks.push(tok);
+        }
+    }
+    let track_str = if tracks.is_empty() {
+        "auto".to_owned()
+    } else {
+        tracks.join(" ")
+    };
+    (dense, track_str)
 }
 
 fn grid_line_shorthand(style: &mut Style, key: &str, value: &str) {
