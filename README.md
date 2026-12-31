@@ -4,7 +4,7 @@
 
 Verve loads pages, runs JavaScript, lays out text and images, and composites the result in a native window without Chromium or V8. Its Rust engine also powers a JavaScript and TypeScript runtime, [embedded web views](crates/verve-webview/), desktop apps and the [online playground](https://verve.rs/#sandbox).
 
-[Download the browser](https://github.com/Quorafind/verve/releases?q=browser-v) · [Build from source](#building-from-source) · [Documentation](docs/README.md) · [Changelog](CHANGELOG.md) · [中文文档](README.zh-CN.md)
+[Download the browser](https://github.com/Quorafind/verve/releases?q=browser-v) · [Build from source](#building-from-source) · [Performance](#browser-desktop-app-and-cli-benchmarks) · [Documentation](docs/README.md) · [Changelog](CHANGELOG.md) · [中文文档](README.zh-CN.md)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Browser CI Rust 1.99.1](https://img.shields.io/badge/browser%20CI-Rust%201.99.1-orange.svg)](.github/workflows/browser-release.yml)
@@ -208,84 +208,16 @@ docs/                      User guides, compatibility matrix, JIT & architecture
 
 ## Browser, desktop app, and CLI benchmarks
 
-> These measurements apply only to the versions shown. Browser 0.2.4 and Electron 39.2.0-verve.8 require separate benchmarks.
+Windows x64 results for the versions shown. Select a product for the full tables and test conditions.
 
-The tables below report **Verve Browser v0.2.0** (per-document `renderer-process` + JIT v2), **Verve Electron** desktop apps, and the **Verve CLI** vs Node.js. See the [browser benchmark guide](scripts/browser-bench/README.md) and [renderer-process measurements](docs/renderer-process-performance.zh-CN.md) for methodology, single-process comparisons, and trade-offs.
+| Workload | Verve | Comparison |
+|---|---|---|
+| [Browser](Performance-Browser.md#english) · GitHub homepage, first visit / revisit | 0.2.4 · **4,541 / 1,843 ms** | 0.2.3 · 4,569 / 1,867 ms |
+| [Electron](Performance-Electron.md#english) · runtime on disk | 39.2.0-verve.5 · **50.89 MiB** | Electron 39.8.10 · 325.63 MiB |
+| [CLI](Performance-CLI.md#english) · cold start | 0.2.1 · **32.70 ms** | Node.js 22.21.1 · 101.11 ms |
+| [CLI](Performance-CLI.md#english) · 14 JavaScript workloads | 0.2.1 led in **8** | Node.js 22.21.1 led in **6** |
 
-### Verve Browser v0.2.0 & Engine Benchmarks (Windows x64, Ryzen 9 7950X, JIT v2 + `renderer-process`)
-
-| Metric / Workload | Result | Notes |
-|---|---:|---|
-| Shipping `verve-browser.exe` (GPUI, win32-x64) | **54.74 MiB** | Rust 1.99.0 release (`opt-level="s"`), JIT v2 + `renderer-process` |
-| Shipping `verve-browser-rune.exe` (Rune, win32-x64) | **77.88 MiB** | Standalone Rune frontend, JIT v2 + `renderer-process` |
-| Minimal headless web kernel (`small` profile, win32-x64) | **18.20 MiB** (**7.10 MiB** ZIP) | HTTP(S) + HTML/CSS + JS + layout (`20.15 MiB` / `7.98 MiB` ZIP with PNG) |
-| Public GitHub homepage — first visit (median, 3 rounds) | **1,087 ms** commit / **2,637 ms** first text / **5,554 ms** load | Shipping `opt-level="s"` binary, 1280×800, web fonts, 3 processes/round (`4,730 ms` load in paired `opt-level=3` runs) |
-| Public GitHub homepage — repeat visit (same process) | **333 ms** commit / **832 ms** first text / **1,984 ms** load | Same-process revisit, peak commit median **518.62 MiB** (`1,718 ms` load in paired `opt-level=3` runs) |
-| Offline GitHub DOM/CSS suite (13/13 full-parity checks) | **11.16 ms** width / **2.80 ms** height / **20.74 ms** cross-breakpoint / **0.23 ms** class toggle | 0 full-tree rebuilds; shipping `opt-level="s"` binary |
-| 4-tab GPUI desktop windows (`renderer-process` vs single-process) | **−23 to −33 MiB** idle commit / **−29 to −44 MiB** peak commit | Crash isolation with lower desktop commit; cross-process startup/revisit still adds CPU overhead |
-| Offline JS framework updates (Boa T2 JIT, paired AB/BA) | **React −34.5%** (`140.31 → 91.86 ms`) / **Hydrate −19.7%–−34.8%** / **Vue −7.6%–−9.1%** | T2 `for...in`, strict read-only `arguments`, `hasOwnProperty` |
-
-### Verve Electron Footprint & Single-Process Baseline (Windows x64 vs Electron 39.8.10)
-
-> Note: `electron v39.2.0-verve.5` enables per-document `renderer-process` by default (**50.89 MiB** single binary on Windows x64, **6.4× smaller** than Electron 39.8.10). The Obsidian 1.9.14, multi-`.asar` startup, and in-process IPC latency tables below are historical **in-process thread baseline** measurements (Rust 1.95) kept separate from per-document process metrics.
-
-| Metric | Verve Electron | Electron 39.8.10 | Difference |
-|---|---:|---:|---|
-| Runtime binary footprint | **50.89 MiB** (v39.2.0-verve.5, `renderer-process`) / **44.79 MiB** (v2 thread) | 325.63 MiB (74 files) | **6.4×–7.3× smaller** |
-| Obsidian 1.9.14 total app footprint | **65.80 MiB** | 353.06 MiB | **5.4× smaller (−81.4%)** |
-| Obsidian 1.9.14 startup to note ready (median of 5) | **561 ms** (best 545 ms) | 668 ms | **16.0% faster** |
-| Obsidian 1.9.14 idle memory | **249.6 MiB** | 436.9 MiB | **43% less RAM** |
-| Single-window `ipcRenderer.invoke` p50 | **0.070 ms** | ~0.1 ms | **In-process thread IPC** |
-| 2,000-row list scroll | **60 fps (0 dropped)** | 60 fps (0 dropped) | **Matches 60 Hz refresh** |
-
-### Multi-`.asar` Startup Comparison (Launch to Ready)
-
-| `.asar` App | Verve Electron | Electron 39.8.10 | Speedup |
-|---|---:|---:|---|
-| Minimal launcher (`src.asar`) | **95 ms** | 446 ms | **4.7× faster** |
-| Quick Start (`quick-start.asar`) | **365 ms** | 504 ms | **−27.6%** |
-| React + Vite SPA (`react-vite.asar`) | **367 ms** | 532 ms | **−31.0%** |
-| CJK + Emoji + SVG + Async I/O stress (`cjk-js-stress.asar`) | **378 ms** | 542 ms | **−30.3%** |
-| 2,000-row large DOM (`list2000.asar`) | **502 ms** | 558 ms | **−10.0%** |
-
-### Verve CLI (`v0.2.1`, JIT v2) vs Node.js `v22.21.1` (V8)
-
-Measured on Windows 10 x64 (Ryzen 9 7950X, Rust 1.95, median of 5 runs; full methodology and logs in [docs/electron/perf-js.md](docs/electron/perf-js.md)):
-
-#### P60 JS Throughput Suite (**8/14 faster than Node.js v22.21.1**)
-
-| Benchmark | Node.js v22 (V8) | Verve v0.2.1 (JIT v2) | Verve / Node |
-|---|---:|---:|---:|
-| `oo` (1M method calls) | 2.1 ms | **1.0 ms** | **0.48× (2.1× faster)** |
-| `sort` (1M numbers) | 166.0 ms | **86.9 ms** | **0.52× (1.9× faster)** |
-| `regex` (5k lines) | 1.3 ms | **0.8 ms** | **0.62× (1.6× faster)** |
-| `closure` (1M map/filter/reduce) | 18.5 ms | **15.7 ms** | **0.85× (1.2× faster)** |
-| `json` (5.4 MB parse/stringify) | 124.6 ms | **107.2 ms** | **0.86× (1.2× faster)** |
-| `tokenize` (200 KB sticky regex) | 2.9 ms | **2.5 ms** | **0.86× (1.2× faster)** |
-| `fib` (`fib(30)`) | 5.2 ms | **4.5 ms** | **0.87× (1.2× faster)** |
-| `mapset` (20k Map/Set churn) | 3.2 ms | **3.1 ms** | **0.97× (faster)** |
-| `splitjoin` (20k parts) | 2.2 ms | 2.4 ms | 1.09× |
-| `vdom` (2k-node diff × 5) | 2.8 ms | 3.2 ms | 1.14× |
-| `typed` (1M × 5 TypedArray) | 4.3 ms | 5.3 ms | 1.23× |
-| `alloc` (300k objects) | 8.9 ms | 12.6 ms | 1.42× |
-| `concat` (20k appends) | 0.4 ms | 0.6 ms | 1.50× |
-| `template` (1k-row table) | 0.1 ms | 0.3 ms | 3.00× |
-
-#### Showcase, Classic Benchmarks & Runtime Comparison
-
-| Benchmark / Dimension | Node.js v22.21.1 (V8) | Verve v0.2.1 (JIT v2) | Comparison |
-|---|---:|---:|---|
-| Cold start (`-e 1+1`, showcase bench) | 101.11 ms | **32.70 ms** | **3.1× faster cold start** |
-| Showcase Crypto+Gzip (native, 256 KiB) | 1.93 ms | **0.71 ms** | **2.7× faster** |
-| Showcase RSS | 53.3 MiB | **29.6 MiB** | **44.5% less RAM** |
-| Classic `splay` / `navierstokes` / `raytrace` | 11.8 / 3.9 / 5.1 ms | **8.7** / 4.5 / 19.6 ms | **`splay` 1.36× faster**; 1.15× / 3.84× |
-| Classic `richards` / `deltablue` | 10.1 / 5.7 ms | 42.5 / 50.0 ms | 4.21× / 8.77× of V8 |
-| Distribution footprint (win32-x64) | ~80+ MiB (Node + npm) | **32.81 MiB** (single binary) | **Single file, zero C++ runtime** |
-| Native TypeScript (`.ts/.mts/.cts`) | Experimental / flag | **Zero-config built-in (`oxc`)** | Strip + auto transform fallback |
-| Package installer & permissions | External `npm`, permissive default | **Built-in `verve install`, zero-trust default** | Never runs lifecycle scripts |
-| `test262` JIT differential (`t0` vs `t2-eager`) | — | **47,536 / 47,536 (0 diffs, 0 panics)** | Verified across `language` & `built-ins` |
-
-> Note: Native JIT v2 codegen currently targets `x86_64` and falls back cleanly to the T0 interpreter on `aarch64`.
+Browser times are median load times from three `--check` runs per benchmark build. The small differences fall within the variation across runs.
 
 ## Known Limitations (v0.2.1 / v39.2.0-verve.5 / browser v0.2.0)
 

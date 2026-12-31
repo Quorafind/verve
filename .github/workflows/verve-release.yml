@@ -105,6 +105,7 @@ jobs:
           mkdir -p stage
           cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" "stage/${{ matrix.exe }}"
           cp LICENSE-MIT LICENSE-APACHE README.md README.zh-CN.md stage/
+          cp Performance-Browser.md Performance-Electron.md Performance-CLI.md stage/
           mkdir -p stage/assets/verve-icons
           cp assets/verve-icons/verve-bw-mark-{black,white}.svg stage/assets/verve-icons/
       - name: Pack tar.gz (unix)

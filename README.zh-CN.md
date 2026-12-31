@@ -4,7 +4,7 @@
 
 从加载网页、执行 JavaScript 到图文排版和窗口合成，Verve 都使用自己的 Rust 浏览器引擎，无需 Chromium 或 V8。围绕这套引擎，Verve 还提供 JavaScript 和 TypeScript 运行时、[嵌入式 WebView](crates/verve-webview/)、桌面应用框架和[在线实验室](https://verve.rs/#sandbox)。
 
-[下载浏览器](https://github.com/Quorafind/verve/releases?q=browser-v) · [从源码构建](#从源码构建) · [文档目录](docs/README.md) · [更新日志](CHANGELOG.md) · [English README](README.md)
+[下载浏览器](https://github.com/Quorafind/verve/releases?q=browser-v) · [从源码构建](#从源码构建) · [性能对比](#浏览器桌面应用与命令行工具基准) · [文档目录](docs/README.md) · [更新日志](CHANGELOG.md) · [English README](README.md)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Browser CI Rust 1.99.1](https://img.shields.io/badge/browser%20CI-Rust%201.99.1-orange.svg)](.github/workflows/browser-release.yml)
@@ -197,84 +197,16 @@ docs/                      用户指南、兼容矩阵、JIT 与架构文档
 
 ## 浏览器、桌面应用与命令行工具基准
 
-> 以下数据仅适用于表中列出的版本。Browser 0.2.4 和 Electron 39.2.0-verve.8 的性能需单独复测。
+以下为表中版本在 Windows x64 上的实测。点击产品名可查看完整数据和测试条件。
 
-下方依次列出 **Verve Browser v0.2.0**（默认独立渲染进程 + JIT v2）、**Verve Electron** 桌面应用与 **Verve CLI** 对比 Node.js 的实测数据。完整采样口径、单进程对照与跨进程成本分析见[浏览器基准指南](scripts/browser-bench/README.md)与[独立渲染进程资源实测](docs/renderer-process-performance.zh-CN.md)。
+| 测试项目 | Verve | 对照 |
+|---|---|---|
+| [浏览器](Performance-Browser.md#简体中文) · GitHub 首页首访 / 复访 | 0.2.4 · **4,541 / 1,843 毫秒** | 0.2.3 · 4,569 / 1,867 毫秒 |
+| [Electron](Performance-Electron.md#简体中文) · 运行时磁盘占用 | 39.2.0-verve.5 · **50.89 MiB** | Electron 39.8.10 · 325.63 MiB |
+| [命令行](Performance-CLI.md#简体中文) · 冷启动 | 0.2.1 · **32.70 毫秒** | Node.js 22.21.1 · 101.11 毫秒 |
+| [命令行](Performance-CLI.md#简体中文) · 14 项 JavaScript 测试 | 0.2.1 在 **8 项**中更快 | Node.js 22.21.1 在 **6 项**中更快 |
 
-### Verve Browser v0.2.0 与引擎实测（Windows x64，Ryzen 9 7950X，JIT v2 + `renderer-process`）
-
-| 指标 / 场景 | 实测结果 | 说明 |
-|---|---:|---|
-| 发行版 `verve-browser.exe`（GPUI，win32-x64） | **54.74 MiB** | Rust 1.99.0 标准发布（`opt-level="s"`），JIT v2 + `renderer-process` |
-| 发行版 `verve-browser-rune.exe`（Rune，win32-x64） | **77.88 MiB** | 独立 Rune 前端，JIT v2 + `renderer-process` |
-| 无窗口最小网页内核（`small` 配置，win32-x64） | **18.20 MiB**（ZIP **7.10 MiB**） | HTTP(S) + HTML/CSS + JS + 布局（含 PNG 光栅化 **20.15 MiB** / ZIP **7.98 MiB**） |
-| GitHub 公开首页 — 首次访问（3 轮中位数） | 提交 **1,087 ms** / 首段文字 **2,637 ms** / 加载 **5,554 ms** | 标准 `opt-level="s"` 发行包，1280×800，网页字体，每轮 3 进程（`opt-level=3` 配对测试 load **4,730 ms**） |
-| GitHub 公开首页 — 同进程重复访问（3 轮中位数） | 提交 **333 ms** / 首段文字 **832 ms** / 加载 **1,984 ms** | 整树峰值提交中位数 **518.62 MiB**（`opt-level=3` 配对测试 load **1,718 ms**） |
-| 离线 GitHub DOM/CSS 套件（13/13 全量对照通过） | 改宽 **11.16 ms** / 改高 **2.80 ms** / 跨断点 **20.74 ms** / 切类名 **0.23 ms** | 0 次整树重建；标准 `opt-level="s"` 发行包 |
-| 4 标签 GPUI 桌面窗口（独立进程 vs 单进程） | 静置提交 **−23 至 −33 MiB** / 峰值提交 **−29 至 −44 MiB** | 提供崩溃隔离并降低桌面窗口提交量；跨进程启停与复访仍有额外 CPU 开销 |
-| 离线 JS 框架更新（Boa T2 JIT，AB/BA 配对） | **React −34.5%**（`140.31 → 91.86 ms`）/ **Hydrate −19.7%–−34.8%** / **Vue −7.6%–−9.1%** | T2 打通 `for...in`、严格模式只读 `arguments` 与 `hasOwnProperty` |
-
-### Verve Electron 体积与单进程基线实测（Windows x64 对比 Electron 39.8.10）
-
-> 说明：`electron v39.2.0-verve.5` 默认已启用独立文档渲染进程（Windows x64 单文件 **50.89 MiB**，比 Electron 39.8.10 轻 **6.4 倍**）。下方 Obsidian 1.9.14、多 `.asar` 冷启动及进程内线程 IPC 延迟为早期**单进程线程模式**历史基线（Rust 1.95），与独立进程模式分开记录、不混用。
-
-| 指标 | Verve Electron | Electron 39.8.10 | 优势 |
-|---|---:|---:|---|
-| 纯运行时体积 | **50.89 MiB**（v39.2.0-verve.5 独立进程）/ **44.79 MiB**（v2 线程版） | 325.63 MiB（74 个文件） | **轻 6.4×–7.3×** |
-| Obsidian 1.9.14 整包体积 | **65.80 MiB** | 353.06 MiB | **轻 5.4 倍（−81.4%）** |
-| Obsidian 1.9.14 启动到笔记就绪（5 轮中位数） | **561 ms**（最快 545 ms） | 668 ms | **快 16.0%** |
-| Obsidian 1.9.14 空闲内存 | **249.6 MiB** | 436.9 MiB | **省 43% 内存** |
-| 单窗口 `ipcRenderer.invoke` p50 延迟 | **0.070 ms** | ~0.1 ms | **进程内线程通信** |
-| 2,000 行大列表滚轮滚动 | **60 fps（0 掉帧）** | 60 fps（0 掉帧） | **满帧流畅** |
-
-### 多类 `.asar` 应用冷启动实测（启动到页面就绪）
-
-| `.asar` 测试应用 | Verve Electron | Electron 39.8.10 | 提速 |
-|---|---:|---:|---|
-| 极简启动器（`src.asar`） | **95 ms** | 446 ms | **快 4.7 倍** |
-| Quick Start（`quick-start.asar`） | **365 ms** | 504 ms | **−27.6%** |
-| React + Vite SPA（`react-vite.asar`） | **367 ms** | 532 ms | **−31.0%** |
-| 中日韩/Emoji/SVG/异步 I/O 综合压测 | **378 ms** | 542 ms | **−30.3%** |
-| 2,000 行大 DOM 列表（`list2000.asar`） | **502 ms** | 558 ms | **−10.0%** |
-
-### Verve CLI（`v0.2.1`，JIT v2）对比 Node.js `v22.21.1`（V8）
-
-测试环境：Windows 10 x64（Ryzen 9 7950X，Rust 1.95，5 轮中位数，完整记录见 [docs/electron/perf-js.md](docs/electron/perf-js.md)）：
-
-#### P60 JS 吞吐基准套件（**8/14 项全面超越 Node.js v22.21.1**）
-
-| 基准项 | Node.js v22 (V8) | Verve v0.2.1 (JIT v2) | Verve / Node |
-|---|---:|---:|---:|
-| `oo`（100 万次方法调用） | 2.1 ms | **1.0 ms** | **0.48×（快 2.1 倍）** |
-| `sort`（100 万数字排序） | 166.0 ms | **86.9 ms** | **0.52×（快 1.9 倍）** |
-| `regex`（5 千行正则匹配） | 1.3 ms | **0.8 ms** | **0.62×（快 1.6 倍）** |
-| `closure`（100 万次 map/filter/reduce） | 18.5 ms | **15.7 ms** | **0.85×（快 1.2 倍）** |
-| `json`（5.4 MB 解析/序列化） | 124.6 ms | **107.2 ms** | **0.86×（快 1.2 倍）** |
-| `tokenize`（200 KB 粘性正则词法） | 2.9 ms | **2.5 ms** | **0.86×（快 1.2 倍）** |
-| `fib`（`fib(30)`） | 5.2 ms | **4.5 ms** | **0.87×（快 1.2 倍）** |
-| `mapset`（2 万次 Map/Set 读写删） | 3.2 ms | **3.1 ms** | **0.97×（反超）** |
-| `splitjoin`（2 万段切分与拼接） | 2.2 ms | 2.4 ms | 1.09× |
-| `vdom`（2 千节点 diff × 5） | 2.8 ms | 3.2 ms | 1.14× |
-| `typed`（100 万 × 5 TypedArray） | 4.3 ms | 5.3 ms | 1.23× |
-| `alloc`（30 万对象分配） | 8.9 ms | 12.6 ms | 1.42× |
-| `concat`（2 万次字符串拼接） | 0.4 ms | 0.6 ms | 1.50× |
-| `template`（千行模板渲染） | 0.1 ms | 0.3 ms | 3.00× |
-
-#### Showcase、Classic 经典基准与运行时维度对比
-
-| 维度 / 基准 | Node.js v22.21.1 (V8) | Verve v0.2.1 (JIT v2) | 对比结论 |
-|---|---:|---:|---|
-| 进程冷启动（`-e 1+1`，Showcase） | 101.11 ms | **32.70 ms** | **冷启动快 3.1 倍** |
-| Showcase Crypto+Gzip（256 KiB 原生） | 1.93 ms | **0.71 ms** | **快 2.7 倍** |
-| Showcase RSS 驻留内存 | 53.3 MiB | **29.6 MiB** | **省内存 44.5%** |
-| Classic `splay` / `navierstokes` / `raytrace` | 11.8 / 3.9 / 5.1 ms | **8.7** / 4.5 / 19.6 ms | **`splay` 快 1.36 倍**；1.15× / 3.84× |
-| Classic `richards` / `deltablue` | 10.1 / 5.7 ms | 42.5 / 50.0 ms | V8 的 4.21× / 8.77× |
-| 发行体积（win32-x64） | ~80+ MiB（含 npm） | **32.81 MiB**（单文件） | **单可执行文件、零 C++ 运行时** |
-| 原生 TypeScript（`.ts/.mts/.cts`） | 需实验开关 | **零配置原生内置（`oxc`）** | 原地擦除 + 自动转译兜底 |
-| 依赖安装与安全沙盒 | 依赖外部 `npm`、默认放行 | **内置 `verve install`、默认零信任** | 绝不执行 `postinstall` 脚本 |
-| `test262` JIT 差分回归（`t0` vs `t2-eager`） | — | **47,536 / 47,536（0 差异 / 0 panic）** | 覆盖全部 `language` 与 `built-ins` |
-
-> 说明：当前 JIT v2 机器码后端覆盖 `x86_64`，`aarch64` 自动安全回退至 T0 解释器。
+浏览器两版均使用基准构建，以 `--check` 测得三轮加载完成时间的中位数。两版差异小于各轮之间的波动。
 
 ## 已知限制（v0.2.1 / v39.2.0-verve.5 / browser v0.2.0）
 

@@ -184,6 +184,7 @@ jobs:
         run: |
           mkdir -p stage
           cp LICENSE-MIT LICENSE-APACHE README.md README.zh-CN.md stage/
+          cp Performance-Browser.md Performance-Electron.md Performance-CLI.md stage/
           mkdir -p stage/assets/verve-icons stage/docs stage/examples
           cp assets/verve-icons/verve-bw-mark-{black,white}.svg stage/assets/verve-icons/
           cp docs/browser-gui.zh-CN.md docs/browser-feedback.md stage/docs/

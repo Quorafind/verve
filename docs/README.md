@@ -28,6 +28,7 @@ The browser shares its JavaScript engine with the Verve CLI and embedded runtime
 
 ## Engine, Performance & Architecture
 
+- **Benchmark results** — [Browser](../Performance-Browser.md) · [Electron](../Performance-Electron.md) · [CLI](../Performance-CLI.md)
 - **[Browser performance](browser-performance.md)** ([中文指南](browser-performance.zh-CN.md)) — Measure page loading and rendering in Verve Browser.
 
 - **[Cranelift JIT Design & Coverage](jit.md)** — How Boa's baseline JIT works in Verve, runtime toggles (`VERVE_JIT=0`, `--jitless`), macOS `MAP_JIT` signing, and safety model.
