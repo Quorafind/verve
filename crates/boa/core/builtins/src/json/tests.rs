@@ -845,3 +845,33 @@ fn o10_dense_array_join_and_latin1_string_split() {
         "#}),
     ]);
 }
+
+#[test]
+fn json_parse_fast_object_shape_cache_does_not_evict_active_parent() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        (() => {
+            const items = [];
+            for (let i = 0; i < 40; i++) {
+                const cond = {};
+                cond['k' + i] = i;
+                cond['m' + (i % 7)] = 'v' + i;
+                cond.regexFilter = '^https://example.test/' + i;
+                items.push({
+                    action: { type: 'block' },
+                    condition: cond,
+                    id: i + 1,
+                    priority: 10,
+                });
+            }
+            const parsed = JSON.parse(JSON.stringify(items));
+            if (parsed.length !== 40) return false;
+            for (let i = 0; i < 40; i++) {
+                const r = parsed[i];
+                if (!r || !r.action || r.action.type !== 'block') return false;
+                if (!r.condition || r.condition.regexFilter !== '^https://example.test/' + i) return false;
+                if (r.id !== i + 1 || r.priority !== 10) return false;
+            }
+            return true;
+        })()
+    "#})]);
+}
