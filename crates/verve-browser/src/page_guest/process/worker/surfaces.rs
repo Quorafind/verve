@@ -362,9 +362,9 @@ impl LiveSurfaceManager {
                 SharedSurfaceFormat::Bgra8
             };
             let desc = SharedSurfaceDescriptor::Dxgi {
-                texture_handle: frame.texture_handle().as_raw_handle() as usize as u64,
-                ready_handle: frame.ready_handle().as_raw_handle() as usize as u64,
-                release_handle: frame.release_handle().as_raw_handle() as usize as u64,
+                texture_handle: frame.texture_handle().as_raw_handle() as usize,
+                ready_handle: frame.ready_handle().as_raw_handle() as usize,
+                release_handle: frame.release_handle().as_raw_handle() as usize,
                 ready_value: frame.ready_value(),
                 width: frame.width,
                 height: frame.height,
